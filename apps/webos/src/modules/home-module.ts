@@ -51,6 +51,11 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
       // Content depends on the selected tab. The bottom bar is static in index.html
       // so it shows before the bundle runs; this module keeps it in sync and re-renders
       // content when a tab is clicked (catalog / new / search / settings).
+      // Content depends on the selected tab (bottom bar). The bar is static in
+      // index.html so it shows before the bundle runs; this module keeps it in
+      // sync and re-renders content when a tab is clicked.
+      let currentTab = 'home';
+
       const allItems = () => {
         const items = [];
         for (let i = 0; i < demoRows.length; i += 1) {
@@ -107,6 +112,7 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
       };
 
       const renderTab = (tab: string) => {
+        currentTab = tab;
         screen.setSubtitle(subtitleFor(tab));
         renderInto(screen.content, buildRows(tab));
       };
@@ -115,7 +121,8 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
       renderTab('home');
 
       // Bottom bar wiring: click switches the tab and moves the current marker.
-      const tabsBar = document.querySelector('.omp-tabs');
+      // Guarded: environments without querySelector (smoke mini-DOM) skip it.
+      const tabsBar = typeof document.querySelector === 'function' ? document.querySelector('.omp-tabs') : null;
       if (tabsBar) {
         const buttons = tabsBar.querySelectorAll('button');
         for (let i = 0; i < buttons.length; i += 1) {
@@ -152,7 +159,7 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
       }
 
       ctx.log.info('home rendered', {
-        rows: rows.length,
+        rows: buildRows(currentTab).length,
         focus: ctx.capabilities.focusNavigation,
         platform: ctx.platform.id,
       });
