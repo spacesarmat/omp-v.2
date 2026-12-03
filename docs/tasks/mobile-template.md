@@ -14,6 +14,10 @@
 (SwiftUI)**. Шаблон должен быть готов к наполнению реальными данными, но без
 сетевого слоя и воспроизведения видео.
 
+**Шаблон вертикальный: только портретная ориентация.** Ландшафтных раскладок,
+двухпанельных экранов и перестроений при повороте нет — ни на телефоне, ни на
+планшете, ни на Android, ни на iOS. Подробно — раздел 3.6.
+
 Результат: изменения в репозитории + отчёт по форме из раздела 10.
 
 ## 1. Контекст проекта
@@ -224,11 +228,41 @@ Compose и нельзя требовать iOS 16 / `NavigationStack`):
 
 ### 3.5 Планшет
 
-- Android: ширина ≥ 600dp → `layout.tabletScale`; iOS: `horizontalSizeClass == .regular`;
+Планшет — это увеличенный телефон в портретной ориентации, отдельной раскладки
+нет.
+
+- Android: ширина ≥ 600dp (в портрете) → `layout.tabletScale`; iOS:
+  `horizontalSizeClass == .regular` (iPad в портрете — 768pt, всегда regular);
 - контент ограничен `layout.content-max-width` и центрирован;
 - сетки: `LazyVerticalGrid` / `LazyVGrid` с адаптивными колонками от размера
   карточки; телефон — 2 колонки, планшет — 4;
-- структура экранов не меняется, нижняя панель остаётся.
+- структура экранов не меняется, нижняя панель остаётся;
+- ландшафтный вариант не проектируется и не проверяется.
+
+### 3.6 Ориентация: только портрет
+
+Шаблон фиксируется в портретной ориентации на всех мобильных платформах.
+Требования:
+
+- **Android**: в `AndroidManifest.xml` у `MainActivity` —
+  `android:screenOrientation="portrait"`. Из `android:configChanges` убрать
+  `orientation` (при фиксированной ориентации он не нужен, оставить
+  `keyboardHidden|screenSize|screenLayout`). `resizeableActivity` не включать.
+- **iOS**: в `OMP/Resources/Info.plist`:
+  - `UISupportedInterfaceOrientations` = только `UIInterfaceOrientationPortrait`
+    (допустимо добавить `UIInterfaceOrientationPortraitUpsideDown` — это тоже
+    вертикаль);
+  - `UISupportedInterfaceOrientations~ipad` — тот же набор;
+  - `UIRequiresFullScreen` = `true`, иначе iPad включает Split View и портретная
+    фиксация нарушается. На новых iPadOS этот ключ может игнорироваться — тогда
+    проверь фактическое поведение и опиши риск в отчёте.
+- В коде **не должно быть** проверок ориентации, веток `isLandscape`, отдельных
+  ландшафтных размеров и двухпанельных layout (`NavigationSplitView`,
+  list-detail рядом).
+- Все размеры экрана считать от ширины в портрете; высота — переменная
+  (скролл), не фиксировать под конкретную модель.
+- Проверить на симуляторе/устройстве: поворот не меняет раскладку; контент
+  скроллится; нижняя панель учитывает безопасную зону (home indicator).
 
 ## 4. Точные контракты
 
@@ -370,6 +404,7 @@ apps/android-phone/app/src/main/java/com/omp/phone/
 
 ```
 MainActivity.kt
+app/src/main/AndroidManifest.xml    (screenOrientation="portrait", configChanges)
 core/FeatureModule.kt              (route с Navigator)
 core/AppContainer.kt               (если нужно — навигатор/регистрация модулей)
 feature/home/HomeScreen.kt         (баннер, компоненты, onSelect → details)
@@ -411,6 +446,7 @@ OMP/Core/AppContainer.swift
 OMP/Feature/Home/HomeView.swift
 OMP/Data/Catalog.swift
 OMP/Data/CatalogRepository.swift
+OMP/Resources/Info.plist            (только портрет, UIRequiresFullScreen)
 Tests/OmpTests/FeatureHostTests.swift
 ```
 
@@ -420,7 +456,7 @@ Tests/OmpTests/FeatureHostTests.swift
 packages/design/tokens/base.json     (только при необходимости)
 packages/design/tokens/themes/mobile.json
 tools/new-module.mjs                 (шаблоны android-phone и ios под новый route)
-docs/MOBILE_DESIGN.md                (карта экранов, компоненты, планшет)
+docs/MOBILE_DESIGN.md                (карта экранов, компоненты, планшет, только портрет)
 ```
 
 ## 6. Дизайн-правила
@@ -440,6 +476,9 @@ docs/MOBILE_DESIGN.md                (карта экранов, компоне�
 - Анимации минимальные, длительности — `motion.fast/normal`, кривая — `motion.ease`.
 - Никаких иконок и картинок: постеры — градиент из токенов + инициал названия.
 - Тёмная тема единственная.
+- Только вертикальная композиция: экран проектируется под портрет (9:16–3:4),
+  горизонтальные скроллы допустимы только внутри рядов карточек. Ландшафтных
+  вариантов и «широких» раскладок нет.
 
 ## 7. Ограничения
 
@@ -451,6 +490,8 @@ docs/MOBILE_DESIGN.md                (карта экранов, компоне�
   `tools/gen-tokens.mjs` (кроме случая, когда новый токен требует правки
   генератора — тогда минимально и с обоснованием);
 - менять bundle id / applicationId / `project.yml`-схему сборки без нужды;
+- добавлять ландшафтные раскладки, двухпанельные layout (список и детали рядом),
+  `NavigationSplitView` и любые проверки ориентации — шаблон только портретный;
 - править сгенерированные файлы (`build/`, `Design/Generated/`);
 - коммитить сгенерированные артефакты;
 - переписывать чужие файлы «заодно» — только необходимое.
@@ -467,6 +508,10 @@ docs/MOBILE_DESIGN.md                (карта экранов, компоне�
 - [ ] компоненты из раздела 3.3 — отдельными файлами, используются на обоих экранах;
 - [ ] состояния loading/empty/error реализованы и вызваны хотя бы по одному разу;
 - [ ] планшет: масштаб `tablet-scale`, ограничение ширины, 4 колонки в сетках;
+- [ ] портретная ориентация зафиксирована: Android — `screenOrientation="portrait"`,
+  iOS — только портрет + `UIRequiresFullScreen` (Split View на iPad выключен);
+- [ ] поворот не меняет раскладку; в коде нет веток по ориентации и ландшафтных
+  размеров;
 - [ ] нет хардкода цветов/размеров (проверка командой из раздела 9);
 - [ ] `npm run pr` проходит;
 - [ ] обновлены `tools/new-module.mjs`, тесты iOS, `docs/MOBILE_DESIGN.md`;
@@ -482,6 +527,11 @@ npm run pr
 # хардкод цветов в мобильном коде (должно быть пусто)
 grep -rnE "#[0-9a-fA-F]{6}" apps/android-phone/app/src/main/java | grep -v Generated
 grep -rn "Color(0x" apps/android-phone/app/src/main/java | grep -v Tokens.kt
+
+# портретная ориентация
+grep -n "screenOrientation" apps/android-phone/app/src/main/AndroidManifest.xml
+grep -A4 "UISupportedInterfaceOrientations" apps/ios/OMP/Resources/Info.plist
+grep -n "UIRequiresFullScreen" apps/ios/OMP/Resources/Info.plist
 
 # Android (нужен Android SDK)
 cd apps/android-phone && gradle :app:assembleDebug
@@ -504,7 +554,8 @@ xcodebuild -project OMP.xcodeproj -scheme OMP \
 1–3 предложения: что сделано.
 
 ## Экраны и навигация
-Кратко: вкладки, переходы, Back, состояния.
+Кратко: вкладки, переходы, Back, состояния. Подтверди, что шаблон только
+портретный и ориентация зафиксирована на обеих платформах.
 
 ## Изменённые/созданные файлы
 Список путей (сгруппировать: Android / iOS / общее).
@@ -537,8 +588,9 @@ xcodebuild -project OMP.xcodeproj -scheme OMP \
 
 1. Прочитай `docs/MOBILE_DESIGN.md`, `docs/CONVENTIONS.md`, текущие
    `FeatureModule`/`FeatureHost`, `HomeScreen`/`HomeView`, `data/*`.
-2. Введи контракты навигации (раздел 4) и обнови все вызовы — проект должен
-   оставаться согласованным на каждом шаге.
+2. Введи контракты навигации (раздел 4), зафиксируй портретную ориентацию
+   (раздел 3.6) и обнови все вызовы — проект должен оставаться согласованным на
+   каждом шаге.
 3. Сделай компоненты, затем экраны, затем планшет и состояния.
 4. Обнови генератор модулей, тесты iOS и документацию.
 5. Прогони проверки из раздела 9 и отчитайся по форме из раздела 10.
