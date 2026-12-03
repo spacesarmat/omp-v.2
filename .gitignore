@@ -43,6 +43,15 @@ Thumbs.db
 tizen-studio/
 webos-sdk/
 
+# --- iOS / Xcode ---
+apps/ios/OMP.xcodeproj/
+apps/ios/OMP.xcworkspace/
+apps/ios/OMP/Design/Generated/
+apps/ios/build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
 # --- Секреты и локальные настройки ---
 .env
 .env.*

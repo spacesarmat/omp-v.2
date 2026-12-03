@@ -4,6 +4,7 @@
 
 ```
 apps/*            приложения: композиция, навигация, платформенные хуки
+   │              (Android и iOS — нативные, на общих токенах дизайна)
    │
 packages/ui-web   компоненты и стили (только webOS/Tizen)
 packages/platform-web  адаптер браузерных ТВ: клавиши, lifecycle, storage
@@ -13,7 +14,13 @@ packages/design   токены и темы (источник правды для
 ```
 
 Зависимости идут только вниз. `core` не знает ни про DOM, ни про Android,
-ни про LG/Samsung. Приложение само решает, какой адаптер подставить.
+ни про iOS, ни про LG/Samsung. Приложение само решает, какой адаптер подставить.
+
+Android и iOS не используют TS-ядро напрямую: у них свои рантаймы, поэтому
+общими остаются **дизайн-токены** и **архитектурный шаблон** (AppContainer +
+FeatureModule + FeatureHost), продублированный на Kotlin и Swift. Это осознанно:
+одна кодовая база на Swift/Kotlin/TS стоила бы дороже, чем два небольших слоя
+нативной склейки.
 
 ## Ядро (@omp/core)
 
@@ -53,7 +60,8 @@ const module: AppModule = {
 
 ```bash
 node tools/new-module.mjs webos catalog
-node tools/new-module.mjs android-tv settings
+node tools/new-module.mjs android-phone profile
+node tools/new-module.mjs ios favorites
 ```
 
 ## Расширения
@@ -71,22 +79,31 @@ registerExtension({ manifest: {...}, setup(app) { ... } });
 ## Дизайн-токены
 
 ```
-packages/design/tokens/base.json          базовые значения
-packages/design/tokens/themes/<platform>.json  переопределения
+packages/design/tokens/base.json              базовые значения
+packages/design/tokens/themes.json            манифест: тема -> платформы
+packages/design/tokens/themes/mobile.json     телефоны и планшеты: android-phone + ios
+packages/design/tokens/themes/android-tv.json
+packages/design/tokens/themes/webos.json
+packages/design/tokens/themes/tizen.json
             │ tools/gen-tokens.mjs
-            ├─ build/web/tokens.css        CSS-переменные --omp-*
-            ├─ build/android/phone/res/…   colors/dimens/sp/strings
-            └─ build/android/tv/…          то же для ТВ-темы
+            ├─ build/web/tokens.css              CSS-переменные --omp-* (все темы)
+            ├─ build/android/mobile/…            Kotlin + XML (Compose)
+            ├─ build/android/tv/…                Kotlin + XML для ТВ
+            └─ apps/ios/OMP/Design/Generated/…   OmpTokens.swift (SwiftUI)
 ```
 
-Android-проекты не копируют токены: `sourceSets` подключают сгенерированные
-каталоги. Тема web-приложений переключается атрибутом `data-platform` на
-`<html>`.
+Одна тема может обслуживать несколько платформ (`mobile` → Android и iOS),
+поэтому значения на телефоне и iPhone не могут разойтись. Android-проекты не
+копируют токены: `sourceSets` подключают сгенерированные каталоги. iOS получает
+Swift-файл в своём таргете (каталог в `.gitignore`). Тема web-приложений
+переключается атрибутом `data-platform` на `<html>` (для `mobile` селектор
+включает оба идентификатора).
 
 Что менять:
 
 - новый цвет/отступ → `tokens/base.json` (и, при необходимости, тема);
-- отличие платформы → `tokens/themes/<platform>.json`;
+- отличие платформы → `tokens/themes/<тема>.json`;
+- новая платформа в существующей теме → список `platforms` в `themes.json`;
 - после правки — `npm run tokens`.
 
 ## Сборка web-приложений
@@ -127,10 +144,36 @@ app/src/main/java/com/omp/<phone|tv>/
 `tv-material` (androidx.tv) сознательно не подключён в каркасе: сначала проще
 проверить поведение на обычном Material3, затем заменить компоненты точечно.
 
+Планшет — то же приложение: `resizeableActivity`, любые ориентации, при ширине
+≥ 600dp масштабируются отступы и карточки на `layout.tablet-scale`.
+
+## iOS
+
+```
+apps/ios/
+├─ project.yml             XcodeGen: project-файл генерируется, а не коммитится
+├─ OMP/
+│  ├─ App/                 OmpApp (@main), RootView
+│  ├─ Core/                AppContainer, FeatureModule, FeatureHost
+│  ├─ Data/                модели + репозиторий
+│  ├─ Design/              Theme.swift + Generated/OmpTokens.swift
+│  └─ Feature/<Name>/      Feature + View, новая фича = новая папка
+└─ Tests/OmpTests/         XCTest на реестр модулей
+```
+
+Схема та же, что на Android: `AppContainer` собирает зависимости, `FeatureHost`
+регистрирует маршруты, `RootView` показывает стартовый экран. iPhone и iPad —
+одно приложение (`TARGETED_DEVICE_FAMILY: "1,2"`), дизайн совпадает с
+Android-телефоном (тема `mobile`) и масштабируется через
+`horizontalSizeClass == .regular` → `OmpTokens.Layout.tabletScale`.
+
+Swift-код не использует TS-ядро: он получает только сгенерированные токены.
+Это позволяет держать одинаковый дизайн без общего рантайма.
+
 ## Как добавить платформу
 
 1. `PlatformId` и ветку детекта в `packages/core/src/types.ts` / `detect.ts`;
-2. тему в `packages/design/tokens/themes/<id>.json`;
+2. тему в `packages/design/tokens/themes.json` (+ файл переопределений);
 3. приложение в `apps/<id>` с собственным манифестом упаковки;
 4. адаптер в `packages/platform-<id>` (если платформа браузерная — новый
    пакет по образцу `platform-web`);

@@ -1,8 +1,10 @@
 # OMP v2
 
-Мультиплатформенный клиент: Android-телефоны, Android TV (8+), LG webOS (4+),
-Samsung Tizen (4+). У каждой платформы своя архитектура и своя сборка, общими
-остаются контракты, дизайн-токены и правила разработки.
+Мультиплатформенный клиент: Android-телефоны и планшеты, Android TV (8+),
+LG webOS (4+), Samsung Tizen (4+), iPhone и iPad (iOS 15+). У каждой платформы
+своя архитектура и своя сборка, общими остаются контракты, дизайн-токены и
+правила разработки. Дизайн мобильных приложений (Android и iOS) — один общий
+шаблон.
 
 Репозиторий подготовлен к локальной работе **без интернета и без установки
 зависимостей**: весь инструментарий — Node.js 22.13+ и git. Пакетный менеджер
@@ -12,25 +14,29 @@ Samsung Tizen (4+). У каждой платформы своя архитект
 
 | Платформа | Минимум | Технология | Сборка | Артефакт |
 | --- | --- | --- | --- | --- |
-| Android Phone | Android 8.0 (API 26) | Kotlin + Jetpack Compose | Gradle / Android Studio | `.apk` / `.aab` |
+| Android Phone / Tablet | Android 8.0 (API 26) | Kotlin + Jetpack Compose | Gradle / Android Studio | `.apk` / `.aab` |
 | Android TV | Android 8.0 (API 26) | Kotlin + Compose, 10-foot UI | Gradle / Android Studio | `.apk` |
+| iPhone / iPad | iOS 15.0 | SwiftUI | XcodeGen + Xcode | `.ipa` |
 | LG webOS | webOS 4.0 | TypeScript, без фреймворка | `npm run build:web -- webos` | `.ipk` |
 | Samsung Tizen | Tizen 4.0 | TypeScript, без фреймворка | `npm run build:web -- tizen` | `.wgt` |
 
-Подробности по каждой платформе — [docs/PLATFORMS.md](docs/PLATFORMS.md).
+Телефоны и планшеты Android и iPhone/iPad используют **общий шаблон дизайна** —
+[MOBILE_DESIGN.md](docs/MOBILE_DESIGN.md). Подробности по платформам —
+[docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 ## Структура
 
 ```
 .
 ├─ apps/                  приложения (по одному на платформу)
-│  ├─ android-phone/      Gradle-проект: core, data, design, feature/*
+│  ├─ android-phone/      Gradle-проект: core, data, design, feature/* (телефон + планшет)
 │  ├─ android-tv/         Gradle-проект с фокус-навигацией
+│  ├─ ios/                SwiftUI-проект: App, Core, Data, Design, Feature/*
 │  ├─ webos/              index.html + appinfo.json + src/
 │  └─ tizen/              index.html + config.xml + src/
 ├─ packages/
 │  ├─ core/               @omp/core — ядро TS: платформа, модули, события, конфиг
-│  ├─ design/             @omp/design — токены и темы (JSON → CSS/Android/Kotlin)
+│  ├─ design/             @omp/design — токены (JSON → CSS/Android/Kotlin/Swift)
 │  ├─ platform-web/       @omp/platform-web — webOS/Tizen: клавиши, lifecycle, storage
 │  └─ ui-web/             @omp/ui-web — компоненты и стили для ТВ-браузеров
 ├─ extensions/            подключаемые расширения (свои и сторонние)
@@ -46,26 +52,43 @@ Samsung Tizen (4+). У каждой платформы своя архитект
 ## Быстрый старт
 
 ```bash
-npm run tokens      # сгенерировать CSS/Android/Kotlin токены из packages/design
+npm run tokens      # сгенерировать токены: CSS, Android (Kotlin/XML), Swift
 npm test            # юнит-тесты ядра (node:test, без зависимостей)
 npm run build       # собрать оба web-приложения в dist/
 node tools/serve.mjs dist/webos 8080
 ```
 
-Проверка перед коммитом:
+Проверка перед коммитом (то же, что делает CI):
 
 ```bash
-npm run check       # tokens + tests + сборка web-приложений
+npm run pr          # = npm run check: tokens + tests + web build + smoke
+npm run hooks:install   # включить pre-push хук с этой проверкой
 ```
 
 ## Android
 
 1. `npm run tokens` — Gradle-проекты ссылаются на сгенерированные каталоги
-   `packages/design/build/android/{phone,tv}`.
+   `packages/design/build/android/{mobile,tv}`.
 2. Откройте `apps/android-phone` или `apps/android-tv` в Android Studio.
 3. Gradle wrapper в каркас не входит (бинарник не коммитится). Если его нет,
    выполните в каталоге проекта `gradle wrapper` (Gradle 8.9+) — Android Studio
    подхватит созданный wrapper.
+
+Телефонное приложение поддерживает планшеты: `resizeableActivity`, повороты и
+масштабирование шаблона при ширине ≥ 600dp (см. [MOBILE_DESIGN.md](docs/MOBILE_DESIGN.md)).
+
+## iOS
+
+```bash
+npm run tokens                 # создаст apps/ios/OMP/Design/Generated/OmpTokens.swift
+cd apps/ios
+xcodegen generate              # проект генерируется из project.yml
+open OMP.xcodeproj
+```
+
+Нужны macOS, Xcode 15+ и XcodeGen (`brew install xcodegen`). Проект
+`OMP.xcodeproj` не коммитится. Поддержка iPhone и iPad — `TARGETED_DEVICE_FAMILY: "1,2"`,
+общий шаблон с Android. Подробнее — [apps/ios/README.md](apps/ios/README.md).
 
 ## webOS / Tizen
 
@@ -84,14 +107,17 @@ tizen package -t wgt -s <profile> -- dist/tizen
 
 ## Что уже есть
 
-- ядро с определением платформы, реестром модулей (зависимости, порядок,
-  изоляция ошибок), событиями, конфигом, логгером, хранилищем;
-- дизайн-токены под 4 платформы и генераторы в CSS / Android XML / Kotlin;
+- ядро с определением платформы (включая iOS), реестром модулей (зависимости,
+  порядок, изоляция ошибок), событиями, конфигом, логгером, хранилищем;
+- дизайн-токены: общая мобильная тема для Android и iOS, отдельные темы для
+  Android TV, webOS и Tizen; генераторы в CSS / Android XML / Kotlin / Swift;
+- общий мобильный шаблон: Compose и SwiftUI с одинаковой структурой экрана и
+  масштабированием на планшетах ([MOBILE_DESIGN.md](docs/MOBILE_DESIGN.md));
 - ТВ-UI: экран, ряды, карточки, toast, пространственная навигация фокусом;
 - рабочие web-приложения webOS и Tizen с модулями и расширением-примером;
-- каркасы Android Phone и TV: Compose, тема из токенов, фича-модули;
+- каркасы Android Phone/Tablet, Android TV и iOS: фича-модули, темы из токенов;
 - подключение сторонних репозиториев (`vendor/`) и расширений (`extensions/`);
-- генератор новых модулей, dev-сервер, тесты, CI, документация.
+- генератор новых модулей (включая iOS), dev-сервер, тесты, CI, документация.
 
 ## Документация
 
@@ -99,7 +125,9 @@ tizen package -t wgt -s <profile> -- dist/tizen
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | слои, модули, расширения, сборка |
 | [docs/PLATFORMS.md](docs/PLATFORMS.md) | платформы, версии, сборка и запуск |
+| [docs/MOBILE_DESIGN.md](docs/MOBILE_DESIGN.md) | общий шаблон для Android и iOS |
 | [docs/CONVENTIONS.md](docs/CONVENTIONS.md) | правила кода, файлов, дизайна |
+| [docs/CI.md](docs/CI.md) | PR Actions: локальный прогон, act, GitHub |
 | [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) | сторонние репозитории и лицензии |
 | [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md) | локальная работа и переход на GitHub |
 | [extensions/README.md](extensions/README.md) | контракт расширений |

@@ -54,6 +54,26 @@ test('неизвестное окружение падает в безопасн
   assert.equal(result.formFactor, 'touch');
 });
 
+test('iOS (iPhone и iPad) определяется как touch-платформа', () => {
+  const iphone = detectPlatform({
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 ' +
+      '(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+  });
+  assert.equal(iphone.id, 'ios');
+  assert.equal(iphone.formFactor, 'touch');
+  assert.equal(iphone.osVersion, '17.0');
+
+  const ipad = detectPlatform({
+    userAgent:
+      'Mozilla/5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 ' +
+      '(KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+  });
+  assert.equal(ipad.id, 'ios');
+  assert.equal(ipad.name, 'iPadOS');
+  assert.equal(ipad.osVersion, '16.6');
+});
+
 test('возможности: у ТВ навигация фокусом, у телефона touch', () => {
   const tv = detectCapabilities({ id: 'tizen', formFactor: 'tv', name: 'Tizen', osVersion: null });
   assert.equal(tv.focusNavigation, true);

@@ -28,6 +28,16 @@ export function detectPlatform(env: PlatformEnv): PlatformDescriptor {
     };
   }
 
+  if (/iPhone|iPad|iPod/i.test(ua)) {
+    const iosVersion = matchVersion(ua, /OS\s+(\d+(?:[_.]\d+)*)/i);
+    return {
+      id: 'ios',
+      formFactor: 'touch',
+      name: /iPad/i.test(ua) ? 'iPadOS' : 'iOS',
+      osVersion: iosVersion ? iosVersion.split('_').join('.') : null,
+    };
+  }
+
   if (/Android/i.test(ua)) {
     const isTv = /Android\s*TV|\bTV\b|AFT[A-Z0-9]*|BRAVIA|SmartTV/i.test(ua);
     return {

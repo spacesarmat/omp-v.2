@@ -2,17 +2,21 @@
 /**
  * Генератор дизайн-токенов.
  *
- * Источник правды: packages/design/tokens/base.json + tokens/themes/<platform>.json.
+ * Источник правды: packages/design/tokens/base.json + токены темы.
+ * Манифест тем: packages/design/tokens/themes.json — описывает, какие
+ * платформы используют одну и ту же тему (mobile: android-phone + ios).
+ *
  * На выходе:
- *   packages/design/build/web/tokens.css          — CSS-переменные для webOS/Tizen
+ *   packages/design/build/web/tokens.css          — CSS-переменные (webOS/Tizen)
  *   packages/design/build/web/tokens.json         — плоский словарь токенов
  *   packages/design/build/android/<target>/res/values/omp_tokens.xml
  *   packages/design/build/android/<target>/kotlin/.../Tokens.kt
+ *   apps/ios/OMP/Design/Generated/OmpTokens.swift — общий шаблон для iPhone/iPad
  *
  * Запуск: npm run tokens
  */
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
-import { join, resolve, dirname, basename } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TOOLS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -20,6 +24,7 @@ const ROOT = resolve(TOOLS_DIR, '..');
 const DESIGN_DIR = join(ROOT, 'packages', 'design');
 const TOKENS_DIR = join(DESIGN_DIR, 'tokens');
 const BUILD_DIR = join(DESIGN_DIR, 'build');
+const IOS_DIR = join(ROOT, 'apps', 'ios', 'OMP', 'Design', 'Generated');
 
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
 
@@ -68,6 +73,24 @@ function androidColor(value) {
   return '#' + digits.toUpperCase();
 }
 
+function rgba(value) {
+  const match = hex(value);
+  if (!match) return null;
+  let digits = match[1];
+  if (digits.length === 3) {
+    digits = digits
+      .split('')
+      .map((char) => char + char)
+      .join('');
+  }
+  const alpha = digits.length === 8 ? parseInt(digits.slice(6, 8), 16) / 255 : 1;
+  const red = parseInt(digits.slice(0, 2), 16) / 255;
+  const green = parseInt(digits.slice(2, 4), 16) / 255;
+  const blue = parseInt(digits.slice(4, 6), 16) / 255;
+  const round = (number) => Math.round(number * 1000) / 1000;
+  return { red: round(red), green: round(green), blue: round(blue), alpha: round(alpha) };
+}
+
 const xmlEscape = (value) =>
   value
     .replace(/&/g, '&amp;')
@@ -86,7 +109,8 @@ function camelCase(path) {
     .join('');
 }
 
-function kotlinIdentifier(path) {
+/** Общее правило для Kotlin/Swift: числовые имена получают префикс s ("5" -> "s5"). */
+function codeIdentifier(path) {
   const name = camelCase(path);
   if (/^[0-9]/.test(name)) return 's' + name;
   return /^[a-zA-Z_]/.test(name) ? name : '_' + name;
@@ -102,6 +126,11 @@ const GROUP_NAMES = {
   layout: 'OmpLayout',
 };
 
+const groupOf = (path) => path.split('.')[0];
+
+const objectNameFor = (group) =>
+  GROUP_NAMES[group] || 'Omp' + group.charAt(0).toUpperCase() + group.slice(1);
+
 /* ------------------------------ генерация ------------------------------ */
 
 function generateCss(baseFlat, themes) {
@@ -116,7 +145,8 @@ function generateCss(baseFlat, themes) {
 
   for (const theme of themes) {
     const flat = theme.mergedFlat;
-    lines.push('[data-platform="' + theme.id + '"] {');
+    const selector = theme.platforms.map((platform) => '[data-platform="' + platform + '"]').join(', ');
+    lines.push(selector + ' {');
     for (const path of Object.keys(flat).sort()) {
       lines.push('  --omp-' + path.split('.').join('-') + ': ' + flat[path] + ';');
     }
@@ -125,8 +155,6 @@ function generateCss(baseFlat, themes) {
   }
   return lines.join('\n');
 }
-
-const groupOf = (path) => path.split('.')[0];
 
 function generateAndroidXml(flat) {
   const lines = [];
@@ -190,11 +218,10 @@ function generateKotlin(flat, packageName) {
   lines.push('object OmpTokens {');
 
   for (const group of Object.keys(groups).sort()) {
-    const objectName = GROUP_NAMES[group] || 'Omp' + group.charAt(0).toUpperCase() + group.slice(1);
-    lines.push('    object ' + objectName + ' {');
+    lines.push('    object ' + objectNameFor(group) + ' {');
     for (const path of groups[group]) {
       const value = flat[path];
-      const property = kotlinIdentifier(path.split('.').slice(1).join('.'));
+      const property = codeIdentifier(path.split('.').slice(1).join('.'));
       const color = androidColor(value);
       if (color) {
         lines.push('        val ' + property + ' = Color(0x' + color.slice(1) + ')');
@@ -228,36 +255,121 @@ function generateKotlin(flat, packageName) {
   return lines.join('\n');
 }
 
+/** Swift-файл для iOS: тот же набор токенов, что и у Android-телефона. */
+function generateSwift(flat) {
+  const groups = {};
+  for (const path of Object.keys(flat).sort()) {
+    const group = groupOf(path);
+    if (!groups[group]) groups[group] = [];
+    groups[group].push(path);
+  }
+
+  const lines = [];
+  lines.push('// AUTOGENERATED by tools/gen-tokens.mjs — не редактировать вручную.');
+  lines.push('// Общий мобильный шаблон дизайна: те же значения, что у Android-телефона.');
+  lines.push('import UIKit');
+  lines.push('');
+  lines.push('enum OmpTokens {');
+
+  for (const group of Object.keys(groups).sort()) {
+    lines.push('    enum ' + objectNameFor(group) + ' {');
+    for (const path of groups[group]) {
+      const value = flat[path];
+      const property = codeIdentifier(path.split('.').slice(1).join('.'));
+      const color = rgba(value);
+      if (color) {
+        lines.push(
+          '        static let ' +
+            property +
+            ' = UIColor(red: ' +
+            color.red +
+            ', green: ' +
+            color.green +
+            ', blue: ' +
+            color.blue +
+            ', alpha: ' +
+            color.alpha +
+            ')',
+        );
+        continue;
+      }
+      const size = px(value);
+      if (size) {
+        lines.push('        static let ' + property + ': CGFloat = ' + size[1]);
+        continue;
+      }
+      const duration = ms(value);
+      if (duration) {
+        lines.push('        static let ' + property + ': Int = ' + duration[1]);
+        continue;
+      }
+      if (/^-?\d+(\.\d+)?$/.test(value)) {
+        if (/weight/i.test(property)) {
+          lines.push('        static let ' + property + ': Int = ' + value);
+        } else {
+          lines.push('        static let ' + property + ': CGFloat = ' + value);
+        }
+        continue;
+      }
+      lines.push('        static let ' + property + ' = "' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"');
+    }
+    lines.push('    }');
+    lines.push('');
+  }
+
+  lines.push('}');
+  lines.push('');
+  return lines.join('\n');
+}
+
 /* --------------------------------- main -------------------------------- */
 
 const base = readJson(join(TOKENS_DIR, 'base.json'));
 const baseFlat = flatten(base);
+const manifest = readJson(join(TOKENS_DIR, 'themes.json'));
 
-const themesDir = join(TOKENS_DIR, 'themes');
-const themeFiles = readdirSync(themesDir)
-  .filter((file) => file.endsWith('.json'))
-  .sort();
+if (!Array.isArray(manifest.themes) || manifest.themes.length === 0) {
+  console.error('[tokens] themes.json: ожидается непустой массив "themes"');
+  process.exit(1);
+}
 
 const themes = [];
 let warnings = 0;
 
-for (const file of themeFiles) {
-  const id = basename(file, '.json');
-  const overrides = readJson(join(themesDir, file));
+for (const entry of manifest.themes) {
+  const file = join(TOKENS_DIR, entry.file);
+  const overrides = readJson(file);
   const overrideFlat = flatten(overrides);
 
   for (const path of Object.keys(overrideFlat)) {
     if (!(path in baseFlat)) {
-      console.warn('[tokens] ' + file + ': неизвестный токен "' + path + '" (нет в base.json)');
+      console.warn('[tokens] ' + entry.file + ': неизвестный токен "' + path + '" (нет в base.json)');
       warnings += 1;
     }
   }
 
-  const mergedFlat = flatten(deepMerge(base, overrides));
-  themes.push({ id, overrides, mergedFlat, target: id.startsWith('android-') ? id.slice('android-'.length) : null });
+  themes.push({
+    id: entry.id,
+    title: entry.title ? entry.title : entry.id,
+    platforms: Array.isArray(entry.platforms) ? entry.platforms : [entry.id],
+    android: entry.android ? entry.android : null,
+    ios: entry.ios === true,
+    mergedFlat: flatten(deepMerge(base, overrides)),
+  });
+}
+
+const androidTargets = new Set();
+for (const theme of themes) {
+  if (!theme.android) continue;
+  if (androidTargets.has(theme.android)) {
+    console.error('[tokens] два темы претендуют на android-таргет "' + theme.android + '"');
+    process.exit(1);
+  }
+  androidTargets.add(theme.android);
 }
 
 rmSync(BUILD_DIR, { recursive: true, force: true });
+rmSync(IOS_DIR, { recursive: true, force: true });
 
 /* web */
 const webDir = join(BUILD_DIR, 'web');
@@ -272,6 +384,10 @@ writeFileSync(
         acc[theme.id] = theme.mergedFlat;
         return acc;
       }, {}),
+      platformThemes: themes.reduce((acc, theme) => {
+        for (const platform of theme.platforms) acc[platform] = theme.id;
+        return acc;
+      }, {}),
     },
     null,
     2,
@@ -280,10 +396,10 @@ writeFileSync(
 );
 
 /* android */
-const androidThemes = themes.filter((theme) => theme.target);
-for (const theme of androidThemes) {
-  const targetDir = join(BUILD_DIR, 'android', theme.target);
-  const packageName = 'com.omp.design.' + theme.target;
+for (const theme of themes) {
+  if (!theme.android) continue;
+  const targetDir = join(BUILD_DIR, 'android', theme.android);
+  const packageName = 'com.omp.design.' + theme.android;
   const xmlDir = join(targetDir, 'res', 'values');
   const kotlinDir = join(targetDir, 'kotlin', ...packageName.split('.'));
 
@@ -294,18 +410,37 @@ for (const theme of androidThemes) {
   writeFileSync(join(kotlinDir, 'Tokens.kt'), generateKotlin(theme.mergedFlat, packageName), 'utf8');
 }
 
+/* ios */
+for (const theme of themes) {
+  if (!theme.ios) continue;
+  mkdirSync(IOS_DIR, { recursive: true });
+  writeFileSync(join(IOS_DIR, 'OmpTokens.swift'), generateSwift(theme.mergedFlat), 'utf8');
+}
+
 /* сводка */
 const summary = [
   '# Сгенерированные дизайн-токены',
   '',
   'Каталог перезаписывается командой `npm run tokens` — не редактируйте файлы здесь вручную.',
   '',
-  '| Источник | Выход |',
-  '| --- | --- |',
-  '| tokens/base.json | build/web/tokens.css (селектор `:root`) |',
+  '| Тема | Платформы | CSS-селектор | Android | iOS |',
+  '| --- | --- | --- | --- | --- |',
+  '| base | все | `:root` | — | — |',
 ];
 for (const theme of themes) {
-  summary.push('| tokens/themes/' + theme.id + '.json | `[data-platform="' + theme.id + '"]`' + (theme.target ? ' + build/android/' + theme.target + '/' : '') + ' |');
+  summary.push(
+    '| ' +
+      theme.id +
+      ' | ' +
+      theme.platforms.join(', ') +
+      ' | ' +
+      theme.platforms.map((platform) => '`[data-platform="' + platform + '"]`').join(' ') +
+      ' | ' +
+      (theme.android ? 'build/android/' + theme.android : '—') +
+      ' | ' +
+      (theme.ios ? 'apps/ios/OMP/Design/Generated' : '—') +
+      ' |',
+  );
 }
 writeFileSync(join(BUILD_DIR, 'README.md'), summary.join('\n') + '\n', 'utf8');
 

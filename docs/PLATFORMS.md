@@ -4,8 +4,9 @@
 
 | Платформа | Минимальная версия | Движок | Технология | Артефакт |
 | --- | --- | --- | --- | --- |
-| Android Phone | Android 8.0 (API 26) | ART | Kotlin 2.0 + Compose (Material3) | `.apk` / `.aab` |
+| Android Phone / Tablet | Android 8.0 (API 26) | ART | Kotlin 2.0 + Compose (Material3) | `.apk` / `.aab` |
 | Android TV | Android 8.0 (API 26) | ART | Kotlin 2.0 + Compose | `.apk` |
+| iPhone / iPad | iOS 15.0 | UIKit/SwiftUI | Swift 5.9 + SwiftUI | `.ipa` |
 | LG webOS | webOS 4.0 (2018) | Chromium **53** | TypeScript → IIFE-бандл | `.ipk` |
 | Samsung Tizen | Tizen 4.0 (2018) | Chromium **M56** | TypeScript → IIFE-бандл | `.wgt` |
 
@@ -38,7 +39,7 @@ node tools/build-web.mjs
 grep -nE "(^|[^.])async |await |\?\." dist/webos/bundle.js
 ```
 
-## Android Phone
+## Android Phone / Tablet
 
 ```
 apps/android-phone/
@@ -46,7 +47,7 @@ apps/android-phone/
 ├─ build.gradle.kts
 ├─ gradle/libs.versions.toml     версии AGP/Kotlin/Compose в одном файле
 └─ app/
-   ├─ build.gradle.kts           minSdk 26, sourceSets подключают токены
+   ├─ build.gradle.kts           minSdk 26, sourceSets подключают токены mobile
    └─ src/main/java/com/omp/phone/
       ├─ OmpApplication.kt       создаёт AppContainer
       ├─ MainActivity.kt         собирает FeatureHost из модулей
@@ -56,6 +57,10 @@ apps/android-phone/
       └─ feature/home/           HomeFeature + HomeScreen
 ```
 
+Планшеты поддерживаются тем же приложением: `resizeableActivity`, любые
+ориентации, при ширине ≥ 600dp шаблон масштабируется на `layout.tablet-scale`
+(см. [MOBILE_DESIGN.md](MOBILE_DESIGN.md)). Отдельного APK для планшетов нет.
+
 Сборка:
 
 ```bash
@@ -63,7 +68,7 @@ npm run tokens                      # обязательно до первой �
 cd apps/android-phone
 gradle wrapper                      # один раз: wrapper не коммитится (Gradle 8.9+)
 ./gradlew :app:assembleDebug
-./gradlew :app:installDebug         # на подключённый телефон
+./gradlew :app:installDebug         # на подключённый телефон/планшет
 ```
 
 Проверка на устройстве: `adb logcat -s OMP` (тег задаётся в логгере приложения).
@@ -86,6 +91,51 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 Для эмулятора Android TV: в Android Studio выберите образ TV (API 26+).
+
+## iOS (iPhone + iPad, 15.0+)
+
+```
+apps/ios/
+├─ project.yml             описание проекта для XcodeGen (источник правды)
+├─ OMP/
+│  ├─ App/                 OmpApp, RootView
+│  ├─ Core/                AppContainer, FeatureModule/FeatureHost
+│  ├─ Data/                модели + репозиторий
+│  ├─ Design/              Theme.swift + Generated/OmpTokens.swift
+│  └─ Feature/Home/        HomeFeature + HomeView
+└─ Tests/OmpTests/         XCTest на реестр модулей
+```
+
+Сборка (только macOS):
+
+```bash
+npm run tokens                      # создаёт Design/Generated/OmpTokens.swift
+cd apps/ios
+xcodegen generate                   # создаёт OMP.xcodeproj из project.yml
+open OMP.xcodeproj
+```
+
+Консольная проверка без подписи:
+
+```bash
+xcodebuild -project OMP.xcodeproj -scheme OMP \
+  -destination 'generic/platform=iOS Simulator' \
+  CODE_SIGNING_ALLOWED=NO build
+
+xcodebuild -project OMP.xcodeproj -scheme OMP \
+  -destination 'platform=iOS Simulator,name=iPhone 15' test
+```
+
+Особенности:
+
+- `OMP.xcodeproj` не коммитится — он генерируется (`project.yml` в git);
+- `TARGETED_DEVICE_FAMILY: "1,2"` — iPhone и iPad одним приложением;
+- iPad: Split View, все ориентации; iPhone: портрет и ландшафт;
+- дизайн общий с Android-телефоном: тема `mobile` из `packages/design`;
+- минимальная версия iOS 15 (SwiftUI `Color(uiColor:)`, `@Environment(\.horizontalSizeClass)`).
+
+Для запуска на устройстве задайте `DEVELOPMENT_TEAM` в `project.yml`
+(или в Signing & Capabilities в Xcode).
 
 ## LG webOS (4.0+)
 
@@ -159,9 +209,12 @@ tizen run -p com.omp.tizen -t <target>
 2. Включите remote debugging:
    - webOS — `ares-inspect`;
    - Tizen — Tizen Studio → Web Inspector, либо `chrome://inspect` через sdb-туннель;
-   - Android — `chrome://inspect` для WebView не нужен, используется logcat.
+   - Android — logcat;
+   - iOS — Safari → Develop → выбранный симулятор/устройство.
 3. Проверьте: первый экран, навигацию стрелками, Back, выход из приложения,
    поведение после сворачивания, поворот/смену входа (HDMI).
+4. Мобильные платформы — дополнительно на планшете: ширина ≥ 600dp/pt,
+   поворот, Split View (iPad).
 
 ## Известные риски
 
@@ -169,5 +222,8 @@ tizen run -p com.omp.tizen -t <target>
   проверяйте на конкретной модели, а не «в среднем по платформе».
 - Tizen 4 ограничивает память веб-приложения (десятки МБ) — большие постеры
   надо кэшировать и резать по размеру.
+- iOS-проект генерируется XcodeGen: после `npm run tokens` и правок
+  `project.yml` нужен повторный `xcodegen generate`.
 - Store-требования (иконки, баннеры, скриншоты) отличаются от dev-заглушек в
-  `apps/*/icon.png`; перед публикацией замените их.
+  `apps/*/icon.png`; перед публикацией замените их. Для iOS иконка и
+  launch screen пока не заданы.

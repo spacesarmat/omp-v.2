@@ -58,6 +58,7 @@
     "screen-padding": "24px",
     "row-gap": "16px",
     "card-width": "220px",
-    "card-height": "124px"
+    "card-height": "124px",
+    "tablet-scale": "1"
   }
 }

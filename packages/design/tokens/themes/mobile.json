@@ -13,7 +13,8 @@
     "screen-padding": "16px",
     "row-gap": "12px",
     "card-width": "160px",
-    "card-height": "220px"
+    "card-height": "220px",
+    "tablet-scale": "1.5"
   },
   "focus": {
     "ring-width": "2px",

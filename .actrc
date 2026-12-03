@@ -1,0 +1,13 @@
+# Конфигурация nektos/act — локальный запуск GitHub Actions в Docker.
+#
+# Использование (нужны Docker Desktop и act):
+#   act -j web               # только web-джоба
+#   act pull_request         # весь workflow (кроме ios: macOS-раннеры act не умеет)
+#
+# Ограничения:
+#   - ios-джоба требует macOS, локально её не воспроизвести;
+#   - android-джоба требует Android SDK внутри контейнера — надёжнее
+#     запускать её на GitHub или локально через gradle.
+
+--container-architecture=linux/amd64
+-P ubuntu-latest=catthehacker/ubuntu:act-latest

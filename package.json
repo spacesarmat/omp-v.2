@@ -20,6 +20,8 @@
     "test": "node tools/run-tests.mjs",
     "test:web": "node tools/smoke-web.mjs",
     "check": "npm run tokens && npm run test && npm run build:web && npm run test:web",
+    "pr": "npm run check",
+    "hooks:install": "node tools/install-hooks.mjs",
     "dev:webos": "npm run build:web -- webos && node tools/serve.mjs dist/webos 8080",
     "dev:tizen": "npm run build:web -- tizen && node tools/serve.mjs dist/tizen 8081",
     "new:module": "node tools/new-module.mjs",

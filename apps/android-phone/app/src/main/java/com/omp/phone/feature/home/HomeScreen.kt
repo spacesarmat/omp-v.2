@@ -3,6 +3,7 @@ package com.omp.phone.feature.home
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,26 +26,37 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.omp.design.phone.OmpTokens
+import com.omp.design.mobile.OmpTokens
 import com.omp.phone.R
 import com.omp.phone.data.Row
 import com.omp.phone.data.Title
 
 /**
- * Главный экран телефона: вертикальный список рядов, горизонтальная прокрутка
- * внутри ряда. Ввод — касание, поэтому карточки крупные и без фокуса.
+ * Главный экран телефона и планшета.
+ *
+ * Общий мобильный шаблон (тот же, что в iOS-приложении): заголовок, вертикальный
+ * список рядов, горизонтальная прокрутка карточек. На планшете (ширина >= 600dp)
+ * шаблон не меняется — масштабируются отступы и карточки на OmpLayout.tabletScale.
  */
 @Composable
 fun HomeScreen(rows: List<Row>, modifier: Modifier = Modifier) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val scale = if (maxWidth >= 600.dp) OmpTokens.OmpLayout.tabletScale else 1f
+        HomeContent(rows = rows, scale = scale, modifier = Modifier.fillMaxSize())
+    }
+}
+
+@Composable
+private fun HomeContent(rows: List<Row>, scale: Float, modifier: Modifier) {
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier,
         contentPadding = PaddingValues(
-            start = OmpTokens.OmpLayout.screenPadding,
-            end = OmpTokens.OmpLayout.screenPadding,
-            top = OmpTokens.OmpSpace.s5,
-            bottom = OmpTokens.OmpSpace.s6,
+            start = OmpTokens.OmpLayout.screenPadding * scale,
+            end = OmpTokens.OmpLayout.screenPadding * scale,
+            top = OmpTokens.OmpSpace.s5 * scale,
+            bottom = OmpTokens.OmpSpace.s6 * scale,
         ),
-        verticalArrangement = Arrangement.spacedBy(OmpTokens.OmpLayout.rowGap),
+        verticalArrangement = Arrangement.spacedBy(OmpTokens.OmpLayout.rowGap * scale),
     ) {
         item {
             Column {
@@ -61,30 +73,30 @@ fun HomeScreen(rows: List<Row>, modifier: Modifier = Modifier) {
         }
 
         items(rows) { row ->
-            ContentRow(row)
+            ContentRow(row = row, scale = scale)
         }
     }
 }
 
 @Composable
-private fun ContentRow(row: Row) {
-    Column(verticalArrangement = Arrangement.spacedBy(OmpTokens.OmpSpace.s2)) {
+private fun ContentRow(row: Row, scale: Float) {
+    Column(verticalArrangement = Arrangement.spacedBy(OmpTokens.OmpSpace.s2 * scale)) {
         Text(text = row.title, style = MaterialTheme.typography.titleMedium)
 
         LazyRow(horizontalArrangement = Arrangement.spacedBy(OmpTokens.OmpSpace.s3)) {
             items(row.items) { item ->
-                TitleCard(item)
+                TitleCard(item = item, scale = scale)
             }
         }
     }
 }
 
 @Composable
-private fun TitleCard(item: Title) {
+private fun TitleCard(item: Title, scale: Float) {
     Card(
         modifier = Modifier
-            .width(OmpTokens.OmpLayout.cardWidth)
-            .height(OmpTokens.OmpLayout.cardHeight),
+            .width(OmpTokens.OmpLayout.cardWidth * scale)
+            .height(OmpTokens.OmpLayout.cardHeight * scale),
         shape = RoundedCornerShape(OmpTokens.OmpRadius.md),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
     ) {
@@ -102,7 +114,7 @@ private fun TitleCard(item: Title) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(OmpTokens.OmpSpace.s3),
+                    .padding(OmpTokens.OmpSpace.s3 * scale),
             ) {
                 Text(
                     text = item.name,
@@ -124,7 +136,7 @@ private fun TitleCard(item: Title) {
                 Surface(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(OmpTokens.OmpSpace.s2),
+                        .padding(OmpTokens.OmpSpace.s2 * scale),
                     color = OmpTokens.OmpColor.accent,
                     shape = RoundedCornerShape(OmpTokens.OmpRadius.sm),
                 ) {

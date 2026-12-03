@@ -9,11 +9,14 @@
    одной ответственности на файл (`detect.ts`, `emitter.ts`, `registry.ts`).
    Файлы `utils.ts` / `helpers.ts` не создаются.
 3. **Стили — отдельно от кода.** Оформление живёт в `*.css` (web) и в
-   дизайн-токенах `packages/design/tokens/*.json` (все платформы). В TS/Kotlin
-   не должно быть «магических» цветов и размеров: только токены.
-4. **Платформенное — в адаптер.** Всё, что знает про webOS/Tizen/Android,
+   дизайн-токенах `packages/design/tokens/*.json` (все платформы). В TS/Kotlin/
+   Swift не должно быть «магических» цветов и размеров: только токены.
+4. **Платформенное — в адаптер.** Всё, что знает про webOS/Tizen/Android/iOS,
    лежит в `packages/platform-*` или в `apps/<platform>` (хуки, манифесты).
    Ядро про платформы не знает.
+5. **Мобильный дизайн — один шаблон.** Android и iOS используют общую тему
+   `mobile` и одинаковую структуру экрана. Расхождение возможно только через
+   токены, а не через локальные значения (см. `docs/MOBILE_DESIGN.md`).
 
 ## Именование
 
@@ -21,11 +24,13 @@
 | --- | --- | --- |
 | Каталоги, TS-файлы | kebab-case | `focus-manager.ts`, `home-module.ts` |
 | Kotlin-файлы | PascalCase | `HomeScreen.kt`, `FeatureHost.kt` |
+| Swift-файлы | PascalCase | `HomeView.swift`, `FeatureHost.swift` |
 | Типы, классы | PascalCase | `PlatformDescriptor`, `ModuleRegistry` |
 | Функции, переменные | camelCase | `detectPlatform`, `contextFor` |
 | Константы-токены | строки | `'platform.web'`, `'ui.toast'` |
 | CSS-классы | `.omp-` + BEM-ish | `.omp-card__title`, `.omp-row__track` |
 | Android-пакеты | `com.omp.<platform>` | `com.omp.phone.feature.home` |
+| Swift-типы | `<Name>Feature`, `<Name>View` | `HomeFeature`, `HomeView` |
 
 Идентификаторы — английские, комментарии и документация — русские.
 
@@ -55,8 +60,21 @@
 - Новая фича — пакет `feature/<name>/` с `XxxFeature.kt` (регистрация маршрута)
   и `XxxScreen.kt` (UI). Доступ к данным — только через репозиторий из `data/`.
 - Строки — в `res/values/strings.xml`, не в коде.
-- Размеры/цвета — из `OmpTokens` (генерируется из `packages/design`).
+- Размеры/цвета — из `OmpTokens` (генерируется из `packages/design`, тема `mobile`).
 - `MainActivity` не должен расти: подключение модуля — одна строка в списке.
+- Планшет — не отдельный экран, а масштаб шаблона; локальные `if (isTablet)`
+  допустимы только для плотности/размеров, не для состава UI.
+
+## Swift / iOS
+
+- SwiftUI, iOS 15+, без сторонних зависимостей в каркасе.
+- Новая фича — папка `Feature/<Name>/` с `<Name>Feature.swift` (регистрация
+  маршрута) и `<Name>View.swift` (UI).
+- Строки пока в коде; при локализации — `Localizable.strings`.
+- Размеры/цвета — из `OmpTokens` (`apps/ios/OMP/Design/Generated`, генерируется).
+- `AppContainer` и `RootView` не должны расти: подключение модуля — одна строка.
+- `OMP.xcodeproj` не коммитится; источник правды — `project.yml`.
+- Планшет — `horizontalSizeClass == .regular` → `Layout.tabletScale`.
 
 ## Тесты
 

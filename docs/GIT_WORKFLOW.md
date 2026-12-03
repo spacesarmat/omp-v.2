@@ -86,13 +86,14 @@ git lfs track "*.psd" "*.mp4"
 
 ## CI
 
-`.github/workflows/ci.yml` запускается на push в `main` и на pull request:
-генерация токенов → тесты ядра → сборка web-приложений. Внешние зависимости
-для этого не нужны, workflow не устанавливает npm-пакеты.
+`.github/workflows/ci.yml` запускается на push в `main`, на pull request и
+вручную: три группы джоб — `web` (токены, тесты, сборка web, дымовой тест),
+`android` (matrix phone/tv, Gradle 8.9) и `ios` (macos-14, XcodeGen +
+`xcodebuild` без подписи). Внешние npm-зависимости не нужны.
 
-Android-сборка в CI не настроена: для неё нужны Android SDK и Gradle wrapper
-(его создаёт Android Studio). Когда wrapper появится в репозитории, добавьте
-job с `./gradlew :app:assembleDebug`.
+Локально те же проверки: `npm run pr` (web) и `npm run hooks:install` для
+pre-push хука. Подробно про act, Docker и обязательные статусы —
+[docs/CI.md](CI.md).
 
 ## Полезные команды
 

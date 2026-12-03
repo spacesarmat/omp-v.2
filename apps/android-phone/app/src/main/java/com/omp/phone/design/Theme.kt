@@ -5,13 +5,14 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.text.font.FontWeight
-import com.omp.design.phone.OmpTokens
+import com.omp.design.mobile.OmpTokens
 
 /**
  * Тема приложения.
  *
- * Цвета и размеры берутся из сгенерированных токенов packages/design,
- * поэтому правки дизайна не затрагивают Kotlin-код экранов.
+ * Цвета и размеры берутся из сгенерированных токенов packages/design
+ * (общая тема mobile — она же используется в iOS-приложении), поэтому правки
+ * дизайна не затрагивают Kotlin-код экранов.
  */
 private val OmpColors = darkColorScheme(
     primary = OmpTokens.OmpColor.brand,

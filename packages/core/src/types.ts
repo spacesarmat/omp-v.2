@@ -7,7 +7,7 @@
  */
 
 /** Идентификаторы целевых платформ. Новые платформы добавляются только здесь. */
-export type PlatformId = 'android-phone' | 'android-tv' | 'webos' | 'tizen';
+export type PlatformId = 'android-phone' | 'android-tv' | 'webos' | 'tizen' | 'ios';
 
 /** Форм-фактор определяет модель ввода и плотность интерфейса. */
 export type FormFactor = 'touch' | 'tv';

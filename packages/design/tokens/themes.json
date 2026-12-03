@@ -1,0 +1,31 @@
+{
+  "themes": [
+    {
+      "id": "mobile",
+      "title": "Телефоны и планшеты (Android, iOS)",
+      "file": "themes/mobile.json",
+      "platforms": ["android-phone", "ios"],
+      "android": "mobile",
+      "ios": true
+    },
+    {
+      "id": "android-tv",
+      "title": "Android TV",
+      "file": "themes/android-tv.json",
+      "platforms": ["android-tv"],
+      "android": "tv"
+    },
+    {
+      "id": "webos",
+      "title": "LG webOS",
+      "file": "themes/webos.json",
+      "platforms": ["webos"]
+    },
+    {
+      "id": "tizen",
+      "title": "Samsung Tizen",
+      "file": "themes/tizen.json",
+      "platforms": ["tizen"]
+    }
+  ]
+}

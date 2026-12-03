@@ -42,11 +42,11 @@ android {
     }
 
     // Дизайн-токены генерируются из packages/design (`npm run tokens`).
-    // Подключаем их каталогом, а не копированием — единый источник правды.
-    sourceSets["main"].java.srcDir("../../../packages/design/build/android/phone/kotlin")
+    // Тема mobile общая с iOS: один источник правды для телефонов и планшетов.
+    sourceSets["main"].java.srcDir("../../../packages/design/build/android/mobile/kotlin")
     sourceSets["main"].res.srcDirs(
         "src/main/res",
-        "../../../packages/design/build/android/phone/res",
+        "../../../packages/design/build/android/mobile/res",
     )
 }
 

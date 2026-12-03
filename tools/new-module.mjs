@@ -7,6 +7,7 @@
  *   node tools/new-module.mjs tizen player
  *   node tools/new-module.mjs android-phone profile
  *   node tools/new-module.mjs android-tv settings
+ *   node tools/new-module.mjs ios favorites
  *
  * Создаёт файлы по принятой в проекте раскладке и печатает, что осталось
  * сделать руками (одна строка регистрации в точке входа приложения).
@@ -21,7 +22,7 @@ const platform = process.argv[2];
 const rawName = process.argv[3];
 
 if (!platform || !rawName) {
-  console.error('Использование: node tools/new-module.mjs <webos|tizen|android-phone|android-tv> <name>');
+  console.error('Использование: node tools/new-module.mjs <webos|tizen|android-phone|android-tv|ios> <name>');
   process.exit(1);
 }
 
@@ -193,6 +194,54 @@ fun ${pascal}Screen() {
   console.log('');
   console.log('Осталось: зарегистрировать модуль в MainActivity.kt:');
   console.log('  ' + pascal + 'Feature(container.catalog),');
+} else if (platform === 'ios') {
+  const base = 'apps/ios/OMP/Feature/' + pascal;
+
+  write(
+    base + '/' + pascal + 'Feature.swift',
+    `import Foundation
+
+/**
+ * Модуль "${name}".
+ *
+ * Каждый модуль — отдельная папка Feature/<Name>/: экран, данные и логика
+ * лежат рядом. Регистрация — одна строка в AppContainer.
+ */
+struct ${pascal}Feature: FeatureModule {
+    let id = "${name}"
+    let platforms: Set<AppPlatform> = [.phone, .tablet]
+
+    func register(host: FeatureHost) {
+        host.route("${name}") {
+            ${pascal}View()
+        }
+    }
+}
+`,
+  );
+
+  write(
+    base + '/' + pascal + 'View.swift',
+    `import SwiftUI
+
+/// Экран модуля "${name}". Заготовка: замените содержимое своим UI.
+struct ${pascal}View: View {
+    var body: some View {
+        ZStack {
+            OmpTheme.background.ignoresSafeArea()
+
+            Text("${pascal}")
+                .font(.system(size: OmpTokens.OmpFont.sizeXl, weight: .bold))
+                .foregroundColor(OmpTheme.text)
+        }
+    }
+}
+`,
+  );
+
+  console.log('');
+  console.log('Осталось: зарегистрировать модуль в apps/ios/OMP/Core/AppContainer.swift:');
+  console.log('  host.start(modules: [HomeFeature(catalog: catalog), ' + pascal + 'Feature()], platform: platform)');
 } else {
   console.error('Неизвестная платформа: ' + platform);
   process.exit(1);
