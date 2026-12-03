@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.min
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.safeDataPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -33,6 +33,13 @@ import com.omp.phone.ui.components.BottomTabBar
  * Compose state inside Navigator re-renders this shell when a tab is switched or
  * a details screen is pushed/popped. Back handling is the system Back (Android);
  * iOS shows the same state with a text control in the top bar.
+ *
+ * Safe-area pinning (docs/MOBILE_DESIGN.md): the Column uses safeDataPadding,
+ * which excludes display cutouts and the hardware-control strip. The bottom tab
+ * bar is the last child, so it is pinned to the bottom of the drawable area -
+ * directly above the phone's control buttons (Android SafeArea, iPhone home
+ * indicator area) - and never overlaps them. On iOS the same result comes from
+ * SwiftUI's safe-area layout (AppShell.swift).
  */
 @Composable
 fun AppShell(
@@ -52,7 +59,7 @@ fun AppShell(
         val scale = tabletScaleFor(maxWidth)
 
         Surface(modifier = Modifier.fillMaxSize(), color = OmpTokens.OmpColor.bg) {
-            Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
+            Column(modifier = Modifier.fillMaxSize().safeDataPadding()) {
                 AppTopBar(
                     title = shellTitle(tab, path != tab.path),
                     canGoBack = canGoBack,
@@ -60,7 +67,7 @@ fun AppShell(
                 )
 
                 // The content area scrolls: portrait height is variable (see
-                // docs/MOBILE_DESIGN.md — never fixed to a specific model) and the
+                // docs/MOBILE_DESIGN.md - never fixed to a specific model) and the
                 // screen stays capped at layout.content-max-width, centered.
                 val screen = host.screen(path)
                 LazyColumn(
@@ -77,6 +84,8 @@ fun AppShell(
                     }
                 }
 
+                // last child = pinned to the bottom of the safe area, above
+                // the hardware controls
                 BottomTabBar(
                     tabs = Tab.values().toList(),
                     selected = tab,

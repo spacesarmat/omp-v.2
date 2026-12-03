@@ -4,6 +4,13 @@
 только плотность на больших экранах — состав экранов, цвета, типографика и
 пропорции карточек одинаковые. The template is **portrait only**: Android pins `android:screenOrientation="portrait"` with `resizeableActivity="false"`, iOS restricts to `UIInterfaceOrientationPortrait` with `UIRequiresFullScreen`.
 
+8. Bottom tab bar pinned above the phone controls: Android - the Column uses
+   `safeDataPadding()`, so the bar (last child) sits at the bottom of the drawable
+   area, over the hardware-control strip never; iOS - SwiftUI keeps the VStack's
+   last child (BottomTabBar) above the home-indicator safe zone automatically.
+   Parity: same position, same height (`layout.tab-bar-height`), labels clear of
+   physical buttons on both platforms.
+
 ## Screens map (5 screens, 4 tabs)
 
 ```

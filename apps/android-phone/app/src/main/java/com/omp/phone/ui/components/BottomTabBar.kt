@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -22,9 +21,14 @@ import com.omp.phone.core.tabLabel
 import com.omp.phone.design.metaStyle
 
 /**
- * bottom bar with the four tabs of the template: text labels only (no icons -
+ * Bottom bar with the four tabs of the template: text labels only (no icons -
  * Android has no icon dependency and parity with iOS matters more), equal
  * widths, height from layout.tab-bar-height, so the touch target is met.
+ *
+ * AppShell places it as the last child inside safeDataPadding, which pins the
+ * bar to the bottom of the drawable area - directly above the phone's control
+ * buttons (Android SafeArea strip; iPhone home-indicator zone on iOS) - and the
+ * border line marks that edge. Labels never sit over the physical controls.
  */
 @Composable
 fun BottomTabBar(
@@ -52,7 +56,7 @@ fun BottomTabBar(
                 alignment = Alignment.Center,
             ) {
                 if (isCurrent) {
-                // marker of the selected tab: accent gradient at the bottom
+                    // marker of the selected tab: accent gradient at the bottom
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
