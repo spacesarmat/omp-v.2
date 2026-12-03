@@ -13,16 +13,19 @@
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
-        android:resizeableActivity="true"
+        android:resizeableActivity="false"
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/Theme.Omp"
         android:usesCleartextTraffic="false">
 
+        <!-- Мобильный шаблон строго портретный: многооконный режим и поворот
+             не должны менять раскладку. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:configChanges="keyboardHidden|screenSize|screenLayout"
+            android:screenOrientation="portrait"
             android:theme="@style/Theme.Omp">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

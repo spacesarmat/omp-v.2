@@ -86,6 +86,11 @@ iOS — `horizontalSizeClass == .regular`).
    внутри safe area. Android — `WindowInsets` по мере необходимости.
 6. Минимальная зона нажатия — 44×44pt (iOS) / 48×48dp (Android); карточка
    заведомо больше.
+7. Только портретная ориентация. Андроид: `screenOrientation="portrait"`,
+   `resizeableActivity="false"`; iOS: `UISupportedInterfaceOrientations` = только
+   `UIInterfaceOrientationPortrait`, `UIRequiresFullScreen = true` (иначе iPad
+   включает Split View). Ландшафтных раскладок, двухпанельных экранов и
+   перестроений при повороте нет.
 
 ## Как изменить дизайн
 
@@ -108,4 +113,5 @@ Android подхватит изменения при следующей сбор
 - [ ] на телефоне и планшете одинаковый набор рядов и карточек;
 - [ ] масштаб на планшете — `layout.tablet-scale`, без локальных множителей;
 - [ ] тёмный фон, светлый текст, акцент один и тот же;
-- [ ] проверено в портрете и ландшафте.
+- [ ] только портрет: поворот не меняет раскладку, Split View на iPad не
+  активируется.

@@ -74,8 +74,9 @@ npm run hooks:install   # включить pre-push хук с этой пров�
    выполните в каталоге проекта `gradle wrapper` (Gradle 8.9+) — Android Studio
    подхватит созданный wrapper.
 
-Телефонное приложение поддерживает планшеты: `resizeableActivity`, повороты и
-масштабирование шаблона при ширине ≥ 600dp (см. [MOBILE_DESIGN.md](docs/MOBILE_DESIGN.md)).
+Телефонное приложение поддерживает планшеты и работает строго в портретной
+ориентации: `screenOrientation="portrait"`, `resizeableActivity="false"`, при
+ширине ≥ 600dp шаблон масштабируется (см. [MOBILE_DESIGN.md](docs/MOBILE_DESIGN.md)).
 
 ## iOS
 

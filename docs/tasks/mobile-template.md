@@ -239,20 +239,19 @@ Compose и нельзя требовать iOS 16 / `NavigationStack`):
 - структура экранов не меняется, нижняя панель остаётся;
 - ландшафтный вариант не проектируется и не проверяется.
 
-### 3.6 Ориентация: только портрет
+### 3.6 Ориентация: строго портрет
 
 Шаблон фиксируется в портретной ориентации на всех мобильных платформах.
-Требования:
+Ландшафт и `PortraitUpsideDown` не поддерживаются. Требования:
 
 - **Android**: в `AndroidManifest.xml` у `MainActivity` —
   `android:screenOrientation="portrait"`. Из `android:configChanges` убрать
   `orientation` (при фиксированной ориентации он не нужен, оставить
-  `keyboardHidden|screenSize|screenLayout`). `resizeableActivity` не включать.
+  `keyboardHidden|screenSize|screenLayout`). У `application` —
+  `android:resizeableActivity="false"` (многооконный режим выключен).
 - **iOS**: в `OMP/Resources/Info.plist`:
-  - `UISupportedInterfaceOrientations` = только `UIInterfaceOrientationPortrait`
-    (допустимо добавить `UIInterfaceOrientationPortraitUpsideDown` — это тоже
-    вертикаль);
-  - `UISupportedInterfaceOrientations~ipad` — тот же набор;
+  - `UISupportedInterfaceOrientations` = только `UIInterfaceOrientationPortrait`;
+  - `UISupportedInterfaceOrientations~ipad` — только `UIInterfaceOrientationPortrait`;
   - `UIRequiresFullScreen` = `true`, иначе iPad включает Split View и портретная
     фиксация нарушается. На новых iPadOS этот ключ может игнорироваться — тогда
     проверь фактическое поведение и опиши риск в отчёте.
@@ -508,8 +507,9 @@ docs/MOBILE_DESIGN.md                (карта экранов, компоне�
 - [ ] компоненты из раздела 3.3 — отдельными файлами, используются на обоих экранах;
 - [ ] состояния loading/empty/error реализованы и вызваны хотя бы по одному разу;
 - [ ] планшет: масштаб `tablet-scale`, ограничение ширины, 4 колонки в сетках;
-- [ ] портретная ориентация зафиксирована: Android — `screenOrientation="portrait"`,
-  iOS — только портрет + `UIRequiresFullScreen` (Split View на iPad выключен);
+- [ ] портретная ориентация зафиксирована: Android — `screenOrientation="portrait"`
+  и `resizeableActivity="false"`; iOS — только `UIInterfaceOrientationPortrait`
+  (без upside-down) + `UIRequiresFullScreen` (Split View на iPad выключен);
 - [ ] поворот не меняет раскладку; в коде нет веток по ориентации и ландшафтных
   размеров;
 - [ ] нет хардкода цветов/размеров (проверка командой из раздела 9);

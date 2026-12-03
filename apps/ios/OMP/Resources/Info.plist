@@ -24,18 +24,19 @@
     <true/>
     <key>UILaunchScreen</key>
     <dict/>
+    <!-- Строго портретная ориентация на iPhone и iPad.
+         PortraitUpsideDown и ландшафт не поддерживаются. -->
     <key>UISupportedInterfaceOrientations</key>
     <array>
         <string>UIInterfaceOrientationPortrait</string>
-        <string>UIInterfaceOrientationLandscapeLeft</string>
-        <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>UISupportedInterfaceOrientations~ipad</key>
     <array>
         <string>UIInterfaceOrientationPortrait</string>
-        <string>UIInterfaceOrientationPortraitUpsideDown</string>
-        <string>UIInterfaceOrientationLandscapeLeft</string>
-        <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
+    <!-- Без этого iPad включает Split View, и портретная фиксация нарушается.
+         На новых iPadOS ключ может игнорироваться — см. docs/PLATFORMS.md. -->
+    <key>UIRequiresFullScreen</key>
+    <true/>
 </dict>
 </plist>

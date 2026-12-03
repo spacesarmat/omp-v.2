@@ -67,4 +67,5 @@ Android-телефона/планшета и iPhone/iPad. Шаблон экра�
 - настроить `DEVELOPMENT_TEAM` и подпись в `project.yml`;
 - добавить `NSAppTransportSecurity` / разрешения, если появятся сетевые и
   медиа-возможности;
-- проверить поведение на iPad: Split View и повороты.
+- проверить, что iPad не включает Split View (`UIRequiresFullScreen`) и ориентация
+  остаётся портретной;

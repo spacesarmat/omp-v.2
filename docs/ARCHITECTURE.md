@@ -144,7 +144,8 @@ app/src/main/java/com/omp/<phone|tv>/
 `tv-material` (androidx.tv) сознательно не подключён в каркасе: сначала проще
 проверить поведение на обычном Material3, затем заменить компоненты точечно.
 
-Планшет — то же приложение: `resizeableActivity`, любые ориентации, при ширине
+Планшет — то же приложение: строго портретная ориентация
+(`screenOrientation="portrait"`, `resizeableActivity="false"`), при ширине
 ≥ 600dp масштабируются отступы и карточки на `layout.tablet-scale`.
 
 ## iOS

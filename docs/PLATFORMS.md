@@ -57,9 +57,11 @@ apps/android-phone/
       └─ feature/home/           HomeFeature + HomeScreen
 ```
 
-Планшеты поддерживаются тем же приложением: `resizeableActivity`, любые
-ориентации, при ширине ≥ 600dp шаблон масштабируется на `layout.tablet-scale`
-(см. [MOBILE_DESIGN.md](MOBILE_DESIGN.md)). Отдельного APK для планшетов нет.
+Планшеты поддерживаются тем же приложением. Ориентация строго портретная:
+`android:screenOrientation="portrait"` и `android:resizeableActivity="false"`
+(многооконный режим выключен). При ширине ≥ 600dp шаблон масштабируется на
+`layout.tablet-scale` (см. [MOBILE_DESIGN.md](MOBILE_DESIGN.md)). Отдельного APK
+для планшетов нет.
 
 Сборка:
 
@@ -130,7 +132,8 @@ xcodebuild -project OMP.xcodeproj -scheme OMP \
 
 - `OMP.xcodeproj` не коммитится — он генерируется (`project.yml` в git);
 - `TARGETED_DEVICE_FAMILY: "1,2"` — iPhone и iPad одним приложением;
-- iPad: Split View, все ориентации; iPhone: портрет и ландшафт;
+- iPad: только портрет, Split View отключён (`UIRequiresFullScreen`); iPhone:
+  только портрет (ландшафт и upside-down не поддерживаются);
 - дизайн общий с Android-телефоном: тема `mobile` из `packages/design`;
 - минимальная версия iOS 15 (SwiftUI `Color(uiColor:)`, `@Environment(\.horizontalSizeClass)`).
 
@@ -212,9 +215,10 @@ tizen run -p com.omp.tizen -t <target>
    - Android — logcat;
    - iOS — Safari → Develop → выбранный симулятор/устройство.
 3. Проверьте: первый экран, навигацию стрелками, Back, выход из приложения,
-   поведение после сворачивания, поворот/смену входа (HDMI).
-4. Мобильные платформы — дополнительно на планшете: ширина ≥ 600dp/pt,
-   поворот, Split View (iPad).
+   поведение после сворачивания, смену входа (HDMI) — для ТВ.
+4. Мобильные платформы — дополнительно на планшете: ширина ≥ 600dp/pt (в
+   портрете), 4 колонки, Split View на iPad не активируется, поворот не меняет
+   раскладку.
 
 ## Известные риски
 
@@ -224,6 +228,12 @@ tizen run -p com.omp.tizen -t <target>
   надо кэшировать и резать по размеру.
 - iOS-проект генерируется XcodeGen: после `npm run tokens` и правок
   `project.yml` нужен повторный `xcodegen generate`.
+- Портретная фиксация на iPad опирается на `UIRequiresFullScreen`: на новых
+  iPadOS ключ может игнорироваться, и приложение станет resizeable. Это надо
+  проверить на конкретной версии ОС; для iPhone ограничение работает всегда.
+- На больших экранах Android 12L+ `resizeableActivity="false"` система может
+  игнорировать (принудительный multi-window). В полноэкранном режиме ориентация
+  остаётся портретной; проверяйте на конкретной модели планшета.
 - Store-требования (иконки, баннеры, скриншоты) отличаются от dev-заглушек в
   `apps/*/icon.png`; перед публикацией замените их. Для iOS иконка и
   launch screen пока не заданы.
