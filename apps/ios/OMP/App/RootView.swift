@@ -1,10 +1,13 @@
 import SwiftUI
 
-/// Корневое представление: показывает стартовый экран из реестра модулей.
+/// Root view: the shell of the template.
 ///
-/// Как и MainActivity в Android-приложении, этот файл не знает, какие экраны
-/// существуют: их регистрируют модули через FeatureHost.
+/// Like MainActivity on Android, this file does not know which screens exist:
+/// modules register routes in FeatureHost, and AppShell resolves one route against
+/// the Navigator (tabs + details stack). The navigator lives here as app state
+/// (`@StateObject`), so switching a tab or pushing details re-renders the shell.
 struct RootView: View {
+    @StateObject private var navigator = Navigator()
     private let host: FeatureHost
 
     init(container: AppContainer) {
@@ -15,12 +18,7 @@ struct RootView: View {
         ZStack {
             OmpTheme.background.ignoresSafeArea()
 
-            if let screen = host.startScreen() {
-                screen
-            } else {
-                Text("Нет зарегистрированных экранов")
-                    .foregroundColor(OmpTheme.text)
-            }
+            AppShell(navigator: navigator, host: host)
         }
         .preferredColorScheme(.dark)
     }

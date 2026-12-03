@@ -1,15 +1,14 @@
 import Foundation
 
-/// Модуль главного экрана: регистрирует маршрут и передаёт ему данные.
+/// Home screen module: registers the route and hands it the data.
 struct HomeFeature: FeatureModule {
     let id = "home"
     let platforms: Set<AppPlatform> = [.phone, .tablet]
     let catalog: CatalogRepository
 
     func register(host: FeatureHost) {
-        let rows = catalog.homeRows()
-        host.route("home", start: true) {
-            HomeView(rows: rows)
+        host.route("home", start: true) { navigator in
+            HomeView(rows: catalog.homeRows(), navigator: navigator)
         }
     }
 }

@@ -26,12 +26,12 @@ protocol FeatureModule {
 
 /// Реестр экранов и стартового маршрута.
 final class FeatureHost {
-    private var routes: [String: () -> AnyView] = [:]
+    private var routes: [String: (Navigator) -> AnyView] = [:]
     private var startPath: String?
 
     /// Регистрирует экран. `start: true` делает его стартовым.
-    func route<V: View>(_ path: String, start: Bool = false, @ViewBuilder screen: @escaping () -> V) {
-        routes[path] = { AnyView(screen()) }
+    func route<V: View>(_ path: String, start: Bool = false, @ViewBuilder screen: @escaping (Navigator) -> V) {
+        routes[path] = { navigator in AnyView(screen(navigator)) }
         if start || startPath == nil {
             startPath = path
         }
@@ -46,12 +46,10 @@ final class FeatureHost {
         return self
     }
 
-    /// Стартовый экран (nil, если модули не зарегистрировали маршрутов).
-    func startScreen() -> AnyView? {
-        guard let path = startPath, let factory = routes[path] else {
-            return nil
-        }
-        return factory()
+    /// Screen factory registered under `path` (nil when no module registered such a route).
+    /// AppShell resolves it against navigator.currentPath.
+    func screen(for path: String) -> ((Navigator) -> AnyView)? {
+        routes[path]
     }
 
     var defaultPath: String? {

@@ -2,8 +2,54 @@
 
 Один дизайн для телефонов и планшетов Android и для iPhone/iPad. Отличается
 только плотность на больших экранах — состав экранов, цвета, типографика и
-пропорции карточек одинаковые.
+пропорции карточек одинаковые. The template is **portrait only**: Android pins `android:screenOrientation="portrait"` with `resizeableActivity="false"`, iOS restricts to `UIInterfaceOrientationPortrait` with `UIRequiresFullScreen`.
 
+## Screens map (5 screens, 4 tabs)
+
+```
+home      search      library      profile        <- bottom tab bar (text labels)
+  └ details                                          <- pushed above the tabs
+```
+
+| Screen | Content | States |
+| --- | --- | --- |
+| Home | welcome banner 16:9, rows of cards (continue watching, popular, channels) | loading (skeletons), error |
+| Search | filter field, genre chips, results grid (client-side filtering of demo data) | empty, results |
+| Library | grid of saved titles, counter | empty, error (saved id left the catalog) |
+| Details | hero 16:9, name, meta (year · genre · rating), two actions, description, episodes (when series), tape "Similar titles" | loading, error |
+| Profile | avatar placeholder, name, list of items (About the app, Settings, Log out), version | — |
+
+Screen structure: top bar (title / back) → content → bottom tab bar (root screens
+only). Details renders without the bottom bar.
+
+## Navigation (own implementation, no third-party libs)
+
+- `Navigator` = current tab + stack of routes above it (`details` gets argument `id`);
+- Android: `core/Navigator.kt` (Compose state), system Back via `BackHandler` in
+  `ui/AppShell.kt`; iOS: `Core/Navigator.swift` (`ObservableObject`), text "Back"
+  control in `AppTopBar` when the stack is not empty;
+- card tap: `navigator.open("details", id)` (Android) / `open(path: "details", arg:)`
+  (iOS); tab tap: `selectTab(...)` — it also drops the stack.
+
+## Components (same set and behavior on both platforms)
+
+| Component | Android | iOS |
+| --- | --- | --- |
+| AppShell | `ui/AppShell.kt` | `App/AppShell.swift` |
+| AppTopBar | `ui/components/AppTopBar.kt` | `Design/Components/AppTopBar.swift` |
+| BottomTabBar | `ui/components/BottomTabBar.kt` | `Design/Components/BottomTabBar.swift` |
+| MediaCard | `ui/components/MediaCard.kt` | `Design/Components/MediaCard.swift` |
+| MediaRow | `ui/components/MediaRow.kt` | `Design/Components/MediaRow.swift` |
+| SectionHeader | `ui/components/SectionHeader.kt` | `Design/Components/SectionHeader.swift` |
+| Chip | `ui/components/Chip.kt` | `Design/Components/Chip.swift` |
+| ActionButton (+ActionVariant) | `ui/components/ActionButton.kt` | `Design/Components/ActionButton.swift` |
+| EmptyState | `ui/components/EmptyState.kt` | `Design/Components/EmptyState.swift` |
+| SkeletonCard | `ui/components/SkeletonCard.kt` | `Design/Components/SkeletonCard.swift` |
+| Card grid (2 → 4 columns) | `LazyVerticalGrid` inside screens | `Design/Components/CardGrid.swift` |
+
+All components live in separate files; styles/sizes come from tokens only.
+Strings live in one place per platform: Android `res/values/strings.xml`, iOS
+`Design/Theme.swift` (`enum S`). The i18n task (docs/tasks/i18n.md) unifies them.
 ## Источник правды
 
 ```

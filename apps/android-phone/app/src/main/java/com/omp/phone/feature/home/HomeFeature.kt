@@ -16,8 +16,8 @@ class HomeFeature(private val catalog: CatalogRepository) : FeatureModule {
     override val platforms: Set<Platform> = setOf(Platform.PHONE, Platform.TV)
 
     override fun register(host: FeatureHost) {
-        host.route("home") {
-            HomeScreen(rows = catalog.homeRows())
+        host.route("home") { navigator ->
+            HomeScreen(rows = catalog.homeRows(), navigator = navigator)
         }
     }
 }

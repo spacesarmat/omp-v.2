@@ -24,9 +24,13 @@ interface FeatureModule {
  */
 class FeatureHost(private val platform: Platform = Platform.PHONE) {
 
-    private val routes = LinkedHashMap<String, @Composable () -> Unit>()
+    private val routes = LinkedHashMap<String, @Composable (Navigator) -> Unit>()
 
-    fun route(path: String, screen: @Composable () -> Unit): FeatureHost {
+    /**
+     * Registers a screen under `path`. The screen receives the navigator, so it can
+     * read the current route argument (details id) and trigger navigation.
+     */
+    fun route(path: String, screen: @Composable (Navigator) -> Unit): FeatureHost {
         routes[path] = screen
         return this
     }
@@ -39,7 +43,11 @@ class FeatureHost(private val platform: Platform = Platform.PHONE) {
         return this
     }
 
-    fun screen(path: String): (@Composable () -> Unit)? = routes[path]
+    /**
+     * returns the screen registered under `path` (AppShell resolves it against
+     * Navigator.currentPath). Null when no module registered such a route.
+     */
+    fun screen(path: String): (@Composable (Navigator) -> Unit)? = routes[path]
 
     fun defaultPath(): String? = routes.keys.firstOrNull()
 }

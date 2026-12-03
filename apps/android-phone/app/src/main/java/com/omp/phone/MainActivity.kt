@@ -1,23 +1,24 @@
 package com.omp.phone
 
-import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Modifier
-import com.omp.phone.core.FeatureHost
+import com.omp.phone.core.Navigator
 import com.omp.phone.design.OmpTheme
+import com.omp.phone.ui.AppShell
+import com.omp.phone.feature.details.DetailsFeature
 import com.omp.phone.feature.home.HomeFeature
+import com.omp.phone.feature.library.LibraryFeature
+import com.omp.phone.feature.profile.ProfileFeature
+import com.omp.phone.feature.search.SearchFeature
 
 /**
- * Единственная Activity приложения.
+ * the only Activity in the application.
  *
- * Она не знает, какие экраны существуют: список модулей собирается здесь,
- * а маршруты регистрирует FeatureHost. Новый модуль = новая строка в списке.
+ * It does not know which screens exist: the list of modules is assembled here,
+ * and FeatureHost registers the routes. A new module = a new line in the list.
+ * The only thing the Activity renders is the shell, which resolves screens
+ * against the navigator (tabs + details stack).
  */
 class MainActivity : ComponentActivity() {
 
@@ -28,20 +29,17 @@ class MainActivity : ComponentActivity() {
         val host = container.moduleHost.start(
             listOf(
                 HomeFeature(container.catalog),
+                SearchFeature(container.catalog),
+                LibraryFeature(container.catalog),
+                ProfileFeature(),
+                DetailsFeature(container.catalog),
             ),
         )
 
         setContent {
             OmpTheme {
-                val path = remember { host.defaultPath() ?: "home" }
-                val screen: (@Composable () -> Unit)? = host.screen(path)
-
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background,
-                ) {
-                    screen?.invoke()
-                }
+                val navigator = remember { Navigator() }
+                AppShell(navigator = navigator, host = host)
             }
         }
     }

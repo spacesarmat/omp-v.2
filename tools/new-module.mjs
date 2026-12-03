@@ -151,8 +151,8 @@ class ${pascal}Feature(private val catalog: CatalogRepository) : FeatureModule {
     override val platforms: Set<Platform> = setOf(${platformEnum})
 
     override fun register(host: FeatureHost) {
-        host.route("${name}") {
-            ${pascal}Screen()
+        host.route("${name}") { navigator ->
+            ${pascal}Screen(navigator = navigator)
         }
     }
 }
@@ -178,13 +178,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier`
+import androidx.compose.ui.Modifier
+import ${pkg}.core.Navigator`
 }
 
 /** Экран модуля "${name}". Заготовка: замените содержимое своим UI. */
 @Composable
-fun ${pascal}Screen() {
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+fun ${pascal}Screen(
+${isTv ? '' : '    navigator: Navigator,\n'}    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Text(text = "${pascal}", style = MaterialTheme.typography.headlineLarge)
     }
 }
@@ -212,8 +215,8 @@ struct ${pascal}Feature: FeatureModule {
     let platforms: Set<AppPlatform> = [.phone, .tablet]
 
     func register(host: FeatureHost) {
-        host.route("${name}") {
-            ${pascal}View()
+        host.route("${name}") { navigator in
+            ${pascal}View(navigator: navigator)
         }
     }
 }
@@ -226,6 +229,8 @@ struct ${pascal}Feature: FeatureModule {
 
 /// Экран модуля "${name}". Заготовка: замените содержимое своим UI.
 struct ${pascal}View: View {
+    let navigator: Navigator
+
     var body: some View {
         ZStack {
             OmpTheme.background.ignoresSafeArea()

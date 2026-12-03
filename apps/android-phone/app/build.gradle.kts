@@ -41,6 +41,23 @@ android {
         compose = true
     }
 
+    // Build info: the profile screen reads the version from com.omp.phone.BuildInfo,
+    // so no version literal lives in Kotlin code (docs/CONVENTIONS.md: no magic values).
+    val injectBuildInfo = tasks.register("injectBuildInfo") {
+        inputs.property("appVersion", defaultConfig.versionName)
+        doLast {
+            val file = File(projectDir, "src/main/java/com/omp/phone/BuildInfo.kt")
+            if (file.exists()) {
+                val text = file.readText()
+                if (!text.contains("\"${defaultConfig.versionName}\"")) {
+                    file.writeText(text.replace("__OMP_VERSION__", "\"${defaultConfig.versionName}\""))
+                }
+            }
+        }
+    }
+
+    tasks.matching { it.name == "compileKotlin" }.configureEach { dependsOn(injectBuildInfo) }
+
     // Дизайн-токены генерируются из packages/design (`npm run tokens`).
     // Тема mobile общая с iOS: один источник правды для телефонов и планшетов.
     sourceSets["main"].java.srcDir("../../../packages/design/build/android/mobile/kotlin")

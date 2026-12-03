@@ -38,5 +38,7 @@
          На новых iPadOS ключ может игнорироваться — см. docs/PLATFORMS.md. -->
     <key>UIRequiresFullScreen</key>
     <true/>
+    <key>OMPBuildVersion</key>
+    <string>0.1.0</string>
 </dict>
 </plist>

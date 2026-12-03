@@ -1,9 +1,9 @@
 import UIKit
 
-/// Ручной DI-контейнер: зависимости собираются в одном месте.
+/// Manual DI container: all dependencies are assembled in one place.
 ///
-/// Пока данные демонстрационные; при появлении API меняется только строка
-/// создания репозитория.
+/// Data is still demo; when a real API appears, only the repository creation line
+/// changes and modules keep working against the CatalogRepository interface.
 final class AppContainer {
     let catalog: CatalogRepository
     let moduleHost: FeatureHost
@@ -14,7 +14,16 @@ final class AppContainer {
 
         let platform: AppPlatform = UIDevice.current.userInterfaceIdiom == .pad ? .tablet : .phone
         let host = FeatureHost()
-        host.start(modules: [HomeFeature(catalog: catalog)], platform: platform)
+        host.start(
+            modules: [
+                HomeFeature(catalog: catalog),
+                SearchFeature(catalog: catalog),
+                LibraryFeature(catalog: catalog),
+                ProfileFeature(),
+                DetailsFeature(catalog: catalog),
+            ],
+            platform: platform
+        )
         self.moduleHost = host
     }
 }

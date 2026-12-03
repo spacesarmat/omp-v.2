@@ -3,5 +3,61 @@
     <string name="app_name">OMP</string>
     <string name="home_title">OMP</string>
     <string name="home_subtitle">Кино, сериалы и ТВ — в одном месте</string>
+    <string name="details_title">Details</string>
+
+    <!-- bottom tab bar -->
+    <string name="tab_home">Home</string>
+    <string name="tab_search">Search</string>
+    <string name="tab_library">My library</string>
+    <string name="tab_profile">Profile</string>
+
+    <!-- navigation -->
+    <string name="nav_back">Back</string>
     <string name="cd_content_card">Открыть карточку</string>
+
+    <!-- shared -->
+    <string name="action_load">Load</string>
+    <string name="section_counter">%d item(s)</string>
+
+    <!-- home -->
+    <string name="home_section">Catalog</string>
+    <string name="home_error_live">Live channels are not available in the template</string>
+
+    <!-- search -->
+    <string name="search_field_hint">Tap a genre chip to filter</string>
+    <string name="search_filters">Genres</string>
+    <string name="search_results">Results</string>
+    <string name="search_empty_title">Nothing found</string>
+    <string name="search_empty_hint">Try another word or remove a genre filter</string>
+
+    <!-- library -->
+    <string name="library_saved">Saved titles</string>
+    <string name="library_empty_title">Library is empty</string>
+    <string name="library_empty_hint">Use the save button on the details screen to add a title</string>
+    <string name="library_missing">Removed from catalog</string>
+
+    <!-- profile -->
+    <string name="profile_name">OMP User</string>
+    <string name="profile_app_title">About the app</string>
+    <string name="profile_app_text">This is the mobile template of OMP: same screens on Android and iOS, portrait only.</string>
+    <string name="profile_settings_title">Settings</string>
+    <string name="profile_settings_text">Language and density settings will come with i18n (docs/tasks/i18n.md).</string>
+    <string name="profile_exit_title">Log out</string>
+    <string name="profile_exit_text">Closing the app returns to the system.</string>
+    <string name="profile_version_label">Version</string>
+
+    <!-- details -->
+    <string name="details_loading">Loading details...</string>
+    <string name="details_missing_title">Not available</string>
+    <string name="details_missing_text">This title was removed from the catalog.</string>
+    <string name="details_meta_join"> · </string>
+    <string name="details_rating">%1$s of 10</string>
+    <string name="details_action_play">Play</string>
+    <string name="details_action_save">Save</string>
+    <string name="details_episodes">Episodes</string>
+    <string name="details_similar">Similar titles</string>
+    <string name="details_similar_empty">No similar titles</string>
+
+    <!-- accessibility -->
+    <string name="cd_tab_selected">Selected tab: %s</string>
 </resources>
