@@ -1,3 +1,21 @@
+#boot-logo {
+  animation: omp-splash-fade var(--omp-motion-slow) var(--omp-motion-ease) 1.2s reverse forwards;
+}
+
+@keyframes omp-splash-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+#boot-logo {
+  position: absolute;
+  top: 45%;
+  left: 50%;
+  width: 72px;
+  height: 72px;
+  transform: translate(-50%, -50%);
+}
+
 /* Оформление webOS-приложения. Общие стили — в @omp/ui-web. */
 .omp-webos .omp-screen {
   background: radial-gradient(1200px 600px at 75% -20%, rgba(79, 140, 255, 0.18), transparent 60%),

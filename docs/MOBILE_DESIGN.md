@@ -31,6 +31,19 @@ only). Details renders without the bottom bar.
 - card tap: `navigator.open("details", id)` (Android) / `open(path: "details", arg:)`
   (iOS); tab tap: `selectTab(...)` — it also drops the stack.
 
+## Startup splash (brand mark)
+
+The OMP logo shows on app startup until the first screen paints, then fades out.
+Canonical asset: `packages/design/brand/logo-mark.svg` (distributed by `tools/gen-brand.mjs`).
+
+| Platform | How |
+| --- | --- |
+| webOS / Tizen | `<img id="boot-logo">` in index.html served before the bundle runs; CSS fade via `--omp-motion-*` tokens |
+| Android | `OmpLogoMark.kt` — Canvas drawing from tokens (Compose has no SVG support, no new deps) under a bg Surface until first frame |
+| iOS | `OmpLogoMark.swift` — Canvas twin; `UILaunchScreen` covers pre-view time |
+
+Launcher PNG icons stay placeholder assets until an icon pass provides raster exports.
+
 ## Components (same set and behavior on both platforms)
 
 | Component | Android | iOS |
