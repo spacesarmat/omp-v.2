@@ -33,9 +33,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.omp.design.tv.OmpTokens
+import com.omp.tv.R
 import com.omp.tv.data.Row
 import com.omp.tv.data.Title
 
@@ -69,7 +71,7 @@ fun TvHomeScreen(rows: List<Row>, modifier: Modifier = Modifier) {
     ) {
         item {
             Text(
-                text = "OMP",
+                text = stringResource(R.string.home_title),
                 style = MaterialTheme.typography.headlineLarge,
                 color = OmpTokens.OmpColor.text,
             )

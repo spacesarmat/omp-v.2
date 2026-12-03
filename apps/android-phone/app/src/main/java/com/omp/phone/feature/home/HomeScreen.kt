@@ -22,9 +22,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.omp.design.phone.OmpTokens
+import com.omp.phone.R
 import com.omp.phone.data.Row
 import com.omp.phone.data.Title
 
@@ -46,9 +48,12 @@ fun HomeScreen(rows: List<Row>, modifier: Modifier = Modifier) {
     ) {
         item {
             Column {
-                Text(text = "OMP", style = MaterialTheme.typography.headlineLarge)
                 Text(
-                    text = "Кино, сериалы и ТВ — в одном месте",
+                    text = stringResource(R.string.home_title),
+                    style = MaterialTheme.typography.headlineLarge,
+                )
+                Text(
+                    text = stringResource(R.string.home_subtitle),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

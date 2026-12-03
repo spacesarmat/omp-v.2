@@ -63,8 +63,9 @@ npm run check       # tokens + tests + сборка web-приложений
 1. `npm run tokens` — Gradle-проекты ссылаются на сгенерированные каталоги
    `packages/design/build/android/{phone,tv}`.
 2. Откройте `apps/android-phone` или `apps/android-tv` в Android Studio.
-3. Wrapper не закоммичен: Android Studio создаст его сам, либо выполните
-   `gradle wrapper` в каталоге проекта (нужен Gradle 8.9+).
+3. Gradle wrapper в каркас не входит (бинарник не коммитится). Если его нет,
+   выполните в каталоге проекта `gradle wrapper` (Gradle 8.9+) — Android Studio
+   подхватит созданный wrapper.
 
 ## webOS / Tizen
 

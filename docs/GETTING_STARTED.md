@@ -41,9 +41,10 @@ Backspace — Back (эмуляция кнопки пульта).
 npm run tokens
 ```
 
-Затем откройте `apps/android-phone` (или `apps/android-tv`) в Android Studio:
-Studio предложит создать Gradle wrapper — согласитесь. После синхронизации
-запустите конфигурацию `app` на устройстве/эмуляторе.
+Затем откройте `apps/android-phone` (или `apps/android-tv`) в Android Studio.
+Если wrapper отсутствует, выполните в каталоге проекта `gradle wrapper`
+(Gradle 8.9+) и откройте проект заново. После синхронизации запустите
+конфигурацию `app` на устройстве/эмуляторе.
 
 ## Куда писать код
 

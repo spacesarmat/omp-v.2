@@ -61,7 +61,7 @@ apps/android-phone/
 ```bash
 npm run tokens                      # обязательно до первой сборки
 cd apps/android-phone
-gradle wrapper                      # если wrapper ещё не создан (или Android Studio)
+gradle wrapper                      # один раз: wrapper не коммитится (Gradle 8.9+)
 ./gradlew :app:assembleDebug
 ./gradlew :app:installDebug         # на подключённый телефон
 ```
