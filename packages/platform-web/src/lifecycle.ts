@@ -1,0 +1,94 @@
+/**
+ * Жизненный цикл ТВ-приложения.
+ *
+ * Особенности платформ:
+ *  - Tizen присылает событие tizenhwkey с keyName "back" (а не клавиатурный код);
+ *  - webOS прячет приложение при переключении входа (visibilitychange);
+ *  - на обеих платформах полезно знать, когда приложение ушло в фон, чтобы
+ *    остановить воспроизведение и снять таймеры.
+ */
+export type LifecycleState = 'visible' | 'hidden' | 'focus' | 'blur' | 'hardwareBack' | 'terminating';
+
+export type LifecycleHandler = (state: LifecycleState) => void;
+
+export interface Lifecycle {
+  on(handler: LifecycleHandler): () => void;
+  /** Текущее состояние (для поздних подписчиков). */
+  state(): LifecycleState;
+  dispose(): void;
+}
+
+interface TizenWindow extends Window {
+  tizen?: unknown;
+}
+
+interface WebOSWindow extends Window {
+  webOS?: unknown;
+}
+
+export function createLifecycle(target: Window, documentRef?: Document): Lifecycle {
+  const doc = documentRef ? documentRef : target.document;
+  const handlers: LifecycleHandler[] = [];
+  let current: LifecycleState = 'visible';
+
+  const emit = (state: LifecycleState) => {
+    current = state;
+    for (let i = 0; i < handlers.length; i += 1) {
+      const handler = handlers[i];
+      if (handler) handler(state);
+    }
+  };
+
+  const onVisibility = () => {
+    emit(doc.visibilityState === 'hidden' ? 'hidden' : 'visible');
+  };
+  const onFocus = () => emit('focus');
+  const onBlur = () => emit('blur');
+  const onPageHide = () => emit('terminating');
+
+  const onTizenHwKey = (event: Event) => {
+    const keyName = (event as Event & { keyName?: string }).keyName;
+    if (keyName === 'back') emit('hardwareBack');
+  };
+
+  target.addEventListener('focus', onFocus);
+  target.addEventListener('blur', onBlur);
+  target.addEventListener('pagehide', onPageHide);
+  doc.addEventListener('visibilitychange', onVisibility);
+
+  const tizenWindow = target as TizenWindow;
+  if (typeof tizenWindow.tizen !== 'undefined') {
+    target.addEventListener('tizenhwkey', onTizenHwKey as EventListener);
+  }
+
+  return {
+    on(handler) {
+      handlers.push(handler);
+      return () => {
+        const index = handlers.indexOf(handler);
+        if (index >= 0) handlers.splice(index, 1);
+      };
+    },
+    state() {
+      return current;
+    },
+    dispose() {
+      handlers.length = 0;
+      target.removeEventListener('focus', onFocus);
+      target.removeEventListener('blur', onBlur);
+      target.removeEventListener('pagehide', onPageHide);
+      doc.removeEventListener('visibilitychange', onVisibility);
+      target.removeEventListener('tizenhwkey', onTizenHwKey as EventListener);
+    },
+  };
+}
+
+/** Проверка, что мы на Tizen (window.tizen доступен). */
+export function isTizen(target: Window): boolean {
+  return typeof (target as TizenWindow).tizen !== 'undefined';
+}
+
+/** Проверка, что мы на webOS (window.webOS доступен). */
+export function isWebOS(target: Window): boolean {
+  return typeof (target as WebOSWindow).webOS !== 'undefined';
+}

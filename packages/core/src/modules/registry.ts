@@ -1,0 +1,191 @@
+import { sequence } from '../async/sequence.ts';
+import type { PlatformId } from '../types.ts';
+import type { AppModule, ModuleContext } from './module.ts';
+
+export interface ModuleStartReport {
+  started: string[];
+  skipped: { id: string; reason: string }[];
+  failed: { id: string; error: unknown }[];
+}
+
+/**
+ * Реестр модулей.
+ *
+ * Отвечает за регистрацию, проверку зависимостей, порядок запуска и остановку.
+ * Сам модуль ничего не знает о других модулях — только о своём контексте.
+ */
+export class ModuleRegistry {
+  private modules: Map<string, AppModule>;
+
+  constructor() {
+    this.modules = new Map();
+  }
+
+  register(module: AppModule): void {
+    const id = module.manifest.id;
+    if (!id) throw new Error('[omp:modules] module manifest.id is required');
+    if (this.modules.has(id)) throw new Error('[omp:modules] duplicate module id "' + id + '"');
+    this.modules.set(id, module);
+  }
+
+  registerAll(modules: AppModule[]): void {
+    for (let i = 0; i < modules.length; i += 1) {
+      const module = modules[i];
+      if (module) this.register(module);
+    }
+  }
+
+  has(id: string): boolean {
+    return this.modules.has(id);
+  }
+
+  get(id: string): AppModule | undefined {
+    return this.modules.get(id);
+  }
+
+  list(): AppModule[] {
+    const result: AppModule[] = [];
+    this.modules.forEach((module) => result.push(module));
+    return result;
+  }
+
+  size(): number {
+    return this.modules.size;
+  }
+
+  /**
+   * Порядок запуска: топологическая сортировка по manifest.requires.
+   * Бросает исключение при неизвестной зависимости или цикле — это ошибка
+   * конфигурации, её нужно ловить на этапе разработки, а не в проде.
+   */
+  resolveOrder(platform: PlatformId): AppModule[] {
+    const active: AppModule[] = [];
+    const skipped: { id: string; reason: string }[] = [];
+
+    this.modules.forEach((module) => {
+      const manifest = module.manifest;
+      const allowed = manifest.platforms === 'all' || manifest.platforms.indexOf(platform) >= 0;
+      if (allowed) active.push(module);
+      else skipped.push({ id: manifest.id, reason: 'platform:' + platform });
+    });
+
+    const activeIds: Record<string, boolean> = {};
+    for (let i = 0; i < active.length; i += 1) {
+      const module = active[i];
+      if (module) activeIds[module.manifest.id] = true;
+    }
+
+    const ordered: AppModule[] = [];
+    const state: Record<string, 'visiting' | 'done'> = {};
+    const stack: string[] = [];
+
+    const visit = (module: AppModule): void => {
+      const id = module.manifest.id;
+      if (state[id] === 'done') return;
+      if (state[id] === 'visiting') {
+        const from = stack.indexOf(id);
+        const cycle = stack.slice(from >= 0 ? from : 0).concat(id).join(' -> ');
+        throw new Error('[omp:modules] dependency cycle: ' + cycle);
+      }
+
+      state[id] = 'visiting';
+      stack.push(id);
+
+      const requires = module.manifest.requires ? module.manifest.requires : [];
+      for (let i = 0; i < requires.length; i += 1) {
+        const dependencyId = requires[i];
+        if (!dependencyId) continue;
+        const dependency = this.modules.get(dependencyId);
+        if (!dependency) {
+          throw new Error(
+            '[omp:modules] module "' + id + '" requires unknown module "' + dependencyId + '"',
+          );
+        }
+        if (!activeIds[dependencyId]) {
+          throw new Error(
+            '[omp:modules] module "' +
+              id +
+              '" requires "' +
+              dependencyId +
+              '", which is not available on ' +
+              platform,
+          );
+        }
+        visit(dependency);
+      }
+
+      stack.pop();
+      state[id] = 'done';
+      ordered.push(module);
+    };
+
+    for (let i = 0; i < active.length; i += 1) {
+      const module = active[i];
+      if (module) visit(module);
+    }
+
+    if (skipped.length > 0) {
+      console.info('[omp:modules] skipped on this platform: ' + skipped.map((item) => item.id).join(', '));
+    }
+    return ordered;
+  }
+
+  /**
+   * Запускает модули в порядке зависимостей. Ошибка старта одного модуля
+   * не прерывает остальные: она попадает в отчёт и в событие module:failed.
+   */
+  startAll(
+    platform: PlatformId,
+    contextFor: (module: AppModule) => ModuleContext,
+  ): Promise<ModuleStartReport> {
+    const report: ModuleStartReport = { started: [], skipped: [], failed: [] };
+
+    let ordered: AppModule[];
+    try {
+      ordered = this.resolveOrder(platform);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+
+    return sequence(ordered, (module) => {
+      const id = module.manifest.id;
+
+      try {
+        return Promise.resolve(module.start(contextFor(module))).then(
+          () => {
+            report.started.push(id);
+          },
+          (error) => {
+            report.failed.push({ id, error });
+            console.error('[omp:modules] failed to start "' + id + '"', error);
+          },
+        );
+      } catch (error) {
+        report.failed.push({ id, error });
+        console.error('[omp:modules] failed to start "' + id + '"', error);
+        return Promise.resolve();
+      }
+    }).then(() => report);
+  }
+
+  /** Останавливает модули в обратном порядке, изолируя ошибки. */
+  stopAll(): Promise<void> {
+    const modules = this.list().reverse();
+
+    return sequence(modules, (module) => {
+      if (typeof module.stop !== 'function') return Promise.resolve();
+      const id = module.manifest.id;
+      try {
+        return Promise.resolve(module.stop()).then(
+          () => undefined,
+          (error) => {
+            console.error('[omp:modules] failed to stop "' + id + '"', error);
+          },
+        );
+      } catch (error) {
+        console.error('[omp:modules] failed to stop "' + id + '"', error);
+        return Promise.resolve();
+      }
+    });
+  }
+}

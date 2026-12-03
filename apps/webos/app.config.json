@@ -1,0 +1,15 @@
+{
+  "id": "webos",
+  "title": "OMP webOS",
+  "entry": "src/main.ts",
+  "html": "index.html",
+  "outDir": "webos",
+  "copy": ["appinfo.json", "icon.png", "largeIcon.png"],
+  "styles": [
+    "../../packages/design/build/web/tokens.css",
+    "../../packages/ui-web/src/styles/base.css",
+    "../../packages/ui-web/src/styles/components.css",
+    "../../packages/ui-web/src/styles/tv.css",
+    "src/styles/app.css"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "@omp/app-tizen",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OMP для Samsung Tizen (4.0+)",
+  "scripts": {
+    "build": "node ../../tools/build-web.mjs tizen"
+  },
+  "dependencies": {
+    "@omp/core": "workspace:*",
+    "@omp/design": "workspace:*",
+    "@omp/platform-web": "workspace:*",
+    "@omp/ui-web": "workspace:*"
+  }
+}

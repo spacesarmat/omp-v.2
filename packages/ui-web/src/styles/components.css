@@ -1,0 +1,189 @@
+/*
+ * Компоненты: экран, ряд, карточка, toast.
+ *
+ * ВАЖНО: целевой движок — Chromium 53/56 (webOS 4, Tizen 4). Поэтому здесь
+ * НЕТ flex/grid gap (появился в Chromium 84) и inset (87): отступы задаются
+ * margin'ами, позиционирование — top/right/bottom/left.
+ */
+.omp-screen {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: var(--omp-layout-screen-padding);
+}
+
+.omp-screen__header {
+  display: flex;
+  align-items: baseline;
+  flex: 0 0 auto;
+  margin-bottom: var(--omp-space-4);
+}
+
+.omp-screen__title {
+  font-size: var(--omp-font-size-xl);
+  font-weight: var(--omp-font-weight-bold);
+  letter-spacing: -0.01em;
+}
+
+.omp-screen__subtitle {
+  margin-left: var(--omp-space-3);
+  color: var(--omp-color-text-muted);
+  font-size: var(--omp-font-size-sm);
+}
+
+.omp-screen__content {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-bottom: var(--omp-space-6);
+}
+
+.omp-screen__content > * + * {
+  margin-top: var(--omp-layout-row-gap);
+}
+
+/* --- ряд --- */
+.omp-row {
+  display: block;
+}
+
+.omp-row__heading {
+  display: flex;
+  align-items: baseline;
+}
+
+.omp-row__title {
+  font-size: var(--omp-font-size-lg);
+  font-weight: var(--omp-font-weight-medium);
+}
+
+.omp-row__count {
+  margin-left: var(--omp-space-2);
+  color: var(--omp-color-text-muted);
+  font-size: var(--omp-font-size-xs);
+}
+
+.omp-row__track {
+  display: flex;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin-top: var(--omp-space-2);
+  padding: var(--omp-space-1) var(--omp-focus-ring-offset);
+  scrollbar-width: none;
+}
+
+.omp-row__track > * {
+  margin-right: var(--omp-space-3);
+}
+
+.omp-row__track > *:last-child {
+  margin-right: 0;
+}
+
+.omp-row__track::-webkit-scrollbar {
+  display: none;
+}
+
+/* --- карточка --- */
+.omp-card {
+  position: relative;
+  flex: 0 0 auto;
+  width: var(--omp-layout-card-width);
+  height: var(--omp-layout-card-height);
+  border-radius: var(--omp-radius-md);
+  background: var(--omp-color-surface);
+  border: 1px solid var(--omp-color-border);
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform var(--omp-motion-fast) var(--omp-motion-ease),
+    box-shadow var(--omp-motion-fast) var(--omp-motion-ease),
+    border-color var(--omp-motion-fast) var(--omp-motion-ease);
+}
+
+.omp-card--wide {
+  width: calc(var(--omp-layout-card-width) * 1.6);
+}
+
+.omp-card__art {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(160deg, var(--omp-color-surface-raised), var(--omp-color-surface));
+  background-size: cover;
+  background-position: center;
+}
+
+.omp-card__initial {
+  font-size: var(--omp-font-size-2xl, var(--omp-font-size-xl));
+  font-weight: var(--omp-font-weight-bold);
+  color: var(--omp-color-text-muted);
+  opacity: 0.5;
+}
+
+.omp-card__meta {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: var(--omp-space-3);
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.85), rgba(0, 0, 0, 0));
+}
+
+.omp-card__title {
+  font-size: var(--omp-font-size-sm);
+  font-weight: var(--omp-font-weight-medium);
+}
+
+.omp-card__subtitle {
+  color: var(--omp-color-text-muted);
+  font-size: var(--omp-font-size-xs);
+}
+
+.omp-card__badge {
+  position: absolute;
+  top: var(--omp-space-2);
+  right: var(--omp-space-2);
+  padding: 2px var(--omp-space-2);
+  border-radius: var(--omp-radius-sm);
+  background: var(--omp-color-accent);
+  color: #10131a;
+  font-size: var(--omp-font-size-xs);
+  font-weight: var(--omp-font-weight-bold);
+}
+
+.omp-card:focus {
+  border-color: var(--omp-color-focus);
+  box-shadow: 0 0 0 var(--omp-focus-ring-width) var(--omp-color-focus);
+  transform: scale(1.04);
+  z-index: 1;
+}
+
+/* --- toast --- */
+.omp-toast {
+  position: fixed;
+  left: 50%;
+  bottom: var(--omp-space-7);
+  z-index: 10;
+  max-width: 80%;
+  padding: var(--omp-space-2) var(--omp-space-4);
+  border: 1px solid var(--omp-color-border);
+  border-radius: var(--omp-radius-pill);
+  background: rgba(10, 12, 18, 0.94);
+  color: var(--omp-color-text);
+  font-size: var(--omp-font-size-sm);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(8px);
+  transition: opacity var(--omp-motion-fast) var(--omp-motion-ease),
+    transform var(--omp-motion-fast) var(--omp-motion-ease);
+}
+
+.omp-toast--visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}

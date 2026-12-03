@@ -1,0 +1,199 @@
+#!/usr/bin/env node
+/**
+ * Генератор нового модуля.
+ *
+ * Использование:
+ *   node tools/new-module.mjs webos catalog
+ *   node tools/new-module.mjs tizen player
+ *   node tools/new-module.mjs android-phone profile
+ *   node tools/new-module.mjs android-tv settings
+ *
+ * Создаёт файлы по принятой в проекте раскладке и печатает, что осталось
+ * сделать руками (одна строка регистрации в точке входа приложения).
+ */
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+const platform = process.argv[2];
+const rawName = process.argv[3];
+
+if (!platform || !rawName) {
+  console.error('Использование: node tools/new-module.mjs <webos|tizen|android-phone|android-tv> <name>');
+  process.exit(1);
+}
+
+const name = rawName
+  .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+  .replace(/[\s_]+/g, '-')
+  .toLowerCase();
+
+if (!/^[a-z][a-z0-9-]*$/.test(name)) {
+  console.error('Имя модуля должно быть kebab-case: "player", "my-feature"');
+  process.exit(1);
+}
+
+const camel = name.replace(/-([a-z0-9])/g, (_match, char) => char.toUpperCase());
+const pascal = camel.charAt(0).toUpperCase() + camel.slice(1);
+
+const write = (relative, content) => {
+  const target = join(ROOT, relative);
+  if (existsSync(target)) {
+    console.error('Файл уже существует: ' + relative);
+    process.exit(1);
+  }
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, content, 'utf8');
+  console.log('+ ' + relative);
+};
+
+if (platform === 'webos' || platform === 'tizen') {
+  write(
+    'apps/' + platform + '/src/modules/' + name + '-module.ts',
+    `import type { AppModule } from '@omp/core';
+import { createCard, createRow, createScreen, renderInto } from '@omp/ui-web';
+import type { Toast } from '@omp/ui-web';
+import type { WebPlatform } from '@omp/platform-web';
+import { PLATFORM_SERVICE, TOAST_SERVICE } from '../services.ts';
+
+export interface ${pascal}ModuleDeps {
+  mount: HTMLElement;
+}
+
+/**
+ * Модуль "${name}".
+ *
+ * Шаблон: свой экран, свои данные в src/data/${name}.ts, связь с остальными
+ * модулями — только через сервисы и события.
+ */
+export function create${pascal}Module(deps: ${pascal}ModuleDeps): AppModule {
+  const cleanups: (() => void)[] = [];
+
+  return {
+    manifest: {
+      id: '${name}',
+      name: '${pascal}',
+      version: '0.1.0',
+      platforms: ['webos', 'tizen'],
+    },
+
+    start(ctx) {
+      const platform = ctx.services.require<WebPlatform>(PLATFORM_SERVICE);
+      const toast = ctx.services.get<Toast>(TOAST_SERVICE);
+
+      const screen = createScreen({ title: '${pascal}' });
+      const row = createRow({
+        title: 'Заглушка',
+        items: [
+          createCard({
+            title: 'Первый элемент',
+            subtitle: 'Замените на реальные данные',
+            onSelect: (title) => {
+              if (toast) toast.show('Выбрано: ' + title);
+              ctx.events.emit('nav:changed', { screen: title });
+            },
+          }),
+        ],
+      });
+
+      renderInto(deps.mount, [screen.root]);
+      renderInto(screen.content, [row]);
+
+      if (ctx.capabilities.focusNavigation) {
+        // Навигация фокусом живёт в модуле-хосте; здесь достаточно
+        // зарегистрировать отписки при остановке.
+        cleanups.push(platform.keys.on('back', () => ctx.log.debug('back in ${name}')));
+      }
+    },
+
+    stop() {
+      while (cleanups.length > 0) {
+        const cleanup = cleanups.pop();
+        if (cleanup) cleanup();
+      }
+    },
+  };
+}
+`,
+  );
+
+  console.log('');
+  console.log('Осталось: зарегистрировать модуль в apps/' + platform + '/src/main.ts:');
+  console.log("  app.modules.register(create" + pascal + "Module({ mount }));");
+} else if (platform === 'android-phone' || platform === 'android-tv') {
+  const isTv = platform === 'android-tv';
+  const pkg = isTv ? 'com.omp.tv' : 'com.omp.phone';
+  const base = 'apps/' + platform + '/app/src/main/java/' + pkg.split('.').join('/') + '/feature/' + name;
+  const platformEnum = isTv ? 'Platform.TV' : 'Platform.PHONE';
+
+  write(
+    base + '/' + pascal + 'Feature.kt',
+    `package ${pkg}.feature.${name.replace(/-/g, '')}
+
+import ${pkg}.core.FeatureHost
+import ${pkg}.core.FeatureModule
+import ${pkg}.core.Platform
+import ${pkg}.data.CatalogRepository
+
+/**
+ * Фича-модуль "${name}".
+ *
+ * Каждый модуль — отдельный пакет feature/${name}/: экран, состояние и данные
+ * лежат рядом и не размазаны по проекту.
+ */
+class ${pascal}Feature(private val catalog: CatalogRepository) : FeatureModule {
+
+    override val id: String = "${name}"
+
+    override val platforms: Set<Platform> = setOf(${platformEnum})
+
+    override fun register(host: FeatureHost) {
+        host.route("${name}") {
+            ${pascal}Screen()
+        }
+    }
+}
+`,
+  );
+
+  write(
+    base + '/' + pascal + 'Screen.kt',
+    `package ${pkg}.feature.${name.replace(/-/g, '')}
+
+${
+  isTv
+    ? `import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text`
+    : `import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier`
+}
+
+/** Экран модуля "${name}". Заготовка: замените содержимое своим UI. */
+@Composable
+fun ${pascal}Screen() {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Text(text = "${pascal}", style = MaterialTheme.typography.headlineLarge)
+    }
+}
+`,
+  );
+
+  console.log('');
+  console.log('Осталось: зарегистрировать модуль в MainActivity.kt:');
+  console.log('  ' + pascal + 'Feature(container.catalog),');
+} else {
+  console.error('Неизвестная платформа: ' + platform);
+  process.exit(1);
+}

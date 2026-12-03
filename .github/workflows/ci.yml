@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Токены, тесты, сборка
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Генерация дизайн-токенов
+        run: npm run tokens
+
+      - name: Тесты ядра
+        run: npm test
+
+      - name: Сборка web-приложений
+        run: npm run build:web
+
+      - name: Артефакты сборки
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-builds
+          path: dist/
+          retention-days: 7

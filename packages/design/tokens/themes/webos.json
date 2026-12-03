@@ -1,0 +1,22 @@
+{
+  "font": {
+    "size-md": "18px",
+    "size-lg": "24px",
+    "size-xl": "34px",
+    "size-2xl": "48px"
+  },
+  "space": {
+    "5": "28px",
+    "6": "36px"
+  },
+  "layout": {
+    "screen-padding": "40px",
+    "row-gap": "20px",
+    "card-width": "280px",
+    "card-height": "158px"
+  },
+  "focus": {
+    "ring-width": "4px",
+    "ring-offset": "3px"
+  }
+}

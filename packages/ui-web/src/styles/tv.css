@@ -1,0 +1,24 @@
+/*
+ * ТВ-специфика: 10-foot UI.
+ * Класс omp-tv ставится приложением, если platform.formFactor === 'tv'.
+ * Часть размеров уже приходит из токенов темы платформы, здесь — только
+ * поведенческие отличия: focus, отсутствие hover, бóльшие зоны нажатия.
+ */
+.omp-tv .omp-card:hover {
+  transform: none;
+}
+
+.omp-tv .omp-card:focus {
+  transform: scale(1.06);
+}
+
+/* Убираем «синюю» подсветку тапов на некоторых прошивках */
+.omp-tv {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Курсор на ТВ не нужен, но на эмуляторах он есть — не мешаем */
+.omp-tv,
+.omp-tv * {
+  cursor: default;
+}

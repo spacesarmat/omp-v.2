@@ -1,0 +1,38 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "tokens: перегенерировать",
+      "type": "shell",
+      "command": "npm run tokens",
+      "problemMatcher": []
+    },
+    {
+      "label": "test: ядро",
+      "type": "shell",
+      "command": "npm test",
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "build: web-приложения",
+      "type": "shell",
+      "command": "npm run build:web",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "serve: webOS",
+      "type": "shell",
+      "command": "node tools/serve.mjs dist/webos 8080",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "check: токены + тесты + сборка",
+      "type": "shell",
+      "command": "npm run check",
+      "problemMatcher": []
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+/* База: сброс и общие правила. Значения берутся из сгенерированных токенов. */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--omp-color-bg);
+  color: var(--omp-color-text);
+  font-family: var(--omp-font-family);
+  font-size: var(--omp-font-size-md);
+  line-height: var(--omp-font-line-normal);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  height: 100%;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+:focus {
+  outline: none;
+}
+
+::selection {
+  background: var(--omp-color-brand);
+  color: var(--omp-color-text);
+}

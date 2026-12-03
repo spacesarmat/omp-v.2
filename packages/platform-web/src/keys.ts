@@ -1,0 +1,113 @@
+/**
+ * Клавиатура и пульт.
+ *
+ * Коды клавиш на ТВ различаются между платформами, поэтому все «магические»
+ * числа собраны в одном месте. Приложение работает с действиями (back, left,
+ * playPause...), а не с кодами.
+ */
+export type KeyAction =
+  | 'back'
+  | 'exit'
+  | 'up'
+  | 'down'
+  | 'left'
+  | 'right'
+  | 'enter'
+  | 'playPause'
+  | 'channelUp'
+  | 'channelDown'
+  | 'red'
+  | 'green'
+  | 'yellow'
+  | 'blue';
+
+const KEY_MAP: Record<number, KeyAction> = {
+  8: 'back', // Backspace (эмуляторы, Android)
+  13: 'enter',
+  37: 'left',
+  38: 'up',
+  39: 'right',
+  40: 'down',
+  461: 'back', // webOS
+  10009: 'back', // Tizen
+  179: 'playPause',
+  415: 'playPause',
+  427: 'channelUp',
+  428: 'channelDown',
+  403: 'red', // Tizen color keys
+  404: 'green',
+  405: 'yellow',
+  406: 'blue',
+  408: 'red', // webOS color keys
+  409: 'green',
+  410: 'yellow',
+  411: 'blue',
+};
+
+export type KeyHandler = (action: KeyAction, event: KeyboardEvent) => void;
+
+export interface KeyController {
+  /** Подписка на действие. Возвращает функцию отписки. */
+  on(action: KeyAction, handler: KeyHandler): () => void;
+  /** Подписка на любое действие. */
+  onAny(handler: KeyHandler): () => void;
+  /** Включает/выключает перехват (например, на время ввода текста). */
+  setEnabled(enabled: boolean): void;
+  dispose(): void;
+}
+
+export function actionForKeyCode(code: number): KeyAction | null {
+  const action = KEY_MAP[code];
+  return action ? action : null;
+}
+
+/**
+ * Глобальный перехват клавиш. Один слушатель на документ — дешевле, чем
+ * по одному на каждый компонент, и не ломается при перерисовке DOM.
+ */
+export function createKeyController(target: Window, options?: { preventDefault?: boolean }): KeyController {
+  const prevent = options && options.preventDefault === true;
+  const handlers: { action: KeyAction | '*'; handler: KeyHandler }[] = [];
+  let enabled = true;
+
+  const listener = (event: KeyboardEvent) => {
+    if (!enabled) return;
+    const action = actionForKeyCode(event.keyCode);
+    if (!action) return;
+    // Кнопки навигации не должны скроллить страницу — фокус двигаем сами.
+    if (prevent || action !== 'enter') event.preventDefault();
+
+    for (let i = 0; i < handlers.length; i += 1) {
+      const entry = handlers[i];
+      if (!entry) continue;
+      if (entry.action !== '*' && entry.action !== action) continue;
+      entry.handler(action, event);
+    }
+  };
+
+  target.addEventListener('keydown', listener);
+
+  return {
+    on(action, handler) {
+      handlers.push({ action, handler });
+      return () => {
+        const index = handlers.findIndex((entry) => entry.handler === handler && entry.action === action);
+        if (index >= 0) handlers.splice(index, 1);
+      };
+    },
+    onAny(handler) {
+      handlers.push({ action: '*', handler });
+      return () => {
+        const index = handlers.findIndex((entry) => entry.handler === handler && entry.action === '*');
+        if (index >= 0) handlers.splice(index, 1);
+      };
+    },
+    setEnabled(next) {
+      enabled = next;
+    },
+    dispose() {
+      handlers.length = 0;
+      target.removeEventListener('keydown', listener);
+    },
+  };
+}

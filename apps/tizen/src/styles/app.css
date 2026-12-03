@@ -1,0 +1,39 @@
+/* Оформление Tizen-приложения. Общие стили — в @omp/ui-web. */
+.omp-tizen .omp-screen {
+  background: linear-gradient(180deg, rgba(61, 125, 255, 0.12) 0%, rgba(11, 13, 18, 0) 40%),
+    var(--omp-color-bg);
+}
+
+.omp-tizen-hero {
+  display: flex;
+  flex-direction: column;
+  padding: var(--omp-space-4) var(--omp-space-5);
+  border-radius: var(--omp-radius-lg);
+  border: 1px solid rgba(245, 166, 35, 0.28);
+  background: linear-gradient(120deg, rgba(245, 166, 35, 0.14), rgba(61, 125, 255, 0.08));
+}
+
+.omp-tizen-hero > * + * {
+  margin-top: var(--omp-space-1);
+}
+
+.omp-tizen-hero__kicker {
+  color: var(--omp-color-accent);
+  font-size: var(--omp-font-size-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.16em;
+}
+
+.omp-tizen-hero__title {
+  font-size: var(--omp-font-size-lg);
+  font-weight: var(--omp-font-weight-bold);
+}
+
+.omp-tizen-hero__hint {
+  color: var(--omp-color-text-muted);
+  font-size: var(--omp-font-size-sm);
+}
+
+.omp-tizen .omp-screen__title {
+  letter-spacing: 0.02em;
+}

@@ -1,0 +1,130 @@
+import { Emitter } from './events/emitter.ts';
+import { createLogger } from './logging/logger.ts';
+import { createConfig } from './config/config.ts';
+import { createMemoryStorage } from './storage/storage.ts';
+import { createServiceContainer } from './services/services.ts';
+import { ModuleRegistry } from './modules/registry.ts';
+import { detectPlatform } from './platform/detect.ts';
+import { detectCapabilities } from './platform/capabilities.ts';
+import type { AppEvents } from './modules/app-events.ts';
+import type { AppModule, ModuleContext } from './modules/module.ts';
+import type { ModuleStartReport } from './modules/registry.ts';
+import type { AppConfig } from './config/config.ts';
+import type { LoggerFactory, LogSink } from './logging/logger.ts';
+import type { ServiceContainer } from './services/services.ts';
+import type { StorageAdapter } from './storage/storage.ts';
+import type { Capabilities, LogLevel, PlatformDescriptor, PlatformEnv } from './types.ts';
+
+export interface CreateAppOptions {
+  /** Окружение для автоопределения платформы (браузер/ТВ). */
+  env?: PlatformEnv;
+  /** Явное описание платформы — обязательно для нативных приложений (Android). */
+  platform?: PlatformDescriptor;
+  capabilities?: Capabilities;
+  /** Конфиг по умолчанию, затем прикладные слои. */
+  defaults?: AppConfig;
+  config?: AppConfig;
+  storage?: StorageAdapter;
+  level?: LogLevel;
+  sink?: LogSink;
+  scope?: string;
+}
+
+export interface App {
+  readonly platform: PlatformDescriptor;
+  readonly capabilities: Capabilities;
+  readonly config: AppConfig;
+  readonly log: LoggerFactory;
+  readonly events: Emitter<AppEvents>;
+  readonly storage: StorageAdapter;
+  readonly services: ServiceContainer;
+  readonly modules: ModuleRegistry;
+  start(initial?: AppModule[]): Promise<ModuleStartReport>;
+  stop(reason?: string): Promise<void>;
+  isRunning(): boolean;
+}
+
+const EMPTY_REPORT: ModuleStartReport = { started: [], skipped: [], failed: [] };
+
+/**
+ * Точка сборки приложения: платформа + конфиг + лог + события + модули.
+ * Один и тот же createApp используется всеми платформами; отличается только
+ * источник platform (UA в браузере, константа в Android).
+ *
+ * Возвращает промисы, а не async-функции: см. packages/core/src/async/sequence.ts.
+ */
+export function createApp(options: CreateAppOptions): App {
+  const opts = options;
+  const env: PlatformEnv = opts.env ? opts.env : { userAgent: '' };
+  const platform = opts.platform ? opts.platform : detectPlatform(env);
+  const capabilities = opts.capabilities ? opts.capabilities : detectCapabilities(platform);
+  const config = createConfig(opts.defaults, opts.config);
+  const log = createLogger({
+    scope: opts.scope ? opts.scope : 'app',
+    level: opts.level ? opts.level : 'info',
+    sink: opts.sink,
+  });
+  const events = new Emitter<AppEvents>();
+  const storage = opts.storage ? opts.storage : createMemoryStorage();
+  const services = createServiceContainer();
+  const modules = new ModuleRegistry();
+
+  let running = false;
+
+  const contextFor = (module: AppModule): ModuleContext => ({
+    platform,
+    capabilities,
+    config,
+    storage,
+    services,
+    events,
+    log: log.child(module.manifest.id),
+  });
+
+  const app: App = {
+    platform,
+    capabilities,
+    config,
+    log,
+    events,
+    storage,
+    services,
+    modules,
+
+    start(initial?: AppModule[]): Promise<ModuleStartReport> {
+      if (running) return Promise.resolve(EMPTY_REPORT);
+      if (initial) modules.registerAll(initial);
+      running = true;
+
+      return modules.startAll(platform.id, contextFor).then(
+        (report) => {
+          log.info('started', {
+            platform: platform.id,
+            modules: report.started.length,
+            failed: report.failed.length,
+          });
+          events.emit('app:ready', { platform });
+          return report;
+        },
+        (error) => {
+          running = false;
+          throw error;
+        },
+      );
+    },
+
+    stop(reason?: string): Promise<void> {
+      if (!running) return Promise.resolve();
+      running = false;
+      return modules.stopAll().then(() => {
+        events.emit('app:stopped', { reason: reason ? reason : 'manual' });
+      });
+    },
+
+    isRunning(): boolean {
+      return running;
+    },
+  };
+
+  return app;
+}

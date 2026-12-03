@@ -1,0 +1,19 @@
+/* Оформление webOS-приложения. Общие стили — в @omp/ui-web. */
+.omp-webos .omp-screen {
+  background: radial-gradient(1200px 600px at 75% -20%, rgba(79, 140, 255, 0.18), transparent 60%),
+    var(--omp-color-bg);
+}
+
+.omp-webos .omp-screen__title {
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  font-size: var(--omp-font-size-lg);
+}
+
+.omp-webos .omp-row:first-child .omp-card {
+  border-color: rgba(79, 140, 255, 0.45);
+}
+
+.omp-webos .omp-card__badge {
+  text-transform: uppercase;
+}

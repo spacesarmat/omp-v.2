@@ -1,0 +1,14 @@
+{
+  "id": "com.omp.webos",
+  "version": "0.1.0",
+  "vendor": "OMP",
+  "type": "web",
+  "main": "index.html",
+  "title": "OMP",
+  "description": "OMP для LG webOS",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#0b0d12",
+  "splashBackground": "#0b0d12",
+  "disableBackHistoryAPI": false
+}

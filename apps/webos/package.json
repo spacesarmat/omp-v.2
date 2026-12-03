@@ -1,0 +1,16 @@
+{
+  "name": "@omp/app-webos",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OMP для LG webOS (4.0+)",
+  "scripts": {
+    "build": "node ../../tools/build-web.mjs webos"
+  },
+  "dependencies": {
+    "@omp/core": "workspace:*",
+    "@omp/design": "workspace:*",
+    "@omp/platform-web": "workspace:*",
+    "@omp/ui-web": "workspace:*"
+  }
+}
