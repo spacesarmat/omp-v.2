@@ -132,3 +132,10 @@ tizen package -t wgt -s <profile> -- dist/tizen
 | [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) | сторонние репозитории и лицензии |
 | [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md) | локальная работа и переход на GitHub |
 | [extensions/README.md](extensions/README.md) | контракт расширений |
+
+## Задания для внешних моделей
+
+Готовые ТЗ, которые можно вставить в новый чат целиком:
+
+- [docs/tasks/mobile-template.md](docs/tasks/mobile-template.md) — мобильный шаблон Android + iOS (портретный);
+- [docs/tasks/i18n.md](docs/tasks/i18n.md) — локализация: русский, английский и пользовательские языки.
