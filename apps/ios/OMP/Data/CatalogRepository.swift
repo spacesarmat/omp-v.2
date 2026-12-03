@@ -9,7 +9,12 @@ import Foundation
 /// (strings.xml vs. S in Design/Theme.swift) until the i18n task unifies them.
 protocol CatalogRepository {
     func homeRows() -> [Row]
+    func allTitles() -> [Title] {
+        titles.sorted { a, b in (b.year ?? "0000") > (a.year ?? "0000") }
+    }
+
     func title(id: String) -> Title?
+    func allTitles() -> [Title]
     func savedTitles() -> [Title]
     func search(query: String) -> [Title]
     func similar(id: String) -> [Title]

@@ -15,7 +15,7 @@ import com.omp.phone.ui.AppShell
 import com.omp.phone.ui.components.OmpLogoMark
 import com.omp.phone.feature.details.DetailsFeature
 import com.omp.phone.feature.home.HomeFeature
-import com.omp.phone.feature.library.LibraryFeature
+import com.omp.phone.feature.new.NewFeature
 import com.omp.phone.feature.profile.ProfileFeature
 import com.omp.phone.feature.search.SearchFeature
 
@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity() {
             listOf(
                 HomeFeature(container.catalog),
                 SearchFeature(container.catalog),
-                LibraryFeature(container.catalog),
+                NewFeature(container.catalog),
                 ProfileFeature(),
                 DetailsFeature(container.catalog),
             ),

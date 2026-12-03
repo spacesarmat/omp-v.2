@@ -51,8 +51,11 @@ enum S {
     static func detailsTitle() -> String { "Details" }
     static func tabHome() -> String { "Home" }
     static func tabSearch() -> String { "Search" }
-    static func tabLibrary() -> String { "My library" }
-    static func tabProfile() -> String { "Profile" }
+    static func newTitle() -> String { "Ооен" }
+    static func newEmptyTitle() -> String { "Ооен" }
+    static func newEmptyHint() -> String { "Кклалмве емрфщ" }
+    static func tabNew() -> String { "Ооен" }
+    static func tabSettings() -> String { "Sлевмио" }
     static func navBack() -> String { "Back" }
 
     // shared

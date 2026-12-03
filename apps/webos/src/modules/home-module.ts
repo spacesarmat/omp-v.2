@@ -15,6 +15,14 @@ export interface HomeModuleDeps {
  * Модуль не знает, webOS это или Tizen: платформа приходит через сервис,
  * а все различия (тема, клавиши) уже учтены в platform-hooks и токенах.
  */
+/** Subtitle of the screen for a tab (Russian, until i18n unifies strings). */
+function subtitleFor(tab: string): string {
+  if (tab === 'new') return 'Neue';
+  if (tab === 'search') return 'Poisk';
+  if (tab === 'settings') return 'Settings';
+  return 'LG webOS';
+}
+
 export function createHomeModule(deps: HomeModuleDeps): AppModule {
   const cleanups: (() => void)[] = [];
   let focusManager: FocusManager | null = null;
@@ -40,22 +48,89 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
         if (toast) toast.show('Открываю: ' + title);
       };
 
-      const rows = demoRows.map((row) => {
-        const cards = row.items.map((item) =>
-          createCard({
-            title: item.title,
-            subtitle: item.subtitle,
-            badge: item.badge,
-            image: item.image,
-            wide: item.wide,
-            onSelect,
-          }),
-        );
-        return createRow({ title: row.title, count: cards.length, items: cards });
-      });
+      // Content depends on the selected tab. The bottom bar is static in index.html
+      // so it shows before the bundle runs; this module keeps it in sync and re-renders
+      // content when a tab is clicked (catalog / new / search / settings).
+      const allItems = () => {
+        const items = [];
+        for (let i = 0; i < demoRows.length; i += 1) {
+          const row = demoRows[i];
+          for (let j = 0; j < row.items.length; j += 1) items.push(row.items[j]);
+        }
+        return items;
+      };
+
+      const cardFor = (item: { title: string; subtitle?: string; badge?: string; image?: string; wide?: boolean }) =>
+        createCard({
+          title: item.title,
+          subtitle: item.subtitle,
+          badge: item.badge,
+          image: item.image,
+          wide: item.wide,
+          onSelect,
+        });
+
+      const buildRows = (tab: string) => {
+        if (tab === 'new') {
+          const items = allItems();
+          items.sort((a, b) => ((a as { year?: string }).year || '') < ((b as { year?: string }).year || '') ? 1 : -1);
+          const cards = [];
+          for (let i = 0; i < items.length; i += 1) cards.push(cardFor(items[i]));
+          return [createRow({ title: 'New', count: cards.length, items: cards })];
+        }
+        if (tab === 'search') {
+          const cards = [];
+          for (let i = 0; i < demoRows.length; i += 1) {
+            const row = demoRows[i];
+            for (let j = 0; j < row.items.length; j += 1) cards.push(cardFor(row.items[j]));
+          }
+          return [createRow({ title: 'Search', count: cards.length, items: cards })];
+        }
+        if (tab === 'settings') {
+          const rows = [];
+          for (let i = 0; i < demoRows.length; i += 1) {
+            const row = demoRows[i];
+            const cards = [];
+            for (let j = 0; j < row.items.length; j += 1) cards.push(cardFor(row.items[j]));
+            rows.push(createRow({ title: row.title, count: cards.length, items: cards }));
+          }
+          return rows;
+        }
+        const rows = [];
+        for (let i = 0; i < demoRows.length; i += 1) {
+          const row = demoRows[i];
+          const cards = [];
+          for (let j = 0; j < row.items.length; j += 1) cards.push(cardFor(row.items[j]));
+          rows.push(createRow({ title: row.title, count: cards.length, items: cards }));
+        }
+        return rows;
+      };
+
+      const renderTab = (tab: string) => {
+        screen.setSubtitle(subtitleFor(tab));
+        renderInto(screen.content, buildRows(tab));
+      };
 
       renderInto(deps.mount, [screen.root]);
-      renderInto(screen.content, rows);
+      renderTab('home');
+
+      // Bottom bar wiring: click switches the tab and moves the current marker.
+      const tabsBar = document.querySelector('.omp-tabs');
+      if (tabsBar) {
+        const buttons = tabsBar.querySelectorAll('button');
+        for (let i = 0; i < buttons.length; i += 1) {
+          const btn = buttons[i];
+          const tabName = btn.getAttribute('data-tab') || 'home';
+          btn.addEventListener('click', () => {
+            renderTab(tabName);
+            for (let j = 0; j < buttons.length; j += 1) {
+              const other = buttons[j];
+              if ((other.getAttribute('data-tab') || 'home') === tabName) other.classList.add('omp-tab--current');
+              else other.classList.remove('omp-tab--current');
+            }
+          });
+        }
+      }
 
       if (ctx.capabilities.focusNavigation) {
         const manager = createFocusManager({

@@ -18,5 +18,10 @@ class ProfileFeature : FeatureModule {
         host.route("profile") { navigator ->
             ProfileScreen(navigator = navigator)
         }
+
+        // the settings tab shows the same profile screen until real settings exist (MVP)
+        host.route("settings") { navigator ->
+            ProfileScreen(navigator = navigator)
+        }
     }
 }

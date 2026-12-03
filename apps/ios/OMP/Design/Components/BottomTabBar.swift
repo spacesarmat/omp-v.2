@@ -47,8 +47,8 @@ struct BottomTabBar: View {
         switch tab {
         case .home: return S.tabHome()
         case .search: return S.tabSearch()
-        case .library: return S.tabLibrary()
-        case .profile: return S.tabProfile()
+        case .newTab: return S.tabNew()
+        case .settings: return S.tabSettings()
         }
     }
 }

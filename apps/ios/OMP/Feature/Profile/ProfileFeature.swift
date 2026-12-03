@@ -10,5 +10,8 @@ struct ProfileFeature: FeatureModule {
         host.route("profile") { navigator in
             ProfileView(navigator: navigator)
         }
+host.route("settings") { navigator in
+            ProfileView(navigator: navigator)
+        }
     }
 }

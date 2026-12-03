@@ -7,8 +7,8 @@ import androidx.compose.runtime.mutableStateOf
 enum class Tab(val path: String) {
     HOME("home"),
     SEARCH("search"),
-    LIBRARY("library"),
-    PROFILE("profile"),
+    NEW("new"),
+    SETTINGS("settings"),
 )
 
 /** Route in the overlay stack: path + optional argument (details gets the title id). */

@@ -18,7 +18,7 @@ final class AppContainer {
             modules: [
                 HomeFeature(catalog: catalog),
                 SearchFeature(catalog: catalog),
-                LibraryFeature(catalog: catalog),
+                NewFeature(catalog: catalog),
                 ProfileFeature(),
                 DetailsFeature(catalog: catalog),
             ],

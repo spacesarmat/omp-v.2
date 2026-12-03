@@ -6,6 +6,7 @@ package com.omp.phone.data
  * so saving stays inside the MVP without a network layer.
  */interface CatalogRepository {
     fun homeRows(): List<Row>
+    fun allTitles(): List<Title>
     fun title(id: String): Title?
     fun savedTitles(): List<Title>
     fun search(query: String): List<Title>
@@ -65,6 +66,11 @@ class DemoCatalogRepository : CatalogRepository {
     }
 
     override fun title(id: String): Title? = titles.firstOrNull { item -> item.id == id }
+
+    // newest-first list for the `new` tab; year is the ordering key until a real
+    // release-date source appears (titles without year sort last)
+    override fun allTitles(): List<Title> =
+        titles.sorted { a, b -> (b.year ?: "0000").compareTo(a.year ?: "0000") }
 
     override fun homeRows(): List<Row> = listOf(
         Row("continue", "Продолжить просмотр", listOf(t("north-wind"), t("quiet-ocean"), t("city-lights"), t("night-shift"))),

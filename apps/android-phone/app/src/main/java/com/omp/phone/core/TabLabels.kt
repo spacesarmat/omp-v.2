@@ -13,6 +13,6 @@ fun tabLabel(tab: Tab): String =
     when (tab) {
         Tab.HOME -> stringResource(R.string.tab_home)
         Tab.SEARCH -> stringResource(R.string.tab_search)
-        Tab.LIBRARY -> stringResource(R.string.tab_library)
-        Tab.PROFILE -> stringResource(R.string.tab_profile)
+        Tab.NEW -> stringResource(R.string.tab_new)
+        Tab.SETTINGS -> stringResource(R.string.tab_settings)
     }

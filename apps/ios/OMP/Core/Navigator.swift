@@ -9,10 +9,15 @@ import Foundation
 enum AppTab: String, CaseIterable {
     case home
     case search
-    case library
-    case profile
+    case newTab
+    case settings
 
-    var path: String { rawValue }
+    var path: String {
+        switch self {
+        case .newTab: return "new"
+        default: return rawValue
+        }
+    }
 }
 
 /// Route in the overlay stack: path + optional argument (details gets the title id).
