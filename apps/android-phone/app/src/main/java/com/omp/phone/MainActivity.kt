@@ -58,7 +58,7 @@ class MainActivity : ComponentActivity() {
                     if (!booted.value) {
                         Surface(modifier = Modifier.fillMaxSize(), color = OmpTokens.OmpColor.bg) {
                             Box(modifier = Modifier.fillMaxSize()) {
-                                OmpLogoMark(side = (72f * OmpTokens.OmpLayout.tabletScale).px)
+                                OmpLogoMark(side = 72f * OmpTokens.OmpLayout.tabletScale)
                             }
                         }
                     }

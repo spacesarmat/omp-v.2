@@ -15,10 +15,11 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.unit.dp
 import com.omp.design.mobile.OmpTokens
 
 /**
- * [side] is the square side in pixels (callers pass e.g. (72f * scale).px). The
+ * [side] is the square side in DP units (callers pass e.g. 72f * scale). The
  * drawing keeps the source geometry: viewBox 36, frame inset 5.04..30.96 with
  * 2.52 stroke, perforations 2.16x1.8 at two rows, play triangle centered —
  * scaled by u = side/36.
@@ -28,7 +29,7 @@ fun OmpLogoMark(
     side: Float,
     modifier: Modifier = Modifier,
 ) {
-    Canvas(modifier = modifier.size(side.px)) {
+    Canvas(modifier = modifier.size(side.dp)) {
         val u = side / 36f // one unit of the source viewBox
 
         // Frame: rounded rect inset 5.04..30.96 with 2.52 stroke, brand color.

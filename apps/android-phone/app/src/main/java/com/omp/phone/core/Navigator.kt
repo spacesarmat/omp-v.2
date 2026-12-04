@@ -50,7 +50,7 @@ class Navigator {
     /** Pop the top route. False when only a tab remains (system Back then exits). */
     fun back(): Boolean {
         if (stackState.value.isEmpty()) return false
-        stackState.value = stackState.value.dropLast()
+        stackState.value = stackState.value.take(stackState.value.size - 1)
         return true
     }
 
