@@ -147,8 +147,30 @@ export class ModuleRegistry {
       return Promise.reject(error);
     }
 
+    // Required initialization vs. optional failure: startup order follows
+    // manifest.requires, so when a required dependency ended up failed (or itself
+    // blocked), its dependents must not start on top of it. Blocked modules land
+    // in report.skipped with reason "dependency-failed:<id>" - hosts can tell
+    // the difference from a platform-skipped module.
+    const blocked = new Map<string, string>();
+
     return sequence(ordered, (module) => {
       const id = module.manifest.id;
+
+      const requires = module.manifest.requires ? module.manifest.requires : [];
+      let blocker = '';
+      for (let i = 0; i < requires.length; i += 1) {
+        const dependencyId = requires[i];
+        if (dependencyId && blocked.has(dependencyId)) {
+          blocker = dependencyId;
+          break;
+        }
+      }
+      if (blocker) {
+        blocked.set(id, blocker);
+        report.skipped.push({ id, reason: 'dependency-failed:' + blocker });
+        return Promise.resolve();
+      }
 
       try {
         return Promise.resolve(module.start(contextFor(module))).then(
@@ -157,11 +179,13 @@ export class ModuleRegistry {
           },
           (error) => {
             report.failed.push({ id, error });
+            blocked.set(id, id);
             console.error('[omp:modules] failed to start "' + id + '"', error);
           },
         );
       } catch (error) {
         report.failed.push({ id, error });
+        blocked.set(id, id);
         console.error('[omp:modules] failed to start "' + id + '"', error);
         return Promise.resolve();
       }

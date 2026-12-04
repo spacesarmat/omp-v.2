@@ -37,9 +37,19 @@ app.modules.register(createHomeModule({ mount }));
 
 app
   .start()
-  .then(() => startExtensions(app))
   .then((report) => {
-    if (report.started.length > 0) app.log.info('extensions', report);
+    // Module failures must not be swallowed: the extension phase would run on
+    // top of a broken foundation and the UI would pretend startup succeeded.
+    if (report.failed.length > 0) {
+      for (let i = 0; i < report.failed.length; i += 1) {
+        app.log.error('module failed to start', report.failed[i]);
+      }
+      mount.textContent = 'Startup error: modules ' + report.failed.map((entry) => entry.id).join(', ') + ' failed. Details in the console.';
+      return;
+    }
+    return startExtensions(app).then((ext) => {
+      if (ext.started.length > 0) app.log.info('extensions', ext);
+    });
   })
   .catch((error) => {
     app.log.error('failed to start', error);

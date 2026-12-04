@@ -70,6 +70,11 @@ export function createApp(options: CreateAppOptions): App {
   const modules = new ModuleRegistry();
 
   let running = false;
+  // Lifecycle transitions run through one promise queue: a stop never cleans
+  // up a module while its startup is still in flight, and a later start cannot
+  // overlap a pending stop. Events land in call order (ready/failed before
+  // stopped), so callers can rely on shutdown-before-retry.
+  let lifecycle: Promise<void> = Promise.resolve();
 
   const contextFor = (module: AppModule): ModuleContext => ({
     platform,
@@ -96,16 +101,33 @@ export function createApp(options: CreateAppOptions): App {
       if (initial) modules.registerAll(initial);
       running = true;
 
-      return modules.startAll(platform.id, contextFor).then(
-        (report) => {
-          log.info('started', {
-            platform: platform.id,
-            modules: report.started.length,
-            failed: report.failed.length,
-          });
-          events.emit('app:ready', { platform });
-          return report;
-        },
+      const task = lifecycle.then(() =>
+        modules.startAll(platform.id, contextFor).then(
+          (report) => {
+            log.info('started', {
+              platform: platform.id,
+              modules: report.started.length,
+              failed: report.failed.length,
+            });
+            // 'app:ready' only after a clean startup: a failed required module
+            // means the foundation is broken, hosts must see 'app:failed' instead
+            // and render a startup error (never the ready path).
+            if (report.failed.length === 0) {
+              events.emit('app:ready', { platform });
+            } else {
+              const ids = report.failed.map((entry) => entry.id);
+              events.emit('app:failed', { platform, modules: ids });
+            }
+            return report;
+          },
+        ),
+      );
+      lifecycle = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return task.then(
+        (report) => report,
         (error) => {
           running = false;
           throw error;
@@ -116,9 +138,16 @@ export function createApp(options: CreateAppOptions): App {
     stop(reason?: string): Promise<void> {
       if (!running) return Promise.resolve();
       running = false;
-      return modules.stopAll().then(() => {
-        events.emit('app:stopped', { reason: reason ? reason : 'manual' });
-      });
+      const task = lifecycle.then(() =>
+        modules.stopAll().then(() => {
+          events.emit('app:stopped', { reason: reason ? reason : 'manual' });
+        }),
+      );
+      lifecycle = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return task;
     },
 
     isRunning(): boolean {

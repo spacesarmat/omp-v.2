@@ -107,3 +107,37 @@ test('падение start у одного модуля не останавли�
   assert.equal(report.failed.length, 1);
   assert.equal(report.failed[0]?.id, 'broken');
 });
+
+test('пadyne required dependency blocks its dependents', async () => {
+  const registry = new ModuleRegistry();
+  const calls: string[] = [];
+
+  registry.register({
+    manifest: { id: 'home', name: 'home', version: '0.0.0', platforms: 'all' },
+    start: () => {
+      calls.push('home');
+      throw new Error('home boom');
+    },
+  });
+  registry.register({
+    manifest: { id: 'shell', name: 'shell', version: '0.0.0', platforms: 'all', requires: ['home'] },
+    start: () => {
+      calls.push('shell');
+    },
+  });
+  registry.register({
+    manifest: { id: 'kiosk', name: 'kiosk', version: '0.0.0', platforms: 'all', requires: ['shell'] },
+    start: () => {
+      calls.push('kiosk');
+    },
+  });
+
+  const report = await registry.startAll('tizen', () => noopContext);
+  assert.deepEqual(calls, ['home']);
+  assert.deepEqual(report.started, []);
+  assert.deepEqual(report.failed.map((entry) => entry.id), ['home']);
+  assert.deepEqual(report.skipped, [
+    { id: 'shell', reason: 'dependency-failed:home' },
+    { id: 'kiosk', reason: 'dependency-failed:shell' },
+  ]);
+});
