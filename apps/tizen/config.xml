@@ -13,14 +13,17 @@
     <name>OMP</name>
     <description>OMP для Samsung Tizen</description>
 
-    <!-- The shipped bundle reaches nothing off the widget: styles, icons and
-         demo data are all local files, and no request API appears in the code,
-         so the wildcard "any origin" declaration is dropped rather than kept. -->
-    <tizen:privilege name="http://tizen.org/privilege/internet"/>
-    <!-- Declared but never exercised for launching: the double-Back exit path
-         only closes this application (tizen.application.getCurrentApplication()
-         .exit()). The privilege reference was not reachable from this workstation,
-         so removing it was skipped rather than risk a broken exit on real TVs. -->
+    <!-- Dropped after auditing the shipped widget: index.html loads only
+         ./styles.css and ./bundle.js, the stylesheet has no @import and no url(),
+         and no fetch/XHR/WebSocket/sendBeacon call exists anywhere in packages/
+         or apps/, so the wildcard "any origin" grant plus the outbound-internet
+         privilege would only widen what the running code may reach. -->
+    <!-- Kept: the double-Back path closes only this application
+         (tizen.application.getCurrentApplication().exit()), and the Tizen
+         privilege reference was unreachable from this workstation, so removing
+         application.launch was skipped rather than risk a refused exit on a
+         real TV. If the runtime does refuse the close, the hook logs it and
+         leaves the application interactive instead of dead. -->
     <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
 
     <tizen:profile name="tizen"/>
