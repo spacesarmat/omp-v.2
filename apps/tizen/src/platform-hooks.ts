@@ -30,12 +30,12 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
   // deliberate presses.
   const backPress = createBackPressCounter();
 
-  // Cleanup is best effort: a module whose stop never settles must not trap the
-  // viewer in an app that answers no key at all, so the close is attempted after
-  // this much waiting either way.
+  // Upper bound on how long a module shutdown may hold up the cleanup of a
+  // widget that is already closing; past this the case is logged and nothing
+  // waits further.
   const CLOSE_WAIT_MS = 3000;
 
-  const requestExit = () => {
+  const shutdownAfterClose = () => {
     let settle: (how: string) => void = () => undefined;
     const settled = new Promise<string>((resolve) => {
       settle = resolve;
@@ -48,31 +48,40 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
 
     void settled.then((how) => {
       if (how !== 'clean') {
-        // Shutdown did not finish cleanly; core already reported which modules
-        // kept resources, and the app is closed anyway rather than left deaf.
-        app.log.warn('exit with cleanup incomplete', { how });
+        // The widget is already going away and core reported which modules kept
+        // their resources, so this stays a diagnostic rather than a blocker.
+        app.log.warn('cleanup incomplete during close', { how });
       }
-      const tizen = (window as unknown as { tizen?: TizenApi }).tizen;
-      if (!tizen || !tizen.application) {
-        // Development browser: window.close() only works for windows this page
-        // opened itself, so the request usually has no effect. Nothing is
-        // disposed: the app stays interactive and Back can be pressed again.
-        window.close();
-        return;
-      }
-      app.log.info('exit via tizen.application');
-      try {
-        tizen.application.getCurrentApplication().exit();
-      } catch {
-        // The runtime refused the close: listeners stay bound on purpose, so the
-        // user can confirm the exit again instead of facing a dead screen.
-        app.log.error('tizen refused the close, app stays interactive');
-        return;
-      }
-      // The runtime accepted the close, so releasing the shared listeners here
-      // cannot leave a live app without its controls.
-      platform.dispose();
     });
+  };
+
+  const requestExit = () => {
+    const tizen = (window as unknown as { tizen?: TizenApi }).tizen;
+    if (!tizen || !tizen.application) {
+      // Development browser: window.close() only works for a window this page
+      // opened itself, so the request usually has nothing to close. Nothing is
+      // stopped first: the app stays fully interactive and Back can be pressed
+      // again.
+      window.close();
+      return;
+    }
+    // The runtime is asked to close before anything local is torn down. A refusal
+    // then leaves the started modules and the shared listeners exactly as they
+    // were, which is the only state where the user can confirm the exit again
+    // and still navigate.
+    app.log.info('exit via tizen.application');
+    try {
+      tizen.application.getCurrentApplication().exit();
+    } catch {
+      app.log.error('tizen refused the close, app stays intact');
+      return;
+    }
+    // The close was accepted, so what follows is cleanup for a widget that is
+    // already going away. The key and lifecycle listeners deliberately stay
+    // bound: if the runtime accepted the request and still kept the widget
+    // alive, the app keeps its controls instead of becoming a screen that
+    // answers no key.
+    shutdownAfterClose();
   };
 
   const handleBack = (event?: KeyboardEvent) => {
