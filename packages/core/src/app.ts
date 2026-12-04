@@ -75,6 +75,9 @@ export function createApp(options: CreateAppOptions): App {
   // overlap a pending stop. Events land in call order (ready/failed before
   // stopped), so callers can rely on shutdown-before-retry.
   let lifecycle: Promise<void> = Promise.resolve();
+  // Identifies the latest lifecycle transition: an older start's rejection
+  // handler must not reset the running flag that belongs to a newer cycle.
+  let transitionId = 0;
 
   const contextFor = (module: AppModule): ModuleContext => ({
     platform,
@@ -99,6 +102,7 @@ export function createApp(options: CreateAppOptions): App {
     start(initial?: AppModule[]): Promise<ModuleStartReport> {
       if (running) return Promise.resolve(EMPTY_REPORT);
       running = true;
+      const id = ++transitionId;
 
       const task = lifecycle.then(() => {
         // Registration is part of the queued transition, not the synchronous
@@ -134,7 +138,9 @@ export function createApp(options: CreateAppOptions): App {
       return task.then(
         (report) => report,
         (error) => {
-          running = false;
+          // Only the newest transition may clear the flag: a rejection from an
+          // older queued start must not clobber a newer cycle's running state.
+          if (transitionId === id) running = false;
           throw error;
         },
       );

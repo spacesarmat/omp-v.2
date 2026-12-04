@@ -30,3 +30,28 @@ test('registration is queued: a module from start([B]) cannot bypass earlier cle
   // by design) must be cleaned up by the stop that follows it.
   assert.deepEqual(log, ['start:A', 'stop:A', 'start:A', 'start:B', 'stop:B', 'stop:A']);
 });
+
+test('a rejected older start must not clobber a newer transition running flag', async () => {
+  const app = createApp({});
+  const first = app.start([tracked([], 'mod1')]);
+  const stopped1 = app.stop();
+  await Promise.all([first, stopped1]);
+
+  // mod1 is registered already, so this queued start rejects (duplicate id).
+  // stop and a fresh start run before the rejection propagates; when the
+  // rejection lands, its handler belongs to an older transition and must
+  // leave the newer cycle's running flag alone.
+  const bad = app.start([tracked([], 'mod1')]);
+  const stopped2 = app.stop();
+  const fresh = app.start([tracked([], 'B')]);
+
+  await Promise.all([
+    bad.then(
+      () => undefined,
+      () => undefined,
+    ),
+    stopped2,
+    fresh,
+  ]);
+  assert.equal(app.isRunning(), true);
+});
