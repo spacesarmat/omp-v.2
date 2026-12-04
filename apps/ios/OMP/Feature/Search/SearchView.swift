@@ -19,10 +19,11 @@ struct SearchView: View {
     }
 
     var body: some View {
-        let all = catalog.search("")
+        let all = catalog.search(query: "")
         let genres = Array(Set(all.compactMap { item in item.genre })).sorted
+        let chipRows = Array(genres.chunked(by: 3))
         let results = all.filter { item in
-            picked.all { genre in item.genre == genre }
+            picked.all { selected in item.genre == selected }
         }
 
         return VStack(alignment: .leading, spacing: OmpTokens.OmpLayout.rowGap * scale) {
@@ -41,9 +42,10 @@ struct SearchView: View {
 
             SectionHeader(title: S.searchFilters(), scale: scale)
 
-            ForEach(Array(genres.chunked(by: 3)), tag: \.self as Hashable) { chunk in
+            ForEach(0..<chipRows.count) { row in
                 HStack(spacing: OmpTokens.OmpSpace.s2 * scale) {
-                    ForEach(chunk, tag: \.self as Hashable) { genre in
+                    ForEach(0..<chipRows[row].count) { col in
+                        let genre = chipRows[row][col]
                         Chip(
                             label: genre,
                             selected: picked.contains(genre),

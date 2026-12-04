@@ -51,7 +51,7 @@ struct ProfileView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func profileItem(_ text: String) -> any View {
+    private func profileItem(_ text: String) -> some View {
         Text(text)
             .font(OmpTheme.body())
             .foregroundColor(OmpTheme.textMuted)

@@ -37,7 +37,7 @@ struct HomeView: View {
 
             if !ready {
                 HStack(spacing: OmpTokens.OmpSpace.s3 * scale) {
-                    ForEach(0..<3, tag: \.self as Hashable) { _ in
+                    ForEach(0..<3) { _ in
                         SkeletonCard(scale: scale)
                             .frame(width: OmpTokens.OmpLayout.cardWidth * scale)
                     }

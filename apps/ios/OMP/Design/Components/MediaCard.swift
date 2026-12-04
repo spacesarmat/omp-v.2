@@ -77,10 +77,10 @@ struct MediaCard: View {
 
 /// Initials (up to two letters) — placeholder for posters.
 func initialsOf(_ name: String) -> String {
-    let words = Array(name.split(maxSplit: 2).prefix(2))
+    let words = Array(name.split(separator: " ", maxSplit: 1))
     guard !words.isEmpty else { return "" }
     return words.reduce("") { acc, word in
-        guard let first = Array(word).first else { return acc }
-        return acc + first
+        guard let first = word.first else { return acc }
+        return acc + String(first)
     }
 }
