@@ -172,7 +172,7 @@ ares-inspect --device tv --app com.omp.webos   # devtools
 ```
 
 На ТВ включите Developer Mode (LG Developer Mode app) и запомните passphrase.
-Кнопка Back приходит кодом `461`, цветные кнопки — `408–411`.
+Кнопка Back приходит кодом `461` (`disableBackHistoryAPI: true` - with false the platform handles Back itself and only popstate fires), цветные кнопки — `403–406`.
 
 **Политика версий и требования.** Базовая версия — webOS 4.0 (Chromium 53):
 один IIFE-бандл без отдельной сборки под версию, более новые ТВ получают его же.
@@ -191,9 +191,9 @@ ares-inspect --device tv --app com.omp.webos   # devtools
 - `Intl.PluralRules` недоступен — плюрализация вручную (см.
   [tasks/i18n.md](tasks/i18n.md)).
 - Управление: стрелки/Enter, Back (код `461`; на 5.0+ проверить
-  `webOS.platformBack()`), цветные `408–411`, play/pause `179`/`415`, каналы
+  `webOS.platformBack()`), цветные `403–406`, play/pause `415`/`19`, каналы
   `427`/`428`.
-- Back: `history.back()` при наличии истории, иначе подсказка/выход.
+- Back: `disableBackHistoryAPI: true` (keydown `461` -> handler), or `false` and the platform History API (`popstate`); `history.back()` при наличии истории, иначе подсказка/выход.
 - Жизненный цикл: `visibilitychange` → пауза логов и сети, возобновление на
   `visible`.
 - `appinfo.json`: `id`, `version`, `vendor`, `type=web`, `main`, `title`, `icon`,

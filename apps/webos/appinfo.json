@@ -10,5 +10,5 @@
   "largeIcon": "largeIcon.png",
   "bgColor": "#0b0d12",
   "splashBackground": "#0b0d12",
-  "disableBackHistoryAPI": false
+  "disableBackHistoryAPI": true
 }

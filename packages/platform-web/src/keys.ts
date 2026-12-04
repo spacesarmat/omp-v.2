@@ -31,17 +31,15 @@ const KEY_MAP: Record<number, KeyAction> = {
   461: 'back', // webOS
   10009: 'back', // Tizen
   179: 'playPause',
-  415: 'playPause',
+  415: 'playPause', // webOS Play (conventional remote)
+  19: 'playPause', // webOS Pause (conventional remote)
   427: 'channelUp',
   428: 'channelDown',
-  403: 'red', // Tizen color keys
+  // webOS color keys are the same as Tizen's (LG docs: Red 403, Green 404, Yellow 405, Blue 406).
+  403: 'red',
   404: 'green',
   405: 'yellow',
   406: 'blue',
-  408: 'red', // webOS color keys
-  409: 'green',
-  410: 'yellow',
-  411: 'blue',
 };
 
 export type KeyHandler = (action: KeyAction, event: KeyboardEvent) => void;
@@ -72,6 +70,8 @@ export function createKeyController(target: Window, options?: { preventDefault?:
 
   const listener = (event: KeyboardEvent) => {
     if (!enabled) return;
+    // 19 is also Ctrl+S in a browser: ignore it when a modifier is held.
+    if (event.keyCode === 19 && (event.ctrlKey || event.metaKey)) return;
     const action = actionForKeyCode(event.keyCode);
     if (!action) return;
     // Кнопки навигации не должны скроллить страницу — фокус двигаем сами.
