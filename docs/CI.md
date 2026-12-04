@@ -27,7 +27,7 @@ npm run hooks:install     # git config core.hooksPath .githooks
 
 Запускается на `push` в `main`, на любом `pull_request` и вручную
 (`workflow_dispatch`). Параллельные запуски одной ветки отменяются
-(`concurrency`).
+(`concurrency`): the group key is `ci-` + `github.ref` - for a PR run that is `refs/pull/<N>/merge` (per-PR, no branch name in the key), for pushes only `refs/heads/main`; so runs of different PRs can never share a group, and a new push only replaces the previous run of its own PR (last push wins).
 
 ## Вариант 1. Локально без Docker (рекомендуется)
 
