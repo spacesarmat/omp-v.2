@@ -98,11 +98,16 @@ export function createApp(options: CreateAppOptions): App {
 
     start(initial?: AppModule[]): Promise<ModuleStartReport> {
       if (running) return Promise.resolve(EMPTY_REPORT);
-      if (initial) modules.registerAll(initial);
       running = true;
 
-      const task = lifecycle.then(() =>
-        modules.startAll(platform.id, contextFor).then(
+      const task = lifecycle.then(() => {
+        // Registration is part of the queued transition, not the synchronous
+        // call: start([A]) -> stop() -> start([B]) used to register B while the
+        // queued stopAll for A was still pending, letting startAll start B after
+        // cleanup was already scheduled (B never cleaned up). registerAll +
+        // startAll now form one atomic transition.
+        if (initial) modules.registerAll(initial);
+        return modules.startAll(platform.id, contextFor).then(
           (report) => {
             log.info('started', {
               platform: platform.id,
@@ -120,8 +125,8 @@ export function createApp(options: CreateAppOptions): App {
             }
             return report;
           },
-        ),
-      );
+        );
+      });
       lifecycle = task.then(
         () => undefined,
         () => undefined,
