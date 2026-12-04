@@ -13,6 +13,10 @@ interface TizenApi {
 }
 
 const EXIT_WINDOW_MS = 2000;
+// A held key repeats (every ~30ms); two deliberate presses are never that close.
+// Older TV engines (Chromium 56) do not implement KeyboardEvent.repeat, so this
+// interval is the fallback filter for auto-repeat there.
+const MIN_PRESS_GAP_MS = 300;
 
 /**
  * Tizen-специфика приложения.
@@ -50,9 +54,18 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
       });
   };
 
-  const handleBack = () => {
+  const handleBack = (event?: KeyboardEvent) => {
+    // Only distinct presses count: a held Back key repeats, and on Tizen one
+    // physical press can arrive as both a keydown and a tizenhwkey event, so
+    // event.repeat (undefined on the older engines) plus the press interval keep
+    // the counter at one per press.
+    if (event && event.repeat === true) return;
     const now = Date.now();
+    if (now - lastBackAt < MIN_PRESS_GAP_MS) return;
     if (now - lastBackAt < EXIT_WINDOW_MS) {
+      // Disarm: a repeat inside the same window must not request exit again
+      // without a fresh first press.
+      lastBackAt = 0;
       requestExit();
       return;
     }

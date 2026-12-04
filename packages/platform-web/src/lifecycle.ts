@@ -44,7 +44,15 @@ export function createLifecycle(target: Window, documentRef?: Document): Lifecyc
   };
   const onFocus = () => emit('focus');
   const onBlur = () => emit('blur');
-  const onPageHide = () => emit('terminating');
+  const onPageHide = (event: PageTransitionEvent) => {
+    // pagehide fires both on a real unload and when the runtime parks the page
+    // in cache and may restore it later (event.persisted === true). Only a
+    // non-restorable unload is a close; the cached case is just a background.
+    // Otherwise consumers that release resources on 'terminating' strand a
+    // rendered screen without their handlers after restoration.
+    const persisted = event.persisted === true;
+    emit(persisted ? 'hidden' : 'terminating');
+  };
 
   const onTizenHwKey = (event: Event) => {
     const keyName = (event as Event & { keyName?: string }).keyName;
