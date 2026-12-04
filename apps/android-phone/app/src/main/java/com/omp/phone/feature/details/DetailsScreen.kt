@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
@@ -168,7 +169,7 @@ private fun DetailsTape(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(OmpTokens.OmpSpace.s3 * scale),
     ) {
-        items.forEach { item ->
+        itemsIndexed(items) { index, item ->
             MediaCard(
                 item = item,
                 scale = scale,

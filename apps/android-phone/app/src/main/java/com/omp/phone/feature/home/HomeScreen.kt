@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
@@ -71,7 +72,7 @@ fun HomeScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(OmpTokens.OmpSpace.s3 * scale),
                 ) {
-                    repeat(3) {
+                    items(3) {
                         SkeletonCard(
                             scale = scale,
                             modifier = Modifier.width(OmpTokens.OmpLayout.cardWidth * scale),
