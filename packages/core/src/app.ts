@@ -147,11 +147,20 @@ export function createApp(options: CreateAppOptions): App {
     },
 
     stop(reason?: string): Promise<void> {
-      if (!running) return Promise.resolve();
+      if (!running) {
+        // Join the pending shutdown instead of resolving early: the first stop
+        // may still be draining module cleanup, and a caller must observe it
+        // before assuming resources were released.
+        return lifecycle;
+      }
       running = false;
       const task = lifecycle.then(() =>
-        modules.stopAll().then(() => {
-          events.emit('app:stopped', { reason: reason ? reason : 'manual' });
+        modules.stopAll().then((failedIds) => {
+          if (failedIds.length > 0) {
+            // Shutdown is not clean: these modules may still own resources.
+            log.warn('module cleanup failed', { modules: failedIds });
+          }
+          events.emit('app:stopped', { reason: reason ? reason : 'manual', failed: failedIds });
         }),
       );
       lifecycle = task.then(

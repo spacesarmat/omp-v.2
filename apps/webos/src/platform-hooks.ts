@@ -27,12 +27,24 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
 
   const requestExit = () => {
     const api = (window as unknown as WebOSWindow).webOS;
-    if (api && typeof api.platformBack === 'function') {
-      app.log.info('exit via webOS.platformBack');
-      api.platformBack();
-      return;
-    }
-    window.close();
+    const performExit = () => {
+      if (api && typeof api.platformBack === 'function') {
+        app.log.info('exit via webOS.platformBack');
+        api.platformBack();
+        return;
+      }
+      window.close();
+    };
+    // Coordinated cleanup: core shutdown releases module resources and the
+    // adapter unbinds listeners before the platform tears the session down -
+    // a webOS Back does not always close the app immediately.
+    void app
+      .stop('exit')
+      .catch(() => undefined)
+      .then(() => {
+        platform.dispose();
+        performExit();
+      });
   };
 
   const handleBack = () => {

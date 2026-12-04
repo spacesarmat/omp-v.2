@@ -4,7 +4,7 @@ import type { PlatformDescriptor } from '../types.ts';
 export type AppEvents = {
   'app:ready': { platform: PlatformDescriptor };
   'app:failed': { platform: PlatformDescriptor; modules: string[] };
-  'app:stopped': { reason: string };
+  'app:stopped': { reason: string; failed: string[] };
   'module:started': { id: string };
   'module:failed': { id: string; error: unknown };
   'nav:changed': { screen: string };

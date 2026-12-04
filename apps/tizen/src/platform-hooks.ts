@@ -30,12 +30,24 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
 
   const requestExit = () => {
     const tizen = (window as unknown as { tizen?: TizenApi }).tizen;
-    if (tizen && tizen.application) {
-      app.log.info('exit via tizen.application');
-      tizen.application.getCurrentApplication().exit();
-      return;
-    }
-    window.close();
+    const performExit = () => {
+      if (tizen && tizen.application) {
+        app.log.info('exit via tizen.application');
+        tizen.application.getCurrentApplication().exit();
+        return;
+      }
+      window.close();
+    };
+    // Coordinated cleanup: core shutdown releases module resources and the
+    // adapter unbinds listeners before Tizen terminates the application
+    // (double-Back exit flow).
+    void app
+      .stop('exit')
+      .catch(() => undefined)
+      .then(() => {
+        platform.dispose();
+        performExit();
+      });
   };
 
   const handleBack = () => {

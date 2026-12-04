@@ -29,6 +29,20 @@ export class ModuleRegistry {
   }
 
   registerAll(modules: AppModule[]): void {
+    // Atomic batch: validate every entry before inserting any. A rejected batch
+    // (duplicate id, missing id) must not leave partial registrations behind,
+    // otherwise a caller retrying the same batch hits duplicate-id errors on
+    // entries the failed attempt already committed.
+    const seen = new Set<string>();
+    for (let i = 0; i < modules.length; i += 1) {
+      const module = modules[i];
+      if (!module) continue;
+      const id = module.manifest.id;
+      if (!id) throw new Error('[omp:modules] module manifest.id is required');
+      if (seen.has(id)) throw new Error('[omp:modules] duplicate module id "' + id + '" in batch');
+      if (this.modules.has(id)) throw new Error('[omp:modules] duplicate module id "' + id + '"');
+      seen.add(id);
+    }
     for (let i = 0; i < modules.length; i += 1) {
       const module = modules[i];
       if (module) this.register(module);
@@ -193,8 +207,12 @@ export class ModuleRegistry {
   }
 
   /** Останавливает модули в обратном порядке, изолируя ошибки. */
-  stopAll(): Promise<void> {
+  stopAll(): Promise<string[]> {
     const modules = this.list().reverse();
+    // Cleanup failures are no longer fully absorbed: the ids land in the
+    // returned list so app.stop() (and hosts) can tell a clean shutdown from
+    // one that may still own module resources.
+    const failed: string[] = [];
 
     return sequence(modules, (module) => {
       if (typeof module.stop !== 'function') return Promise.resolve();
@@ -203,13 +221,15 @@ export class ModuleRegistry {
         return Promise.resolve(module.stop()).then(
           () => undefined,
           (error) => {
+            failed.push(id);
             console.error('[omp:modules] failed to stop "' + id + '"', error);
           },
         );
       } catch (error) {
+        failed.push(id);
         console.error('[omp:modules] failed to stop "' + id + '"', error);
         return Promise.resolve();
       }
-    });
+    }).then(() => failed);
   }
 }

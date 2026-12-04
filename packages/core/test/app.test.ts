@@ -55,3 +55,50 @@ test('a rejected older start must not clobber a newer transition running flag', 
   ]);
   assert.equal(app.isRunning(), true);
 });
+
+test('a second stop waits for the pending cleanup of the first', async () => {
+  const app = createApp({});
+  let cleanupDone = false;
+  const slow: AppModule = {
+    manifest: { id: 'slow', name: 'slow', version: '0.0.0', platforms: 'all' },
+    start: () => {},
+    stop: () =>
+      new Promise<void>((resolve) => {
+        setTimeout(() => {
+          cleanupDone = true;
+          resolve();
+        }, 20);
+      }),
+  };
+
+  await app.start([slow]);
+  const firstStop = app.stop();
+  const secondStop = app.stop(); // joins the pending chain, must not resolve early
+
+  await Promise.all([firstStop, secondStop]);
+  assert.equal(cleanupDone, true);
+});
+
+test('app:stopped reports modules whose cleanup failed', async () => {
+  const app = createApp({});
+  const stubborn: AppModule = {
+    manifest: { id: 'stubborn', name: 'stubborn', version: '0.0.0', platforms: 'all' },
+    start: () => {},
+    stop: () => {
+      throw new Error('resource leak');
+    },
+  };
+
+  const payloads: { reason: string; failed: string[] }[] = [];
+  const off = app.events.on('app:stopped', (payload) => {
+    payloads.push(payload);
+  });
+
+  await app.start([stubborn]);
+  await app.stop('test');
+  off();
+
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].reason, 'test');
+  assert.deepEqual(payloads[0].failed, ['stubborn']);
+});

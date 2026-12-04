@@ -45,6 +45,14 @@ app
         app.log.error('module failed to start', report.failed[i]);
       }
       mount.textContent = 'Startup error: modules ' + report.failed.map((entry) => entry.id).join(', ') + ' failed. Details in the console.';
+      // Unwind what did start: core shutdown releases started modules and
+      // the adapter unbinds listeners; cleanup must not be left to page teardown.
+      void app
+        .stop('startup-failed')
+        .then(
+          () => web.dispose(),
+          () => web.dispose(),
+        );
       return;
     }
     return startExtensions(app).then((ext) => {
@@ -53,5 +61,13 @@ app
   })
   .catch((error) => {
     app.log.error('failed to start', error);
+    // A bootstrap that threw leaves registered modules and platform listeners
+    // behind; release them the same way the failed-report path does.
+    void app
+      .stop('startup-failed')
+      .then(
+        () => web.dispose(),
+        () => web.dispose(),
+      );
     mount.textContent = 'Не удалось запустить приложение. Подробности — в консоли.';
   });

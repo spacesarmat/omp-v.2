@@ -141,3 +141,35 @@ test('пadyne required dependency blocks its dependents', async () => {
     { id: 'kiosk', reason: 'dependency-failed:shell' },
   ]);
 });
+
+test('registerAll is atomic: rejected batch leaves no partial registrations', () => {
+  const registry = new ModuleRegistry();
+  const batch = [makeModule('atomic-a'), makeModule('atomic-b'), makeModule('atomic-a')];
+  assert.throws(() => registry.registerAll(batch), /duplicate module id "atomic-a"/);
+  assert.equal(registry.size(), 0);
+
+  // A retry of the same logical batch now succeeds instead of colliding with
+  // leftovers the failed attempt would previously have committed.
+  registry.registerAll([makeModule('atomic-a'), makeModule('atomic-b')]);
+  assert.equal(registry.size(), 2);
+});
+
+test('stopAll reports modules whose cleanup failed', async () => {
+  const registry = new ModuleRegistry();
+  const clean: AppModule = {
+    manifest: { id: 'clean', name: 'clean', version: '0.0.0', platforms: 'all' },
+    start: () => {},
+  };
+  const stubborn: AppModule = {
+    manifest: { id: 'stubborn', name: 'stubborn', version: '0.0.0', platforms: 'all' },
+    start: () => {},
+    stop: () => {
+      throw new Error('cleanup boom');
+    },
+  };
+  registry.register(clean);
+  registry.register(stubborn);
+
+  const failedIds = await registry.stopAll();
+  assert.deepEqual(failedIds, ['stubborn']);
+});
