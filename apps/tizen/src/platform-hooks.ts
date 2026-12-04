@@ -36,22 +36,32 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
   const CLOSE_WAIT_MS = 3000;
 
   const shutdownAfterClose = () => {
+    // A resolved stop() is not the same as a clean one: core also resolves when
+    // modules failed to release their resources and reports those ids on the
+    // app:stopped event, so the diagnostic below reads that list instead of
+    // assuming the shutdown was tidy.
+    let failedModules: string[] = [];
+    const offStopped = app.events.on('app:stopped', (payload) => {
+      failedModules = payload.failed.slice();
+    });
+
     let settle: (how: string) => void = () => undefined;
     const settled = new Promise<string>((resolve) => {
       settle = resolve;
     });
     void app.stop('exit').then(
-      () => settle('clean'),
+      () => settle(failedModules.length === 0 ? 'clean' : 'modules-failed'),
       () => settle('stop-failed'),
     );
     void setTimeout(() => settle('cleanup-timeout'), CLOSE_WAIT_MS);
 
     void settled.then((how) => {
-      if (how !== 'clean') {
-        // The widget is already going away and core reported which modules kept
-        // their resources, so this stays a diagnostic rather than a blocker.
-        app.log.warn('cleanup incomplete during close', { how });
-      }
+      offStopped();
+      if (how === 'clean') return;
+      // The widget is already going away, so this stays a diagnostic and never
+      // blocks the host exit; core keeps its own line naming the modules, and
+      // the ids are repeated here with the reason the wait ended.
+      app.log.warn('closed with cleanup incomplete', { how, modules: failedModules });
     });
   };
 
