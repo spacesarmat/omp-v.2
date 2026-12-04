@@ -37,7 +37,7 @@ fun SkeletonCard(
     ) {
         Box(
             modifier = Modifier.fillMaxSize().padding(OmpTokens.OmpSpace.s3 * scale),
-            alignment = Alignment.Center,
+            contentAlignment = Alignment.Center,
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth(),

@@ -57,6 +57,7 @@ fun AppShell(
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val scale = tabletScaleFor(maxWidth)
+        val availableWidth = maxWidth
 
         Surface(modifier = Modifier.fillMaxSize(), color = OmpTokens.OmpColor.bg) {
             Column(modifier = Modifier.fillMaxSize().padding(OmpTokens.OmpLayout.screenPadding * scale)) {
@@ -76,7 +77,7 @@ fun AppShell(
                 ) {
                     if (screen != null) {
                         item {
-                            val contentWidth = min(maxWidth, OmpTokens.OmpLayout.contentMaxWidth)
+                            val contentWidth = if (availableWidth <= OmpTokens.OmpLayout.contentMaxWidth) availableWidth else OmpTokens.OmpLayout.contentMaxWidth
                             Box(modifier = Modifier.width(contentWidth).fillMaxHeight()) {
                                 screen.invoke(navigator)
                             }

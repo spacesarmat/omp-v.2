@@ -43,7 +43,7 @@ fun SearchScreen(
         val columns = if (isTabletWidth(maxWidth)) 4 else 2
         val all = catalog.search("")
         val genres = all.mapNotNull { item -> item.genre }.distinct().sorted()
-        val picked = remember { mutableStateOf(List<String>()) }
+        val picked = remember { mutableStateOf(listOf<String>()) }
         val results = all.filter { item ->
             picked.value.all { genre -> item.genre == genre }
         }

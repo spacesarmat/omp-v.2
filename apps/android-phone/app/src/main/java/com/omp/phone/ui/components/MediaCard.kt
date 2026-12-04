@@ -127,4 +127,4 @@ fun MediaCard(
 
 /** initials (up to two letters) - placeholder for posters */
 private fun initialsOf(name: String): String =
-    name.split(' ').take(2).map { word -> word.take(1) }.reduce("", (a: String, b: String) -> a + b)
+    name.split(' ').take(2).map { word -> word.take(1) }.joinToString("")

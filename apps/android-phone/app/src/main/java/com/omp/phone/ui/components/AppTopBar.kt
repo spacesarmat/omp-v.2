@@ -3,7 +3,7 @@ package com.omp.phone.ui.components
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.VerticalAlignment
+import androidx.compose.foundation.layout.VerticalAlign
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -34,7 +34,7 @@ fun AppTopBar(
         modifier = modifier
             .fillMaxWidth()
             .height(OmpTokens.OmpSpace.s7 * scale),
-        verticalAlignment = VerticalAlignment.Center,
+        verticalAlignment = VerticalAlign.Center,
     ) {
         Text(
             text = title,

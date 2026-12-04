@@ -5,8 +5,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.VerticalAlignment
+import androidx.compose.foundation.layout.VerticalAlign
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -44,7 +45,7 @@ fun BottomTabBar(
             .fillMaxWidth()
             .height(OmpTokens.OmpLayout.tabBarHeight * scale)
             .background(OmpTokens.OmpColor.surface),
-        verticalAlignment = VerticalAlignment.Center,
+        verticalAlignment = VerticalAlign.Center,
     ) {
         for (tab in tabs) {
             val isCurrent = tab == selected
@@ -54,7 +55,7 @@ fun BottomTabBar(
                     .weight(1f)
                     .fillMaxHeight()
                     .clickable(onClick = { onSelect(tab) }),
-                alignment = Alignment.Center,
+                contentAlignment = Alignment.Center,
             ) {
                 if (isCurrent) {
                     // marker of the selected tab: accent gradient at the bottom

@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
@@ -36,7 +37,7 @@ fun OmpLogoMark(
         drawRoundRect(
             color = OmpTokens.OmpColor.brand,
             topLeft = Offset(5.04f * u, 7.92f * u),
-            bottomRight = Offset(30.96f * u, 28.08f * u),
+            size = Size(25.92f * u, 20.16f * u),
             cornerRadius = CornerRadius(3.6f * u),
             style = Stroke(width = 2.52f * u),
         )
@@ -49,7 +50,7 @@ fun OmpLogoMark(
                 drawRoundRect(
                     color = OmpTokens.OmpColor.brand,
                     topLeft = Offset(x * u, row * u),
-                    bottomRight = Offset((x + 2.16f) * u, (row + 1.8f) * u),
+                    size = Size(2.16f * u, 1.8f * u),
                     cornerRadius = CornerRadius(0.36f * u),
                 )
                 x += 4.32f
@@ -57,12 +58,25 @@ fun OmpLogoMark(
         }
 
         // Play triangle: (15.84,14.76) -> (21.24,18) -> (15.84,21.24), text color.
-        val tri = Path {
-            moveTo(15.84f * u, 14.76f * u)
-            lineTo(21.24f * u, 18f * u)
-            lineTo(15.84f * u, 21.24f * u)
-            close()
-        }
-        drawPath(tri, OmpTokens.OmpColor.text)
+        // Drawn as three strokes: this Compose version exposes only a no-arg Path(),
+        // so the path-builder form used earlier is not available.
+        drawLine(
+            color = OmpTokens.OmpColor.text,
+            start = Offset(15.84f * u, 14.76f * u),
+            end = Offset(21.24f * u, 18f * u),
+            strokeWidth = 1.2f * u,
+        )
+        drawLine(
+            color = OmpTokens.OmpColor.text,
+            start = Offset(21.24f * u, 18f * u),
+            end = Offset(15.84f * u, 21.24f * u),
+            strokeWidth = 1.2f * u,
+        )
+        drawLine(
+            color = OmpTokens.OmpColor.text,
+            start = Offset(15.84f * u, 21.24f * u),
+            end = Offset(15.84f * u, 14.76f * u),
+            strokeWidth = 1.2f * u,
+        )
     }
 }
