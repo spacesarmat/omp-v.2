@@ -73,10 +73,14 @@ test('a second stop waits for the pending cleanup of the first', async () => {
 
   await app.start([slow]);
   const firstStop = app.stop();
-  const secondStop = app.stop(); // joins the pending chain, must not resolve early
+  const secondStop = app.stop(); // joins the pending chain
 
-  await Promise.all([firstStop, secondStop]);
+  // Await the joined stop on its own: if the join guard regressed to an
+  // early Promise.resolve(), cleanupDone is still false here and this test
+  // fails - awaiting both stops together would mask that regression.
+  await secondStop;
   assert.equal(cleanupDone, true);
+  await firstStop;
 });
 
 test('app:stopped reports modules whose cleanup failed', async () => {

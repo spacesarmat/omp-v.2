@@ -27,24 +27,16 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
 
   const requestExit = () => {
     const api = (window as unknown as WebOSWindow).webOS;
-    const performExit = () => {
-      if (api && typeof api.platformBack === 'function') {
-        app.log.info('exit via webOS.platformBack');
-        api.platformBack();
-        return;
-      }
-      window.close();
-    };
-    // Coordinated cleanup: core shutdown releases module resources and the
-    // adapter unbinds listeners before the platform tears the session down -
-    // a webOS Back does not always close the app immediately.
-    void app
-      .stop('exit')
-      .catch(() => undefined)
-      .then(() => {
-        platform.dispose();
-        performExit();
-      });
+    if (api && typeof api.platformBack === 'function') {
+      // webOS 6.0+ shows a confirmation popup and the user may cancel it:
+      // the app must stay fully alive (core running, listeners intact), so
+      // cleanup is bound to the real close (lifecycle 'terminating' below),
+      // not to the exit request.
+      app.log.info('exit via webOS.platformBack');
+      api.platformBack();
+      return;
+    }
+    window.close();
   };
 
   const handleBack = () => {
@@ -70,6 +62,12 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
     }
     if (state === 'visible') {
       app.log.info('app visible');
+    }
+    if (state === 'terminating') {
+      // Real close (pagehide): the only moment core shutdown is safe here -
+      // platformBack may have been cancelled by the user, the close was not.
+      app.log.info('app terminating: core shutdown before close');
+      void app.stop('terminating');
     }
   });
 }
