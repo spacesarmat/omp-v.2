@@ -21,7 +21,7 @@ npm run hooks:install     # git config core.hooksPath .githooks
 
 | Джоба | Раннер | Шаги | Локально |
 | --- | --- | --- | --- |
-| `web` | ubuntu-latest | tokens → тесты ядра → сборка web → дымовой тест | `npm run pr` |
+| `web` | ubuntu-latest | tokens -> i18n check → тесты ядра → сборка web → дымовой тест | `npm run pr` |
 | `android (phone/tv)` | ubuntu-latest | tokens → JDK 17 → Android SDK → Gradle 8.9 → `assembleDebug` | Android Studio / `gradle` |
 | `ios` | macos-14 | tokens → XcodeGen → `xcodebuild build` без подписи | только macOS |
 
