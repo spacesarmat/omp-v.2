@@ -272,3 +272,14 @@ Files that already existed before this PR stay in the repository:
    и удалённая проверки не расходились.
 5. **Подпись коммитов (опционально).** SSH-подпись (`gpg.format=ssh`) и
    проверка подписи в защите ветки — когда появится несколько участников.
+6. **Secret scanning advanced toggles.** `secret_scanning_non_provider_patterns`
+   and `secret_scanning_validity_checks` cannot be enabled through the repository
+   settings API (the API rejects these writes; we keep `enforce_admins` on and
+   do not use admin bypass). Basic secret push protection is enabled; these two
+   toggles need a human in the settings UI.
+7. **CI flakiness observed during this stack, not code defects.** One sibling
+   run hit a transient Maven resolution error (Could not find
+   org.jetbrains.kotlin:kotlin-reflect:1.9.23) and one iOS job was cancelled by
+   macOS runner capacity with no build logs. Both went green via
+   `gh run rerun --failed` with no source change; rerun is the first response
+   to such failures, not a recode.
