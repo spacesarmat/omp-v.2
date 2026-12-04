@@ -94,6 +94,17 @@ class Element {
     return child;
   }
 
+  // Node.contains (DOM Level 2 Core): true for self and any descendant.
+  // The toast component uses it to re-attach a node that renderInto cleared,
+  // so the stub has to answer it like a browser does.
+  contains(node) {
+    if (node === this) return true;
+    for (const child of this.children) {
+      if (child.contains(node)) return true;
+    }
+    return false;
+  }
+
   setAttribute(name, value) {
     this.attributes[name] = String(value);
     if (name === 'class') this.className = String(value);
@@ -305,6 +316,10 @@ for (const appId of ['webos', 'tizen']) {
 
   const cards = mount.querySelectorAll('.omp-card');
   const rows = mount.querySelectorAll('.omp-row');
+  const toasts = mount.querySelectorAll('.omp-toast');
+  if (toasts.length !== 1) {
+    failures.push(appId + ': toast hint not attached after render (expected 1, got ' + toasts.length + ')');
+  }
   const bodyClasses = document.body.classList.list().join(' ');
   const text = mount.textContent;
 
