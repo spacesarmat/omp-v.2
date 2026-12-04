@@ -5,17 +5,17 @@
 | Что | Где | Зачем |
 | --- | --- | --- |
 | Единая проверка | `npm run pr` (= `npm run check`) | те же шаги, что выполняет CI |
-| Pre-push хук | `.githooks/pre-push` | не пушить «красный» код |
+| Git-хуки | `.githooks/` | `pre-commit` — секреты, `commit-msg` — формат, `pre-push` — тесты |
 | GitHub Actions | `.github/workflows/ci.yml` | PR-проверки на стороне GitHub |
 | act (опционально) | `.actrc` | запуск workflow локально в Docker |
 
-Установить хук:
+Установить хуки и шаблон коммита:
 
 ```bash
-npm run hooks:install     # git config core.hooksPath .githooks
+npm run hooks:install     # core.hooksPath=.githooks, commit.template=.gitmessage
 ```
 
-Отключить: `git config --unset core.hooksPath`.
+Отключить: `git config --unset core.hooksPath; git config --unset commit.template`.
 
 ## Что проверяет CI
 
@@ -72,18 +72,17 @@ act -l                    # список джоб
 
 ## Вариант 3. Проверки на GitHub
 
-Когда появится `origin`:
-
 ```bash
-git remote add origin git@github.com:<аккаунт>/omp.git
-git push -u origin main
+git push -u origin feat/ваша-ветка
 gh pr create --fill
 gh run watch
 ```
 
-После первого прогона включите защиту ветки `main`
-(Settings → Branches → Branch protection rules) и отметьте обязательными
-статусы: `web`, `android (android-phone)`, `android (android-tv)`, `ios`.
+Защита ветки `main` настраивается один раз:
+Settings → Branches → Branch protection rules. Обязательные статусы:
+`web (токены, тесты, сборка)`, `android (android-phone)`,
+`android (android-tv)`, `ios (сборка)`. Пошагово — в
+[tasks/git-standard.md](tasks/git-standard.md), раздел 6.
 
 ## Что имеет смысл добавить дальше
 

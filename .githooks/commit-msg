@@ -1,0 +1,38 @@
+#!/bin/sh
+# Проверяет тему коммита: Conventional Commits.
+#
+# Установка:  npm run hooks:install
+# Обойти раз: git commit --no-verify
+#
+# Служебные сообщения git (Merge, Revert, fixup!, squash!) пропускаются.
+
+message_file=$1
+subject=$(sed -n '1p' "$message_file" | tr -d '\r')
+
+# Пустое сообщение отклонит сам git.
+[ -z "$subject" ] && exit 0
+
+case "$subject" in
+  "Merge "*|"Revert "*|"fixup! "*|"squash! "*|"amend! "*) exit 0 ;;
+esac
+
+pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore)(\([a-z0-9._-]+\))?!?: .+$'
+
+if ! printf '%s\n' "$subject" | grep -Eq "$pattern"; then
+  echo "[commit-msg] сообщение не по Conventional Commits:" >&2
+  echo "  $subject" >&2
+  echo "" >&2
+  echo "  формат: <тип>(<область>): <описание>" >&2
+  echo "  типы:   feat fix docs style refactor perf test build ci chore" >&2
+  echo "  пример: feat(player): выбор субтитров" >&2
+  echo "  шаблон: .gitmessage (npm run hooks:install)" >&2
+  echo "  обойти: git commit --no-verify" >&2
+  exit 1
+fi
+
+length=${#subject}
+if [ "$length" -gt 72 ]; then
+  echo "[commit-msg] предупреждение: тема $length символов, рекомендуется до 72" >&2
+fi
+
+exit 0

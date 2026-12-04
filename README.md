@@ -42,7 +42,7 @@ LG webOS (4+), Samsung Tizen (4+), iPhone и iPad (iOS 15+). У каждой п�
 ├─ extensions/            подключаемые расширения (свои и сторонние)
 ├─ vendor/                сторонние репозитории (submodule / локальные ссылки)
 ├─ tools/                 сборка, dev-сервер, генераторы, тесты
-└─ docs/                  архитектура, платформы, соглашения, git
+└─ docs/                  архитектура, платформы, соглашения, ADR, индекс
 ```
 
 Принципы: **каждый модуль — отдельная папка со своими файлами**; глобальные
@@ -61,9 +61,12 @@ node tools/serve.mjs dist/webos 8080
 Проверка перед коммитом (то же, что делает CI):
 
 ```bash
-npm run pr          # = npm run check: tokens + tests + web build + smoke
-npm run hooks:install   # включить pre-push хук с этой проверкой
+npm run pr          # = npm run check: tokens + i18n + tests + web build + smoke
+npm run hooks:install   # pre-commit, commit-msg, pre-push + шаблон коммита
 ```
+
+Правила участия — [CONTRIBUTING.md](CONTRIBUTING.md), стандарт репозитория —
+[docs/tasks/git-standard.md](docs/tasks/git-standard.md).
 
 ## Android
 
@@ -124,13 +127,19 @@ tizen package -t wgt -s <profile> -- dist/tizen
 
 | Документ | О чём |
 | --- | --- |
+| [docs/INDEX.md](docs/INDEX.md) | индекс документации, заданий и ADR |
+| [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md) | Obsidian, ADR и граф кода |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | слои, модули, расширения, сборка |
 | [docs/PLATFORMS.md](docs/PLATFORMS.md) | платформы, версии, сборка и запуск |
 | [docs/MOBILE_DESIGN.md](docs/MOBILE_DESIGN.md) | общий шаблон для Android и iOS |
 | [docs/CONVENTIONS.md](docs/CONVENTIONS.md) | правила кода, файлов, дизайна |
 | [docs/CI.md](docs/CI.md) | PR Actions: локальный прогон, act, GitHub |
 | [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) | сторонние репозитории и лицензии |
-| [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md) | локальная работа и переход на GitHub |
+| [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md) | локальная работа, GitHub, хуки |
+| [docs/tasks/git-standard.md](docs/tasks/git-standard.md) | Git Standard: файлы, хуки, защита `main` |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | как участвовать: ветки, коммиты, PR |
+| [SECURITY.md](SECURITY.md) | приватный отчёт об уязвимостях |
+| [CHANGELOG.md](CHANGELOG.md) | история изменений |
 | [extensions/README.md](extensions/README.md) | контракт расширений |
 
 ## Задания для внешних моделей
@@ -138,4 +147,5 @@ tizen package -t wgt -s <profile> -- dist/tizen
 Готовые ТЗ, которые можно вставить в новый чат целиком:
 
 - [docs/tasks/mobile-template.md](docs/tasks/mobile-template.md) — мобильный шаблон Android + iOS (портретный);
-- [docs/tasks/i18n.md](docs/tasks/i18n.md) — локализация: русский, английский и пользовательские языки.
+- [docs/tasks/i18n.md](docs/tasks/i18n.md) — локализация: английский как основной, русский перевод и пользовательские языки;
+- [docs/tasks/git-standard.md](docs/tasks/git-standard.md) — единый Git Standard: файлы, хуки, защита `main`, критерии приёмки.

@@ -1,19 +1,23 @@
-# Git: локальная работа и переход на GitHub
+# Git: локальная работа и GitHub
 
-Репозиторий уже инициализирован локально (ветка `main`, первый коммит).
-Удалённый репозиторий не подключён — это делается одной командой, когда
-понадобится.
+Репозиторий подключён к GitHub: `origin` →
+<https://github.com/spacesarmat/omp-v.2>. Основная ветка — `main`, изменения
+попадают в неё через Pull Request. Полный стандарт репозитория — в
+[CONTRIBUTING](../CONTRIBUTING.md) и [tasks/git-standard.md](tasks/git-standard.md).
 
-## Подключить GitHub
+## Первый клон
 
 ```bash
-# вариант 1: SSH (рекомендуется)
-git remote add origin git@github.com:<аккаунт>/omp.git
+git clone https://github.com/spacesarmat/omp-v.2.git
+cd omp-v.2
+npm run hooks:install      # хуки и шаблон коммита
+npm run check
+```
 
-# вариант 2: HTTPS + personal access token
-git remote add origin https://github.com/<аккаунт>/omp.git
+Для SSH-доступа:
 
-git push -u origin main
+```bash
+git remote set-url origin git@github.com:spacesarmat/omp-v.2.git
 ```
 
 Проверка:
@@ -31,10 +35,13 @@ git remote remove origin
 
 ## Ветки
 
-- `main` — рабочая ветка, в неё попадает только проверенный код;
+- `main` — стабильная ветка, только через Pull Request и зелёный CI;
 - `feat/<тема>` — новая функциональность (`feat/player-module`);
 - `fix/<тема>` — исправления (`fix/webos-back-key`);
-- `chore/<тема>` — инфраструктура, сборка, документация.
+- `docs/<тема>`, `test/<тема>`, `ci/<тема>` — документация, тесты, CI;
+- `chore/<тема>` — инфраструктура и сборка.
+
+Полный список и правила — в [CONTRIBUTING](../CONTRIBUTING.md).
 
 ```bash
 git switch -c feat/player-module
@@ -45,8 +52,16 @@ git commit -m "feat(player): каркас модуля плеера"
 git push -u origin feat/player-module
 ```
 
-Слияние — через Pull Request в `main` (CI проверит сборку и тесты). Если
-работаете один, допустим быстрый вариант: `git switch main && git merge --ff-only feat/...`.
+Сообщение коммита проверяет хук `commit-msg` (Conventional Commits), а
+staged-изменения — `pre-commit` (явные секреты). Включить оба:
+
+```bash
+npm run hooks:install
+```
+
+Слияние — через Pull Request в `main` (CI проверит сборку и тесты). Прямой
+push в `main` блокируется защитой ветки на GitHub; осознанный обход — только
+через правила репозитория, не через `--force`.
 
 ## Что не попадает в git
 

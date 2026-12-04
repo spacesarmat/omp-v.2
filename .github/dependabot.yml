@@ -1,0 +1,30 @@
+# Автоматическое обновление зависимостей (GitHub Dependabot).
+# npm-зависимостей у проекта нет, поэтому ecosystems — только actions и Gradle.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+      include: "scope"
+
+  - package-ecosystem: "gradle"
+    directory: "/apps/android-phone"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build"
+      include: "scope"
+
+  - package-ecosystem: "gradle"
+    directory: "/apps/android-tv"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build"
+      include: "scope"

@@ -13,6 +13,18 @@
 *.jar   binary
 *.keystore binary
 *.jks   binary
+*.apk   binary
+*.aab   binary
+*.wgt   binary
+*.ipk   binary
+*.tpk   binary
+*.zip   binary
+*.pdf   binary
+
+*.sh    text eol=lf
+gradlew text eol=lf
+.githooks/* text eol=lf
+.gitmessage text eol=lf
 
 *.bat  text eol=crlf
 *.cmd  text eol=crlf

@@ -55,12 +55,29 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 
+# --- Временные файлы ---
+*.tmp
+*.bak
+*.old
+*.orig
+*.swp
+*~
+Desktop.ini
+.cache/
+coverage/
+
 # --- Секреты и локальные настройки ---
 .env
 .env.*
 !.env.example
 *.local
 secrets/
+
+# --- База знаний ---
+# Граф кода graphify строится локально и не коммитится
+graphify-out/
+# Локальные настройки Obsidian при открытии docs/ как vault
+docs/.obsidian/
 
 # --- Сторонние репозитории ---
 # Содержимое vendor/ не коммитится: каждый вендор живёт своим репозиторием
