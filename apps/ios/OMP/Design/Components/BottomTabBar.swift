@@ -12,7 +12,7 @@ struct BottomTabBar: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 0) {
-            ForEach(Self.tabs, tag: \.self as Hashable) { item in
+            ForEach(Self.tabs, id: \.self) { item in
                 tabCell(item)
             }
         }
@@ -20,7 +20,7 @@ struct BottomTabBar: View {
         .background(OmpTheme.surface)
     }
 
-    private func tabCell(_ item: AppTab) -> any View {
+    private func tabCell(_ item: AppTab) -> some View {
         let isCurrent = item == tab
         return Button(action: { onSelect(item) }) {
             ZStack(alignment: .bottom) {

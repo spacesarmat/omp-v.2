@@ -8,6 +8,7 @@ enum class Tab(val path: String) {
     HOME("home"),
     SEARCH("search"),
     NEW("new"),
+    LIBRARY("library"),
     SETTINGS("settings")
 }
 

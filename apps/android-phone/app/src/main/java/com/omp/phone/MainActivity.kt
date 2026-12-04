@@ -1,5 +1,6 @@
 package com.omp.phone
 
+import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
@@ -17,6 +18,7 @@ import com.omp.phone.feature.details.DetailsFeature
 import com.omp.phone.feature.home.HomeFeature
 import com.omp.phone.feature.new.NewFeature
 import com.omp.phone.feature.profile.ProfileFeature
+import com.omp.phone.feature.library.LibraryFeature
 import com.omp.phone.feature.search.SearchFeature
 
 /**
@@ -40,6 +42,7 @@ class MainActivity : ComponentActivity() {
                 NewFeature(container.catalog),
                 ProfileFeature(),
                 DetailsFeature(container.catalog),
+                LibraryFeature(container.catalog),
             ),
         )
 

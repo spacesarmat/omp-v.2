@@ -14,5 +14,6 @@ fun tabLabel(tab: Tab): String =
         Tab.HOME -> stringResource(R.string.tab_home)
         Tab.SEARCH -> stringResource(R.string.tab_search)
         Tab.NEW -> stringResource(R.string.tab_new)
+        Tab.LIBRARY -> stringResource(R.string.tab_library)
         Tab.SETTINGS -> stringResource(R.string.tab_settings)
     }

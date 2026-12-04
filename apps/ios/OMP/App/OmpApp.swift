@@ -12,10 +12,5 @@ struct OmpApp: App {
         WindowGroup {
             RootView(container: container)
         }
-        .windowConfiguration(
-            aspectRatio: 9.0 / 16.0,
-            size: CGSize(width: 480, height: 854),
-            position: .center
-        )
     }
 }

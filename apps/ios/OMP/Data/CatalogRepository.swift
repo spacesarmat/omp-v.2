@@ -101,12 +101,12 @@ final class DemoCatalogRepository: CatalogRepository {
     }
 
     func search(query: String) -> [Title] {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased
+        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
         if needle.isEmpty { return titles }
         return titles.filter { item in
-            item.name.lowercased.contains(needle)
-                || item.subtitle.lowercased.contains(needle)
-                || (item.genre ?? "").lowercased.contains(needle)
+            item.name.lowercased().contains(needle)
+                || item.subtitle.lowercased().contains(needle)
+                || (item.genre ?? "").lowercased().contains(needle)
         }
     }
 
@@ -133,7 +133,7 @@ final class DemoCatalogRepository: CatalogRepository {
     }
 
     func toggleSaved(id: String) -> Bool {
-        if let index = savedIds.index(of: id) {
+        if let index = savedIds.firstIndex(of: id) {
             savedIds.remove(at: index)
             return false
         }
