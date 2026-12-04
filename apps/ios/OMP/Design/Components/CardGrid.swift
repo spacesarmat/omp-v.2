@@ -20,10 +20,11 @@ struct CardGrid: View {
             ),
             spacing: gap
         ) {
-            // keyPath "id" (Title.id): the unique catalog key, so SwiftUI never
-            // warns about duplicate identifiers and a missing item cannot make
-            // every following card render wrong (index-based ForEach pitfall).
-            ForEach(items, keyPath: "id") { item in
+            // Title is Identifiable (id: String, the unique catalog key), so the
+            // Identifiable ForEach initializer keys rows by Title.id - no
+            // duplicate-identifier warnings, no index-based misrendering when
+            // items shift (index-based ForEach pitfall the finding pointed at).
+            ForEach(items) { item in
                 MediaCard(item: item, scale: scale, fillWidth: true, onSelect: onSelect)
             }
         }
