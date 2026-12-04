@@ -23,7 +23,7 @@ npm run hooks:install     # core.hooksPath=.githooks, commit.template=.gitmessag
 | --- | --- | --- | --- |
 | `web` | ubuntu-latest | tokens -> i18n check → тесты ядра → сборка web → дымовой тест | `npm run pr` |
 | `android (phone/tv)` | ubuntu-latest | tokens → JDK 17 → Android SDK → Gradle 8.9 → `assembleDebug` | Android Studio / `gradle` |
-| `ios` | macos-14 | tokens → XcodeGen → `xcodebuild build` без подписи | только macOS |
+| `ios` | macos-latest | tokens → XcodeGen → `xcodebuild build` без подписи | только macOS |
 
 Запускается на `push` в `main`, на любом `pull_request` и вручную
 (`workflow_dispatch`). Параллельные запуски одной ветки отменяются

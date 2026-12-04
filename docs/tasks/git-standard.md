@@ -144,7 +144,9 @@
 | Push protection | включён |
 | Dependabot alerts | включены |
 | Dependabot security updates | включены, не на паузе |
-| Actions | разрешены без ограничений |
+| Secret scanning: non-provider patterns | OFF - API write rejected for this account, UI-only (Settings -> Code security) |
+| Secret scanning: validity checks | OFF - likewise, UI-only |
+| Actions | `allowed_actions=selected` - GitHub-owned + `android-actions/setup-android@*`, `gradle/actions/setup-gradle@*` |
 
 Параметры защиты `main` (повторное применение идемпотентно):
 
@@ -183,6 +185,29 @@ gh api -X PUT repos/spacesarmat/omp-v.2/vulnerability-alerts
 gh api -X PUT repos/spacesarmat/omp-v.2/automated-security-fixes
 ```
 
+```bash
+# Restrict GitHub Actions sources (applied 2026-12-04, verified by rerun)
+gh api -X PUT repos/spacesarmat/omp-v.2/actions/permissions \
+  --input actions-perm.json
+gh api -X PUT repos/spacesarmat/omp-v.2/actions/permissions/selected-actions \
+  --input selected-actions.json
+```
+
+```json
+{ "enabled": true, "allowed_actions": "selected" }
+```
+
+```json
+{
+  "github_owned_allowed": true,
+  "verified_allowed": false,
+  "patterns_allowed": [
+    "android-actions/setup-android@*",
+    "gradle/actions/setup-gradle@*"
+  ]
+}
+```
+
 Осталось включить вручную в **Settings → Code security**, если политика
 организации это позволяет:
 
@@ -192,7 +217,6 @@ gh api -X PUT repos/spacesarmat/omp-v.2/automated-security-fixes
    действительно активен.
 3. **Code owners** — «Require review from Code Owners», когда появятся
    несколько участников и апрувы станут обязательными.
-4. **Actions** — ограничить источники actions, если это нужно организации.
 
 Проверка после настройки: прямой `git push origin main` отклоняется, PR без
 зелёного CI — не mergable, а новые уязвимости зависимости приходят как
