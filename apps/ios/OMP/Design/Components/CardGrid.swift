@@ -6,7 +6,7 @@ struct CardGrid: View {
     let columns: Int
     let items: [Title]
     var scale: CGFloat = 1
-    var onSelect: (Title) -> Void = {}
+    var onSelect: (Title) -> Void = { _ in }
 
     var body: some View {
         GridStack(rows: columnCount, columns: columns) { row, col in

@@ -5,7 +5,7 @@ import SwiftUI
 struct MediaRow: View {
     let row: Row
     var scale: CGFloat = 1
-    var onSelect: (Title) -> Void = {}
+    var onSelect: (Title) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: OmpTokens.OmpSpace.s2 * scale) {

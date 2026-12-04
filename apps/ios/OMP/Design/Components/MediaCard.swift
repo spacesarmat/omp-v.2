@@ -10,7 +10,7 @@ struct MediaCard: View {
     var scale: CGFloat = 1
     var wide: Bool = false
     var fillWidth: Bool = false
-    var onSelect: (Title) -> Void = {}
+    var onSelect: (Title) -> Void = { _ in }
 
     var body: some View {
         let ratio = wide ? bannerRatio() : posterRatio()

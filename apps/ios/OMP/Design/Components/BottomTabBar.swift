@@ -6,7 +6,7 @@ import SwiftUI
 struct BottomTabBar: View {
     let tab: AppTab
     var scale: CGFloat = 1
-    var onSelect: (AppTab) -> Void = {}
+    var onSelect: (AppTab) -> Void = { _ in }
 
     private static let tabs: [AppTab] = Array(AppTab.allCases)
 
@@ -20,7 +20,7 @@ struct BottomTabBar: View {
         .background(OmpTheme.surface)
     }
 
-    private func tabCell(_ item: AppTab) -> View {
+    private func tabCell(_ item: AppTab) -> any View {
         let isCurrent = item == tab
         return Button(action: { onSelect(item) }) {
             ZStack(alignment: .bottom) {

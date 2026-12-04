@@ -7,7 +7,7 @@ import SwiftUI
 struct OmpLogoMark: View {
     let side: CGFloat
 
-    var body: View {
+    var body: some View {
         Canvas { ctx, size in
             let u = size.width / 36.0 // one unit of the source viewBox
 

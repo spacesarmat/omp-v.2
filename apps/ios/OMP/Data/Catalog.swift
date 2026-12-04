@@ -45,11 +45,6 @@ struct Title: Identifiable, Hashable {
         self.missingFromCatalog = missingFromCatalog
     }
 
-    /// Short initializer for the rows that only show poster + texts (Home, search).
-    convenience init(id: String, name: String, subtitle: String, badge: String? = nil) {
-        self.init(id: id, name: name, subtitle: subtitle, badge: badge)
-    }
-
     /// Poster proportions from tokens: 2:3 by default (cardWidth/cardHeight).
     static var posterRatio: CGFloat {
         OmpTokens.OmpLayout.cardWidth / OmpTokens.OmpLayout.cardHeight
