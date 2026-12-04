@@ -77,10 +77,24 @@ struct MediaCard: View {
 
 /// Initials (up to two letters) — placeholder for posters.
 func initialsOf(_ name: String) -> String {
-    let words = Array(name.split(separator: " ", maxSplit: 1))
-    guard !words.isEmpty else { return "" }
-    return words.reduce("") { acc, word in
-        guard let first = word.first else { return acc }
-        return acc + String(first)
+    // Word starts are scanned directly: `String.split` label overloads vary
+    // between SDK versions, so no splitting is needed to take two initials.
+    let space: Character = " "
+    var initials = ""
+    var inWord = false
+    for character in name {
+        if character == space {
+            inWord = false
+            continue
+        }
+        if inWord {
+            continue
+        }
+        if initials.count >= 2 {
+            break
+        }
+        initials += String(character)
+        inWord = true
     }
+    return initials
 }
