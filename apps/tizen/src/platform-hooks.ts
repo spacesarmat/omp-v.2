@@ -45,19 +45,31 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
 
     // A resolved stop() is not the same as a clean one: core also resolves when
     // modules failed to release their resources and reports those ids on the
-    // app:stopped event, so the diagnostic below reads that list instead of
-    // assuming the shutdown was tidy.
+    // app:stopped event. And that event is not guaranteed at all: core emits it
+    // only when the call performs the transition, and joins the pending shutdown
+    // silently when the app is already stopped. The count therefore stays -1
+    // until the result is really observed, so an unconfirmed shutdown is named
+    // rather than reported as clean.
+    let failedCount = -1;
     let failedModules: string[] = [];
     const offStopped = app.events.on('app:stopped', (payload) => {
       failedModules = payload.failed.slice();
+      failedCount = failedModules.length;
     });
 
     let settle: (how: string) => void = () => undefined;
     const settled = new Promise<string>((resolve) => {
       settle = resolve;
     });
+    const wasRunning = app.isRunning();
     void app.stop(reason).then(
-      () => settle(failedModules.length === 0 ? 'clean' : 'modules-failed'),
+      () => {
+        if (failedCount < 0) {
+          settle(wasRunning ? 'unobserved' : 'already-stopped');
+          return;
+        }
+        settle(failedCount === 0 ? 'clean' : 'modules-failed');
+      },
       () => settle('stop-failed'),
     );
     void setTimeout(() => settle('cleanup-timeout'), CLOSE_WAIT_MS);
@@ -67,8 +79,13 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
       if (how === 'clean') return;
       // The widget is already going away, so this stays a diagnostic and never
       // blocks the host exit; core keeps its own line naming the modules, and
-      // the ids are repeated here with the reason the wait ended.
-      app.log.warn('closed with cleanup incomplete', { how, modules: failedModules });
+      // the ids are repeated here with the reason the wait ended. A negative
+      // count means core never reported an outcome, so the field is reported
+      // as missing rather than as an empty module list.
+      app.log.warn('closed without a confirmed clean shutdown', {
+        how,
+        modules: failedCount < 0 ? null : failedModules,
+      });
     });
   };
 
