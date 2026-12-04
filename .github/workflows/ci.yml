@@ -90,10 +90,20 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+          # Default keeps the cache read-only on every branch except the default one,
+          # and the default branch has no Android code, so nothing was ever saved:
+          # every run re-downloaded the Gradle distribution and re-resolved all
+          # dependencies ("Gradle User Home cache not found ... / Cache is read-only"
+          # in CI logs). All pull requests come from in-repo branches, so writing
+          # the cache here is safe.
+          cache-read-only: false
 
       - name: Сборка debug APK
         working-directory: apps/${{ matrix.app }}
-        run: gradle --no-daemon :app:assembleDebug
+        # --build-cache: task outputs (AGP + Kotlin compilation) go into the Gradle
+        # user-home cache that setup-gradle persists, so later runs restore compiled
+        # outputs instead of recompiling from scratch.
+        run: gradle --no-daemon --build-cache :app:assembleDebug
 
   ios:
     name: ios (сборка)
