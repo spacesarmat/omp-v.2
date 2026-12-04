@@ -35,7 +35,14 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
   // waits further.
   const CLOSE_WAIT_MS = 3000;
 
-  const shutdownAfterClose = () => {
+  // Runs at most once: the platform can report the close more than once, and a
+  // second pass would only re-enter a shutdown that already drained the modules.
+  let shuttingDown = false;
+
+  const shutdownOnce = (reason: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+
     // A resolved stop() is not the same as a clean one: core also resolves when
     // modules failed to release their resources and reports those ids on the
     // app:stopped event, so the diagnostic below reads that list instead of
@@ -49,7 +56,7 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
     const settled = new Promise<string>((resolve) => {
       settle = resolve;
     });
-    void app.stop('exit').then(
+    void app.stop(reason).then(
       () => settle(failedModules.length === 0 ? 'clean' : 'modules-failed'),
       () => settle('stop-failed'),
     );
@@ -86,12 +93,13 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
       app.log.error('tizen refused the close, app stays intact');
       return;
     }
-    // The close was accepted, so what follows is cleanup for a widget that is
-    // already going away. The key and lifecycle listeners deliberately stay
-    // bound: if the runtime accepted the request and still kept the widget
-    // alive, the app keeps its controls instead of becoming a screen that
-    // answers no key.
-    shutdownAfterClose();
+    // Nothing local is torn down here, and that is deliberate. A return from
+    // exit() does not prove the widget is gone - only the platform proves that,
+    // by emitting lifecycle 'terminating', which is where the shutdown runs
+    // (see the lifecycle handler below). So a runtime that accepted the request
+    // and still kept the widget alive keeps its modules, its navigation handlers
+    // and its controls, and Back can be pressed again; a widget that is really
+    // closing is cleaned up when the platform says so.
   };
 
   const handleBack = (event?: KeyboardEvent) => {
@@ -114,5 +122,13 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
     if (state === 'hardwareBack') handleBack();
     if (state === 'hidden') app.log.info('app hidden: остановка фоновых задач');
     if (state === 'visible') app.log.info('app visible');
+    if (state === 'terminating') {
+      // The adapter emits 'terminating' for a pagehide whose document cannot be
+      // restored, which is the only moment the close is actually known. Core
+      // shutdown belongs here: it also covers a widget being destroyed without
+      // any Back press, a path the exit request cannot see.
+      app.log.info('app terminating: core shutdown before close');
+      shutdownOnce('terminating');
+    }
   });
 }
