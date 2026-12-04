@@ -29,8 +29,8 @@ export function createToast(host: HTMLElement, options?: ToastOptions): Toast {
       // `renderInto(host, ...)` calls `clear(host)`, so the first screen render
       // detaches the toast. Re-attaching here keeps the node visible: without it
       // the confirmation hint (e.g. webOS Back - «press again to exit») would
-      // never be seen. `Node.contains` is available since Chromium 33, well
-      // below the webOS baseline (Chromium 53).
+      // never be seen. `Node.contains` is DOM Level 2 Core, so it is available
+      // in the webOS baseline (Chromium 53).
       if (!host.contains(node)) host.appendChild(node);
       node.textContent = message;
       node.classList.add('omp-toast--visible');
