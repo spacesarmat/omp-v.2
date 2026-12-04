@@ -1,5 +1,8 @@
 name: ci
 
+# actions/checkout@v6+ is required: this repo uses SHA-256 object hashes (64-hex
+# SHAs) and v4/v5 fail at "Checkout" with "couldn't find remote ref <64-hex sha>".
+
 on:
   push:
     branches: [main]
@@ -20,7 +23,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Node.js
         uses: actions/setup-node@v4
@@ -56,7 +59,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Node.js (для генерации токенов)
         uses: actions/setup-node@v4
@@ -93,7 +96,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Node.js (для генерации токенов)
         uses: actions/setup-node@v4
