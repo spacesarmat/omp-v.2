@@ -13,7 +13,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Keyed by head branch name instead of the raw ref: today push triggers are
+  # limited to main, so this changes no timings. It is a safety net for when
+  # branch pushes are added to on.push: the branch run and the pull_request run
+  # of the same commit would then share one slot and the merge-ref run (strictly
+  # stronger check) wins, instead of doubling runner time.
+  group: ci-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
