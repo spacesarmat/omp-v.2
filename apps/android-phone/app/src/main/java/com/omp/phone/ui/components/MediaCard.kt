@@ -38,7 +38,7 @@ fun MediaCard(
     modifier: Modifier = Modifier,
     scale: Float = 1f,
     wide: Boolean = false,
-    onSelect: (Title) -> () = {},
+    onSelect: (Title) -> Unit = {},
 ) {
     val ratio = if (wide) bannerRatio() else posterRatio()
 

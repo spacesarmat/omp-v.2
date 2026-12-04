@@ -36,7 +36,7 @@ fun BottomTabBar(
     selected: Tab,
     scale: Float = 1f,
     modifier: Modifier = Modifier,
-    onSelect: (Tab) -> () = {},
+    onSelect: (Tab) -> Unit = {},
 ) {
     Row(
         modifier = modifier

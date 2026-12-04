@@ -24,7 +24,7 @@ fun EmptyState(
     modifier: Modifier = Modifier,
     danger: Boolean = false,
     actionLabel: String? = null,
-    onAction: () -> () = {},
+    onAction: () -> Unit = {},
 ) {
     Column(
         modifier = modifier

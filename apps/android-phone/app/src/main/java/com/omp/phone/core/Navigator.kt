@@ -8,7 +8,7 @@ enum class Tab(val path: String) {
     HOME("home"),
     SEARCH("search"),
     NEW("new"),
-    SETTINGS("settings"),
+    SETTINGS("settings")
 )
 
 /** Route in the overlay stack: path + optional argument (details gets the title id). */

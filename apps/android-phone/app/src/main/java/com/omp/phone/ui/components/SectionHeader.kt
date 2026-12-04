@@ -26,7 +26,7 @@ fun SectionHeader(
     modifier: Modifier = Modifier,
     counter: Int? = null,
     actionLabel: String? = null,
-    onAction: () -> () = {},
+    onAction: () -> Unit = {},
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),

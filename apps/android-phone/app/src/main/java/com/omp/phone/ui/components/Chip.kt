@@ -21,7 +21,7 @@ fun Chip(
     selected: Boolean,
     scale: Float = 1f,
     modifier: Modifier = Modifier,
-    onToggle: () -> () = {},
+    onToggle: () -> Unit = {},
 ) {
     val fillColor =
         if (selected) OmpTokens.OmpColor.accent else OmpTokens.OmpColor.surfaceRaised

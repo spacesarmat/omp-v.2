@@ -230,7 +230,7 @@ function generateKotlin(flat, packageName) {
       const size = px(value);
       if (size) {
         const unit = group === 'font' ? 'sp' : 'dp';
-        lines.push('        val ' + property + ' = ' + size[1] + unit);
+        lines.push('        val ' + property + ' = ' + size[1] + '.' + unit);
         continue;
       }
       const duration = ms(value);

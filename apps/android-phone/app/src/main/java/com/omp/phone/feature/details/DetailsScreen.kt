@@ -162,7 +162,7 @@ fun DetailsScreen(
 private fun DetailsTape(
     items: List<Title>,
     scale: Float,
-    onSelect: (Title) -> (),
+    onSelect: (Title) -> Unit,
 ) {
     LazyRow(
         modifier = Modifier.fillMaxWidth(),

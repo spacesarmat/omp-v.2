@@ -30,7 +30,7 @@ fun ActionButton(
     modifier: Modifier = Modifier,
     variant: ActionVariant = ActionVariant.PRIMARY,
     enabled: Boolean = true,
-    onClick: () -> () = {},
+    onClick: () -> Unit = {},
 ) {
     val fillColor =
         if (variant == ActionVariant.PRIMARY) OmpTokens.OmpColor.accent else OmpTokens.OmpColor.surfaceRaised

@@ -24,7 +24,7 @@ fun MediaRow(
     row: Row,
     scale: Float,
     modifier: Modifier = Modifier,
-    onSelect: (Title) -> () = {},
+    onSelect: (Title) -> Unit = {},
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
