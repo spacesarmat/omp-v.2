@@ -133,3 +133,38 @@ test('a stop that left modules unreleased blocks restart on the same app', async
   await tidy.start([tracked([], 'B')]);
   assert.equal(tidy.isRunning(), true);
 });
+
+test('a start queued behind a stop that has not reported yet is refused too', async () => {
+  const app = createApp({});
+  const calls: string[] = [];
+  const stubborn: AppModule = {
+    manifest: { id: 'stubborn', name: 'stubborn', version: '0.0.0', platforms: 'all' },
+    start: () => {
+      calls.push('start:stubborn');
+    },
+    stop: () => {
+      throw new Error('resource leak');
+    },
+  };
+  const late: AppModule = {
+    manifest: { id: 'late', name: 'late', version: '0.0.0', platforms: 'all' },
+    start: () => {
+      calls.push('start:late');
+    },
+    stop: () => {
+      calls.push('stop:late');
+    },
+  };
+
+  await app.start([stubborn]);
+  const stopped = app.stop();
+  // Queued, not awaited: the failure is not recorded yet, so only the check
+  // inside the queued transition can stop this start from re-arming stubborn.
+  const queued = app.start([late]);
+
+  await stopped;
+  await assert.rejects(queued, /\[omp:app\] restart refused/);
+  // Nothing was registered and nothing was started twice.
+  assert.deepEqual(calls, ['start:stubborn']);
+  assert.equal(app.isRunning(), false);
+});

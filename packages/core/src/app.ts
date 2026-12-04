@@ -6,6 +6,7 @@ import { createServiceContainer } from './services/services.ts';
 import { ModuleRegistry } from './modules/registry.ts';
 import { detectPlatform } from './platform/detect.ts';
 import { detectCapabilities } from './platform/capabilities.ts';
+import { sequence } from './async/sequence.ts';
 import type { AppEvents } from './modules/app-events.ts';
 import type { AppModule, ModuleContext } from './modules/module.ts';
 import type { ModuleStartReport } from './modules/registry.ts';
@@ -42,6 +43,14 @@ export interface App {
   start(initial?: AppModule[]): Promise<ModuleStartReport>;
   stop(reason?: string): Promise<void>;
   isRunning(): boolean;
+  /**
+   * Enrolls a shutdown participant. The task runs inside stop() after module
+   * cleanup, in the order opposite to enrollment, and a failure joins the same
+   * list app:stopped reports, so a non-module owner of resources is not invisible
+   * to the application-wide shutdown result. Returns a function that drops the
+   * task again.
+   */
+  onShutdown(name: string, task: () => void | Promise<void>): () => void;
 }
 
 const EMPTY_REPORT: ModuleStartReport = { started: [], skipped: [], failed: [] };
@@ -82,6 +91,18 @@ export function createApp(options: CreateAppOptions): App {
   // outcome is kept after stop() resolves, so the instance still knows its own
   // release was incomplete rather than discovering it only inside an event.
   let unreleasedModules: string[] = [];
+  // Single source of the refusal reason, so the check at the synchronous call
+  // and the check inside the queued transition cannot drift apart.
+  const restartRefusal = (): string | null =>
+    unreleasedModules.length === 0
+      ? null
+      : '[omp:app] restart refused: modules still own resources ' +
+        'from the previous stop: ' +
+        unreleasedModules.join(', ');
+  // Shutdown participants enrolled by name: an extension that acquired resources
+  // in setup() hands its release task to core, so stop() owns it and reports a
+  // failure the same way it reports a module whose cleanup failed.
+  const shutdownTasks: { name: string; task: () => void | Promise<void> }[] = [];
 
   const contextFor = (module: AppModule): ModuleContext => ({
     platform,
@@ -104,7 +125,8 @@ export function createApp(options: CreateAppOptions): App {
     modules,
 
     start(initial?: AppModule[]): Promise<ModuleStartReport> {
-      if (unreleasedModules.length > 0) {
+      const blockedAtCall = restartRefusal();
+      if (blockedAtCall !== null) {
         // Restart on this instance is refused instead of attempted: those
         // modules were never released, so starting them again would let them
         // claim their resources a second time. Recovery is a deliberate step
@@ -113,19 +135,27 @@ export function createApp(options: CreateAppOptions): App {
         log.error('restart refused: previous stop left modules unreleased', {
           modules: unreleasedModules,
         });
-        return Promise.reject(
-          new Error(
-            '[omp:app] restart refused: modules still own resources ' +
-              'from the previous stop: ' +
-              unreleasedModules.join(', '),
-          ),
-        );
+        return Promise.reject(new Error(blockedAtCall));
       }
       if (running) return Promise.resolve(EMPTY_REPORT);
       running = true;
       const id = ++transitionId;
 
       const task = lifecycle.then(() => {
+        // The same prerequisite, re-checked where it actually counts: a stop
+        // queued before this start may only report its failed cleanup later,
+        // so the check above could not have seen it. Refusing here keeps the
+        // queued transition from reaching startAll with modules still holding
+        // their resources - it also runs before registerAll, so nothing partial
+        // is registered on the way out.
+        const blockedInQueue = restartRefusal();
+        if (blockedInQueue !== null) {
+          log.error('queued restart refused: stop failed while the start waited', {
+            modules: unreleasedModules,
+          });
+          throw new Error(blockedInQueue);
+        }
+        // Registration is part of the queued transition, not the synchronous
         // Registration is part of the queued transition, not the synchronous
         // call: start([A]) -> stop() -> start([B]) used to register B while the
         // queued stopAll for A was still pending, letting startAll start B after
@@ -177,12 +207,42 @@ export function createApp(options: CreateAppOptions): App {
       running = false;
       const task = lifecycle.then(() =>
         modules.stopAll().then((failedIds) => {
-          unreleasedModules = failedIds.slice();
-          if (failedIds.length > 0) {
-            // Shutdown is not clean: these modules may still own resources.
-            log.warn('module cleanup failed', { modules: failedIds });
-          }
-          events.emit('app:stopped', { reason: reason ? reason : 'manual', failed: failedIds });
+          // Participants enrolled for shutdown run after module cleanup, in the
+          // order opposite to enrollment: whoever acquired resources later
+          // releases them first. A failure joins the same list, so the outcome
+          // core reports covers the whole application instead of only modules.
+          const enrolled = shutdownTasks.slice().reverse();
+          const taskFailures: string[] = [];
+          // Enrolled once per acquired resource: the list drains here, a host
+          // that starts again re-enrolls through its own setup path.
+          shutdownTasks.length = 0;
+          return sequence(
+            enrolled,
+            (entry) =>
+              Promise.resolve()
+                .then(() => entry.task())
+                .then(
+                  () => undefined,
+                  (error) => {
+                    taskFailures.push(entry.name);
+                    log.warn('shutdown task cleanup failed', {
+                      task: entry.name,
+                      reason: error instanceof Error ? error.message : String(error),
+                    });
+                  },
+                ),
+          ).then(() => {
+            const incomplete = failedIds.concat(taskFailures);
+            unreleasedModules = incomplete;
+            if (failedIds.length > 0) {
+              // Shutdown is not clean: these modules may still own resources.
+              log.warn('module cleanup failed', { modules: failedIds });
+            }
+            events.emit('app:stopped', {
+              reason: reason ? reason : 'manual',
+              failed: incomplete,
+            });
+          });
         }),
       );
       lifecycle = task.then(
@@ -194,6 +254,18 @@ export function createApp(options: CreateAppOptions): App {
 
     isRunning(): boolean {
       return running;
+    },
+
+    onShutdown(name: string, task: () => void | Promise<void>): () => void {
+      const entry = { name, task };
+      shutdownTasks.push(entry);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        const at = shutdownTasks.indexOf(entry);
+        if (at >= 0) shutdownTasks.splice(at, 1);
+      };
     },
   };
 

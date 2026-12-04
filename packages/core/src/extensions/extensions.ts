@@ -73,6 +73,14 @@ export function startExtensions(app: App): Promise<ExtensionStartReport> {
         () => {
           report.started.push(id);
           context.info('extension started: ' + id);
+          // setup() may have acquired resources, so the release is handed to
+          // core: dispose runs inside app.stop() and a failure joins the same
+          // list app:stopped reports, instead of an extension's cleanup staying
+          // invisible to the application-wide shutdown result.
+          const release = extension.dispose;
+          if (release) {
+            app.onShutdown('ext:' + id, () => release.call(extension));
+          }
         },
         (error) => {
           report.failed.push({ id, error });
