@@ -8,8 +8,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.min
-import androidx.compose.foundation.layout.safeDataPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -59,7 +59,7 @@ fun AppShell(
         val scale = tabletScaleFor(maxWidth)
 
         Surface(modifier = Modifier.fillMaxSize(), color = OmpTokens.OmpColor.bg) {
-            Column(modifier = Modifier.fillMaxSize().safeDataPadding()) {
+            Column(modifier = Modifier.fillMaxSize().padding(OmpTokens.OmpLayout.screenPadding * scale)) {
                 AppTopBar(
                     title = shellTitle(tab, path != tab.path),
                     canGoBack = canGoBack,

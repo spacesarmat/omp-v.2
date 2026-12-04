@@ -70,7 +70,7 @@ class DemoCatalogRepository : CatalogRepository {
     // newest-first list for the `new` tab; year is the ordering key until a real
     // release-date source appears (titles without year sort last)
     override fun allTitles(): List<Title> =
-        titles.sorted { a, b -> (b.year ?: "0000").compareTo(a.year ?: "0000") }
+        titles.sortedByDescending { item -> item.year ?: "0000" }
 
     override fun homeRows(): List<Row> = listOf(
         Row("continue", "Продолжить просмотр", listOf(t("north-wind"), t("quiet-ocean"), t("city-lights"), t("night-shift"))),
