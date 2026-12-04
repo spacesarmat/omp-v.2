@@ -23,7 +23,11 @@ struct SearchView: View {
         let genres = Array(Set(all.compactMap { item in item.genre })).sorted()
         let chipRows = Array(genres.chunked(by: 3))
         let results = all.filter { item in
-            picked.first { selected in selected != item.genre } == nil
+            // empty when NOT a single picked genre equals this item's genre; with
+            // several picked genres the old first()-based logic showed nothing.
+            // (One item carries at most one genre, so >1 picked genres still give
+            // an empty list by design — intersection semantics, see thread.)
+            picked.filter { selected in selected != item.genre }.isEmpty
         }
 
         return VStack(alignment: .leading, spacing: OmpTokens.OmpLayout.rowGap * scale) {

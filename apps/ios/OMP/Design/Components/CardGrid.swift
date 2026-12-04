@@ -20,8 +20,11 @@ struct CardGrid: View {
             ),
             spacing: gap
         ) {
-            ForEach(0..<items.count) { index in
-                MediaCard(item: items[index], scale: scale, fillWidth: true, onSelect: onSelect)
+            // keyPath "id" (Title.id): the unique catalog key, so SwiftUI never
+            // warns about duplicate identifiers and a missing item cannot make
+            // every following card render wrong (index-based ForEach pitfall).
+            ForEach(items, keyPath: "id") { item in
+                MediaCard(item: item, scale: scale, fillWidth: true, onSelect: onSelect)
             }
         }
     }
