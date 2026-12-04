@@ -106,3 +106,30 @@ test('app:stopped reports modules whose cleanup failed', async () => {
   assert.equal(payloads[0].reason, 'test');
   assert.deepEqual(payloads[0].failed, ['stubborn']);
 });
+
+test('a stop that left modules unreleased blocks restart on the same app', async () => {
+  const app = createApp({});
+  const stubborn: AppModule = {
+    manifest: { id: 'stubborn', name: 'stubborn', version: '0.0.0', platforms: 'all' },
+    start: () => {},
+    stop: () => {
+      throw new Error('resource leak');
+    },
+  };
+
+  await app.start([stubborn]);
+  await app.stop('test');
+
+  // The failed release outlives the resolved stop: a second start must not
+  // silently re-arm a module that still owns its resources.
+  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
+  assert.equal(app.isRunning(), false);
+
+  // Recovery is a new instance, and a clean cycle keeps restart working: the
+  // guard is about the recorded outcome, not about stopping twice.
+  const tidy = createApp({});
+  await tidy.start([tracked([], 'A')]);
+  await tidy.stop();
+  await tidy.start([tracked([], 'B')]);
+  assert.equal(tidy.isRunning(), true);
+});

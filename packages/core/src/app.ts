@@ -78,6 +78,10 @@ export function createApp(options: CreateAppOptions): App {
   // Identifies the latest lifecycle transition: an older start's rejection
   // handler must not reset the running flag that belongs to a newer cycle.
   let transitionId = 0;
+  // Ids of the modules whose stop() failed in the most recent shutdown. The
+  // outcome is kept after stop() resolves, so the instance still knows its own
+  // release was incomplete rather than discovering it only inside an event.
+  let unreleasedModules: string[] = [];
 
   const contextFor = (module: AppModule): ModuleContext => ({
     platform,
@@ -100,6 +104,23 @@ export function createApp(options: CreateAppOptions): App {
     modules,
 
     start(initial?: AppModule[]): Promise<ModuleStartReport> {
+      if (unreleasedModules.length > 0) {
+        // Restart on this instance is refused instead of attempted: those
+        // modules were never released, so starting them again would let them
+        // claim their resources a second time. Recovery is a deliberate step
+        // outside this contract - a fresh createApp, or an explicit release the
+        // host performs for those ids - never a silent second start.
+        log.error('restart refused: previous stop left modules unreleased', {
+          modules: unreleasedModules,
+        });
+        return Promise.reject(
+          new Error(
+            '[omp:app] restart refused: modules still own resources ' +
+              'from the previous stop: ' +
+              unreleasedModules.join(', '),
+          ),
+        );
+      }
       if (running) return Promise.resolve(EMPTY_REPORT);
       running = true;
       const id = ++transitionId;
@@ -156,6 +177,7 @@ export function createApp(options: CreateAppOptions): App {
       running = false;
       const task = lifecycle.then(() =>
         modules.stopAll().then((failedIds) => {
+          unreleasedModules = failedIds.slice();
           if (failedIds.length > 0) {
             // Shutdown is not clean: these modules may still own resources.
             log.warn('module cleanup failed', { modules: failedIds });
