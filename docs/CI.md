@@ -87,7 +87,7 @@ gh run watch
 
 ## Что имеет смысл добавить дальше
 
-- кэш Gradle/SPM уже частично покрыт `gradle/actions/setup-gradle`;
+- Gradle/SPM cache: now fully enabled - cache writes on every branch + `--build-cache` (measured 2026-12-04: Gradle phase 1m54s -> 16s, 19 tasks from cache, whole PR check ~180s -> ~70s);
 - отдельная джоба `tokens-freshness`: `npm run tokens && git diff --exit-code` —
   ловит забытую регенерацию (сейчас генерируемые файлы в git не входят);
 - линтер Markdown/YAML (`lychee`, `yamllint`) — когда появится CI-бюджет;
