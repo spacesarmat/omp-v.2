@@ -20,10 +20,10 @@ struct SearchView: View {
 
     var body: some View {
         let all = catalog.search(query: "")
-        let genres = Array(Set(all.compactMap { item in item.genre })).sorted
+        let genres = Array(Set(all.compactMap { item in item.genre })).sorted()
         let chipRows = Array(genres.chunked(by: 3))
         let results = all.filter { item in
-            picked.all { selected in item.genre == selected }
+            picked.first { selected in selected != item.genre } == nil
         }
 
         return VStack(alignment: .leading, spacing: OmpTokens.OmpLayout.rowGap * scale) {

@@ -28,8 +28,8 @@ struct OmpLogoMark: View {
             // Play triangle: (15.84,14.76) -> (21.24,18) -> (15.84,21.24), text color.
             var tri = Path()
             tri.move(to: CGPoint(x: 15.84 * u, y: 14.76 * u))
-            tri.line(to: CGPoint(x: 21.24 * u, y: 18.0 * u))
-            tri.line(to: CGPoint(x: 15.84 * u, y: 21.24 * u))
+            tri.addLine(to: CGPoint(x: 21.24 * u, y: 18.0 * u))
+            tri.addLine(to: CGPoint(x: 15.84 * u, y: 21.24 * u))
             tri.closeSubpath()
             ctx.fill(tri, with: .color(OmpTheme.text))
         }
