@@ -174,6 +174,38 @@ ares-inspect --device tv --app com.omp.webos   # devtools
 На ТВ включите Developer Mode (LG Developer Mode app) и запомните passphrase.
 Кнопка Back приходит кодом `461`, цветные кнопки — `408–411`.
 
+**Политика версий и требования.** Базовая версия — webOS 4.0 (Chromium 53):
+один IIFE-бандл без отдельной сборки под версию, более новые ТВ получают его же.
+
+| Параметр | Значение |
+| --- | --- |
+| Минимальная версия | webOS 4.0 (2018) |
+| Движок | Chromium 53 (baseline) |
+| Новее | 5.0 — Chromium 68, 6.0 — Chromium 79, 22+ — уточнять по документации LG |
+| Сборка | один IIFE-бандл, без отдельной сборки под версию |
+| Артефакт | `.ipk`, id `com.omp.webos` |
+| Разрешение | 1920×1080 с масштабированием под 4K |
+
+- Код обязан исполняться на Chromium 53; конструкции новее — только с feature
+  detection и fallback (см. «Ограничения кода» выше).
+- `Intl.PluralRules` недоступен — плюрализация вручную (см.
+  [tasks/i18n.md](tasks/i18n.md)).
+- Управление: стрелки/Enter, Back (код `461`; на 5.0+ проверить
+  `webOS.platformBack()`), цветные `408–411`, play/pause `179`/`415`, каналы
+  `427`/`428`.
+- Back: `history.back()` при наличии истории, иначе подсказка/выход.
+- Жизненный цикл: `visibilitychange` → пауза логов и сети, возобновление на
+  `visible`.
+- `appinfo.json`: `id`, `version`, `vendor`, `type=web`, `main`, `title`, `icon`,
+  `largeIcon`, `bgColor`, `splashBackground`; при необходимости —
+  `requiredPermissions`, `handlesRelaunch`, `resolution`, `disableBackHistoryAPI`.
+- Производительность baseline: холодный старт ≤ 5 с на железе 2018 г.; постеры
+  кэшировать и резать по размеру.
+- QA-матрица: 4.0 — обязательная (baseline), 5.0/6.0 — обязательная, 22+ — smoke.
+- Публикация: подпись `.ipk`, иконки и скриншоты 1920×1080 (LG Seller Lounge).
+
+Числа производительности — целевые ориентиры, уточняются на конкретной модели.
+
 ## Samsung Tizen (4.0+)
 
 ```

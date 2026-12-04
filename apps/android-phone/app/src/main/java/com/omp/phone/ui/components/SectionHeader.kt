@@ -1,9 +1,7 @@
 package com.omp.phone.ui.components
 
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.VerticalAlign
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,10 +29,13 @@ fun SectionHeader(
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
-        verticalAlignment = VerticalAlign.Center,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
+        // The title is the flexible child: with a large system font size it
+        // truncates instead of pushing the action button off the row.
         Text(
             text = title,
+            modifier = Modifier.weight(1f),
             style = titleStyle(),
             color = OmpTokens.OmpColor.text,
             maxLines = 1,
@@ -49,9 +50,6 @@ fun SectionHeader(
                 color = OmpTokens.OmpColor.textMuted,
             )
         }
-
-        // the heading line takes the remaining width, the action stays at the end
-        Box(modifier = Modifier.weight(1f))
 
         if (actionLabel != null) {
             ActionButton(

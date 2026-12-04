@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.VerticalAlign
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -45,7 +44,7 @@ fun BottomTabBar(
             .fillMaxWidth()
             .height(OmpTokens.OmpLayout.tabBarHeight * scale)
             .background(OmpTokens.OmpColor.surface),
-        verticalAlignment = VerticalAlign.Center,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         for (tab in tabs) {
             val isCurrent = tab == selected
