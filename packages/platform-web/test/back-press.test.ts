@@ -56,6 +56,19 @@ test('one physical Tizen press that arrives twice counts once', () => {
   assert.equal(counter.press(), 'repeat');
 });
 
+test('a flagged repeat and the duplicate that echoes it never confirm the exit', () => {
+  const { counter, setTime } = clocked();
+  assert.equal(counter.press(), 'first');
+  setTime(1000);
+  // The engine flags this one as auto-repeat of the key held since t=0...
+  assert.equal(counter.press({ repeat: true } as KeyboardEvent), 'repeat');
+  setTime(1010);
+  // ...and the tizenhwkey echo arrives 10 ms later. The echo is measured against
+  // that repeat, not against the press a second before, so a single hold cannot
+  // land as the confirming press.
+  assert.equal(counter.press(), 'repeat');
+});
+
 test('reset forgets the armed prompt when Back navigates instead', () => {
   const { counter, setTime } = clocked();
   assert.equal(counter.press(), 'first');

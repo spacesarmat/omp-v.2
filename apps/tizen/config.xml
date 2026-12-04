@@ -13,9 +13,14 @@
     <name>OMP</name>
     <description>OMP для Samsung Tizen</description>
 
-    <access origin="*" subdomains="true"/>
-
+    <!-- The shipped bundle reaches nothing off the widget: styles, icons and
+         demo data are all local files, and no request API appears in the code,
+         so the wildcard "any origin" declaration is dropped rather than kept. -->
     <tizen:privilege name="http://tizen.org/privilege/internet"/>
+    <!-- Declared but never exercised for launching: the double-Back exit path
+         only closes this application (tizen.application.getCurrentApplication()
+         .exit()). The privilege reference was not reachable from this workstation,
+         so removing it was skipped rather than risk a broken exit on real TVs. -->
     <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
 
     <tizen:profile name="tizen"/>

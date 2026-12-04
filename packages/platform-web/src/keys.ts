@@ -151,10 +151,14 @@ export function createBackPressCounter(options?: {
 
   return {
     press(event?: KeyboardEvent): BackPressOutcome {
-      if (event && event.repeat === true) return 'repeat';
       const now = clock();
       const gapMs = now - lastEventAt;
+      // Every event refreshes the event clock first, including one the engine
+      // already flags as auto-repeat: otherwise the duplicate that follows it
+      // (a tizenhwkey echo) is measured against an old timestamp and can pass
+      // the interval check as if it were a fresh press.
       lastEventAt = now;
+      if (event && event.repeat === true) return 'repeat';
       if (gapMs < minGapMs) return 'repeat';
       if (armed && now - firstPressAt < exitWindowMs) {
         armed = false;

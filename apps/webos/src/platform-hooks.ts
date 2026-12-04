@@ -40,7 +40,7 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
     window.close();
   };
 
-  const handleBack = (event: KeyboardEvent) => {
+  const handleBack = (event?: KeyboardEvent) => {
     // The counter decides per event: 'repeat' is not a press (auto-repeat of a
     // held Back key, or an event arriving too close to the previous one).
     const outcome = backPress.press(event);
@@ -60,7 +60,9 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
     toast.show('Нажмите Back ещё раз, чтобы выйти', 2000);
   };
 
-  platform.keys.on('back', handleBack);
+  // The key controller hands handlers (action, event): the action is already
+  // known here, and the event is what carries the engine's repeat flag.
+  platform.keys.on('back', (_action, event) => handleBack(event));
   platform.lifecycle.on((state) => {
     if (state === 'hidden') {
       app.log.info('app hidden: пауза воспроизведения и таймеров');

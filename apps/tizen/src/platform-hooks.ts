@@ -30,26 +30,49 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
   // deliberate presses.
   const backPress = createBackPressCounter();
 
+  // Cleanup is best effort: a module whose stop never settles must not trap the
+  // viewer in an app that answers no key at all, so the close is attempted after
+  // this much waiting either way.
+  const CLOSE_WAIT_MS = 3000;
+
   const requestExit = () => {
-    const tizen = (window as unknown as { tizen?: TizenApi }).tizen;
-    const performExit = () => {
-      if (tizen && tizen.application) {
-        app.log.info('exit via tizen.application');
-        tizen.application.getCurrentApplication().exit();
+    let settle: (how: string) => void = () => undefined;
+    const settled = new Promise<string>((resolve) => {
+      settle = resolve;
+    });
+    void app.stop('exit').then(
+      () => settle('clean'),
+      () => settle('stop-failed'),
+    );
+    void setTimeout(() => settle('cleanup-timeout'), CLOSE_WAIT_MS);
+
+    void settled.then((how) => {
+      if (how !== 'clean') {
+        // Shutdown did not finish cleanly; core already reported which modules
+        // kept resources, and the app is closed anyway rather than left deaf.
+        app.log.warn('exit with cleanup incomplete', { how });
+      }
+      const tizen = (window as unknown as { tizen?: TizenApi }).tizen;
+      if (!tizen || !tizen.application) {
+        // Development browser: window.close() only works for windows this page
+        // opened itself, so the request usually has no effect. Nothing is
+        // disposed: the app stays interactive and Back can be pressed again.
+        window.close();
         return;
       }
-      window.close();
-    };
-    // Coordinated cleanup: core shutdown releases module resources and the
-    // adapter unbinds listeners before Tizen terminates the application
-    // (double-Back exit flow).
-    void app
-      .stop('exit')
-      .catch(() => undefined)
-      .then(() => {
-        platform.dispose();
-        performExit();
-      });
+      app.log.info('exit via tizen.application');
+      try {
+        tizen.application.getCurrentApplication().exit();
+      } catch {
+        // The runtime refused the close: listeners stay bound on purpose, so the
+        // user can confirm the exit again instead of facing a dead screen.
+        app.log.error('tizen refused the close, app stays interactive');
+        return;
+      }
+      // The runtime accepted the close, so releasing the shared listeners here
+      // cannot leave a live app without its controls.
+      platform.dispose();
+    });
   };
 
   const handleBack = (event?: KeyboardEvent) => {
@@ -65,7 +88,9 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
     toast.show('Нажмите Back ещё раз для выхода');
   };
 
-  platform.keys.on('back', handleBack);
+  // The key controller hands handlers (action, event): the action is already
+  // known here, and the event is what carries the engine's repeat flag.
+  platform.keys.on('back', (_action, event) => handleBack(event));
   platform.lifecycle.on((state) => {
     if (state === 'hardwareBack') handleBack();
     if (state === 'hidden') app.log.info('app hidden: остановка фоновых задач');
