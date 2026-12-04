@@ -111,3 +111,61 @@ export function createKeyController(target: Window, options?: { preventDefault?:
     },
   };
 }
+
+/**
+ * Outcome of one Back event for the "press Back twice to exit" confirmation.
+ * 'repeat' - not a press (auto-repeat of a held key, or a duplicate event);
+ * 'first'  - the press that arms the prompt; 'second' - the press that exits.
+ */
+export type BackPressOutcome = 'repeat' | 'first' | 'second';
+
+export interface BackPressCounter {
+  press(event?: KeyboardEvent): BackPressOutcome;
+  /** Forgets the armed prompt (used when Back navigates instead of exiting). */
+  reset(): void;
+}
+
+/**
+ * Counts distinct Back presses for the exit confirmation.
+ *
+ * Two clocks, and that is the whole point:
+ *  - a held key emits a repeat stream (every ~30ms), and on Tizen one physical
+ *    press can arrive as both a keydown and a tizenhwkey event; every event
+ *    refreshes the event clock, so nothing inside such a stream counts as a press;
+ *  - only an event that arrives after minGapMs counts, and it arms/uses the
+ *    exit window (exitWindowMs) separately.
+ * Older TV engines (Chromium 56) do not implement KeyboardEvent.repeat, which is
+ * why the interval is checked even when the flag is missing.
+ */
+export function createBackPressCounter(options?: {
+  exitWindowMs?: number;
+  minGapMs?: number;
+  now?: () => number;
+}): BackPressCounter {
+  const exitWindowMs = options && typeof options.exitWindowMs === 'number' ? options.exitWindowMs : 2000;
+  const minGapMs = options && typeof options.minGapMs === 'number' ? options.minGapMs : 300;
+  const clock = options && typeof options.now === 'function' ? options.now : () => Date.now();
+  let armed = false;
+  let firstPressAt = 0;
+  let lastEventAt = Number.NEGATIVE_INFINITY;
+
+  return {
+    press(event?: KeyboardEvent): BackPressOutcome {
+      if (event && event.repeat === true) return 'repeat';
+      const now = clock();
+      const gapMs = now - lastEventAt;
+      lastEventAt = now;
+      if (gapMs < minGapMs) return 'repeat';
+      if (armed && now - firstPressAt < exitWindowMs) {
+        armed = false;
+        return 'second';
+      }
+      armed = true;
+      firstPressAt = now;
+      return 'first';
+    },
+    reset(): void {
+      armed = false;
+    },
+  };
+}

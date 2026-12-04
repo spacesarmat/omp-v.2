@@ -6,6 +6,8 @@ import { createLifecycle, isTizen, isWebOS } from './lifecycle.ts';
 import type { Lifecycle } from './lifecycle.ts';
 import { createWebStorage } from './storage.ts';
 
+export { createBackPressCounter } from './keys.ts';
+
 /**
  * Платформенный фасад для webOS и Tizen.
  *

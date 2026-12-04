@@ -1,4 +1,5 @@
 import type { App } from '@omp/core';
+import { createBackPressCounter } from '@omp/platform-web';
 import type { WebPlatform } from '@omp/platform-web';
 import type { Toast } from '@omp/ui-web';
 
@@ -12,12 +13,6 @@ interface TizenApi {
   };
 }
 
-const EXIT_WINDOW_MS = 2000;
-// A held key repeats (every ~30ms); two deliberate presses are never that close.
-// Older TV engines (Chromium 56) do not implement KeyboardEvent.repeat, so this
-// interval is the fallback filter for auto-repeat there.
-const MIN_PRESS_GAP_MS = 300;
-
 /**
  * Tizen-специфика приложения.
  *
@@ -30,7 +25,10 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
   document.documentElement.setAttribute('data-platform', 'tizen');
   document.body.classList.add('omp-tv', 'omp-tizen');
 
-  let lastBackAt = 0;
+  // Shared counter from platform-web, tested in packages/platform-web/test:
+  // it separates a held key (and the duplicate tizenhwkey event) from two
+  // deliberate presses.
+  const backPress = createBackPressCounter();
 
   const requestExit = () => {
     const tizen = (window as unknown as { tizen?: TizenApi }).tizen;
@@ -55,21 +53,15 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
   };
 
   const handleBack = (event?: KeyboardEvent) => {
-    // Only distinct presses count: a held Back key repeats, and on Tizen one
-    // physical press can arrive as both a keydown and a tizenhwkey event, so
-    // event.repeat (undefined on the older engines) plus the press interval keep
-    // the counter at one per press.
-    if (event && event.repeat === true) return;
-    const now = Date.now();
-    if (now - lastBackAt < MIN_PRESS_GAP_MS) return;
-    if (now - lastBackAt < EXIT_WINDOW_MS) {
-      // Disarm: a repeat inside the same window must not request exit again
-      // without a fresh first press.
-      lastBackAt = 0;
+    // One physical press can arrive twice (keydown 10009 plus tizenhwkey) and a
+    // held key produces a repeat stream; both come back as 'repeat', so only
+    // genuine presses move the exit confirmation forward.
+    const outcome = backPress.press(event);
+    if (outcome === 'repeat') return;
+    if (outcome === 'second') {
       requestExit();
       return;
     }
-    lastBackAt = now;
     toast.show('Нажмите Back ещё раз для выхода');
   };
 

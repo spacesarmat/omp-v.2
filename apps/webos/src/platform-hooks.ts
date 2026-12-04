@@ -1,4 +1,5 @@
 import type { App } from '@omp/core';
+import { createBackPressCounter } from '@omp/platform-web';
 import type { WebPlatform } from '@omp/platform-web';
 import type { Toast } from '@omp/ui-web';
 
@@ -11,12 +12,6 @@ interface WebOSWindow extends Window {
   webOS?: WebOSApi;
 }
 
-const EXIT_WINDOW_MS = 2000;
-// A held key repeats (every ~30ms); two deliberate presses are never that close.
-// Older TV engines (Chromium 56) do not implement KeyboardEvent.repeat, so this
-// interval is the fallback filter for auto-repeat there.
-const MIN_PRESS_GAP_MS = 300;
-
 /**
  * webOS-специфика приложения.
  *
@@ -27,7 +22,9 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
   document.documentElement.setAttribute('data-platform', 'webos');
   document.body.classList.add('omp-tv', 'omp-webos');
 
-  let lastBackAt = 0;
+  // Shared counter from platform-web, tested in packages/platform-web/test:
+  // it separates a held key (and a duplicate event) from two deliberate presses.
+  const backPress = createBackPressCounter();
 
   const requestExit = () => {
     const api = (window as unknown as WebOSWindow).webOS;
@@ -44,25 +41,21 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
   };
 
   const handleBack = (event: KeyboardEvent) => {
-    // Only distinct presses count: auto-repeat of a held Back key must not reach
-    // the exit request (event.repeat is undefined on the older TV engines, which
-    // is why the press interval is checked as well).
-    if (event.repeat === true) return;
-    const now = Date.now();
-    if (now - lastBackAt < MIN_PRESS_GAP_MS) return;
+    // The counter decides per event: 'repeat' is not a press (auto-repeat of a
+    // held Back key, or an event arriving too close to the previous one).
+    const outcome = backPress.press(event);
+    if (outcome === 'repeat') return;
     if (window.history.length > 1) {
+      // Back navigates inside the app, so the exit prompt must not stay armed.
+      backPress.reset();
       window.history.back();
-      lastBackAt = 0;
       return;
     }
-    if (now - lastBackAt < EXIT_WINDOW_MS) {
-      // Disarm: a repeat inside the same window must not request exit again
-      // without a fresh first press.
-      lastBackAt = 0;
+    if (outcome === 'second') {
+      // Confirmed: second distinct press inside the exit window.
       requestExit();
       return;
     }
-    lastBackAt = now;
     // На корне экрана выходим из приложения средствами webOS.
     toast.show('Нажмите Back ещё раз, чтобы выйти', 2000);
   };
