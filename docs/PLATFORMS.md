@@ -193,7 +193,7 @@ ares-inspect --device tv --app com.omp.webos   # devtools
 - Управление: стрелки/Enter, Back (код `461`; на 5.0+ проверить
   `webOS.platformBack()`), цветные `403–406`, play/pause `415`/`19`, каналы
   `427`/`428`.
-- Back: `disableBackHistoryAPI: true` (keydown `461` -> handler), or `false` and the platform History API (`popstate`); `history.back()` при наличии истории, иначе подсказка/выход.
+- Back: `disableBackHistoryAPI: true` (keydown `461` -> handler; the app owns navigation, and at the entry page the second press within 2 s calls `webOS.platformBack()` - Home launcher on webOS <= 5.0, exit popup on 6.0+ - or `window.close()` when webOSTV.js is absent) or `false` (the platform navigates itself, the app only gets `popstate`: restore state there, never `history.back()` again); `history.back()` при наличии истории, иначе подсказка/выход.
 - Жизненный цикл: `visibilitychange` → пауза логов и сети, возобновление на
   `visible`.
 - `appinfo.json`: `id`, `version`, `vendor`, `type=web`, `main`, `title`, `icon`,

@@ -2,6 +2,17 @@ import type { App } from '@omp/core';
 import type { WebPlatform } from '@omp/platform-web';
 import type { Toast } from '@omp/ui-web';
 
+interface WebOSApi {
+  /** From webOSTV.js: platform Back - Home launcher on webOS <= 5.0, exit popup on 6.0+. */
+  platformBack?(): void;
+}
+
+interface WebOSWindow extends Window {
+  webOS?: WebOSApi;
+}
+
+const EXIT_WINDOW_MS = 2000;
+
 /**
  * webOS-специфика приложения.
  *
@@ -12,15 +23,35 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
   document.documentElement.setAttribute('data-platform', 'webos');
   document.body.classList.add('omp-tv', 'omp-webos');
 
-  platform.keys.on('back', () => {
-    if (window.history.length > 1) {
-      window.history.back();
+  let lastBackAt = 0;
+
+  const requestExit = () => {
+    const api = (window as unknown as WebOSWindow).webOS;
+    if (api && typeof api.platformBack === 'function') {
+      app.log.info('exit via webOS.platformBack');
+      api.platformBack();
       return;
     }
+    window.close();
+  };
+
+  const handleBack = () => {
+    if (window.history.length > 1) {
+      window.history.back();
+      lastBackAt = 0;
+      return;
+    }
+    const now = Date.now();
+    if (now - lastBackAt < EXIT_WINDOW_MS) {
+      requestExit();
+      return;
+    }
+    lastBackAt = now;
     // На корне экрана выходим из приложения средствами webOS.
     toast.show('Нажмите Back ещё раз, чтобы выйти', 2000);
-  });
+  };
 
+  platform.keys.on('back', handleBack);
   platform.lifecycle.on((state) => {
     if (state === 'hidden') {
       app.log.info('app hidden: пауза воспроизведения и таймеров');
