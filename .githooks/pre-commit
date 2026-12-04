@@ -12,7 +12,14 @@ set -e
 diff=$(git diff --cached --no-color --unified=0 --diff-filter=ACMR)
 [ -z "$diff" ] && exit 0
 
-added=$(printf '%s\n' "$diff" | grep '^+' | grep -v '^+++' || true)
+# Added lines only. A hunk-body line whose content itself starts with `++`
+# renders as `+++...`, so file headers are skipped by position (before the
+# first `@@` of the file), not by the `^+++` text pattern.
+added=$(printf '%s\n' "$diff" | awk '
+  /^diff --git/ { inhunk = 0; next }
+  /^@@/ { inhunk = 1; next }
+  /^\+/ && !(inhunk == 0 && /^\+\+\+ /)
+' || true)
 [ -z "$added" ] && exit 0
 
 found=0

@@ -59,7 +59,7 @@ Node.js >= 22.13, git. **npm-зависимостей и интернета не
 
 ## Перед завершением задачи
 
-- Прогнать `npm run check` (или объяснить, почему нельзя: нет JDK/Xcode).
+- Прогнать `npm run check` (или объяснить, почему нельзя: нет Node.js). Native builds (JDK, Android SDK, Xcode) are not part of `npm run check`; CI covers them (see `docs/CI.md`).
 - Проверить, что не добавлены зависимости и не изменены сгенерированные файлы.
 - При изменении команд, структуры или процесса обновить документацию и
   `CHANGELOG.md` (`Unreleased`) в том же изменении.

@@ -31,7 +31,7 @@ node tools/new-module.mjs <platform> <kebab-name>
 - **Android**: список модулей в `MainActivity` / `AppContainer` →
   `moduleHost.start(listOf(..., <Name>Feature(...)))`
 - **iOS**: массив фич в `apps/ios/OMP/Core/AppContainer.swift` →
-  `<Name>Feature(catalog: catalog)`
+  `<Name>Feature()`
 
 Генератор печатает точную строку для web — используйте её, не изобретайте.
 
@@ -55,7 +55,7 @@ node tools/new-module.mjs <platform> <kebab-name>
 ```bash
 npm run tokens && npm run i18n
 npm run test
-npm run build:web -- webos
+npm run build:web
 npm run test:web
 ```
 

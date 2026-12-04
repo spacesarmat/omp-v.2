@@ -151,11 +151,7 @@
 Параметры защиты `main` (повторное применение идемпотентно):
 
 ```bash
-gh api -X PUT repos/spacesarmat/omp-v.2/branches/main/protection \
-  --input protection.json
-```
-
-```json
+cat > protection.json <<'JSON'
 {
   "required_status_checks": {
     "strict": true,
@@ -177,6 +173,10 @@ gh api -X PUT repos/spacesarmat/omp-v.2/branches/main/protection \
   "allow_deletions": false,
   "required_conversation_resolution": true
 }
+JSON
+gh api -X PUT repos/spacesarmat/omp-v.2/branches/main/protection \
+  --input protection.json
+rm -f protection.json
 ```
 
 ```bash
@@ -187,17 +187,10 @@ gh api -X PUT repos/spacesarmat/omp-v.2/automated-security-fixes
 
 ```bash
 # Restrict GitHub Actions sources (applied 2026-12-04, verified by rerun)
-gh api -X PUT repos/spacesarmat/omp-v.2/actions/permissions \
-  --input actions-perm.json
-gh api -X PUT repos/spacesarmat/omp-v.2/actions/permissions/selected-actions \
-  --input selected-actions.json
-```
-
-```json
+cat > actions-perm.json <<'JSON'
 { "enabled": true, "allowed_actions": "selected" }
-```
-
-```json
+JSON
+cat > selected-actions.json <<'JSON'
 {
   "github_owned_allowed": true,
   "verified_allowed": false,
@@ -206,6 +199,12 @@ gh api -X PUT repos/spacesarmat/omp-v.2/actions/permissions/selected-actions \
     "gradle/actions/setup-gradle@*"
   ]
 }
+JSON
+gh api -X PUT repos/spacesarmat/omp-v.2/actions/permissions \
+  --input actions-perm.json
+gh api -X PUT repos/spacesarmat/omp-v.2/actions/permissions/selected-actions \
+  --input selected-actions.json
+rm -f actions-perm.json selected-actions.json
 ```
 
 Осталось включить вручную в **Settings → Code security**, если политика
@@ -252,9 +251,10 @@ git config --unset core.hooksPath      # выключить хуки
 git config --unset commit.template     # выключить шаблон коммита
 ```
 
-Файлы `.githooks/*`, `.github/*`, `CONTRIBUTING.md`, `SECURITY.md`,
-`CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `.gitmessage` можно удалить одним
-коммитом. Настройки GitHub откатываются в веб-интерфейсе.
+Настройки GitHub откатываются в веб-интерфейсе.
+Rollback = `git revert` of the commits this PR adds, not a bulk `rm`.
+Files that already existed before this PR stay in the repository:
+`.github/workflows/ci.yml`, `.github/pull_request_template.md`, `.githooks/pre-push`.
 
 ## 9. Следующие шаги
 

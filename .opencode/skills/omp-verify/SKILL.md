@@ -13,7 +13,7 @@ description: Проверка изменений в OMP перед сдачей 
 npm run tokens        # packages/design -> токены платформ
 npm run i18n          # локали -> generated + ассеты приложений
 npm run test          # юнит-тесты ядра (node:test)
-npm run build:web -- webos
+npm run build:web
 npm run test:web      # дымовой тест собранного бандла
 ```
 

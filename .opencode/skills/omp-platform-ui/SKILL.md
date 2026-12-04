@@ -52,7 +52,7 @@ packages/design         токены и темы — источник правд
 
 ```bash
 npm run tokens
-npm run build:web -- webos
+npm run build:web
 npm run test:web
 ```
 
