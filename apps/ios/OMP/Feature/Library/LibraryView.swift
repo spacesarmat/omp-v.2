@@ -41,8 +41,8 @@ struct LibraryView: View {
                     EmptyState(
                         title: item.name,
                         description: S.libraryMissing(),
-                        danger: true,
-                        scale: scale
+                        scale: scale,
+                        danger: true
                     )
                 }
             }

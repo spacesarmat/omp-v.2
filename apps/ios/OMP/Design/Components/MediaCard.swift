@@ -16,7 +16,7 @@ struct MediaCard: View {
         let ratio = wide ? bannerRatio() : posterRatio()
         let width = fillWidth ? nil : OmpTokens.OmpLayout.cardWidth * scale
 
-        ZStack(alignment: .topStart) {
+        ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: OmpTokens.OmpRadius.md)
                 .fill(
                     LinearGradient(
@@ -31,7 +31,7 @@ struct MediaCard: View {
                 .foregroundColor(OmpTheme.border)
                 .lineLimit(1)
                 .padding(OmpTokens.OmpSpace.s3 * scale)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topStart)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             // dark gradient at the bottom so card texts stay legible
             RoundedRectangle(cornerRadius: OmpTokens.OmpRadius.md)
@@ -55,7 +55,7 @@ struct MediaCard: View {
                     .lineLimit(1)
             }
             .padding(OmpTokens.OmpSpace.s3 * scale)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomStart)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
 
             if let badge = item.badge {
                 Text(badge)
@@ -70,14 +70,14 @@ struct MediaCard: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: OmpTokens.OmpRadius.md))
         .frame(width: width)
-        .aspectRatio(ratio, ratio: .fit)
+        .aspectRatio(ratio, contentMode: .fit)
         .onTapGesture { onSelect(item) }
     }
 }
 
 /// Initials (up to two letters) — placeholder for posters.
 func initialsOf(_ name: String) -> String {
-    let words = Array(name.split(maxsplit: 2).prefix(2))
+    let words = Array(name.split(maxSplit: 2).prefix(2))
     guard !words.isEmpty else { return "" }
     return words.reduce("") { acc, word in
         guard let first = Array(word).first else { return acc }

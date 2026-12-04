@@ -31,7 +31,7 @@ struct SearchView: View {
                 .fill(OmpTheme.surfaceRaised)
                 .frame(height: OmpTokens.OmpSpace.s7 * scale)
                 .overlay(
-                    Text(picked.isEmpty ? S.searchFieldHint() : picked.joined(by: ", "))
+                    Text(picked.isEmpty ? S.searchFieldHint() : picked.joined(separator: ", "))
                         .font(OmpTheme.meta())
                         .foregroundColor(OmpTheme.textMuted)
                         .lineLimit(1)

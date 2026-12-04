@@ -22,9 +22,9 @@ struct HomeView: View {
             let hero = rows.first?.items.first
 
             if let hero = hero, ready {
-                MediaCard(item: hero, wide: true, scale: scale, fillWidth: true)
+                MediaCard(item: hero, scale: scale, wide: true, fillWidth: true)
             } else {
-                SkeletonCard(wide: true, scale: scale)
+                SkeletonCard(scale: scale, wide: true)
                     .frame(maxWidth: .infinity)
             }
 
@@ -48,8 +48,8 @@ struct HomeView: View {
                         EmptyState(
                             title: row.title,
                             description: S.homeErrorLive(),
-                            danger: true,
-                            scale: scale
+                            scale: scale,
+                            danger: true
                         )
                     } else {
                         MediaRow(row: row, scale: scale) { item in

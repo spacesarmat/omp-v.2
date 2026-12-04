@@ -26,6 +26,6 @@ struct SkeletonCard: View {
                 // literal box sizes appear here
                 .padding(OmpTokens.OmpSpace.s3 * scale)
             )
-            .aspectRatio(ratio, ratio: .fit)
+            .aspectRatio(ratio, contentMode: .fit)
     }
 }

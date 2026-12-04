@@ -9,18 +9,20 @@ struct CardGrid: View {
     var onSelect: (Title) -> Void = { _ in }
 
     var body: some View {
-        GridStack(rows: columnCount, columns: columns) { row, col in
-            let index = row * columns + col
-            if index < items.count {
+        // SwiftUI has no GridStack: a LazyVGrid with one flexible track per column
+        // lays the same tape out, and rows appear as needed.
+        let gap = OmpTokens.OmpSpace.s2 * scale
+
+        return LazyVGrid(
+            columns: Array(
+                repeating: GridItem(.flexible(), spacing: gap),
+                count: max(1, columns)
+            ),
+            spacing: gap
+        ) {
+            ForEach(0..<items.count) { index in
                 MediaCard(item: items[index], scale: scale, fillWidth: true, onSelect: onSelect)
-                    .padding(OmpTokens.OmpSpace.s2 * scale)
-            } else {
-                Color.clear
             }
         }
-    }
-
-    private var columnCount: Int {
-        (items.count + columns - 1) / max(1, columns)
     }
 }

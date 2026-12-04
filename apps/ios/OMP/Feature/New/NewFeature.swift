@@ -8,7 +8,7 @@ struct NewFeature: FeatureModule {
     let platforms: Set<AppPlatform> = [.phone, .tablet]
     let catalog: CatalogRepository
 
-    init(catalog: CatalogRepository) { this.catalog = catalog }
+    init(catalog: CatalogRepository) { self.catalog = catalog }
 
     func register(host: FeatureHost) {
         host.route("new") { navigator in

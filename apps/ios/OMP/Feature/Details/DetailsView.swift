@@ -26,14 +26,14 @@ struct DetailsView: View {
                 EmptyState(
                     title: S.detailsMissingTitle(),
                     description: S.detailsMissingText(),
-                    danger: true,
-                    scale: scale
+                    scale: scale,
+                    danger: true
                 )
             } else if let item = item {
                 if ready {
-                    MediaCard(item: item, wide: true, scale: scale, fillWidth: true)
+                    MediaCard(item: item, scale: scale, wide: true, fillWidth: true)
                 } else {
-                    SkeletonCard(wide: true, scale: scale)
+                    SkeletonCard(scale: scale, wide: true)
                         .frame(maxWidth: .infinity)
                 }
 
@@ -101,7 +101,7 @@ struct DetailsView: View {
     private func metaLine(_ item: Title) -> String {
         let parts = [item.year, item.genre, item.rating.map { S.detailsRating($0) }]
             .compactMap { it in it }
-        return parts.joined(by: S.detailsMetaJoin())
+        return parts.joined(separator: S.detailsMetaJoin())
     }
 }
 
