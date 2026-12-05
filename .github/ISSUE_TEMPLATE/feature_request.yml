@@ -1,0 +1,66 @@
+name: Предложение
+description: Новая функциональность или улучшение
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Опишите задачу, а не готовое решение: что нужно пользователю и почему.
+        Архитектурные предложения лучше сразу оформлять как ADR в `docs/adr/`.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Платформы
+      multiple: true
+      options:
+        - Android Phone / Tablet
+        - Android TV
+        - LG webOS
+        - Samsung Tizen
+        - iPhone / iPad
+        - Ядро / общие контракты
+        - Сборка / инструменты / документация
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Проблема
+      description: Что неудобно или чего не хватает сейчас
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемое решение
+      description: Как это должно работать с точки зрения пользователя
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Альтернативы
+      description: Какие ещё варианты рассматривались и почему они хуже
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Границы
+      description: |
+        Что входит в задачу, что — нет. Учтите ограничения проекта:
+        Chromium 53, только дизайн-токены, i18n для строк, ядро без платформ.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Перед отправкой
+      options:
+        - label: Я проверил, что такого предложения ещё нет
+          required: true
+        - label: Предложение не противоречит docs/CONVENTIONS.md и docs/ARCHITECTURE.md
+          required: true

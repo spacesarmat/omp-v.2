@@ -1,0 +1,56 @@
+#!/bin/sh
+# Быстрая проверка staged-изменений на явные секреты.
+#
+# Это страховка для локальных коммитов, а не замена GitHub Secret scanning
+# и Push protection. Значения секретов не печатаются.
+#
+# Установка:  npm run hooks:install
+# Обойти раз: git commit --no-verify
+
+set -e
+
+diff=$(git diff --cached --no-color --unified=0 --diff-filter=ACMR)
+[ -z "$diff" ] && exit 0
+
+# Added lines only. A hunk-body line whose content itself starts with `++`
+# renders as `+++...`, so file headers are skipped by position (before the
+# first `@@` of the file), not by the `^+++` text pattern.
+added=$(printf '%s\n' "$diff" | awk '
+  /^diff --git/ { inhunk = 0; next }
+  /^@@/ { inhunk = 1; next }
+  /^\+/ && !(inhunk == 0 && /^\+\+\+ /)
+' || true)
+[ -z "$added" ] && exit 0
+
+found=0
+
+check() {
+  name=$1
+  regex=$2
+  if printf '%s\n' "$added" | grep -Eq -e "$regex"; then
+    echo "  - $name" >&2
+    found=1
+  fi
+}
+
+check "приватный ключ"          '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+check "AWS access key"          'AKIA[0-9A-Z]{16}'
+check "AWS temporary key"       'ASIA[0-9A-Z]{16}'
+check "GitHub token"            'gh[pousr]_[A-Za-z0-9]{36,}'
+check "GitHub fine-grained PAT" 'github_pat_[A-Za-z0-9_]{22,}'
+check "Slack token"             'xox[baprs]-[A-Za-z0-9-]{10,}'
+check "Google API key"          'AIza[0-9A-Za-z_-]{35}'
+check "OpenAI-style key"        'sk-[A-Za-z0-9]{32,}'
+
+if [ "$found" -eq 1 ]; then
+  echo "" >&2
+  echo "[pre-commit] в staged-изменениях похоже на секрет. Коммит остановлен." >&2
+  echo "  Проверьте: git diff --cached" >&2
+  echo "  Если это ложное срабатывание и файл безопасен:" >&2
+  echo "    git commit --no-verify" >&2
+  echo "  Если секрет настоящий — уберите его из индекса и перевыпустите:" >&2
+  echo "    git rm --cached <файл>" >&2
+  exit 1
+fi
+
+exit 0

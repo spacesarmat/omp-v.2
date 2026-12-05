@@ -1,0 +1,24 @@
+# Ответственные за части репозитория (GitHub CODEOWNERS).
+# Синтаксис: <шаблон> <@владелец> [...]
+# Владелец ревьюит Pull Request в затронутых путях.
+
+# По умолчанию — владелец репозитория.
+*                       @spacesarmat
+
+# Ядро и общие контракты.
+/packages/core/         @spacesarmat
+/packages/design/       @spacesarmat
+/packages/i18n/         @spacesarmat
+
+# Платформы.
+/apps/android-phone/    @spacesarmat
+/apps/android-tv/       @spacesarmat
+/apps/ios/              @spacesarmat
+/apps/webos/            @spacesarmat
+/apps/tizen/            @spacesarmat
+
+# Инфраструктура: сборка, CI, хуки, документация.
+/tools/                 @spacesarmat
+/.github/               @spacesarmat
+/.githooks/             @spacesarmat
+/docs/                  @spacesarmat

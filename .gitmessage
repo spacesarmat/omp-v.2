@@ -1,0 +1,10 @@
+# <тип>(<область>): <краткое описание>
+
+# Типы: feat, fix, docs, style, refactor, perf, test, build, ci, chore
+# Области: core, design, i18n, webos, tizen, android-phone, android-tv,
+#          ios, docs, ci, tools, repo
+#
+# Пример: feat(player): выбор субтитров
+#
+# Тело: зачем изменение и что оно меняет. Строки до 72 символов.
+# Футер: BREAKING CHANGE: ..., Refs: #123
