@@ -119,14 +119,27 @@ export function createApp(options: CreateAppOptions): App {
   // Releases enrolled in flight outside the current pass, so a later stop()
   // still waits for them and still reports their failure.
   const lateReleases: Promise<void>[] = [];
+  // Names of late releases whose cleanup failed. A late failure that a stop()
+  // waited for belongs to that stop's reported outcome, not only to the restart
+  // refusal, so the running stop adds this list to app:stopped.failed. A new
+  // cycle clears it: those names are not that cycle's history.
+  const lateFailures: string[] = [];
   // One release attempt per enrolled participant, with failures recorded into
   // the caller's list instead of thrown: shutdown must reach every participant.
+  // The optional cancel check is evaluated here, in the same step that calls
+  // the task: a cancel posted after this promise was scheduled still prevents
+  // a task that has not started. Once task() has been called nothing revokes
+  // the release - its result is awaited and recorded like any other.
   const releaseTask = (
     entry: { name: string; task: () => void | Promise<void> },
     failures: string[],
+    isCancelled?: () => boolean,
   ): Promise<void> =>
     Promise.resolve()
-      .then(() => entry.task())
+      .then(() => {
+        if (isCancelled && isCancelled()) return undefined;
+        return entry.task();
+      })
       .then(
         () => undefined,
         (error) => {
@@ -168,6 +181,25 @@ export function createApp(options: CreateAppOptions): App {
     return sequence(batch, (entry) => releaseTask(entry, failures)).then(() =>
       drainShutdownTasks(failures, pass + 1),
     );
+  };
+  // Waiting for late releases repeats while more keep arriving: a release
+  // enrolled while a stop()/start() was already waiting must still finish
+  // before that transition reports its outcome, and a failure it records has
+  // to be visible to the prerequisite that transition re-checks. A one-shot
+  // snapshot could not see them. Bounded like the drain pass - late releases
+  // that keep enrolling further late releases cannot hold a transition open
+  // forever. Past the bound each remaining release still records its failure
+  // inside its own promise, so the restart refusal keeps working; only the
+  // waiting gives up there.
+  const waitForLateReleases = (pass: number): Promise<void> => {
+    if (lateReleases.length === 0) return Promise.resolve();
+    if (pass >= MAX_DRAIN_PASSES) {
+      log.warn('late release wait gave up, cleanup may still be in flight', {
+        pending: lateReleases.length,
+      });
+      return Promise.resolve();
+    }
+    return Promise.all(lateReleases.slice()).then(() => waitForLateReleases(pass + 1));
   };
 
   const contextFor = (module: AppModule): ModuleContext => ({
@@ -211,10 +243,11 @@ export function createApp(options: CreateAppOptions): App {
         .then(() =>
           // A release enrolled after this cycle's release pass releases on
           // arrival, and its failure is recorded only when it settles. Wait
-          // for those before re-checking the prerequisite below: a resource
-          // still being released must not slip between that check and
-          // startAll and leave this cycle armed twice.
-          Promise.all(lateReleases.slice()),
+          // for those - including ones enrolled while this wait was running -
+          // before re-checking the prerequisite below: a resource still being
+          // released must not slip between that check and startAll and leave
+          // this cycle armed twice.
+          waitForLateReleases(0),
         )
         .then(() => {
           // The same prerequisite, re-checked where it actually counts: a stop
@@ -237,8 +270,10 @@ export function createApp(options: CreateAppOptions): App {
           // startAll now form one atomic transition.
           //
           // A new cycle may enroll participants again, so the marker that a release
-          // pass already happened belongs to the cycle behind us.
+          // pass already happened belongs to the cycle behind us - and so do any
+          // late failures it left behind, which are not this cycle's outcome.
           shutdownDrained = false;
+          lateFailures.length = 0;
           if (initial) modules.registerAll(initial);
           return modules.startAll(platform.id, contextFor).then(
             (report) => {
@@ -301,7 +336,7 @@ export function createApp(options: CreateAppOptions): App {
               return undefined;
             });
           })
-          .then(() => Promise.all(lateReleases.slice()))
+          .then(() => waitForLateReleases(0))
           .then(() => undefined);
         lifecycle = task.then(
           () => undefined,
@@ -322,9 +357,12 @@ export function createApp(options: CreateAppOptions): App {
           // repeats while enrollment keeps arriving, so a disposer registered
           // during this shutdown still joins it.
           return drainShutdownTasks(failures, 0)
-            .then(() => Promise.all(lateReleases.slice()))
+            .then(() => waitForLateReleases(0))
             .then(() => {
-              const incomplete = failedIds.concat(failures);
+              // A late release this stop waited for failed? Its name joins the
+              // reported list: the event must not claim a clean cleanup for a
+              // release the stop itself stayed alive for.
+              const incomplete = failedIds.concat(failures, lateFailures);
               if (failedIds.length > 0) {
                 // Shutdown is not clean: these modules may still own resources.
                 log.warn('module cleanup failed', { modules: failedIds });
@@ -367,17 +405,20 @@ export function createApp(options: CreateAppOptions): App {
         // that same promise, so a stop() awaiting it sees the refusal in place.
         const failures: string[] = [];
         let cancelled = false;
-        // The release starts on the next microtask so the returned function keeps
-        // its promise to "drop the task": cancelled before it started, it never
-        // runs. Once it has started, cancellation cannot revoke a release - it
-        // completes, is recorded, and leaves the bookkeeping list on its own.
-        const settled = Promise.resolve()
-          .then(() => (cancelled ? undefined : releaseTask(entry, failures)))
-          .then(() => {
-            if (failures.length === 0) return undefined;
-            recordUnreleased(failures);
-            return undefined;
-          });
+        // releaseTask defers the actual call by one microtask and re-checks
+        // cancellation there, in the same step that makes the call: the
+        // returned function keeps its promise to "drop the task" for every
+        // cancel that lands before it. Once the task has been called,
+        // cancellation cannot revoke a release - it completes, is recorded,
+        // and leaves the bookkeeping list on its own.
+        const settled = releaseTask(entry, failures, () => cancelled).then(() => {
+          if (failures.length === 0) return undefined;
+          recordUnreleased(failures);
+          // A stop() that waits for this release reports its failure in
+          // app:stopped.failed, not only the restart refusal.
+          for (let i = 0; i < failures.length; i += 1) lateFailures.push(failures[i]);
+          return undefined;
+        });
         lateReleases.push(settled);
         // Always drop the settled promise from the list, cancelled or not: a
         // completed entry left behind would be awaited by every later stop().

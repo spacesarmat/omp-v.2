@@ -336,3 +336,86 @@ test('an unnamed shutdown participant is still recorded when its release fails',
   assert.deepEqual(seen, [['<unnamed>']]);
   await assert.rejects(app.start(), /\[omp:app\] restart refused/);
 });
+
+test('a stop waits for a release enrolled while it was already waiting', async () => {
+  const app = createApp({});
+  await app.stop('before-any-start'); // closes the release pass
+
+  const ran: string[] = [];
+  let finishParent: () => void = () => {};
+  let finishChild: () => void = () => {};
+  const parentRelease = new Promise<void>((resolve) => {
+    finishParent = resolve;
+  });
+  const childRelease = new Promise<void>((resolve) => {
+    finishChild = resolve;
+  });
+
+  // The parent's task finishes on a later event-loop turn and enrolls the
+  // child there: a resource acquired during the shutdown can be released on
+  // a turn after the stop's wait has already taken its snapshot of the
+  // waiting list. A one-shot wait cannot see the child and would resolve the
+  // stop with the child still in flight. Only a wait that re-checks sees it.
+  app.onShutdown('late:parent', () =>
+    parentRelease.then(() => {
+      ran.push('late:parent');
+      return new Promise<void>((resolve) => {
+        setTimeout(() => {
+          app.onShutdown('late:child', () =>
+            childRelease.then(() => {
+              ran.push('late:child');
+              throw new Error('late child failed');
+            }),
+          );
+          resolve();
+        }, 0);
+      });
+    }),
+  );
+
+  let stopReturned = false;
+  const stopped = app.stop('nested-late').then(() => {
+    stopReturned = true;
+  });
+
+  // Open the parent's gate: the parent runs and enrolls the child during the
+  // wait. The stop must still be pending - the child is now part of the list
+  // this stop is waiting for. Two turns: the child's enrollment is its own
+  // timer callback, queued before this second one, so the checkpoint below
+  // always observes the state after the enrollment has landed.
+  finishParent();
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(stopReturned, false);
+  assert.deepEqual(ran, ['late:parent']);
+
+  // The child fails: the stop stays pending until its gate opens, and the
+  // failure it records is what the next start is refused on.
+  finishChild();
+  await stopped;
+  assert.equal(stopReturned, true);
+  assert.deepEqual(ran, ['late:parent', 'late:child']);
+  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
+});
+
+test('a cancel posted after enrollment cannot beat the release call made in the same step', async () => {
+  const app = createApp({});
+  await app.stop('before-any-start'); // closes the release pass
+
+  const order: string[] = [];
+  const cancel = app.onShutdown('late:boundary', () => {
+    order.push('release');
+  });
+
+  // Queued one microtask after enrollment. The release checks cancellation in
+  // the same microtask step that calls the task, so the release has started
+  // before this cancel lands: the order proves the check and the call are one
+  // step, and the cancel cannot revoke a release that already began.
+  void Promise.resolve().then(() => {
+    order.push('cancel');
+    cancel();
+  });
+
+  await app.stop('after-boundary');
+  assert.deepEqual(order, ['release', 'cancel']);
+});
