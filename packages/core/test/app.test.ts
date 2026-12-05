@@ -559,3 +559,35 @@ test('a start that exhausts its wait bound refuses instead of arming over in-fli
   assert.equal(app.isRunning(), false);
   await assert.rejects(app.start([]), /restart refused/);
 });
+
+test('a stop queued behind a refused restart does not re-clean the previous cycle', async () => {
+  const app = createApp({});
+  const log: string[] = [];
+  const payloads: { reason: string; failed: string[] }[] = [];
+  const off = app.events.on('app:stopped', (payload) => {
+    payloads.push(payload);
+  });
+
+  await app.start([tracked(log, 'mod1')]);
+  await app.stop('first-cycle'); // cleans mod1 and closes the release pass
+
+  // A clean stop does not unregister modules, so this queued start rejects
+  // inside the cycle on the duplicate id - before registration commits, so
+  // the cycle never arms a cleanup pass. The stop queued behind the refused
+  // start must drain and log without re-running stopAll over what the first
+  // cycle already cleaned, and must not emit a second app:stopped.
+  const refused = app.start([tracked(log, 'mod1')]);
+  const refusedSettled = refused.then(
+    () => undefined,
+    () => undefined,
+  );
+  const stopped = app.stop();
+
+  await Promise.all([refusedSettled, stopped]);
+  off();
+
+  assert.deepEqual(log, ['start:mod1', 'stop:mod1']);
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].reason, 'first-cycle');
+  assert.equal(app.isRunning(), false);
+});

@@ -149,6 +149,42 @@ test('a disposer assigned inside setup() is still run by app.stop', async () => 
   assert.deepEqual(calls, ['setup:self', 'dispose:self']);
 });
 
+test('each start of a shared extension releases its own handle', async () => {
+  const app = createApp({});
+  const released: string[] = [];
+  let handles = 0;
+  // One shared object, re-setup by every startExtensions() call: setup()
+  // assigns a fresh dispose for the handle this setup acquired. The release
+  // task enrolled by the first setup must keep releasing the first handle -
+  // reading dispose at release time would release the newest handle twice
+  // and leak the first setup's.
+  const shared: Extension = {
+    manifest: { id: 'shared-ext', name: 'shared-ext', version: '0.0.0' },
+    setup: () => {
+      handles += 1;
+      const handle = handles;
+      shared.dispose = () => {
+        released.push('handle-' + handle);
+      };
+    },
+  };
+  registerExtension(shared);
+
+  await startExtensions(app);
+  await startExtensions(app);
+  assert.equal(handles, 2, 'both setups must have run');
+
+  await app.start();
+  await app.stop('shared-restart');
+
+  // The drain runs enrollments in reverse order, so sort: each setup's own
+  // handle is released exactly once. Extensions re-run by these calls (the
+  // shared registry) may throw into this stop's outcome; the assertions stay
+  // on this test's handles only.
+  released.sort();
+  assert.deepEqual(released, ['handle-1', 'handle-2']);
+});
+
 test('an extension without a disposer releases as a clean no-op', async () => {
   const app = createApp({});
   const payloads: string[][] = [];

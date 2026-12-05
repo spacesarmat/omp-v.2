@@ -71,18 +71,26 @@ export function startExtensions(app: App): Promise<ExtensionStartReport> {
     // Track the setup before invoking extension code, which may itself start a
     // shutdown. The disposer becomes eligible only after successful setup.
     const ready = Promise.resolve().then(() => extension.setup(app));
-    // Read dispose inside the release task, not here: setup() may assign
-    // this.dispose only when it runs, after this registration was made. The
-    // enrollment is unconditional; a release that finds no disposer completes
-    // the task without action.
+    // Capture the disposer once this setup has run, not at release time: the
+    // extension object is shared, so a later startExtensions() re-runs setup()
+    // and may assign a new dispose. Reading it at release time would let every
+    // release task release the newest handle and leak this setup's own. The
+    // enrollment is gated on the capture, so a task can never observe a setup
+    // that succeeded without its disposer captured; a rejected setup rejects
+    // the capture and drops the task, keeping "setup failed: no release task".
+    let disposer: (() => void | Promise<void>) | undefined;
+    const acquired = ready.then(() => {
+      disposer = extension.dispose;
+    });
+    // A release that finds no disposer (setup() assigned none) completes the
+    // task without action.
     app.onShutdown(
       'ext:' + id,
       () => {
-        const release = extension.dispose;
-        if (!release) return undefined;
-        return release.call(extension);
+        if (!disposer) return undefined;
+        return disposer.call(extension);
       },
-      ready,
+      acquired,
     );
     return ready.then(
       () => {

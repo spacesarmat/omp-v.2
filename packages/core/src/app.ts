@@ -118,6 +118,11 @@ export function createApp(options: CreateAppOptions): App {
   // True once the current stopped cycle has had its release pass. Enrollment
   // after that releases on arrival instead of parking a task nothing drains.
   let shutdownDrained = false;
+  // True once a queued start cycle passed its prerequisite gate and committed
+  // to registration: only that cycle's stop owns module cleanup. A start
+  // refused at the gate leaves the flag untouched, so a stop queued behind it
+  // cannot re-run stopAll over modules the previous cycle already cleaned.
+  let startCycleArmed = false;
   // Releases enrolled in flight outside the current pass, so a later stop()
   // still waits for them and still reports their failure. The name rides
   // along because a start() that gives up waiting records these names as the
@@ -265,6 +270,11 @@ export function createApp(options: CreateAppOptions): App {
     shutdownDrained = false;
     lateFailures.length = 0;
     if (initial) modules.registerAll(initial);
+    // The cycle committed: registration took (or there was none to take), so
+    // from here on this cycle's stop owns module cleanup. Arming after
+    // registerAll keeps a batch rejected for a duplicate id from arming a
+    // cleanup pass over modules an earlier cycle already released.
+    startCycleArmed = true;
     return modules.startAll(platform.id, contextFor).then((report) => {
       log.info('started', {
         platform: platform.id,
@@ -377,8 +387,32 @@ export function createApp(options: CreateAppOptions): App {
         return task;
       }
       running = false;
-      const task = lifecycle.then(() =>
-        modules.stopAll(platform.id).then((failedIds) => {
+      const task = lifecycle.then(() => {
+        // Only a cycle that armed its modules owns cleanup here. A start
+        // refused at the gate - or rejected by its own registration - began
+        // nothing, and the previous cycle's modules were already cleaned when
+        // that cycle stopped; stopAll does not unregister, so running it again
+        // would call stop() on modules that already released (or tried to).
+        // Such a stop still joins the drain and waits for late releases, like
+        // the !running branch above, and still records what it finds there,
+        // but it has no cycle outcome of its own: no module cleanup, and no
+        // second app:stopped - the exit hook consumes the failed cycle's event
+        // once, and a clean event here would contradict the recorded refusal.
+        if (!startCycleArmed) {
+          const failures: string[] = [];
+          return drainShutdownTasks(failures, 0)
+            .then(() => waitForLateReleases(0))
+            .then(() => {
+              if (failures.length > 0) {
+                log.warn('shutdown cleanup failed after this cycle stopped', {
+                  tasks: failures,
+                });
+              }
+              return failures;
+            });
+        }
+        startCycleArmed = false;
+        return modules.stopAll(platform.id).then((failedIds) => {
           // Participants enrolled for shutdown run after module cleanup, in the
           // order opposite to enrollment: whoever acquired resources later
           // releases them first. A failure joins the same list, so the outcome
@@ -408,8 +442,8 @@ export function createApp(options: CreateAppOptions): App {
               });
               return incomplete;
             });
-        }),
-      );
+        });
+      });
       lifecycle = task.then(
         () => undefined,
         () => undefined,
