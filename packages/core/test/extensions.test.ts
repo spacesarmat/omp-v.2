@@ -7,6 +7,16 @@ import type { Extension } from '../src/index.ts';
 // The extension registry is module level and shared by the tests in this file,
 // so ids are unique per test and assertions only look at their own ids.
 
+// Setup order is sequential over that shared registry, so a gated setup of one's
+// own may need more than one turn of the loop before it is reached.
+async function waitUntil(condition: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 100; i += 1) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  throw new Error('timed out waiting for ' + what);
+}
+
 test('extension dispose runs inside app.stop and its failure joins app:stopped', async () => {
   const app = createApp({});
   const calls: string[] = [];
@@ -69,4 +79,123 @@ test('an extension whose setup failed never gets a release task', async () => {
   await app.stop();
   // Nothing was acquired, so nothing may be released.
   assert.ok(calls.indexOf('dispose:broken') < 0);
+});
+
+test('a failed extension release survives an empty second stop', async () => {
+  const app = createApp({});
+  const disposals: string[] = [];
+  registerExtension({
+    manifest: { id: 'survivor-ext', name: 'survivor-ext', version: '0.0.0' },
+    setup: () => {},
+    dispose: () => {
+      disposals.push('survivor-ext');
+      throw new Error('release failed');
+    },
+  });
+
+  await startExtensions(app);
+  await app.start();
+
+  // stop, start and stop again while the first stop is still queued, exactly as
+  // reported. The queued start is refused, and the second stop has neither
+  // modules nor tasks left: it must not erase what the first one recorded.
+  const first = app.stop('cycle-1');
+  const refused = app.start();
+  const second = app.stop('cycle-2');
+
+  await first;
+  await assert.rejects(refused, /\[omp:app\] restart refused/);
+  await second;
+
+  assert.deepEqual(disposals, ['survivor-ext']);
+  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
+});
+
+test('a disposer registered while stop() is in flight joins that shutdown', async () => {
+  const app = createApp({});
+  const disposals: string[] = [];
+  const payloads: string[][] = [];
+  let finishSetup: (() => void) | null = null;
+  let releaseModuleStop: (() => void) | null = null;
+
+  const gate = {
+    manifest: { id: 'gated', name: 'gated', version: '0.0.0', platforms: 'all' as const },
+    start: () => {},
+    stop: () =>
+      new Promise<void>((resolve) => {
+        releaseModuleStop = resolve;
+      }),
+  };
+  let slowSetupOpened = false;
+  registerExtension({
+    manifest: { id: 'slow-ext', name: 'slow-ext', version: '0.0.0' },
+    setup: () => {
+      // The registry is shared by the tests in this file, so this extension is
+      // set up again by a later test: only the first one is gated.
+      if (slowSetupOpened) return undefined;
+      return new Promise<void>((resolve) => {
+        finishSetup = resolve;
+      });
+    },
+    dispose: () => {
+      disposals.push('slow-ext');
+      throw new Error('late release failed');
+    },
+  });
+
+  app.events.on('app:stopped', (payload) => {
+    payloads.push(payload.failed);
+  });
+
+  await app.start([gate]);
+  const settingUp = startExtensions(app); // setup() is pending here
+  const stopping = app.stop('tv-closed'); // shutdown starts during that setup
+
+  await waitUntil(() => finishSetup !== null && releaseModuleStop !== null, 'both gates to open');
+  if (finishSetup === null) throw new Error('setup never started');
+  if (releaseModuleStop === null) throw new Error('module stop never started');
+  // setup() finishes after stop() began and while its release pass waits.
+  slowSetupOpened = true;
+  finishSetup();
+  await settingUp;
+  releaseModuleStop();
+
+  await stopping;
+  assert.deepEqual(disposals, ['slow-ext']);
+  // The release happened inside this shutdown and its failure is part of what
+  // this shutdown reports, not something a later stop() would have to invent.
+  assert.equal(payloads.length, 1);
+  assert.ok(payloads[0].indexOf('ext:slow-ext') >= 0);
+});
+
+test('a disposer registered after the release pass still runs exactly once', async () => {
+  const app = createApp({});
+  const disposals: string[] = [];
+  let finishSetup: (() => void) | null = null;
+  registerExtension({
+    manifest: { id: 'late-ext', name: 'late-ext', version: '0.0.0' },
+    setup: () =>
+      new Promise<void>((resolve) => {
+        finishSetup = resolve;
+      }),
+    dispose: () => {
+      disposals.push('late-ext');
+    },
+  });
+
+  const settingUp = startExtensions(app);
+  await waitUntil(() => finishSetup !== null, 'late-ext setup to start');
+  if (finishSetup === null) throw new Error('setup never started');
+
+  // The pass is over before setup() resolves, and no later stop() is obliged to
+  // drain it, so core releases on arrival instead of parking the task forever.
+  await app.stop('before-setup-finished');
+  finishSetup();
+  await settingUp;
+  assert.deepEqual(disposals, ['late-ext']);
+
+  // A stop() still waits for a release that started outside its own pass.
+  await app.stop('wait-for-late-release');
+  await app.stop('again');
+  assert.deepEqual(disposals, ['late-ext']);
 });

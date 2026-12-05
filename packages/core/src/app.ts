@@ -87,10 +87,17 @@ export function createApp(options: CreateAppOptions): App {
   // Identifies the latest lifecycle transition: an older start's rejection
   // handler must not reset the running flag that belongs to a newer cycle.
   let transitionId = 0;
-  // Ids of the modules whose stop() failed in the most recent shutdown. The
-  // outcome is kept after stop() resolves, so the instance still knows its own
-  // release was incomplete rather than discovering it only inside an event.
+  // Ids whose cleanup failed: modules that threw in stop() plus the shutdown
+  // participants below. Accumulated rather than replaced, so a later clean or
+  // empty stop cannot erase an earlier failure and lift the restart refusal
+  // that keeps an unreleased resource from being armed a second time.
   let unreleasedModules: string[] = [];
+  const recordUnreleased = (ids: string[]): void => {
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
+      if (id && unreleasedModules.indexOf(id) < 0) unreleasedModules.push(id);
+    }
+  };
   // Single source of the refusal reason, so the check at the synchronous call
   // and the check inside the queued transition cannot drift apart.
   const restartRefusal = (): string | null =>
@@ -103,6 +110,55 @@ export function createApp(options: CreateAppOptions): App {
   // in setup() hands its release task to core, so stop() owns it and reports a
   // failure the same way it reports a module whose cleanup failed.
   const shutdownTasks: { name: string; task: () => void | Promise<void> }[] = [];
+  // True once the current stopped cycle has had its release pass. Enrollment
+  // after that releases on arrival instead of parking a task nothing drains.
+  let shutdownDrained = false;
+  // Releases enrolled in flight outside the current pass, so a later stop()
+  // still waits for them and still reports their failure.
+  const lateReleases: Promise<void>[] = [];
+  // One release attempt per enrolled participant, with failures recorded into
+  // the caller's list instead of thrown: shutdown must reach every participant.
+  const releaseTask = (
+    entry: { name: string; task: () => void | Promise<void> },
+    failures: string[],
+  ): Promise<void> =>
+    Promise.resolve()
+      .then(() => entry.task())
+      .then(
+        () => undefined,
+        (error) => {
+          failures.push(entry.name);
+          log.warn('shutdown task cleanup failed', {
+            task: entry.name,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        },
+      );
+  // A release pass runs to completion even when a disposer is enrolled while it
+  // is in flight: whoever acquires resources during a shutdown still has to let
+  // them go before this shutdown is reported. The loop is bounded so a task that
+  // keeps enrolling further tasks cannot keep a shutdown open forever; what is
+  // left over is recorded like any other release that did not happen.
+  const MAX_DRAIN_PASSES = 4;
+  const drainShutdownTasks = (failures: string[], pass: number): Promise<void> => {
+    if (shutdownTasks.length === 0) return Promise.resolve();
+    if (pass >= MAX_DRAIN_PASSES) {
+      for (let i = 0; i < shutdownTasks.length; i += 1) {
+        const left = shutdownTasks[i];
+        if (left) failures.push(left.name);
+      }
+      log.warn('shutdown drain gave up, resources may still be held', {
+        tasks: shutdownTasks.slice().map((entry) => entry.name),
+      });
+      shutdownTasks.length = 0;
+      return Promise.resolve();
+    }
+    const batch = shutdownTasks.slice().reverse();
+    shutdownTasks.length = 0;
+    return sequence(batch, (entry) => releaseTask(entry, failures)).then(() =>
+      drainShutdownTasks(failures, pass + 1),
+    );
+  };
 
   const contextFor = (module: AppModule): ModuleContext => ({
     platform,
@@ -156,11 +212,14 @@ export function createApp(options: CreateAppOptions): App {
           throw new Error(blockedInQueue);
         }
         // Registration is part of the queued transition, not the synchronous
-        // Registration is part of the queued transition, not the synchronous
         // call: start([A]) -> stop() -> start([B]) used to register B while the
         // queued stopAll for A was still pending, letting startAll start B after
         // cleanup was already scheduled (B never cleaned up). registerAll +
         // startAll now form one atomic transition.
+        //
+        // A new cycle may enroll participants again, so the marker that a release
+        // pass already happened belongs to the cycle behind us.
+        shutdownDrained = false;
         if (initial) modules.registerAll(initial);
         return modules.startAll(platform.id, contextFor).then(
           (report) => {
@@ -202,54 +261,71 @@ export function createApp(options: CreateAppOptions): App {
         // Join the pending shutdown instead of resolving early: the first stop
         // may still be draining module cleanup, and a caller must observe it
         // before assuming resources were released.
-        return lifecycle;
+        //
+        // A participant enrolled after that pass - by a setup() that resolved
+        // late, or by a start() whose transition rejected after enrolling it -
+        // still gets released here. It happened after this cycle's app:stopped,
+        // so its failure is recorded and logged rather than reported a second
+        // time: the exit hook that reads app:stopped consumes it once.
+        return lifecycle
+          .then(() => {
+            const failures: string[] = [];
+            return drainShutdownTasks(failures, 0).then(() => {
+              // From here the stopped cycle has had its release pass, so a
+              // participant that shows up later is released on arrival rather
+              // than parked in a list nothing will drain.
+              shutdownDrained = true;
+              if (failures.length === 0) return undefined;
+              recordUnreleased(failures);
+              log.warn('shutdown cleanup failed after this cycle stopped', {
+                tasks: failures,
+              });
+            });
+          })
+          .then(() => Promise.all(lateReleases.slice()))
+          .then(() => undefined);
       }
       running = false;
       const task = lifecycle.then(() =>
-        modules.stopAll().then((failedIds) => {
+        modules.stopAll(platform.id).then((failedIds) => {
           // Participants enrolled for shutdown run after module cleanup, in the
           // order opposite to enrollment: whoever acquired resources later
           // releases them first. A failure joins the same list, so the outcome
           // core reports covers the whole application instead of only modules.
-          const enrolled = shutdownTasks.slice().reverse();
-          const taskFailures: string[] = [];
+          const failures: string[] = [];
           // Enrolled once per acquired resource: the list drains here, a host
-          // that starts again re-enrolls through its own setup path.
-          shutdownTasks.length = 0;
-          return sequence(
-            enrolled,
-            (entry) =>
-              Promise.resolve()
-                .then(() => entry.task())
-                .then(
-                  () => undefined,
-                  (error) => {
-                    taskFailures.push(entry.name);
-                    log.warn('shutdown task cleanup failed', {
-                      task: entry.name,
-                      reason: error instanceof Error ? error.message : String(error),
-                    });
-                  },
-                ),
-          ).then(() => {
-            const incomplete = failedIds.concat(taskFailures);
-            unreleasedModules = incomplete;
-            if (failedIds.length > 0) {
-              // Shutdown is not clean: these modules may still own resources.
-              log.warn('module cleanup failed', { modules: failedIds });
-            }
-            events.emit('app:stopped', {
-              reason: reason ? reason : 'manual',
-              failed: incomplete,
+          // that starts again re-enrolls through its own setup path. The pass
+          // repeats while enrollment keeps arriving, so a disposer registered
+          // during this shutdown still joins it.
+          return drainShutdownTasks(failures, 0)
+            .then(() => {
+              shutdownDrained = true;
+              return Promise.all(lateReleases.slice());
+            })
+            .then(() => {
+              const incomplete = failedIds.concat(failures);
+              if (failedIds.length > 0) {
+                // Shutdown is not clean: these modules may still own resources.
+                log.warn('module cleanup failed', { modules: failedIds });
+              }
+              // The event payload must be the caller's copy: a subscriber that
+              // rewrites the list it was handed cannot lift the refusal that
+              // decides whether a start is allowed.
+              events.emit('app:stopped', {
+                reason: reason ? reason : 'manual',
+                failed: incomplete.slice(),
+              });
+              return incomplete;
             });
-          });
         }),
       );
       lifecycle = task.then(
         () => undefined,
         () => undefined,
       );
-      return task;
+      return task.then((incomplete) => {
+        recordUnreleased(incomplete);
+      });
     },
 
     isRunning(): boolean {
@@ -258,6 +334,29 @@ export function createApp(options: CreateAppOptions): App {
 
     onShutdown(name: string, task: () => void | Promise<void>): () => void {
       const entry = { name, task };
+      if (shutdownDrained) {
+        // Enrollment after this cycle's release pass: run it now rather than park
+        // it in a list no stop() is obliged to drain, and keep the promise so the
+        // next stop() waits for it. Its failure is recorded here, inside that
+        // same promise, so a stop() awaiting it sees the refusal in place.
+        const failures: string[] = [];
+        const settled = releaseTask(entry, failures).then(() => {
+          if (failures.length === 0) return undefined;
+          recordUnreleased(failures);
+          return undefined;
+        });
+        lateReleases.push(settled);
+        let remembered = true;
+        void settled.then(() => {
+          if (!remembered) return;
+          remembered = false;
+          const at = lateReleases.indexOf(settled);
+          if (at >= 0) lateReleases.splice(at, 1);
+        });
+        return () => {
+          remembered = false;
+        };
+      }
       shutdownTasks.push(entry);
       let active = true;
       return () => {

@@ -168,3 +168,75 @@ test('a start queued behind a stop that has not reported yet is refused too', as
   assert.deepEqual(calls, ['start:stubborn']);
   assert.equal(app.isRunning(), false);
 });
+
+test('the app:stopped failure list is a copy, so a listener cannot lift the refusal', async () => {
+  const app = createApp({});
+  const stubborn: AppModule = {
+    manifest: { id: 'copy-guard', name: 'copy-guard', version: '0.0.0', platforms: 'all' },
+    start: () => {},
+    stop: () => {
+      throw new Error('resource leak');
+    },
+  };
+  await app.start([stubborn]);
+
+  const off = app.events.on('app:stopped', (payload) => {
+    // A subscriber that rewrites the list it was handed must not be able to
+    // decide whether the next start is allowed: it never released anything.
+    payload.failed.length = 0;
+  });
+  await app.stop('test');
+  off();
+
+  assert.equal(app.isRunning(), false);
+  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
+});
+
+test('cleanup enrolled by a start that later rejected still runs, exactly once', async () => {
+  const app = createApp({});
+  const ran: string[] = [];
+  const entry = (id: string): AppModule => ({
+    manifest: { id, name: id, version: '0.0.0', platforms: 'all' },
+    start: () => {},
+  });
+
+  const started = app.start([entry('dup-host'), entry('dup-host')]);
+  // Enrolled while that transition is still queued: the batch is rejected for a
+  // duplicate id, and the app ends up not running with this task still enrolled.
+  app.onShutdown('host:socket', () => {
+    ran.push('host:socket');
+  });
+
+  await assert.rejects(started, /duplicate module id/);
+  assert.equal(app.isRunning(), false);
+
+  await app.stop('after-rejected-start');
+  assert.deepEqual(ran, ['host:socket']);
+
+  // A repeated stop must not release the same resource a second time.
+  await app.stop('again');
+  assert.deepEqual(ran, ['host:socket']);
+});
+
+test('a disposer enrolled after the release pass still runs exactly once', async () => {
+  const app = createApp({});
+  const ran: string[] = [];
+
+  // Nothing has run, so this stop only closes the release pass of the stopped cycle.
+  await app.stop('before-any-start');
+
+  app.onShutdown('late:socket', () => {
+    ran.push('late:socket');
+    throw new Error('late release failed');
+  });
+
+  // A stop() still waits for a release that started outside its own pass, and the
+  // failure it reported is what the next start is refused on: the resource may
+  // still be held, and the release must not happen a second time either.
+  await app.stop('wait-for-late-release');
+  assert.deepEqual(ran, ['late:socket']);
+  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
+
+  await app.stop('again');
+  assert.deepEqual(ran, ['late:socket']);
+});

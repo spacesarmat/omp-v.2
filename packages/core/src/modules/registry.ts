@@ -207,8 +207,34 @@ export class ModuleRegistry {
   }
 
   /** Останавливает модули в обратном порядке, изолируя ошибки. */
-  stopAll(): Promise<string[]> {
-    const modules = this.list().reverse();
+  stopAll(platform?: PlatformId): Promise<string[]> {
+    // Startup order follows manifest.requires (resolveOrder), so release runs in
+    // the reverse of that order: a provider is let go only after everything that
+    // needed it has released. Reverse registration order stays as a fallback - a
+    // module graph that cannot be resolved must never block a shutdown.
+    let ordered: AppModule[];
+    try {
+      ordered = platform ? this.resolveOrder(platform).reverse() : this.list().reverse();
+    } catch (error) {
+      ordered = this.list().reverse();
+      console.warn('[omp:modules] stop order falls back to registration order', error);
+    }
+    // resolveOrder leaves out the modules this platform filters out. They were
+    // never started, so releasing them too costs nothing, and it keeps ordering
+    // from ever deciding that a cleanup is skipped.
+    const every = this.list().reverse();
+    if (ordered.length !== every.length) {
+      const planned: Record<string, boolean> = {};
+      for (let i = 0; i < ordered.length; i += 1) {
+        const entry = ordered[i];
+        if (entry) planned[entry.manifest.id] = true;
+      }
+      for (let i = 0; i < every.length; i += 1) {
+        const extra = every[i];
+        if (extra && !planned[extra.manifest.id]) ordered.push(extra);
+      }
+    }
+    const modules = ordered;
     // Cleanup failures are no longer fully absorbed: the ids land in the
     // returned list so app.stop() (and hosts) can tell a clean shutdown from
     // one that may still own module resources.

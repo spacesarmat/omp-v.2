@@ -173,3 +173,70 @@ test('stopAll reports modules whose cleanup failed', async () => {
   const failedIds = await registry.stopAll();
   assert.deepEqual(failedIds, ['stubborn']);
 });
+
+test('stopAll with a platform releases in the reverse of dependency order', async () => {
+  const registry = new ModuleRegistry();
+  const order: string[] = [];
+  const node = (id: string, requires?: string[]): AppModule => ({
+    manifest: { id, name: id, version: '0.0.0', platforms: 'all', requires },
+    start: () => {},
+    stop: () => {
+      order.push(id);
+    },
+  });
+
+  // Registered provider-first on purpose: reverse registration order used to
+  // release the provider before the modules that still needed it during stop.
+  registry.register(node('provider'));
+  registry.register(node('middle', ['provider']));
+  registry.register(node('leaf', ['middle', 'provider']));
+
+  const failedIds = await registry.stopAll('webos');
+
+  assert.deepEqual(failedIds, []);
+  assert.deepEqual(order, ['leaf', 'middle', 'provider']);
+});
+
+test('stopAll releases everything when the module graph cannot resolve', async () => {
+  const registry = new ModuleRegistry();
+  const order: string[] = [];
+  const node = (id: string, requires?: string[]): AppModule => ({
+    manifest: { id, name: id, version: '0.0.0', platforms: 'all', requires },
+    start: () => {},
+    stop: () => {
+      order.push(id);
+    },
+  });
+  registry.register(node('loop-a', ['loop-b']));
+  registry.register(node('loop-b', ['loop-a']));
+
+  // A cycle makes the dependency order unresolvable. That must never block a
+  // shutdown: fall back to reverse registration order and release every module.
+  const failedIds = await registry.stopAll('webos');
+
+  assert.deepEqual(failedIds, []);
+  assert.deepEqual(order, ['loop-b', 'loop-a']);
+});
+
+test('stopAll also releases modules this platform filters out', async () => {
+  const registry = new ModuleRegistry();
+  const order: string[] = [];
+  const node = (id: string, platforms: 'all' | string[]): AppModule => ({
+    manifest: { id, name: id, version: '0.0.0', platforms },
+    start: () => {},
+    stop: () => {
+      order.push(id);
+    },
+  });
+  registry.register(node('android-cast', ['android-phone', 'android-tv']));
+  registry.register(node('ui', 'all'));
+
+  // resolveOrder leaves out what this platform filters out; a release pass may
+  // not decide that a cleanup is skipped, so those modules are released too.
+  const failedIds = await registry.stopAll('webos');
+
+  assert.deepEqual(failedIds, []);
+  assert.equal(order.length, 2);
+  assert.ok(order.indexOf('ui') >= 0);
+  assert.ok(order.indexOf('android-cast') >= 0);
+});
