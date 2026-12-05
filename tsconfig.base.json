@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "lib": ["ES2017", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@omp/core": ["packages/core/src/index.ts"],
+      "@omp/core/*": ["packages/core/src/*"],
+      "@omp/design": ["packages/design/src/index.ts"],
+      "@omp/design/*": ["packages/design/src/*"],
+      "@omp/platform-web": ["packages/platform-web/src/index.ts"],
+      "@omp/platform-web/*": ["packages/platform-web/src/*"],
+      "@omp/ui-web": ["packages/ui-web/src/index.ts"],
+      "@omp/ui-web/*": ["packages/ui-web/src/*"]
+    },
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true
+  }
+}

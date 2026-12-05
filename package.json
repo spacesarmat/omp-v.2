@@ -1,0 +1,39 @@
+{
+  "name": "omp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OMP v2 — мультиплатформенный клиент: Android Phone, Android TV, LG webOS, Samsung Tizen",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/webos",
+    "apps/tizen"
+  ],
+  "scripts": {
+    "tokens": "node tools/gen-tokens.mjs",
+    "i18n": "node tools/gen-i18n.mjs",
+    "build:web": "node tools/build-web.mjs",
+    "build": "npm run tokens && npm run build:web",
+    "clean": "node tools/clean.mjs",
+    "test": "node tools/run-tests.mjs",
+    "test:web": "node tools/smoke-web.mjs",
+    "check": "npm run tokens && npm run i18n && npm run test && npm run build:web && npm run test:web",
+    "pr": "npm run check",
+    "hooks:install": "node tools/install-hooks.mjs",
+    "dev:webos": "npm run build:web -- webos && node tools/serve.mjs dist/webos 8080",
+    "dev:tizen": "npm run build:web -- tizen && node tools/serve.mjs dist/tizen 8081",
+    "new:module": "node tools/new-module.mjs",
+    "add:vendor": "node tools/add-vendor.mjs"
+  },
+  "keywords": [
+    "android",
+    "android-tv",
+    "webos",
+    "tizen",
+    "multi-platform"
+  ],
+  "license": "UNLICENSED"
+}

@@ -1,0 +1,70 @@
+/* Startup layout: #app is the positioning context for the splash mark. */
+#app {
+  position: relative;
+}
+
+/* Bottom tab bar: present from first paint (before the bundle runs), then
+   kept in sync by the app module. Labels only, height from tokens. */
+.omp-tabs {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  height: var(--omp-layout-tab-bar-height, 48px);
+  background: var(--omp-color-surface);
+  border-top: 1px solid var(--omp-color-border);
+}
+
+.omp-tabs .omp-tab {
+  flex: 1;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--omp-color-text-muted);
+  font-size: var(--omp-font-size-sm);
+}
+
+.omp-tabs .omp-tab--current {
+  color: var(--omp-color-text);
+  border-bottom: var(--omp-focus-ring-width, 2px) solid var(--omp-color-accent);
+}
+
+#boot-logo {
+  animation: omp-splash-fade var(--omp-motion-slow) var(--omp-motion-ease) 1.2s reverse forwards;
+}
+
+@keyframes omp-splash-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+#boot-logo {
+  position: absolute;
+  top: 45%;
+  left: 50%;
+  width: 72px;
+  height: 72px;
+  transform: translate(-50%, -50%);
+}
+
+/* Оформление webOS-приложения. Общие стили — в @omp/ui-web. */
+.omp-webos .omp-screen {
+  background: radial-gradient(1200px 600px at 75% -20%, rgba(79, 140, 255, 0.18), transparent 60%),
+    var(--omp-color-bg);
+}
+
+.omp-webos .omp-screen__title {
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  font-size: var(--omp-font-size-lg);
+}
+
+.omp-webos .omp-row:first-child .omp-card {
+  border-color: rgba(79, 140, 255, 0.45);
+}
+
+.omp-webos .omp-card__badge {
+  text-transform: uppercase;
+}

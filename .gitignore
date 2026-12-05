@@ -1,0 +1,70 @@
+# --- Node / JS ---
+node_modules/
+dist/
+*.log
+npm-debug.log*
+.npm/
+.pnpm-store/
+
+# --- Generated (создаётся `npm run tokens` / `npm run build:web`) ---
+packages/design/build/
+packages/i18n/src/generated/
+apps/android-phone/app/src/main/assets/i18n/
+apps/ios/OMP/Resources/i18n/
+
+# --- Android / Gradle ---
+.gradle/
+build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.keystore
+*.jks
+!debug.keystore
+
+# --- IDE ---
+.idea/
+*.iml
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
+
+# --- webOS / Tizen ---
+*.wgt
+*.ipk
+*.tpk
+.tizen-studio/
+tizen-studio/
+webos-sdk/
+
+# --- iOS / Xcode ---
+apps/ios/OMP.xcodeproj/
+apps/ios/OMP.xcworkspace/
+apps/ios/OMP/Design/Generated/
+apps/ios/build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# --- Секреты и локальные настройки ---
+.env
+.env.*
+!.env.example
+*.local
+secrets/
+
+# --- Сторонние репозитории ---
+# Содержимое vendor/ не коммитится: каждый вендор живёт своим репозиторием
+# (submodule) либо подключается локальной ссылкой. Манифест подключений — vendor/vendor.json
+vendor/*
+!vendor/README.md
+!vendor/vendor.json

@@ -1,0 +1,54 @@
+name: OMP
+options:
+  bundleIdPrefix: com.omp
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  OMP:
+    type: application
+    platform: iOS
+    sources:
+      - path: OMP
+        excludes:
+          - "Resources/Info.plist"
+    settings:
+      base:
+        PRODUCT_NAME: OMP
+        PRODUCT_BUNDLE_IDENTIFIER: com.omp.ios
+        INFOPLIST_FILE: OMP/Resources/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2" # iPhone + iPad
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+
+  OmpTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: OMP
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.omp.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OMP.app/OMP"
+
+schemes:
+  OMP:
+    build:
+      targets:
+        OMP: all
+        OmpTests: [test]
+    test:
+      targets:
+        - OmpTests
+    run:
+      config: Debug

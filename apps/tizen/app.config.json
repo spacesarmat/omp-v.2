@@ -1,0 +1,15 @@
+{
+  "id": "tizen",
+  "title": "OMP Tizen",
+  "entry": "src/main.ts",
+  "html": "index.html",
+  "outDir": "tizen",
+  "copy": ["config.xml", "icon.png", "assets/logo-mark.svg"],
+  "styles": [
+    "../../packages/design/build/web/tokens.css",
+    "../../packages/ui-web/src/styles/base.css",
+    "../../packages/ui-web/src/styles/components.css",
+    "../../packages/ui-web/src/styles/tv.css",
+    "src/styles/app.css"
+  ]
+}

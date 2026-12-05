@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Фон системного окна совпадает с фоном приложения: на ТВ белая вспышка
+         при старте особенно заметна. -->
+    <style name="Theme.Omp" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B0D12</item>
+        <item name="android:colorBackground">#0B0D12</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+</resources>

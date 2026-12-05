@@ -1,0 +1,12 @@
+{
+  "name": "@omp/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Платформенно-независимое ядро OMP: типы, определение платформы, события, модули, конфиг, логи",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

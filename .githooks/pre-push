@@ -1,0 +1,10 @@
+#!/bin/sh
+# Pre-push хук: прогоняет те же проверки, что CI-джоба "web".
+#
+# Установка: npm run hooks:install
+# Отключение: git config --unset core.hooksPath
+
+set -e
+
+echo "[pre-push] npm run check"
+npm run check

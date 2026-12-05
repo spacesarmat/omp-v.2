@@ -1,0 +1,129 @@
+name: ci
+
+# actions/checkout@v6+ is required: this repo uses SHA-256 object hashes (64-hex
+# SHAs) and v4/v5 fail at "Checkout" with "couldn't find remote ref <64-hex sha>".
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: web (токены, тесты, сборка)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Генерация дизайн-токенов
+        run: npm run tokens
+
+      - name: i18n check (ru/en key parity)
+        run: npm run i18n -- --check
+
+      - name: Тесты ядра
+        run: npm test
+
+      - name: Сборка web-приложений
+        run: npm run build:web
+
+      - name: Дымовой тест бандлов
+        run: npm run test:web
+
+      - name: Артефакты сборки
+        uses: actions/upload-artifact@v6
+        with:
+          name: web-builds
+          path: dist/
+          retention-days: 7
+
+  android:
+    name: android (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [android-phone, android-tv]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Node.js (для генерации токенов)
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Дизайн-токены
+        run: npm run tokens
+
+      - name: JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Компоненты SDK (compileSdk 35)
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Сборка debug APK
+        working-directory: apps/${{ matrix.app }}
+        run: gradle --no-daemon :app:assembleDebug
+
+  ios:
+    name: ios (сборка)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Node.js (для генерации токенов)
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Дизайн-токены
+        run: npm run tokens
+
+      - name: XcodeGen
+        run: brew install xcodegen
+
+      - name: Генерация Xcode-проекта
+        working-directory: apps/ios
+        run: xcodegen generate
+
+      - name: Сборка для симулятора (без подписи)
+        working-directory: apps/ios
+        run: |
+          xcodebuild -project OMP.xcodeproj -scheme OMP \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build
+
+      # Тесты требуют конкретный симулятор; локально:
+      # xcodebuild test -scheme OMP -destination 'platform=iOS Simulator,name=iPhone 15'

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Базовая тема Activity: Compose рисует поверх, но системные бары должны
+         совпадать с фоном приложения, иначе видна белая вспышка при старте. -->
+    <style name="Theme.Omp" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B0D12</item>
+        <item name="android:statusBarColor">#0B0D12</item>
+        <item name="android:navigationBarColor">#0B0D12</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

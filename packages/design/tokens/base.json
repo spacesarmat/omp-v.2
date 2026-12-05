@@ -1,0 +1,68 @@
+{
+  "color": {
+    "brand": "#4f8cff",
+    "brand-strong": "#2f6fe0",
+    "accent": "#ffb020",
+    "bg": "#0b0d12",
+    "surface": "#151923",
+    "surface-raised": "#1f2533",
+    "text": "#f4f6fb",
+    "text-muted": "#98a2b8",
+    "border": "#2a3242",
+    "focus": "#ffffff",
+    "danger": "#ef5350",
+    "success": "#3ddc97",
+    "overlay": "#000000b3"
+  },
+  "space": {
+    "0": "0px",
+    "1": "4px",
+    "2": "8px",
+    "3": "12px",
+    "4": "16px",
+    "5": "24px",
+    "6": "32px",
+    "7": "48px",
+    "8": "64px"
+  },
+  "radius": {
+    "sm": "6px",
+    "md": "12px",
+    "lg": "20px",
+    "pill": "999px"
+  },
+  "font": {
+    "family": "'Inter', 'Roboto', system-ui, sans-serif",
+    "size-xs": "12px",
+    "size-sm": "14px",
+    "size-md": "16px",
+    "size-lg": "22px",
+    "size-xl": "32px",
+    "size-2xl": "48px",
+    "weight-regular": "400",
+    "weight-medium": "500",
+    "weight-bold": "700",
+    "line-tight": "1.15",
+    "line-normal": "1.4"
+  },
+  "motion": {
+    "fast": "120ms",
+    "normal": "200ms",
+    "slow": "320ms",
+    "ease": "cubic-bezier(0.2, 0, 0.2, 1)"
+  },
+  "focus": {
+    "ring-width": "3px",
+    "ring-offset": "3px"
+  },
+  "layout": {
+    "screen-padding": "24px",
+    "row-gap": "16px",
+    "card-width": "220px",
+    "card-height": "124px",
+    "tab-bar-height": "48px",
+    "content-max-width": "960px",
+    "banner-ratio": "0.5625",
+    "tablet-scale": "1"
+  }
+}
