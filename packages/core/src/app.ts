@@ -117,8 +117,10 @@ export function createApp(options: CreateAppOptions): App {
   // after that releases on arrival instead of parking a task nothing drains.
   let shutdownDrained = false;
   // Releases enrolled in flight outside the current pass, so a later stop()
-  // still waits for them and still reports their failure.
-  const lateReleases: Promise<void>[] = [];
+  // still waits for them and still reports their failure. The name rides
+  // along because a start() that gives up waiting records these names as the
+  // unconfirmed releases behind its refusal.
+  const lateReleases: { name: string; settled: Promise<void> }[] = [];
   // Names of late releases whose cleanup failed. A late failure that a stop()
   // waited for belongs to that stop's reported outcome, not only to the restart
   // refusal, so the running stop adds this list to app:stopped.failed. A new
@@ -188,9 +190,11 @@ export function createApp(options: CreateAppOptions): App {
   // to be visible to the prerequisite that transition re-checks. A one-shot
   // snapshot could not see them. Bounded like the drain pass - late releases
   // that keep enrolling further late releases cannot hold a transition open
-  // forever. Past the bound each remaining release still records its failure
-  // inside its own promise, so the restart refusal keeps working; only the
-  // waiting gives up there.
+  // forever. This wait serves stop(): past the bound it only stops waiting -
+  // each remaining release still records its failure inside its own promise,
+  // so the restart refusal keeps working. start() does not rely on this give-
+  // up: its own gate (runStartCycle below) refuses instead of arming modules
+  // over a release that never confirmed.
   const waitForLateReleases = (pass: number): Promise<void> => {
     if (lateReleases.length === 0) return Promise.resolve();
     if (pass >= MAX_DRAIN_PASSES) {
@@ -199,7 +203,79 @@ export function createApp(options: CreateAppOptions): App {
       });
       return Promise.resolve();
     }
-    return Promise.all(lateReleases.slice()).then(() => waitForLateReleases(pass + 1));
+    return Promise.all(lateReleases.map((entry) => entry.settled)).then(() =>
+      waitForLateReleases(pass + 1),
+    );
+  };
+  // The start gate: waits for every late release still in flight, then takes
+  // the decision. The wait and the decision share one synchronous step - the
+  // final in-flight check and startAll() cannot be separated by a microtask,
+  // so a release enrolled between the two cannot slip under the start, and a
+  // release that never confirms cannot be armed over either. Bounded like the
+  // drain pass: past the bound the remaining names are recorded as the
+  // unconfirmed releases behind the refusal, and the prerequisite check below
+  // refuses in this same step instead of starting.
+  const runStartCycle = (
+    initial: AppModule[] | undefined,
+    pass: number,
+  ): Promise<ModuleStartReport> => {
+    if (lateReleases.length > 0) {
+      if (pass >= MAX_DRAIN_PASSES) {
+        const unconfirmed = lateReleases.map((entry) => entry.name);
+        recordUnreleased(unconfirmed);
+        log.warn('late releases still in flight past the drain bound, start refused', {
+          releases: unconfirmed,
+        });
+        // Fall through: restartRefusal() below now sees these names and
+        // refuses in this same synchronous step.
+      } else {
+        return Promise.all(lateReleases.map((entry) => entry.settled)).then(() =>
+          runStartCycle(initial, pass + 1),
+        );
+      }
+    }
+    // The same prerequisite, re-checked where it actually counts: a stop
+    // queued before this start may only report its failed cleanup later,
+    // so the check above could not have seen it. Refusing here keeps the
+    // queued transition from reaching startAll with modules still holding
+    // their resources - it also runs before registerAll, so nothing partial
+    // is registered on the way out.
+    const blockedInQueue = restartRefusal();
+    if (blockedInQueue !== null) {
+      log.error('queued restart refused: stop failed while the start waited', {
+        modules: unreleasedModules,
+      });
+      throw new Error(blockedInQueue);
+    }
+    // Registration is part of the queued transition, not the synchronous
+    // call: start([A]) -> stop() -> start([B]) used to register B while the
+    // queued stopAll for A was still pending, letting startAll start B after
+    // cleanup was already scheduled (B never cleaned up). registerAll +
+    // startAll now form one atomic transition.
+    //
+    // A new cycle may enroll participants again, so the marker that a release
+    // pass already happened belongs to the cycle behind us - and so do any
+    // late failures it left behind, which are not this cycle's outcome.
+    shutdownDrained = false;
+    lateFailures.length = 0;
+    if (initial) modules.registerAll(initial);
+    return modules.startAll(platform.id, contextFor).then((report) => {
+      log.info('started', {
+        platform: platform.id,
+        modules: report.started.length,
+        failed: report.failed.length,
+      });
+      // 'app:ready' only after a clean startup: a failed required module
+      // means the foundation is broken, hosts must see 'app:failed' instead
+      // and render a startup error (never the ready path).
+      if (report.failed.length === 0) {
+        events.emit('app:ready', { platform });
+      } else {
+        const ids = report.failed.map((entry) => entry.id);
+        events.emit('app:failed', { platform, modules: ids });
+      }
+      return report;
+    });
   };
 
   const contextFor = (module: AppModule): ModuleContext => ({
@@ -239,62 +315,12 @@ export function createApp(options: CreateAppOptions): App {
       running = true;
       const id = ++transitionId;
 
-      const task = lifecycle
-        .then(() =>
-          // A release enrolled after this cycle's release pass releases on
-          // arrival, and its failure is recorded only when it settles. Wait
-          // for those - including ones enrolled while this wait was running -
-          // before re-checking the prerequisite below: a resource still being
-          // released must not slip between that check and startAll and leave
-          // this cycle armed twice.
-          waitForLateReleases(0),
-        )
-        .then(() => {
-          // The same prerequisite, re-checked where it actually counts: a stop
-          // queued before this start may only report its failed cleanup later,
-          // so the check above could not have seen it. Refusing here keeps the
-          // queued transition from reaching startAll with modules still holding
-          // their resources - it also runs before registerAll, so nothing partial
-          // is registered on the way out.
-          const blockedInQueue = restartRefusal();
-          if (blockedInQueue !== null) {
-            log.error('queued restart refused: stop failed while the start waited', {
-              modules: unreleasedModules,
-            });
-            throw new Error(blockedInQueue);
-          }
-          // Registration is part of the queued transition, not the synchronous
-          // call: start([A]) -> stop() -> start([B]) used to register B while the
-          // queued stopAll for A was still pending, letting startAll start B after
-          // cleanup was already scheduled (B never cleaned up). registerAll +
-          // startAll now form one atomic transition.
-          //
-          // A new cycle may enroll participants again, so the marker that a release
-          // pass already happened belongs to the cycle behind us - and so do any
-          // late failures it left behind, which are not this cycle's outcome.
-          shutdownDrained = false;
-          lateFailures.length = 0;
-          if (initial) modules.registerAll(initial);
-          return modules.startAll(platform.id, contextFor).then(
-            (report) => {
-              log.info('started', {
-                platform: platform.id,
-                modules: report.started.length,
-                failed: report.failed.length,
-              });
-              // 'app:ready' only after a clean startup: a failed required module
-              // means the foundation is broken, hosts must see 'app:failed' instead
-              // and render a startup error (never the ready path).
-              if (report.failed.length === 0) {
-                events.emit('app:ready', { platform });
-              } else {
-                const ids = report.failed.map((entry) => entry.id);
-                events.emit('app:failed', { platform, modules: ids });
-              }
-              return report;
-            },
-          );
-        });
+      // The queued transition runs through the start gate: it waits for every
+      // late release still in flight - including ones enrolled while the wait
+      // was running - and takes the prerequisite decision in the same
+      // synchronous step as startAll, so nothing in flight can slip under the
+      // start. See runStartCycle above.
+      const task = lifecycle.then(() => runStartCycle(initial, 0));
       lifecycle = task.then(
         () => undefined,
         () => undefined,
@@ -419,11 +445,12 @@ export function createApp(options: CreateAppOptions): App {
           for (let i = 0; i < failures.length; i += 1) lateFailures.push(failures[i]);
           return undefined;
         });
-        lateReleases.push(settled);
+        const late = { name: entry.name, settled };
+        lateReleases.push(late);
         // Always drop the settled promise from the list, cancelled or not: a
         // completed entry left behind would be awaited by every later stop().
         void settled.then(() => {
-          const at = lateReleases.indexOf(settled);
+          const at = lateReleases.indexOf(late);
           if (at >= 0) lateReleases.splice(at, 1);
         });
         return () => {

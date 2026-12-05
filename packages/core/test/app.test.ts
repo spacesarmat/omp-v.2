@@ -419,3 +419,132 @@ test('a cancel posted after enrollment cannot beat the release call made in the 
   await app.stop('after-boundary');
   assert.deepEqual(order, ['release', 'cancel']);
 });
+
+test('a release enrolled while the start gate is between wait passes is never armed over', async () => {
+  const app = createApp({});
+  await app.start([]);
+  await app.stop('first-cycle'); // closes the release pass
+
+  let finishParent: () => void = () => {};
+  let finishChild: () => void = () => {};
+  const parentRelease = new Promise<void>((resolve) => {
+    finishParent = resolve;
+  });
+  const childRelease = new Promise<void>((resolve) => {
+    finishChild = resolve;
+  });
+
+  // The parent's task, as it finishes, enrolls the child: the registration
+  // lands while the start gate is already waiting on the parent's list, so
+  // the child joins the wait from between two passes. A gate that decided
+  // after its wait resolved would arm the start over the in-flight child.
+  app.onShutdown('late:parent', () =>
+    parentRelease.then(() => {
+      app.onShutdown('late:child', () =>
+        childRelease.then(() => {
+          throw new Error('child release failed');
+        }),
+      );
+      // The parent itself releases cleanly; only the child is in flight.
+    }),
+  );
+
+  let decided = false;
+  const started = app.start([]).then(
+    () => {
+      decided = true;
+      return 'started';
+    },
+    () => {
+      decided = true;
+      return 'refused';
+    },
+  );
+
+  // Open the parent's gate: the parent finishes and enrolls the child while
+  // the gate is between passes. Two turns: the child's enrollment is queued
+  // before this checkpoint, so the checkpoint observes the gate already
+  // holding the child - the start must neither complete nor refuse yet.
+  finishParent();
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(decided, false);
+  assert.equal(app.isRunning(), true);
+
+  // The child fails: the gate waits for its outcome, records the failure, and
+  // refuses the start in the same step - the child never got armed over.
+  finishChild();
+  assert.equal(await started, 'refused');
+  assert.equal(app.isRunning(), false);
+});
+
+test('a start that exhausts its wait bound refuses instead of arming over in-flight releases', async () => {
+  const app = createApp({});
+  await app.start([]);
+  await app.stop('first-cycle'); // closes the release pass
+
+  // Each release, as it finishes, enrolls the next one: the list never runs
+  // empty while the gate is waiting, so the gate reaches its bound with one
+  // release still in flight. Past the bound it must refuse - a wait that
+  // merely gives up would let startAll arm a start over that release.
+  const gates: ((() => void) | undefined)[] = [];
+  const gate = (index: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      gates[index] = resolve;
+    });
+  const names = ['late:r1', 'late:r2', 'late:r3', 'late:r4', 'late:r5'];
+  const registerRelease = (index: number): void => {
+    const name = names[index];
+    if (name === undefined) return;
+    app.onShutdown(name, () =>
+      gate(index).then(() => {
+        // The next release enrolls from inside this task's resolution, so it
+        // joins the wait before this release settles. The last release
+        // enrolls nothing: its gate stays closed and it is the one still in
+        // flight when the bound runs out.
+        registerRelease(index + 1);
+      }),
+    );
+  };
+  registerRelease(0);
+
+  let decided = false;
+  const started = app.start([]).then(
+    () => {
+      decided = true;
+      return 'started';
+    },
+    () => {
+      decided = true;
+      return 'refused';
+    },
+  );
+
+  // Open the gates one at a time. The first three openings let each release
+  // finish and enroll the next while the gate walks passes 1..3 still
+  // finding the list non-empty. Each release task is called one microtask
+  // after its enrollment, so the checkpoint below (a macrotask) always runs
+  // after the next gate exists.
+  for (let i = 0; i < 3; i += 1) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const resolveGate = gates[i];
+    if (resolveGate === undefined) throw new Error(`gate ${i} was never enrolled`);
+    resolveGate();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    assert.equal(decided, false);
+  }
+
+  // The fourth opening finishes late:r4 and enrolls late:r5; the gate reaches
+  // pass 4 with late:r5 still in flight - the bound is exhausted there.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  const lastGate = gates[3];
+  if (lastGate === undefined) throw new Error('gate 3 was never enrolled');
+  lastGate();
+
+  // The bound is exhausted: the start is refused on the unconfirmed release
+  // name, the app is not running, and the refusal is recorded - a later start
+  // is refused too, even with no new release enrolled.
+  assert.equal(await started, 'refused');
+  assert.equal(app.isRunning(), false);
+  await assert.rejects(app.start([]), /restart refused/);
+});
