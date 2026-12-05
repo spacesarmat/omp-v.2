@@ -591,3 +591,93 @@ test('a stop queued behind a refused restart does not re-clean the previous cycl
   assert.equal(payloads[0].reason, 'first-cycle');
   assert.equal(app.isRunning(), false);
 });
+
+test('a cancel posted after the drain batch left the queue is still honored', async () => {
+  const app = createApp({});
+  const ran: string[] = [];
+
+  // The victim is enrolled first and the blocker second: the drain copies the
+  // queue out in reverse order, so the blocker runs first and the victim
+  // second. A cancel between the two lands after the batch already left the
+  // queue, where splicing the queue cannot reach the victim anymore.
+  const cancelVictim = app.onShutdown('victim', () => {
+    ran.push('victim');
+  });
+  let enterBlocker: () => void = () => {};
+  let finishBlocker: () => void = () => {};
+  const blockerEntered = new Promise<void>((resolve) => {
+    enterBlocker = resolve;
+  });
+  const blockerGate = new Promise<void>((resolve) => {
+    finishBlocker = resolve;
+  });
+  app.onShutdown('blocker', () => {
+    enterBlocker();
+    return blockerGate;
+  });
+
+  await app.start([]); // Arms the cycle; no modules to clean up.
+  const stopped = app.stop();
+
+  // The blocker's release has begun and is gated: the batch was copied out of
+  // the queue already, so this cancel cannot reach the victim by splicing.
+  await blockerEntered;
+  cancelVictim();
+  finishBlocker();
+  await stopped;
+
+  // The cancel is still honored: the victim never began, so it never runs. A
+  // cancel that only splices the (already empty) queue would let it run.
+  assert.deepEqual(ran, []);
+});
+
+test('a sink that empties the shutdown failure payload cannot lift the restart refusal', async () => {
+  const corrupted: string[][] = [];
+  const app = createApp({
+    sink(record) {
+      if (record.message !== 'shutdown cleanup failed after this cycle stopped') return;
+      const data = record.data as { tasks?: string[] } | undefined;
+      if (!data?.tasks) return;
+      corrupted.push(data.tasks.slice());
+      // The payload is a copy: emptying the list this sink is handed damages
+      // the log record only, never the failure list stop() records.
+      data.tasks.length = 0;
+    },
+  });
+  await app.start([tracked([], 'mod1')]);
+  await app.stop('first-cycle'); // registers mod1, then cleans up and closes the release pass
+
+  // The hostile manifest getter runs inside registerAll's validation: the
+  // cycle has already reset the drained marker, so the enrollment parks in
+  // the shutdown queue - and the duplicate id rejects the batch atomically,
+  // leaving the cycle unarmed.
+  const hostile: AppModule = {
+    manifest: {
+      get id(): string {
+        app.onShutdown('bad', () => {
+          throw new Error('bad release failed');
+        });
+        return 'mod1';
+      },
+      name: 'hostile',
+      version: '0.0.0',
+      platforms: 'all',
+    },
+    start: () => {},
+  };
+
+  // Queued, not awaited: the stop below runs behind the refused start and
+  // finds the cycle unarmed, so its drain takes the not-armed branch.
+  const refused = app.start([hostile]);
+  const stopped = app.stop();
+
+  await assert.rejects(refused, /duplicate module id/);
+  await stopped;
+
+  // The sink saw the failure list exactly once - and emptying the payload it
+  // was handed cannot erase the recorded failure: the refusal below stands.
+  assert.equal(corrupted.length, 1);
+  assert.deepEqual(corrupted[0], ['bad']);
+  await assert.rejects(app.start([]), /\[omp:app\] restart refused/);
+  assert.equal(app.isRunning(), false);
+});

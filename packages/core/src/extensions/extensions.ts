@@ -79,14 +79,26 @@ export function startExtensions(app: App): Promise<ExtensionStartReport> {
     // that succeeded without its disposer captured; a rejected setup rejects
     // the capture and drops the task, keeping "setup failed: no release task".
     let disposer: (() => void | Promise<void>) | undefined;
+    let disposeReadError: unknown;
+    let disposeReadFailed = false;
     const acquired = ready.then(() => {
-      disposer = extension.dispose;
+      try {
+        disposer = extension.dispose;
+      } catch (error) {
+        // A getter that throws after successful setup is not a setup failure:
+        // keep the enrollment alive and surface the read error through the
+        // shutdown task so the stop reports it and blocks restart.
+        disposeReadFailed = true;
+        disposeReadError = error;
+      }
     });
     // A release that finds no disposer (setup() assigned none) completes the
-    // task without action.
+    // task without action. A disposer read that threw is re-thrown here so the
+    // stop records the failure instead of silently dropping the enrollment.
     app.onShutdown(
       'ext:' + id,
       () => {
+        if (disposeReadFailed) throw disposeReadError;
         if (!disposer) return undefined;
         return disposer.call(extension);
       },

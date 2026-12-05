@@ -113,8 +113,15 @@ export function createApp(options: CreateAppOptions): App {
         unreleasedModules.join(', ');
   // Shutdown participants enrolled by name: an extension that acquired resources
   // in setup() hands its release task to core, so stop() owns it and reports a
-  // failure the same way it reports a module whose cleanup failed.
-  const shutdownTasks: { name: string; task: () => void | Promise<void> }[] = [];
+  // failure the same way it reports a module whose cleanup failed. `active`
+  // rides on the entry so a cancel that lands after the batch was copied out
+  // of this queue is still honored: releaseTask re-checks it in the same step
+  // that calls the task.
+  const shutdownTasks: {
+    name: string;
+    task: () => void | Promise<void>;
+    active: boolean;
+  }[] = [];
   // True once the current stopped cycle has had its release pass. Enrollment
   // after that releases on arrival instead of parking a task nothing drains.
   let shutdownDrained = false;
@@ -189,9 +196,13 @@ export function createApp(options: CreateAppOptions): App {
     }
     const batch = shutdownTasks.slice().reverse();
     shutdownTasks.length = 0;
-    return sequence(batch, (entry) => releaseTask(entry, failures)).then(() =>
-      drainShutdownTasks(failures, pass + 1),
-    );
+    // The cancel check runs in the same step that calls the task, exactly like
+    // the late-release path: an entry cancelled after this batch was copied
+    // out of the queue is skipped instead of running a release the caller
+    // already withdrew.
+    return sequence(batch, (entry) =>
+      releaseTask(entry, failures, () => !entry.active),
+    ).then(() => drainShutdownTasks(failures, pass + 1));
   };
   // Waiting for late releases repeats while more keep arriving: a release
   // enrolled while a stop()/start() was already waiting must still finish
@@ -373,7 +384,7 @@ export function createApp(options: CreateAppOptions): App {
               if (failures.length === 0) return undefined;
               recordUnreleased(failures);
               log.warn('shutdown cleanup failed after this cycle stopped', {
-                tasks: failures,
+                tasks: failures.slice(),
               });
               return undefined;
             });
@@ -405,7 +416,7 @@ export function createApp(options: CreateAppOptions): App {
             .then(() => {
               if (failures.length > 0) {
                 log.warn('shutdown cleanup failed after this cycle stopped', {
-                  tasks: failures,
+                  tasks: failures.slice(),
                 });
               }
               return failures;
@@ -463,6 +474,7 @@ export function createApp(options: CreateAppOptions): App {
       const entry = {
         name: typeof name === 'string' && name !== '' ? name : '<unnamed>',
         task,
+        active: true,
       };
       if (ready) {
         let finish: () => void = () => {};
@@ -521,10 +533,9 @@ export function createApp(options: CreateAppOptions): App {
         };
       }
       shutdownTasks.push(entry);
-      let active = true;
       return () => {
-        if (!active) return;
-        active = false;
+        if (!entry.active) return;
+        entry.active = false;
         const at = shutdownTasks.indexOf(entry);
         if (at >= 0) shutdownTasks.splice(at, 1);
       };

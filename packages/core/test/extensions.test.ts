@@ -329,12 +329,19 @@ test('a disposer registered after the release pass still runs exactly once', asy
   const app = createApp({});
   const disposals: string[] = [];
   let finishSetup: (() => void) | null = null;
+  let lateSetupOpened = false;
   registerExtension({
     manifest: { id: 'late-ext', name: 'late-ext', version: '0.0.0' },
-    setup: () =>
-      new Promise<void>((resolve) => {
+    setup: () => {
+      // The registry is shared by the tests in this file, so this extension
+      // is set up again by a later test: only the first one is gated, like
+      // slow-ext above - an unguarded gated setup would hang that test.
+      if (lateSetupOpened) return undefined;
+      lateSetupOpened = true;
+      return new Promise<void>((resolve) => {
         finishSetup = resolve;
-      }),
+      });
+    },
     dispose: () => {
       disposals.push('late-ext');
     },
@@ -357,4 +364,46 @@ test('a disposer registered after the release pass still runs exactly once', asy
   assert.deepEqual(disposals, ['late-ext']);
   await app.stop('again');
   assert.deepEqual(disposals, ['late-ext']);
+});
+
+test('a dispose read that throws after a successful setup is reported by app.stop', async () => {
+  const app = createApp({});
+  const calls: string[] = [];
+  const hostileGetter: Extension = {
+    manifest: { id: 'hostile-getter-ext', name: 'hostile-getter-ext', version: '0.0.0' },
+    setup: () => {
+      calls.push('setup:hostile-getter');
+    },
+    get dispose(): () => void {
+      // Reading the disposer must not silently drop the enrollment: setup()
+      // succeeded and may own resources, so the read error has to surface
+      // through the shutdown task instead of vanishing with the task.
+      throw new Error('dispose read failed');
+    },
+  };
+  registerExtension(hostileGetter);
+
+  const payloads: string[][] = [];
+  const off = app.events.on('app:stopped', (payload) => {
+    payloads.push(payload.failed);
+  });
+
+  const report = await startExtensions(app);
+  // The shared registry re-runs every earlier test's extensions too, so this
+  // test's assertions stay on its own ids only.
+  assert.ok(report.started.indexOf('hostile-getter-ext') >= 0, 'setup must have run');
+
+  await app.start();
+  await app.stop('test');
+  off();
+
+  assert.deepEqual(calls, ['setup:hostile-getter']);
+  assert.equal(payloads.length, 1);
+  // The read error joins the stop's outcome like any other failed release:
+  // dropping the enrollment instead would leak the setup's resources unseen.
+  assert.ok(
+    payloads[0].indexOf('ext:hostile-getter-ext') >= 0,
+    'the dispose read error must join the stop outcome',
+  );
+  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
 });
