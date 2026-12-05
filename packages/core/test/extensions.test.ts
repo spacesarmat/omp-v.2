@@ -113,6 +113,67 @@ test('extension dispose runs inside app.stop and its failure joins app:stopped',
   await assert.rejects(app.start(), /\[omp:app\] restart refused/);
 });
 
+test('a disposer assigned inside setup() is still run by app.stop', async () => {
+  const app = createApp({});
+  const calls: string[] = [];
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const selfAssigning: Extension = {
+    manifest: { id: 'self-ext', name: 'self-ext', version: '0.0.0' },
+    setup: () => {
+      calls.push('setup:self');
+      // The extension only owns its release handle once setup() has run, so
+      // core must read dispose inside the release task instead of snapshotting
+      // it before setup(). The unref keeps a regression from hanging the run.
+      const handle = setInterval(() => {}, 1000);
+      (handle as { unref?: () => void }).unref?.();
+      timer = handle;
+      (selfAssigning as { dispose?: () => void }).dispose = () => {
+        if (timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
+        calls.push('dispose:self');
+      };
+    },
+  };
+  registerExtension(selfAssigning);
+
+  const report = await startExtensions(app);
+  assert.ok(report.started.indexOf('self-ext') >= 0, 'setup must have run');
+
+  await app.start();
+  await app.stop('self-assigned');
+
+  // The timer setup() created is gone: its disposer was enrolled before
+  // setup() ran, yet read at release time, when setup() had assigned it.
+  assert.deepEqual(calls, ['setup:self', 'dispose:self']);
+});
+
+test('an extension without a disposer releases as a clean no-op', async () => {
+  const app = createApp({});
+  const payloads: string[][] = [];
+  const quiet: Extension = {
+    manifest: { id: 'quiet-ext', name: 'quiet-ext', version: '0.0.0' },
+    setup: () => {},
+  };
+  registerExtension(quiet);
+
+  const report = await startExtensions(app);
+  assert.ok(report.started.indexOf('quiet-ext') >= 0, 'setup must have run');
+
+  const off = app.events.on('app:stopped', (payload) => {
+    payloads.push(payload.failed);
+  });
+  await app.start();
+  await app.stop('quiet-release');
+  off();
+
+  // Enrollment is unconditional now, so a missing disposer must complete the
+  // task without action instead of turning into a failed release.
+  assert.equal(payloads.length, 1);
+  assert.ok(payloads[0].indexOf('ext:quiet-ext') < 0, 'a missing disposer is not a failure');
+});
+
 test('an extension whose setup failed never gets a release task', async () => {
   const app = createApp({});
   const calls: string[] = [];

@@ -71,8 +71,19 @@ export function startExtensions(app: App): Promise<ExtensionStartReport> {
     // Track the setup before invoking extension code, which may itself start a
     // shutdown. The disposer becomes eligible only after successful setup.
     const ready = Promise.resolve().then(() => extension.setup(app));
-    const release = extension.dispose;
-    if (release) app.onShutdown('ext:' + id, () => release.call(extension), ready);
+    // Read dispose inside the release task, not here: setup() may assign
+    // this.dispose only when it runs, after this registration was made. The
+    // enrollment is unconditional; a release that finds no disposer completes
+    // the task without action.
+    app.onShutdown(
+      'ext:' + id,
+      () => {
+        const release = extension.dispose;
+        if (!release) return undefined;
+        return release.call(extension);
+      },
+      ready,
+    );
     return ready.then(
       () => {
         report.started.push(id);
