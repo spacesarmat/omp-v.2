@@ -221,22 +221,118 @@ test('cleanup enrolled by a start that later rejected still runs, exactly once',
 test('a disposer enrolled after the release pass still runs exactly once', async () => {
   const app = createApp({});
   const ran: string[] = [];
+  let finishRelease: () => void = () => {};
+  const releaseInFlight = new Promise<void>((resolve) => {
+    finishRelease = resolve;
+  });
 
   // Nothing has run, so this stop only closes the release pass of the stopped cycle.
   await app.stop('before-any-start');
 
-  app.onShutdown('late:socket', () => {
-    ran.push('late:socket');
-    throw new Error('late release failed');
+  app.onShutdown('late:socket', () =>
+    releaseInFlight.then(() => {
+      ran.push('late:socket');
+      throw new Error('late release failed');
+    }),
+  );
+
+  // A stop() waits for a release that started outside its own pass: it must
+  // not resolve while that release is still in flight.
+  let stopReturned = false;
+  const stopped = app.stop('wait-for-late-release').then(() => {
+    stopReturned = true;
   });
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(stopReturned, false);
 
-  // A stop() still waits for a release that started outside its own pass, and the
-  // failure it reported is what the next start is refused on: the resource may
-  // still be held, and the release must not happen a second time either.
-  await app.stop('wait-for-late-release');
+  finishRelease();
+  await stopped;
+  assert.equal(stopReturned, true);
   assert.deepEqual(ran, ['late:socket']);
-  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
 
+  // The failure it reported is what the next start is refused on: the resource
+  // may still be held, and the release must not happen a second time either.
+  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
   await app.stop('again');
   assert.deepEqual(ran, ['late:socket']);
+});
+
+test('a start queued behind a late cleanup waits for its outcome', async () => {
+  const app = createApp({});
+  await app.start([]);
+  await app.stop('first-cycle'); // closes the release pass
+
+  let finishRelease: () => void = () => {};
+  const releaseOutcome = new Promise<void>((_resolve, reject) => {
+    finishRelease = () => reject(new Error('late release failed'));
+  });
+  app.onShutdown('late:socket', () => releaseOutcome);
+
+  // Neither the repeated stop() nor the next start() may pass while the release
+  // is still in flight: the start must see the failure that release records.
+  const stopped = app.stop('while-late-release');
+  const started = app.start([]).then(
+    () => 'started',
+    () => 'refused',
+  );
+
+  finishRelease();
+  await stopped;
+  assert.equal(await started, 'refused');
+  assert.equal(app.isRunning(), false);
+});
+
+test('a late release cancelled before it starts never runs', async () => {
+  const app = createApp({});
+  await app.stop('before-any-start'); // closes the release pass
+
+  const ran: string[] = [];
+  const cancel = app.onShutdown('late:cancelled', () => {
+    ran.push('late:cancelled');
+  });
+  cancel();
+
+  await app.stop('after-cancel');
+  assert.deepEqual(ran, []);
+});
+
+test('a late release that already started cannot be cancelled out of the outcome', async () => {
+  const app = createApp({});
+  await app.stop('before-any-start'); // closes the release pass
+
+  const ran: string[] = [];
+  const cancel = app.onShutdown('late:started', () => {
+    ran.push('late:started');
+    throw new Error('late release failed');
+  });
+  // One macrotask: the deferred release has definitely started, so cancelling
+  // now cannot revoke it - it runs, its failure is recorded, and a start that
+  // would re-acquire the resource is refused.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  cancel();
+
+  await app.stop('wait-for-started-release');
+  assert.deepEqual(ran, ['late:started']);
+  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
+});
+
+test('an unnamed shutdown participant is still recorded when its release fails', async () => {
+  const app = createApp({});
+  await app.start([]);
+  app.onShutdown('', () => {
+    throw new Error('nameless release failed');
+  });
+
+  const seen: string[][] = [];
+  const off = app.events.on('app:stopped', (payload) => {
+    seen.push(payload.failed.slice());
+  });
+  await app.stop('nameless');
+  off();
+
+  // The whole reported list is checked, not membership of one element: an
+  // empty name must not make a failed release invisible to the outcome, and
+  // the recorded failure is what the next start is refused on.
+  assert.deepEqual(seen, [['<unnamed>']]);
+  await assert.rejects(app.start(), /\[omp:app\] restart refused/);
 });

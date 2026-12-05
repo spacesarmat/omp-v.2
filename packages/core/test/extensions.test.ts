@@ -192,10 +192,12 @@ test('a disposer registered after the release pass still runs exactly once', asy
   await app.stop('before-setup-finished');
   finishSetup();
   await settingUp;
-  assert.deepEqual(disposals, ['late-ext']);
 
-  // A stop() still waits for a release that started outside its own pass.
+  // A stop() waits for a release that started outside its own pass: by the
+  // time it resolves, the deferred disposal has run - exactly once, and no
+  // later stop repeats it.
   await app.stop('wait-for-late-release');
+  assert.deepEqual(disposals, ['late-ext']);
   await app.stop('again');
   assert.deepEqual(disposals, ['late-ext']);
 });

@@ -185,11 +185,11 @@ test('stopAll with a platform releases in the reverse of dependency order', asyn
     },
   });
 
-  // Registered provider-first on purpose: reverse registration order used to
-  // release the provider before the modules that still needed it during stop.
-  registry.register(node('provider'));
-  registry.register(node('middle', ['provider']));
+  // Registered leaf-first on purpose: the reverse release order must come from
+  // the dependency graph, not from a registration order that happens to help.
   registry.register(node('leaf', ['middle', 'provider']));
+  registry.register(node('middle', ['provider']));
+  registry.register(node('provider'));
 
   const failedIds = await registry.stopAll('webos');
 
@@ -239,4 +239,27 @@ test('stopAll also releases modules this platform filters out', async () => {
   assert.equal(order.length, 2);
   assert.ok(order.indexOf('ui') >= 0);
   assert.ok(order.indexOf('android-cast') >= 0);
+});
+
+test('stopAll releases a filtered-out module whose id collides with Object.prototype', async () => {
+  const registry = new ModuleRegistry();
+  const order: string[] = [];
+  const node = (id: string, platforms: 'all' | string[]): AppModule => ({
+    manifest: { id, name: id, version: '0.0.0', platforms },
+    start: () => {},
+    stop: () => {
+      order.push(id);
+    },
+  });
+
+  // "toString" is a legal module id (validation only rejects blank ones), so an
+  // existence check written as an object property would see the inherited
+  // function and silently drop this module from the release pass.
+  registry.register(node('toString', ['android-phone']));
+  registry.register(node('ui', 'all'));
+
+  const failedIds = await registry.stopAll('webos');
+
+  assert.deepEqual(failedIds, []);
+  assert.deepEqual(order, ['ui', 'toString']);
 });

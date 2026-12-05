@@ -93,9 +93,12 @@ export function createApp(options: CreateAppOptions): App {
   // that keeps an unreleased resource from being armed a second time.
   let unreleasedModules: string[] = [];
   const recordUnreleased = (ids: string[]): void => {
+    // Every entry counts: a failed release must never be invisible to the
+    // refusal just because the participant's name was blank. Names are
+    // normalised at enrollment so an empty one can never reach this list.
     for (let i = 0; i < ids.length; i += 1) {
       const id = ids[i];
-      if (id && unreleasedModules.indexOf(id) < 0) unreleasedModules.push(id);
+      if (unreleasedModules.indexOf(id) < 0) unreleasedModules.push(id);
     }
   };
   // Single source of the refusal reason, so the check at the synchronous call
@@ -141,7 +144,13 @@ export function createApp(options: CreateAppOptions): App {
   // left over is recorded like any other release that did not happen.
   const MAX_DRAIN_PASSES = 4;
   const drainShutdownTasks = (failures: string[], pass: number): Promise<void> => {
-    if (shutdownTasks.length === 0) return Promise.resolve();
+    if (shutdownTasks.length === 0) {
+      // Close the pass at the exact moment the queue is seen empty. Flipping
+      // the flag after this promise resolves would leave a window where a late
+      // enrollment is parked in a list that nothing drains again.
+      shutdownDrained = true;
+      return Promise.resolve();
+    }
     if (pass >= MAX_DRAIN_PASSES) {
       for (let i = 0; i < shutdownTasks.length; i += 1) {
         const left = shutdownTasks[i];
@@ -151,6 +160,7 @@ export function createApp(options: CreateAppOptions): App {
         tasks: shutdownTasks.slice().map((entry) => entry.name),
       });
       shutdownTasks.length = 0;
+      shutdownDrained = true;
       return Promise.resolve();
     }
     const batch = shutdownTasks.slice().reverse();
@@ -197,50 +207,59 @@ export function createApp(options: CreateAppOptions): App {
       running = true;
       const id = ++transitionId;
 
-      const task = lifecycle.then(() => {
-        // The same prerequisite, re-checked where it actually counts: a stop
-        // queued before this start may only report its failed cleanup later,
-        // so the check above could not have seen it. Refusing here keeps the
-        // queued transition from reaching startAll with modules still holding
-        // their resources - it also runs before registerAll, so nothing partial
-        // is registered on the way out.
-        const blockedInQueue = restartRefusal();
-        if (blockedInQueue !== null) {
-          log.error('queued restart refused: stop failed while the start waited', {
-            modules: unreleasedModules,
-          });
-          throw new Error(blockedInQueue);
-        }
-        // Registration is part of the queued transition, not the synchronous
-        // call: start([A]) -> stop() -> start([B]) used to register B while the
-        // queued stopAll for A was still pending, letting startAll start B after
-        // cleanup was already scheduled (B never cleaned up). registerAll +
-        // startAll now form one atomic transition.
-        //
-        // A new cycle may enroll participants again, so the marker that a release
-        // pass already happened belongs to the cycle behind us.
-        shutdownDrained = false;
-        if (initial) modules.registerAll(initial);
-        return modules.startAll(platform.id, contextFor).then(
-          (report) => {
-            log.info('started', {
-              platform: platform.id,
-              modules: report.started.length,
-              failed: report.failed.length,
+      const task = lifecycle
+        .then(() =>
+          // A release enrolled after this cycle's release pass releases on
+          // arrival, and its failure is recorded only when it settles. Wait
+          // for those before re-checking the prerequisite below: a resource
+          // still being released must not slip between that check and
+          // startAll and leave this cycle armed twice.
+          Promise.all(lateReleases.slice()),
+        )
+        .then(() => {
+          // The same prerequisite, re-checked where it actually counts: a stop
+          // queued before this start may only report its failed cleanup later,
+          // so the check above could not have seen it. Refusing here keeps the
+          // queued transition from reaching startAll with modules still holding
+          // their resources - it also runs before registerAll, so nothing partial
+          // is registered on the way out.
+          const blockedInQueue = restartRefusal();
+          if (blockedInQueue !== null) {
+            log.error('queued restart refused: stop failed while the start waited', {
+              modules: unreleasedModules,
             });
-            // 'app:ready' only after a clean startup: a failed required module
-            // means the foundation is broken, hosts must see 'app:failed' instead
-            // and render a startup error (never the ready path).
-            if (report.failed.length === 0) {
-              events.emit('app:ready', { platform });
-            } else {
-              const ids = report.failed.map((entry) => entry.id);
-              events.emit('app:failed', { platform, modules: ids });
-            }
-            return report;
-          },
-        );
-      });
+            throw new Error(blockedInQueue);
+          }
+          // Registration is part of the queued transition, not the synchronous
+          // call: start([A]) -> stop() -> start([B]) used to register B while the
+          // queued stopAll for A was still pending, letting startAll start B after
+          // cleanup was already scheduled (B never cleaned up). registerAll +
+          // startAll now form one atomic transition.
+          //
+          // A new cycle may enroll participants again, so the marker that a release
+          // pass already happened belongs to the cycle behind us.
+          shutdownDrained = false;
+          if (initial) modules.registerAll(initial);
+          return modules.startAll(platform.id, contextFor).then(
+            (report) => {
+              log.info('started', {
+                platform: platform.id,
+                modules: report.started.length,
+                failed: report.failed.length,
+              });
+              // 'app:ready' only after a clean startup: a failed required module
+              // means the foundation is broken, hosts must see 'app:failed' instead
+              // and render a startup error (never the ready path).
+              if (report.failed.length === 0) {
+                events.emit('app:ready', { platform });
+              } else {
+                const ids = report.failed.map((entry) => entry.id);
+                events.emit('app:failed', { platform, modules: ids });
+              }
+              return report;
+            },
+          );
+        });
       lifecycle = task.then(
         () => undefined,
         () => undefined,
@@ -260,30 +279,35 @@ export function createApp(options: CreateAppOptions): App {
       if (!running) {
         // Join the pending shutdown instead of resolving early: the first stop
         // may still be draining module cleanup, and a caller must observe it
-        // before assuming resources were released.
+        // before assuming resources were released. This cleanup is itself a
+        // queued lifecycle transition, so a start() that arrives next lines up
+        // behind it: its in-queue prerequisite check then sees either a
+        // completed release or the failure that release recorded.
         //
         // A participant enrolled after that pass - by a setup() that resolved
         // late, or by a start() whose transition rejected after enrolling it -
         // still gets released here. It happened after this cycle's app:stopped,
         // so its failure is recorded and logged rather than reported a second
         // time: the exit hook that reads app:stopped consumes it once.
-        return lifecycle
+        const task = lifecycle
           .then(() => {
             const failures: string[] = [];
             return drainShutdownTasks(failures, 0).then(() => {
-              // From here the stopped cycle has had its release pass, so a
-              // participant that shows up later is released on arrival rather
-              // than parked in a list nothing will drain.
-              shutdownDrained = true;
               if (failures.length === 0) return undefined;
               recordUnreleased(failures);
               log.warn('shutdown cleanup failed after this cycle stopped', {
                 tasks: failures,
               });
+              return undefined;
             });
           })
           .then(() => Promise.all(lateReleases.slice()))
           .then(() => undefined);
+        lifecycle = task.then(
+          () => undefined,
+          () => undefined,
+        );
+        return task;
       }
       running = false;
       const task = lifecycle.then(() =>
@@ -298,10 +322,7 @@ export function createApp(options: CreateAppOptions): App {
           // repeats while enrollment keeps arriving, so a disposer registered
           // during this shutdown still joins it.
           return drainShutdownTasks(failures, 0)
-            .then(() => {
-              shutdownDrained = true;
-              return Promise.all(lateReleases.slice());
-            })
+            .then(() => Promise.all(lateReleases.slice()))
             .then(() => {
               const incomplete = failedIds.concat(failures);
               if (failedIds.length > 0) {
@@ -333,28 +354,39 @@ export function createApp(options: CreateAppOptions): App {
     },
 
     onShutdown(name: string, task: () => void | Promise<void>): () => void {
-      const entry = { name, task };
+      // An unnamed participant must still be accountable: it is recorded under
+      // a fixed marker, so a failing release cannot hide behind a blank name.
+      const entry = {
+        name: typeof name === 'string' && name !== '' ? name : '<unnamed>',
+        task,
+      };
       if (shutdownDrained) {
         // Enrollment after this cycle's release pass: run it now rather than park
         // it in a list no stop() is obliged to drain, and keep the promise so the
-        // next stop() waits for it. Its failure is recorded here, inside that
-        // same promise, so a stop() awaiting it sees the refusal in place.
+        // next stop()/start() waits for it. Its failure is recorded here, inside
+        // that same promise, so a stop() awaiting it sees the refusal in place.
         const failures: string[] = [];
-        const settled = releaseTask(entry, failures).then(() => {
-          if (failures.length === 0) return undefined;
-          recordUnreleased(failures);
-          return undefined;
-        });
+        let cancelled = false;
+        // The release starts on the next microtask so the returned function keeps
+        // its promise to "drop the task": cancelled before it started, it never
+        // runs. Once it has started, cancellation cannot revoke a release - it
+        // completes, is recorded, and leaves the bookkeeping list on its own.
+        const settled = Promise.resolve()
+          .then(() => (cancelled ? undefined : releaseTask(entry, failures)))
+          .then(() => {
+            if (failures.length === 0) return undefined;
+            recordUnreleased(failures);
+            return undefined;
+          });
         lateReleases.push(settled);
-        let remembered = true;
+        // Always drop the settled promise from the list, cancelled or not: a
+        // completed entry left behind would be awaited by every later stop().
         void settled.then(() => {
-          if (!remembered) return;
-          remembered = false;
           const at = lateReleases.indexOf(settled);
           if (at >= 0) lateReleases.splice(at, 1);
         });
         return () => {
-          remembered = false;
+          cancelled = true;
         };
       }
       shutdownTasks.push(entry);

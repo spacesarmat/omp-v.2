@@ -83,10 +83,12 @@ export class ModuleRegistry {
       else skipped.push({ id: manifest.id, reason: 'platform:' + platform });
     });
 
-    const activeIds: Record<string, boolean> = {};
+    // Set, not an object: a module id is user input ("toString" is legal), and
+    // a property lookup on a plain object would answer from Object.prototype.
+    const activeIds = new Set<string>();
     for (let i = 0; i < active.length; i += 1) {
       const module = active[i];
-      if (module) activeIds[module.manifest.id] = true;
+      if (module) activeIds.add(module.manifest.id);
     }
 
     const ordered: AppModule[] = [];
@@ -115,7 +117,7 @@ export class ModuleRegistry {
             '[omp:modules] module "' + id + '" requires unknown module "' + dependencyId + '"',
           );
         }
-        if (!activeIds[dependencyId]) {
+        if (!activeIds.has(dependencyId)) {
           throw new Error(
             '[omp:modules] module "' +
               id +
@@ -224,14 +226,16 @@ export class ModuleRegistry {
     // from ever deciding that a cleanup is skipped.
     const every = this.list().reverse();
     if (ordered.length !== every.length) {
-      const planned: Record<string, boolean> = {};
+      // Set, not an object: a module id like "toString" would answer through
+      // Object.prototype and silently drop that module from the release pass.
+      const planned = new Set<string>();
       for (let i = 0; i < ordered.length; i += 1) {
         const entry = ordered[i];
-        if (entry) planned[entry.manifest.id] = true;
+        if (entry) planned.add(entry.manifest.id);
       }
       for (let i = 0; i < every.length; i += 1) {
         const extra = every[i];
-        if (extra && !planned[extra.manifest.id]) ordered.push(extra);
+        if (extra && !planned.has(extra.manifest.id)) ordered.push(extra);
       }
     }
     const modules = ordered;
