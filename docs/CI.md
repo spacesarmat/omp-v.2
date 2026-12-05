@@ -27,7 +27,7 @@ npm run hooks:install     # git config core.hooksPath .githooks
 
 Запускается на `push` в `main`, на любом `pull_request` и вручную
 (`workflow_dispatch`). Параллельные запуски одной ветки отменяются
-(`concurrency`).
+(`concurrency`): the group key is `ci-` + `github.ref` - for a PR run that is `refs/pull/<N>/merge` (per-PR, no branch name in the key), for pushes only `refs/heads/main`; so runs of different PRs can never share a group, and a new push only replaces the previous run of its own PR (last push wins).
 
 ## Вариант 1. Локально без Docker (рекомендуется)
 
@@ -87,7 +87,7 @@ gh run watch
 
 ## Что имеет смысл добавить дальше
 
-- кэш Gradle/SPM уже частично покрыт `gradle/actions/setup-gradle`;
+- Gradle/SPM cache: now fully enabled - cache writes on every branch + `--build-cache` (measured 2026-12-04: Gradle phase 1m54s -> 16s, 19 tasks from cache, whole PR check ~180s -> ~70s);
 - отдельная джоба `tokens-freshness`: `npm run tokens && git diff --exit-code` —
   ловит забытую регенерацию (сейчас генерируемые файлы в git не входят);
 - линтер Markdown/YAML (`lychee`, `yamllint`) — когда появится CI-бюджет;
