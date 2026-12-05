@@ -48,9 +48,11 @@ export interface App {
    * cleanup, in the order opposite to enrollment, and a failure joins the same
    * list app:stopped reports, so a non-module owner of resources is not invisible
    * to the application-wide shutdown result. Returns a function that drops the
-   * task again.
+   * task again. If ready is supplied, enrollment waits for it to fulfill;
+   * rejection drops the task. A restart waits for pending enrollments from
+   * the stopped cycle, even when stop() has already returned.
    */
-  onShutdown(name: string, task: () => void | Promise<void>): () => void;
+  onShutdown(name: string, task: () => void | Promise<void>, ready?: Promise<void>): () => void;
 }
 
 const EMPTY_REPORT: ModuleStartReport = { started: [], skipped: [], failed: [] };
@@ -120,7 +122,9 @@ export function createApp(options: CreateAppOptions): App {
   // still waits for them and still reports their failure. The name rides
   // along because a start() that gives up waiting records these names as the
   // unconfirmed releases behind its refusal.
-  const lateReleases: { name: string; settled: Promise<void> }[] = [];
+  type PendingRelease = { name: string; settled: Promise<void> };
+  const lateReleases: PendingRelease[] = [];
+  const pendingEnrollments: PendingRelease[] = [];
   // Names of late releases whose cleanup failed. A late failure that a stop()
   // waited for belongs to that stop's reported outcome, not only to the restart
   // refusal, so the running stop adds this list to app:stopped.failed. A new
@@ -207,9 +211,10 @@ export function createApp(options: CreateAppOptions): App {
       waitForLateReleases(pass + 1),
     );
   };
-  // The start gate: waits for every late release still in flight, then takes
-  // the decision. The wait and the decision share one synchronous step - the
-  // final in-flight check and startAll() cannot be separated by a microtask,
+  // The start gate also waits for setups from the stopped cycle that have
+  // yet to enroll their disposers. Until the gate opens, those disposers
+  // enroll as late releases and the next pass waits for them. The final
+  // in-flight check and startAll() cannot be separated by a microtask,
   // so a release enrolled between the two cannot slip under the start, and a
   // release that never confirms cannot be armed over either. Bounded like the
   // drain pass: past the bound the remaining names are recorded as the
@@ -219,9 +224,10 @@ export function createApp(options: CreateAppOptions): App {
     initial: AppModule[] | undefined,
     pass: number,
   ): Promise<ModuleStartReport> => {
-    if (lateReleases.length > 0) {
+    const pending = shutdownDrained ? lateReleases.concat(pendingEnrollments) : lateReleases;
+    if (pending.length > 0) {
       if (pass >= MAX_DRAIN_PASSES) {
-        const unconfirmed = lateReleases.map((entry) => entry.name);
+        const unconfirmed = pending.map((entry) => entry.name);
         recordUnreleased(unconfirmed);
         log.warn('late releases still in flight past the drain bound, start refused', {
           releases: unconfirmed,
@@ -229,7 +235,7 @@ export function createApp(options: CreateAppOptions): App {
         // Fall through: restartRefusal() below now sees these names and
         // refuses in this same synchronous step.
       } else {
-        return Promise.all(lateReleases.map((entry) => entry.settled)).then(() =>
+        return Promise.all(pending.map((entry) => entry.settled)).then(() =>
           runStartCycle(initial, pass + 1),
         );
       }
@@ -243,7 +249,7 @@ export function createApp(options: CreateAppOptions): App {
     const blockedInQueue = restartRefusal();
     if (blockedInQueue !== null) {
       log.error('queued restart refused: stop failed while the start waited', {
-        modules: unreleasedModules,
+        modules: unreleasedModules.slice(),
       });
       throw new Error(blockedInQueue);
     }
@@ -307,7 +313,7 @@ export function createApp(options: CreateAppOptions): App {
         // outside this contract - a fresh createApp, or an explicit release the
         // host performs for those ids - never a silent second start.
         log.error('restart refused: previous stop left modules unreleased', {
-          modules: unreleasedModules,
+          modules: unreleasedModules.slice(),
         });
         return Promise.reject(new Error(blockedAtCall));
       }
@@ -417,13 +423,36 @@ export function createApp(options: CreateAppOptions): App {
       return running;
     },
 
-    onShutdown(name: string, task: () => void | Promise<void>): () => void {
+    onShutdown(name: string, task: () => void | Promise<void>, ready?: Promise<void>): () => void {
       // An unnamed participant must still be accountable: it is recorded under
       // a fixed marker, so a failing release cannot hide behind a blank name.
       const entry = {
         name: typeof name === 'string' && name !== '' ? name : '<unnamed>',
         task,
       };
+      if (ready) {
+        let finish: () => void = () => {};
+        const settled = new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        const pending = { name: entry.name, settled };
+        pendingEnrollments.push(pending);
+        const removePending = () => {
+          const at = pendingEnrollments.indexOf(pending);
+          if (at < 0) return false;
+          pendingEnrollments.splice(at, 1);
+          finish();
+          return true;
+        };
+        let cancel: () => void = removePending;
+        void ready.then(
+          () => {
+            if (removePending()) cancel = app.onShutdown(entry.name, task);
+          },
+          removePending,
+        );
+        return () => cancel();
+      }
       if (shutdownDrained) {
         // Enrollment after this cycle's release pass: run it now rather than park
         // it in a list no stop() is obliged to drain, and keep the promise so the

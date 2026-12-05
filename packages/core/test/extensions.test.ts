@@ -17,6 +17,66 @@ async function waitUntil(condition: () => boolean, what: string): Promise<void> 
   throw new Error('timed out waiting for ' + what);
 }
 
+for (const platform of ['tizen', 'webos'] as const) {
+  const fails = platform === 'webos';
+  test('restart waits for an old extension setup and dispose: ' + (fails ? 'failure' : 'success'), async () => {
+    const app = createApp({ env: { userAgent: platform }, level: 'silent' });
+    let finishSetup: (() => void) | undefined;
+    let finishDispose: (() => void) | undefined;
+    let setups = 0;
+    let disposals = 0;
+    let moduleStarts = 0;
+    const id = 'restart-' + platform;
+    registerExtension({
+      manifest: { id, name: id, version: '0.0.0', platforms: [platform] },
+      setup: () => {
+        setups += 1;
+        if (setups === 1) return new Promise<void>((resolve) => { finishSetup = resolve; });
+      },
+      dispose: () => {
+        disposals += 1;
+        if (disposals === 1) {
+          return new Promise<void>((resolve, reject) => {
+            finishDispose = () => fails ? reject(new Error('release failed')) : resolve();
+          });
+        }
+      },
+    });
+
+    const module = {
+      manifest: { id: 'restart-module', name: 'restart-module', version: '0.0.0', platforms: 'all' as const },
+      start: () => { moduleStarts += 1; },
+    };
+    await app.start([module]);
+    const settingUp = startExtensions(app);
+    await waitUntil(() => finishSetup !== undefined, 'old setup to start');
+    await app.stop();
+    const restarted = app.start();
+    // Attach a rejection handler immediately while the assertions exercise the gates.
+    void restarted.catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(moduleStarts, 1, 'restart must wait for setup to finish');
+
+    finishSetup!();
+    await settingUp;
+    await waitUntil(() => finishDispose !== undefined, 'old dispose to start');
+    assert.equal(moduleStarts, 1, 'restart must wait for disposal to finish');
+    finishDispose!();
+
+    if (fails) {
+      await assert.rejects(restarted, /restart refused.*ext:restart-webos/);
+      assert.equal(moduleStarts, 1);
+      return;
+    }
+    await restarted;
+    assert.equal(moduleStarts, 2);
+    await startExtensions(app);
+    assert.equal(disposals, 1, 'the new extension stays enrolled until stop');
+    await app.stop();
+    assert.equal(disposals, 2);
+  });
+}
+
 test('extension dispose runs inside app.stop and its failure joins app:stopped', async () => {
   const app = createApp({});
   const calls: string[] = [];

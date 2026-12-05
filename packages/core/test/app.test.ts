@@ -134,8 +134,16 @@ test('a stop that left modules unreleased blocks restart on the same app', async
   assert.equal(tidy.isRunning(), true);
 });
 
-test('a start queued behind a stop that has not reported yet is refused too', async () => {
-  const app = createApp({});
+test('a queued restart stays refused even if the log sink edits the failure list', async () => {
+  const logged: string[][] = [];
+  const app = createApp({
+    sink(record) {
+      const data = record.data as { modules?: string[] } | undefined;
+      if (record.level !== 'error' || !data?.modules) return;
+      logged.push(data.modules.slice());
+      data.modules.length = 0;
+    },
+  });
   const calls: string[] = [];
   const stubborn: AppModule = {
     manifest: { id: 'stubborn', name: 'stubborn', version: '0.0.0', platforms: 'all' },
@@ -164,6 +172,9 @@ test('a start queued behind a stop that has not reported yet is refused too', as
 
   await stopped;
   await assert.rejects(queued, /\[omp:app\] restart refused/);
+  await assert.rejects(app.start(), /restart refused.*stubborn/);
+  await assert.rejects(app.start(), /restart refused.*stubborn/);
+  assert.deepEqual(logged, [['stubborn'], ['stubborn'], ['stubborn']]);
   // Nothing was registered and nothing was started twice.
   assert.deepEqual(calls, ['start:stubborn']);
   assert.equal(app.isRunning(), false);
