@@ -269,6 +269,16 @@ export function createApp(options: CreateAppOptions): App {
       });
       throw new Error(blockedInQueue);
     }
+    // Graph pre-validation runs before this cycle touches any state: a batch
+    // whose dependencies cannot resolve is refused here, with the registry,
+    // the drained marker and the arming untouched. The bad graph never
+    // enters the registry, so a rejected batch cannot outlive this cycle -
+    // no duplicate-id trap when the host retries the same ids, no poisoned
+    // registry rejecting every later clean batch, and no armed cleanup pass
+    // over modules that were never started. The check reuses resolveOrder's
+    // traversal over the combined view (registered + candidate); duplicate
+    // ids stay registerAll's job, one rule in one place.
+    if (initial) modules.validateBatch(platform.id, initial);
     // Registration is part of the queued transition, not the synchronous
     // call: start([A]) -> stop() -> start([B]) used to register B while the
     // queued stopAll for A was still pending, letting startAll start B after

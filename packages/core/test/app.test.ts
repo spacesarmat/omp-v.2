@@ -3,9 +3,20 @@ import assert from 'node:assert/strict';
 import { createApp } from '../src/index.ts';
 import type { AppModule } from '../src/index.ts';
 
-function tracked(log: string[], id: string): AppModule {
+function tracked(
+  log: string[],
+  id: string,
+  requires?: string[],
+  platforms?: AppModule['manifest']['platforms'],
+): AppModule {
   return {
-    manifest: { id, name: id, version: '0.0.0', platforms: 'all' },
+    manifest: {
+      id,
+      name: id,
+      version: '0.0.0',
+      platforms: platforms === undefined ? 'all' : platforms,
+      requires,
+    },
     start: () => {
       log.push('start:' + id);
     },
@@ -680,4 +691,96 @@ test('a sink that empties the shutdown failure payload cannot lift the restart r
   assert.deepEqual(corrupted[0], ['bad']);
   await assert.rejects(app.start([]), /\[omp:app\] restart refused/);
   assert.equal(app.isRunning(), false);
+});
+
+test('a batch with an unknown dependency is refused before registration: the same id can retry', async () => {
+  const app = createApp({});
+  const log: string[] = [];
+
+  // 'A' requires 'ghost', which is in neither the registry nor the batch.
+  await assert.rejects(
+    app.start([tracked(log, 'A', ['ghost'])]),
+    /\[omp:modules\] module "A" requires unknown module "ghost"/,
+  );
+  // The refused batch left no trace: nothing started, nothing registered.
+  assert.deepEqual(log, []);
+
+  // The host retries the same id with a resolvable graph - the refused
+  // attempt must not have burned it with a duplicate-id registration.
+  const report = await app.start([tracked(log, 'A')]);
+  assert.deepEqual(report.started, ['A']);
+  assert.deepEqual(log, ['start:A']);
+
+  await app.stop();
+  assert.deepEqual(log, ['start:A', 'stop:A']);
+});
+
+test('a batch whose dependencies cycle is refused: a later clean batch still starts', async () => {
+  const app = createApp({});
+  const log: string[] = [];
+
+  // A requires B and B requires A: the cycle lives inside the batch alone.
+  await assert.rejects(
+    app.start([tracked(log, 'A', ['B']), tracked(log, 'B', ['A'])]),
+    /\[omp:modules\] dependency cycle: A -> B -> A/,
+  );
+  assert.deepEqual(log, []);
+
+  // The refused cycle must not poison the registry: a later clean batch
+  // starts and stops normally, instead of being rejected by the graph the
+  // refused batch left committed.
+  const report = await app.start([tracked(log, 'C')]);
+  assert.deepEqual(report.started, ['C']);
+  await app.stop();
+  assert.deepEqual(log, ['start:C', 'stop:C']);
+});
+
+test('a dependency filtered out by platform is refused: a corrected batch retries on that platform', async () => {
+  const app = createApp({
+    platform: { id: 'tizen', formFactor: 'tv', name: 'Samsung Tizen', osVersion: null },
+  });
+  const log: string[] = [];
+
+  // 'web-only' exists in the batch but is not active on tizen: requiring it
+  // is a graph error on this platform, refused before registration.
+  await assert.rejects(
+    app.start([tracked(log, 'web-only', [], ['webos']), tracked(log, 'tizen-app', ['web-only'])]),
+    /\[omp:modules\] module "tizen-app" requires "web-only", which is not available on tizen/,
+  );
+  assert.deepEqual(log, []);
+
+  // Corrected retry: drop the platform-ineligible dependency.
+  const report = await app.start([tracked(log, 'tizen-app')]);
+  assert.deepEqual(report.started, ['tizen-app']);
+  await app.stop();
+  assert.deepEqual(log, ['start:tizen-app', 'stop:tizen-app']);
+});
+
+test('a stop queued behind a refused start does not re-stop modules an earlier cycle released', async () => {
+  const app = createApp({});
+  const log: string[] = [];
+
+  // Cycle 1: A starts and releases cleanly.
+  await app.start([tracked(log, 'A')]);
+  await app.stop();
+  assert.deepEqual(log, ['start:A', 'stop:A']);
+
+  // Cycle 2: a bad batch (unknown dependency) is refused in flight. The stop
+  // queued behind it must find the cycle unarmed and run no module cleanup:
+  // A was already released by cycle 1, and the bad batch never started
+  // anything - a second stop of A, or a stop of the never-started B, would
+  // mean the refused batch armed a cleanup pass over released modules.
+  const refused = app.start([tracked(log, 'B', ['ghost'])]);
+  const stopped = app.stop();
+  await assert.rejects(refused, /requires unknown module "ghost"/);
+  await stopped;
+  assert.deepEqual(log, ['start:A', 'stop:A']);
+  assert.equal(app.isRunning(), false);
+
+  // The registry is intact: the corrected retry starts and stops normally.
+  // A restarts too - stopAll never unregisters, restart is by design.
+  const report = await app.start([tracked(log, 'B')]);
+  assert.deepEqual(report.started, ['A', 'B']);
+  await app.stop();
+  assert.deepEqual(log, ['start:A', 'stop:A', 'start:A', 'start:B', 'stop:B', 'stop:A']);
 });

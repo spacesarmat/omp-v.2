@@ -49,6 +49,31 @@ export class ModuleRegistry {
     }
   }
 
+  /**
+   * Pre-validates a start batch against the dependency graph without
+   * committing anything.
+   *
+   * Runs the same traversal resolveOrder uses, over the combined view: the
+   * registered modules plus the batch that is about to register. stopAll
+   * never unregisters, so a candidate may legitimately require a module an
+   * earlier cycle left registered - resolving the combined view is what
+   * keeps that dependency from looking unknown. A graph error here means
+   * the batch is refused before registerAll runs, so a rejected batch can
+   * never leave committed registrations behind to poison later cycles.
+   * Duplicate ids are not screened here: that stays registerAll's job, one
+   * rule in one place.
+   */
+  validateBatch(platform: PlatformId, candidates: AppModule[]): void {
+    const pool = new Map(this.modules);
+    for (let i = 0; i < candidates.length; i += 1) {
+      const module = candidates[i];
+      if (module) pool.set(module.manifest.id, module);
+    }
+    // Nothing is committed and nothing is logged: the caller owns the
+    // outcome of the check.
+    this.resolveIn(pool, platform);
+  }
+
   has(id: string): boolean {
     return this.modules.has(id);
   }
@@ -73,10 +98,30 @@ export class ModuleRegistry {
    * конфигурации, её нужно ловить на этапе разработки, а не в проде.
    */
   resolveOrder(platform: PlatformId): AppModule[] {
+    const resolved = this.resolveIn(this.modules, platform);
+    if (resolved.skipped.length > 0) {
+      console.info('[omp:modules] skipped on this platform: ' + resolved.skipped.map((item) => item.id).join(', '));
+    }
+    return resolved.ordered;
+  }
+
+  /**
+   * Topological order over an arbitrary module pool.
+   *
+   * Single source of truth for the graph rules - unknown dependency, cycle,
+   * dependency filtered out by this platform - so startAll and the batch
+   * pre-validation cannot drift apart. Returns the ordered modules plus the
+   * ones this platform skips; what to do with the skipped list (log it,
+   * ignore it) is the caller's decision.
+   */
+  private resolveIn(
+    pool: Map<string, AppModule>,
+    platform: PlatformId,
+  ): { ordered: AppModule[]; skipped: { id: string; reason: string }[] } {
     const active: AppModule[] = [];
     const skipped: { id: string; reason: string }[] = [];
 
-    this.modules.forEach((module) => {
+    pool.forEach((module) => {
       const manifest = module.manifest;
       const allowed = manifest.platforms === 'all' || manifest.platforms.indexOf(platform) >= 0;
       if (allowed) active.push(module);
@@ -111,7 +156,7 @@ export class ModuleRegistry {
       for (let i = 0; i < requires.length; i += 1) {
         const dependencyId = requires[i];
         if (!dependencyId) continue;
-        const dependency = this.modules.get(dependencyId);
+        const dependency = pool.get(dependencyId);
         if (!dependency) {
           throw new Error(
             '[omp:modules] module "' + id + '" requires unknown module "' + dependencyId + '"',
@@ -140,10 +185,7 @@ export class ModuleRegistry {
       if (module) visit(module);
     }
 
-    if (skipped.length > 0) {
-      console.info('[omp:modules] skipped on this platform: ' + skipped.map((item) => item.id).join(', '));
-    }
-    return ordered;
+    return { ordered, skipped };
   }
 
   /**
