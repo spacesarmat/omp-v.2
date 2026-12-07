@@ -9,6 +9,35 @@ const MAX_BYTES = 256 * 1024;
 const MAX_KEYS = 5000;
 const MAX_VALUE = 2000;
 
+/**
+ * UTF-8 byte length of a string, surrogate-pair aware. The pack budget is
+ * measured in bytes on the wire, where Cyrillic/CJK chars cost 2-3 bytes and
+ * emoji 4; String.length (UTF-16 code units) would undercount and let an
+ * oversized pack through. Unpaired surrogates encode as U+FFFD (3 bytes).
+ */
+function utf8Length(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1; // consume the low surrogate: the pair is one 4-byte char
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 export function validatePack(input: unknown): ValidateResult {
   const errors: string[] = [];
   if (typeof input !== 'object' || input === null) {
@@ -44,7 +73,11 @@ export function validatePack(input: unknown): ValidateResult {
         continue;
       }
       if (value.length > MAX_VALUE) errors.push('pack.value_too_long:' + key);
-      bytes += key.length + value.length + 8; // rough JSON overhead per entry
+      // Pack budget is measured in UTF-8 bytes (see utf8Length): key + value
+      // as they go on the wire, plus a rough JSON overhead per entry. The
+      // per-value MAX_VALUE above stays character-based (a display-length
+      // guard, not a wire-size guard).
+      bytes += utf8Length(key) + utf8Length(value) + 8;
     }
     if (bytes > MAX_BYTES) errors.push('pack.too_large');
   }

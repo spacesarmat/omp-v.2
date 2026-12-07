@@ -57,7 +57,9 @@ export function installPlatformHooks(platform: WebPlatform, app: App, toast: Toa
       return;
     }
     // На корне экрана выходим из приложения средствами webOS.
-    toast.show('Нажмите Back ещё раз, чтобы выйти', 2000);
+    // TODO(i18n): the exit hint below is an English placeholder until the
+    // locale catalog is wired in - see docs/tasks/i18n.md
+    toast.show('Press Back again to exit', 2000);
   };
 
   // The key controller hands handlers (action, event): the action is already

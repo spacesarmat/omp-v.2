@@ -14,7 +14,7 @@ node tools/add-vendor.mjs player-sdk https://github.com/example/player-sdk --mod
 node tools/add-vendor.mjs epg-lib https://github.com/example/epg-lib --mode subtree
 
 # локальный каталог (джойнкция на Windows) — удобно без сети
-node tools/add-vendor.mjs epg-lib C:\work\epg-lib --mode link
+node tools/add-vendor.mjs epg-lib 'C:\work\epg-lib' --mode link
 ```
 
 После подключения:
@@ -31,6 +31,16 @@ node tools/add-vendor.mjs epg-lib C:\work\epg-lib --mode link
 | Расширение | `extensions/<id>/` + `id` в `extensions/registry.json` |
 | Android-библиотека (AAR/модуль) | `include(":vendor-<name>")` в `settings.gradle.kts` + `implementation(project(":vendor-<name>"))` |
 | Tizen/webOS SDK | положить рядом и подключить скриптом в `index.html` (вне бандла) |
+
+Note: `settings.gradle.kts` lives in `apps/android-phone` / `apps/android-tv`,
+but the vendor code sits in `vendor/<name>/` at the repo root. Gradle
+resolves a module directory next to the settings file by default, so remap
+the module to its real location:
+
+```kotlin
+include(":vendor-epg-lib")
+project(":vendor-epg-lib").projectDir = File("../../vendor/epg-lib")
+```
 
 ## Лицензии
 

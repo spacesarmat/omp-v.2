@@ -34,39 +34,103 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
       const screen = createScreen({ title: 'OMP' });
       screen.setSubtitle('Samsung Tizen' + (ctx.platform.osVersion ? ' ' + ctx.platform.osVersion : ''));
 
+      // TODO(i18n): English placeholders until the locale catalog is wired
+      // in - see docs/tasks/i18n.md
       const hero = el('div', { className: 'omp-tizen-hero' }, [
-        el('div', { className: 'omp-tizen-hero__kicker', text: 'Добро пожаловать' }),
-        el('div', { className: 'omp-tizen-hero__title', text: 'Всё, что вы смотрели, — в одном месте' }),
+        el('div', { className: 'omp-tizen-hero__kicker', text: 'Welcome' }),
+        el('div', { className: 'omp-tizen-hero__title', text: 'Everything you watch, in one place' }),
         el('div', {
           className: 'omp-tizen-hero__hint',
-          text: 'Выбирайте пультом: стрелки — навигация, OK — открыть',
+          text: 'Use the remote: arrows to navigate, OK to open',
         }),
       ]);
 
       const onSelect = (title: string) => {
         ctx.events.emit('nav:changed', { screen: title });
-        if (toast) toast.show('Открываю: ' + title);
+        // TODO(i18n): see docs/tasks/i18n.md
+        if (toast) toast.show('Opening: ' + title);
       };
 
-      const rows = demoRows.map((row) => {
-        const cards = row.items.map((item) =>
-          createCard({
-            title: item.title,
-            subtitle: item.subtitle,
-            badge: item.badge,
-            image: item.image,
-            wide: item.wide,
-            onSelect,
-          }),
-        );
-        return createRow({ title: row.title, count: cards.length, items: cards });
-      });
+      // Content depends on the selected tab. The bottom bar is static in
+      // index.html so it shows before the bundle runs; this module keeps it
+      // in sync and re-renders content when a tab is clicked.
+      let currentTab = 'home';
+      let rowCount = 0;
+
+      const cardFor = (item: { title: string; subtitle?: string; badge?: string; image?: string; wide?: boolean }) =>
+        createCard({
+          title: item.title,
+          subtitle: item.subtitle,
+          badge: item.badge,
+          image: item.image,
+          wide: item.wide,
+          onSelect,
+        });
+
+      const buildRows = (tab: string) => {
+        // TODO(i18n): default row titles come from the Russian demo data -
+        // see docs/tasks/i18n.md
+        if (tab === 'new' || tab === 'search') {
+          // The demo data has no year field yet, so 'new' is a flat list of
+          // every demo item (a year-sort would be a no-op).
+          const cards = [];
+          for (let i = 0; i < demoRows.length; i += 1) {
+            const row = demoRows[i];
+            for (let j = 0; j < row.items.length; j += 1) cards.push(cardFor(row.items[j]));
+          }
+          return [createRow({ title: tab === 'new' ? 'New' : 'Search', count: cards.length, items: cards })];
+        }
+        const rows = [];
+        for (let i = 0; i < demoRows.length; i += 1) {
+          const row = demoRows[i];
+          const cards = [];
+          for (let j = 0; j < row.items.length; j += 1) cards.push(cardFor(row.items[j]));
+          rows.push(createRow({ title: row.title, count: cards.length, items: cards }));
+        }
+        return rows;
+      };
+
+      const renderTab = (tab: string) => {
+        currentTab = tab;
+        const rows = buildRows(tab);
+        rowCount = rows.length;
+        renderInto(screen.content, tab === 'home' ? [hero].concat(rows) : rows);
+      };
 
       renderInto(deps.mount, [screen.root]);
-      renderInto(screen.content, [hero].concat(rows));
+      renderTab('home');
+
+      // Bottom bar wiring: click switches the tab and moves the current
+      // marker. Guarded: environments without querySelector (smoke mini-DOM)
+      // skip it. The bar lives outside the replaced mount, so every handler
+      // is stored and removed in stop() through cleanups.
+      const tabsBar = typeof document.querySelector === 'function' ? document.querySelector('.omp-tabs') : null;
+      if (tabsBar) {
+        const buttons = tabsBar.querySelectorAll('button');
+        for (let i = 0; i < buttons.length; i += 1) {
+          const btn = buttons[i];
+          const tabName = btn.getAttribute('data-tab') || 'home';
+          // Mark the button as focusable so the focus manager (rooted at
+          // document.body below) can reach the tab bar with the remote.
+          btn.setAttribute('data-focusable', '');
+          const handler = () => {
+            renderTab(tabName);
+            for (let j = 0; j < buttons.length; j += 1) {
+              const other = buttons[j];
+              if ((other.getAttribute('data-tab') || 'home') === tabName) other.classList.add('omp-tab--current');
+              else other.classList.remove('omp-tab--current');
+            }
+          };
+          btn.addEventListener('click', handler);
+          cleanups.push(() => btn.removeEventListener('click', handler));
+        }
+      }
 
       if (ctx.capabilities.focusNavigation) {
-        const manager = createFocusManager({ root: screen.content });
+        // Rooted at document.body so the static .omp-tabs bar (outside #app)
+        // is reachable by the remote; #app precedes the bar in the DOM, so
+        // focusFirst() still lands on the first content card.
+        const manager = createFocusManager({ root: document.body });
         cleanups.push(() => manager.dispose());
         cleanups.push(platform.keys.on('left', () => manager.move('left')));
         cleanups.push(platform.keys.on('right', () => manager.move('right')));
@@ -75,7 +139,7 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
         manager.focusFirst();
       }
 
-      ctx.log.info('home rendered', { rows: rows.length, platform: ctx.platform.id });
+      ctx.log.info('home rendered', { rows: rowCount, tab: currentTab, platform: ctx.platform.id });
     },
 
     stop() {

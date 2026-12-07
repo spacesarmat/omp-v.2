@@ -101,6 +101,6 @@ final class NavigatorTests: XCTestCase {
     }
 
     func testTabsMatchTheTemplateRoutes() {
-        XCTAssertEqual(AppTab.allCases.map { tab in tab.path }, ["home", "search", "library", "profile"])
+        XCTAssertEqual(AppTab.allCases.map { tab in tab.path }, ["home", "search", "new", "library", "settings"])
     }
 }

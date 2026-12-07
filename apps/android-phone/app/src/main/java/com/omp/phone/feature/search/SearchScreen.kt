@@ -7,14 +7,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
@@ -25,7 +23,6 @@ import com.omp.phone.R
 import com.omp.phone.core.Navigator
 import com.omp.phone.data.CatalogRepository
 import com.omp.phone.design.isTabletWidth
-import com.omp.phone.design.metaStyle
 import com.omp.phone.design.tabletScaleFor
 import com.omp.phone.ui.components.Chip
 import com.omp.phone.ui.components.EmptyState
@@ -43,9 +40,10 @@ fun SearchScreen(
         val columns = if (isTabletWidth(maxWidth)) 4 else 2
         val all = catalog.search("")
         val genres = all.mapNotNull { item -> item.genre }.distinct().sorted()
+        val query = remember { mutableStateOf("") }
         val picked = remember { mutableStateOf(listOf<String>()) }
-        val results = all.filter { item ->
-            picked.value.all { genre -> item.genre == genre }
+        val results = catalog.search(query.value).filter { item ->
+            picked.value.isEmpty() || picked.value.any { genre -> item.genre == genre }
         }
 
         Column(
@@ -57,25 +55,13 @@ fun SearchScreen(
                 ),
             verticalArrangement = Arrangement.spacedBy(OmpTokens.OmpLayout.rowGap * scale),
         ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(OmpTokens.OmpSpace.s7 * scale),
-                color = OmpTokens.OmpColor.surfaceRaised,
-                shape = RoundedCornerShape(OmpTokens.OmpRadius.sm),
-            ) {
-                Text(
-                    text = if (picked.value.isEmpty()) {
-                        stringResource(R.string.search_field_hint)
-                    } else {
-                        picked.value.joinToString(", ")
-                    },
-                    modifier = Modifier.padding(horizontal = OmpTokens.OmpSpace.s3 * scale),
-                    style = metaStyle(),
-                    color = OmpTokens.OmpColor.textMuted,
-                    maxLines = 1,
-                )
-            }
+            TextField(
+                value = query.value,
+                onValueChange = { query.value = it },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text(stringResource(R.string.search_field_hint)) },
+                singleLine = true,
+            )
 
             SectionHeader(title = stringResource(R.string.search_filters), scale = scale)
 
@@ -114,7 +100,7 @@ fun SearchScreen(
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(columns),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().weight(1f),
                     contentPadding = PaddingValues(bottom = OmpTokens.OmpSpace.s2 * scale),
                 ) {
                     items(results) { item ->

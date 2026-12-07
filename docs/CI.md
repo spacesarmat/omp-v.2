@@ -76,14 +76,15 @@ act -l                    # список джоб
 
 ```bash
 git remote add origin git@github.com:<аккаунт>/omp.git
-git push -u origin main
+git switch -c <branch>
+git push -u origin <branch>
 gh pr create --fill
 gh run watch
 ```
 
 После первого прогона включите защиту ветки `main`
 (Settings → Branches → Branch protection rules) и отметьте обязательными
-статусы: `web`, `android (android-phone)`, `android (android-tv)`, `ios`.
+статусы: `android (android-phone)`, `android (android-tv)`, plus the `name:` values of the `web` and `ios` jobs in `.github/workflows/ci.yml` (the source of truth; copy them verbatim - those names contain non-ASCII characters).
 
 ## Что имеет смысл добавить дальше
 

@@ -132,7 +132,13 @@ export function createFocusManager(options: FocusManagerOptions): FocusManager {
     },
     move(direction) {
       if (elements.length === 0) elements = collect();
-      const from = focused ? focused : document.activeElement as HTMLElement | null;
+      // Sync with the real DOM focus first: the user may move focus with Tab
+      // after focusFirst(), which leaves the stored `focused` stale and the
+      // next arrow press would search from the wrong element. Only trust
+      // activeElement while it is inside root; otherwise keep the stored one.
+      const active = document.activeElement as HTMLElement | null;
+      if (active && root.contains(active)) focused = active;
+      const from = focused ? focused : active;
       if (!from) {
         this.focusFirst();
         return true;

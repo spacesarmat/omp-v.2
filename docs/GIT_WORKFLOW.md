@@ -102,5 +102,5 @@ git log --oneline --graph --decorate -20
 git diff --stat
 git stash push -m "wip"
 git restore <file>            # отменить правки в файле
-git rm -r --cached vendor/    # если vendor/ попал в индекс
+git rm -r --cached vendor/<name>    # если vendor/ попал в индекс
 ```

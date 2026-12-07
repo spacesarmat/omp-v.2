@@ -88,6 +88,7 @@ gradle wrapper                      # один раз: wrapper не коммит
 ```bash
 npm run tokens
 cd apps/android-tv
+gradle wrapper                      # one time: the wrapper is not committed (Gradle 8.9+)
 ./gradlew :app:assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -163,6 +164,7 @@ npm run dev:webos                 # сборка + http://127.0.0.1:8080
 Упаковка и установка (webOS CLI, `ares-*`):
 
 ```bash
+npm run tokens                      # required before the first build
 npm run build:web -- webos
 ares-package dist/webos -o dist            # → dist/com.omp.webos_0.1.0_all.ipk
 ares-setup-device                          # один раз: адрес ТВ и ключ
@@ -229,6 +231,7 @@ npm run dev:tizen                 # сборка + http://127.0.0.1:8081
 Упаковка (Tizen Studio / CLI, профиль безопасности должен быть создан):
 
 ```bash
+npm run tokens                      # required before the first build
 npm run build:web -- tizen
 tizen package -t wgt -s <profile> -o dist -- dist/tizen
 tizen install -n dist/OMP.wgt -t <target>

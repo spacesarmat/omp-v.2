@@ -51,6 +51,7 @@ struct AppShell: View {
         case .home: return S.tabHome()
         case .search: return S.tabSearch()
         case .newTab: return S.tabNew()
+        case .library: return S.tabLibrary()
         case .settings: return S.tabSettings()
         }
     }

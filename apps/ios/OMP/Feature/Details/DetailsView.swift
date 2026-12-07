@@ -68,6 +68,8 @@ struct DetailsView: View {
 
                 if item.isSeries {
                     SectionHeader(title: S.detailsEpisodes(), scale: scale)
+                    // Episode ids are synthetic and do not resolve in the catalog, so
+                    // this tape stays inert (Android passes an empty onSelect too).
                     DetailsTape(items: catalog.episodes(id: item.id), scale: scale)
                 }
 
@@ -78,7 +80,9 @@ struct DetailsView: View {
                         .font(OmpTheme.label())
                         .foregroundColor(OmpTheme.textMuted)
                 } else {
-                    DetailsTape(items: similar, scale: scale)
+                    DetailsTape(items: similar, scale: scale) { target in
+                        navigator.open(path: "details", arg: target.id)
+                    }
                 }
 
                 if !ready {
@@ -109,12 +113,13 @@ struct DetailsView: View {
 private struct DetailsTape: View {
     let items: [Title]
     var scale: CGFloat = 1
+    var onSelect: (Title) -> Void = { _ in }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: OmpTokens.OmpSpace.s3 * scale) {
                 ForEach(items) { item in
-                    MediaCard(item: item, scale: scale)
+                    MediaCard(item: item, scale: scale, onSelect: onSelect)
                         .frame(width: OmpTokens.OmpLayout.cardWidth * scale)
                 }
             }

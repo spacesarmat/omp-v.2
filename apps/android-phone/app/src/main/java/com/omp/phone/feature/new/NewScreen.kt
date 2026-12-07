@@ -64,7 +64,7 @@ fun NewScreen(
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(columns),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().weight(1f),
                     contentPadding = PaddingValues(bottom = OmpTokens.OmpSpace.s2 * scale),
                 ) {
                     items(all) { item ->

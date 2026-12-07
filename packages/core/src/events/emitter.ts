@@ -38,8 +38,14 @@ export class Emitter<Events extends EventMap> {
   }
 
   once<K extends keyof Events>(type: K, listener: Listener<Events[K]>): Unsubscribe {
+    // Метка "выполнен" ставится ДО вызова listener: если этот же listener
+    // подписан ещё раз (например, повторно через once) или emit попал в
+    // снимок дважды, второй вызов отбрасывается.
+    let fired = false;
     let off: Unsubscribe;
     off = this.on(type, (payload) => {
+      if (fired) return;
+      fired = true;
       off();
       listener(payload);
     });

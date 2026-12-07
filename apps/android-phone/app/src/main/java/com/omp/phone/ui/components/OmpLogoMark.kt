@@ -23,7 +23,8 @@ import com.omp.design.mobile.OmpTokens
  * [side] is the square side in DP units (callers pass e.g. 72f * scale). The
  * drawing keeps the source geometry: viewBox 36, frame inset 5.04..30.96 with
  * 2.52 stroke, perforations 2.16x1.8 at two rows, play triangle centered —
- * scaled by u = side/36.
+ * scaled by u = size.minDimension/36 (pixels, not dp, so the screen density cannot
+ * shrink the mark).
  */
 @Composable
 fun OmpLogoMark(
@@ -31,7 +32,7 @@ fun OmpLogoMark(
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier = modifier.size(side.dp)) {
-        val u = side / 36f // one unit of the source viewBox
+        val u = size.minDimension / 36f // one unit of the source viewBox, in pixels
 
         // Frame: rounded rect inset 5.04..30.96 with 2.52 stroke, brand color.
         drawRoundRect(

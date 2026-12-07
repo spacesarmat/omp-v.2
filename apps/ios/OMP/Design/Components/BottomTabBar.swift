@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Bottom bar with the four tabs of the template: text labels only (no icons —
+/// Bottom bar with the five tabs of the template: text labels only (no icons —
 /// Android has no icon dependency and parity matters more), equal widths, height
 /// from layout.tab-bar-height, so the touch target is met (mirrors BottomTabBar.kt).
 struct BottomTabBar: View {
@@ -48,6 +48,7 @@ struct BottomTabBar: View {
         case .home: return S.tabHome()
         case .search: return S.tabSearch()
         case .newTab: return S.tabNew()
+        case .library: return S.tabLibrary()
         case .settings: return S.tabSettings()
         }
     }

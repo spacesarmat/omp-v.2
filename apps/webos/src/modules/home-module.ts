@@ -115,6 +115,10 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
         currentTab = tab;
         screen.setSubtitle(subtitleFor(tab));
         renderInto(screen.content, buildRows(tab));
+        // renderInto replaced the cards the manager was tracking: re-collect
+        // and re-focus so the remote keeps working after a tab switch. No-op
+        // on the initial render, which runs before the manager is created.
+        if (focusManager) focusManager.focusFirst();
       };
 
       renderInto(deps.mount, [screen.root]);
@@ -128,20 +132,32 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
         for (let i = 0; i < buttons.length; i += 1) {
           const btn = buttons[i];
           const tabName = btn.getAttribute('data-tab') || 'home';
-          btn.addEventListener('click', () => {
+          // Mark the button as focusable so the focus manager (rooted at
+          // document.body below) can reach the tab bar with the remote.
+          btn.setAttribute('data-focusable', '');
+          const handler = () => {
             renderTab(tabName);
             for (let j = 0; j < buttons.length; j += 1) {
               const other = buttons[j];
               if ((other.getAttribute('data-tab') || 'home') === tabName) other.classList.add('omp-tab--current');
               else other.classList.remove('omp-tab--current');
             }
-          });
+          };
+          btn.addEventListener('click', handler);
+          // The bar lives outside the replaced mount, so its listeners must
+          // be removed explicitly when the module stops.
+          cleanups.push(() => btn.removeEventListener('click', handler));
         }
       }
 
       if (ctx.capabilities.focusNavigation) {
         const manager = createFocusManager({
-          root: screen.content,
+          // Rooted at document.body: the static .omp-tabs bar lives outside
+          // screen.content, and rooting here makes its buttons reachable
+          // (they carry the data-focusable attribute set above). #app
+          // precedes the bar in the DOM, so focusFirst() still lands on the
+          // first content card.
+          root: document.body,
           onChange: (element) => {
             const label = element.getAttribute('aria-label');
             if (label) ctx.events.emit('nav:changed', { screen: label });

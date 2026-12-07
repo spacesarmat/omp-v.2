@@ -13,9 +13,13 @@ interface CatalogRepository {
 /** Демонстрационные данные, пока нет backend. */
 class DemoCatalogRepository : CatalogRepository {
 
+    // TODO: section titles below are demo data, not localized UI strings yet.
+    // English defaults keep the TV home readable under an English system
+    // locale; full localization (res/values-ru, packages/i18n) is planned in
+    // docs/tasks/i18n.md.
     override fun homeRows(): List<Row> = listOf(
         Row(
-            title = "Рекомендуем сегодня",
+            title = "Recommended today",
             items = listOf(
                 Title("polar-night", "Полярная ночь", "Детектив · 8 серий", "NEW"),
                 Title("wind-of-change", "Ветер перемен", "Драма · 2024"),
@@ -24,7 +28,7 @@ class DemoCatalogRepository : CatalogRepository {
             ),
         ),
         Row(
-            title = "Фильмы",
+            title = "Movies",
             items = listOf(
                 Title("north-road", "Дорога на север", "2024"),
                 Title("warm-rain", "Тёплый дождь", "2023"),
@@ -34,7 +38,7 @@ class DemoCatalogRepository : CatalogRepository {
             ),
         ),
         Row(
-            title = "Сериалы",
+            title = "TV Shows",
             items = listOf(
                 Title("fifth-floor", "Пятый этаж", "2 сезона"),
                 Title("comm-line", "Линия связи", "1 сезон"),

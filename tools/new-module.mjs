@@ -31,7 +31,7 @@ const name = rawName
   .replace(/[\s_]+/g, '-')
   .toLowerCase();
 
-if (!/^[a-z][a-z0-9-]*$/.test(name)) {
+if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)) {
   console.error('Имя модуля должно быть kebab-case: "player", "my-feature"');
   process.exit(1);
 }
@@ -54,7 +54,7 @@ if (platform === 'webos' || platform === 'tizen') {
   write(
     'apps/' + platform + '/src/modules/' + name + '-module.ts',
     `import type { AppModule } from '@omp/core';
-import { createCard, createRow, createScreen, renderInto } from '@omp/ui-web';
+import { createCard, createFocusManager, createRow, createScreen, renderInto } from '@omp/ui-web';
 import type { Toast } from '@omp/ui-web';
 import type { WebPlatform } from '@omp/platform-web';
 import { PLATFORM_SERVICE, TOAST_SERVICE } from '../services.ts';
@@ -103,9 +103,24 @@ export function create${pascal}Module(deps: ${pascal}ModuleDeps): AppModule {
       renderInto(screen.content, [row]);
 
       if (ctx.capabilities.focusNavigation) {
-        // Навигация фокусом живёт в модуле-хосте; здесь достаточно
-        // зарегистрировать отписки при остановке.
+        // Own the focus manager for this screen: initial focus, arrow-key
+        // navigation, and every subscription goes through cleanups so stop()
+        // releases them. Mirrors home-module.ts; the same template serves
+        // both webos and tizen.
+        const manager = createFocusManager({
+          root: screen.root,
+          onChange: (element) => {
+            const label = element.getAttribute('aria-label');
+            if (label) ctx.events.emit('nav:changed', { screen: label });
+          },
+        });
+        cleanups.push(() => manager.dispose());
+        cleanups.push(platform.keys.on('left', () => manager.move('left')));
+        cleanups.push(platform.keys.on('right', () => manager.move('right')));
+        cleanups.push(platform.keys.on('up', () => manager.move('up')));
+        cleanups.push(platform.keys.on('down', () => manager.move('down')));
         cleanups.push(platform.keys.on('back', () => ctx.log.debug('back in ${name}')));
+        manager.focusFirst();
       }
     },
 
@@ -151,9 +166,15 @@ class ${pascal}Feature(private val catalog: CatalogRepository) : FeatureModule {
     override val platforms: Set<Platform> = setOf(${platformEnum})
 
     override fun register(host: FeatureHost) {
-        host.route("${name}") { navigator ->
+${
+  isTv
+    ? `        host.route("${name}") {
+            ${pascal}Screen()
+        }`
+    : `        host.route("${name}") { navigator ->
             ${pascal}Screen(navigator = navigator)
-        }
+        }`
+}
     }
 }
 `,

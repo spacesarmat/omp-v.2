@@ -98,8 +98,7 @@ export function createApp(options: CreateAppOptions): App {
     // Every entry counts: a failed release must never be invisible to the
     // refusal just because the participant's name was blank. Names are
     // normalised at enrollment so an empty one can never reach this list.
-    for (let i = 0; i < ids.length; i += 1) {
-      const id = ids[i];
+    for (const id of ids) {
       if (unreleasedModules.indexOf(id) < 0) unreleasedModules.push(id);
     }
   };
@@ -162,9 +161,19 @@ export function createApp(options: CreateAppOptions): App {
         () => undefined,
         (error) => {
           failures.push(entry.name);
+          // String(reason) itself can throw (e.g. a null-prototype rejection
+          // value), which would skip the remaining tasks of this pass. The
+          // failure is already recorded above; formatting must never do that.
+          let reasonText = 'unformattable reason';
+          try {
+            reasonText = error instanceof Error ? error.message : String(error);
+          } catch (formatError) {
+            // Keep the fallback above; the formatting error adds nothing.
+            void formatError;
+          }
           log.warn('shutdown task cleanup failed', {
             task: entry.name,
-            reason: error instanceof Error ? error.message : String(error),
+            reason: reasonText,
           });
         },
       );
@@ -183,10 +192,7 @@ export function createApp(options: CreateAppOptions): App {
       return Promise.resolve();
     }
     if (pass >= MAX_DRAIN_PASSES) {
-      for (let i = 0; i < shutdownTasks.length; i += 1) {
-        const left = shutdownTasks[i];
-        if (left) failures.push(left.name);
-      }
+      for (const left of shutdownTasks) failures.push(left.name);
       log.warn('shutdown drain gave up, resources may still be held', {
         tasks: shutdownTasks.slice().map((entry) => entry.name),
       });
@@ -450,6 +456,17 @@ export function createApp(options: CreateAppOptions): App {
               // reported list: the event must not claim a clean cleanup for a
               // release the stop itself stayed alive for.
               const incomplete = failedIds.concat(failures, lateFailures);
+              // A release enrolled after the wait above saw the queue empty is
+              // still in flight in this microtask window. The check below runs
+              // in the same synchronous step as the emit, so it cannot miss
+              // one: pending names join the event payload, which must not
+              // claim a clean stop over a release still running. They stay out
+              // of `incomplete` - nothing has failed yet, and a release that
+              // succeeds must not arm the restart refusal.
+              const reported =
+                lateReleases.length === 0
+                  ? incomplete
+                  : incomplete.concat(lateReleases.map((entry) => entry.name));
               if (failedIds.length > 0) {
                 // Shutdown is not clean: these modules may still own resources.
                 log.warn('module cleanup failed', { modules: failedIds });
@@ -459,7 +476,7 @@ export function createApp(options: CreateAppOptions): App {
               // decides whether a start is allowed.
               events.emit('app:stopped', {
                 reason: reason ? reason : 'manual',
-                failed: incomplete.slice(),
+                failed: reported.slice(),
               });
               return incomplete;
             });
@@ -527,7 +544,7 @@ export function createApp(options: CreateAppOptions): App {
           recordUnreleased(failures);
           // A stop() that waits for this release reports its failure in
           // app:stopped.failed, not only the restart refusal.
-          for (let i = 0; i < failures.length; i += 1) lateFailures.push(failures[i]);
+          for (const name of failures) lateFailures.push(name);
           return undefined;
         });
         const late = { name: entry.name, settled };

@@ -53,6 +53,12 @@ registerExtension({
 npm run build:web
 ```
 
+Note: `tools/add-vendor.mjs` places vendor code under `vendor/<name>/` only;
+it never creates `extensions/<id>/`. Copy or link the extension source into
+`extensions/<id>/` and add the `id` to `extensions/registry.json` before
+building: the builder loads enabled extensions only from `extensions/` and
+skips entries whose `index.ts` is missing.
+
 ## Выключение
 
 Уберите `id` из `registry.json`. Код расширения останется в репозитории, но

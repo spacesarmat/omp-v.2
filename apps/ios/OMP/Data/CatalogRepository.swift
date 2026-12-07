@@ -69,7 +69,9 @@ final class DemoCatalogRepository: CatalogRepository {
     }
 
     func allTitles() -> [Title] {
-        titles.sorted { a, b in (b.year ?? "0000") > (a.year ?? "0000") }
+        // newest first (year descending): the New screen documents this order and it
+        // mirrors Android's sortedByDescending { item.year ?: "0000" }.
+        titles.sorted { a, b in (a.year ?? "0000") > (b.year ?? "0000") }
     }
 
     func title(id: String) -> Title? {

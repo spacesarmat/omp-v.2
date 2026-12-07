@@ -6,6 +6,9 @@
  * vendor/ (см. docs/THIRD_PARTY.md) — сборка просто добавляет его index.ts.
  */
 import { registerExtension } from '@omp/core';
+import type { Unsubscribe } from '@omp/core';
+
+let navUnsubscribe: Unsubscribe | null = null;
 
 registerExtension({
   manifest: {
@@ -24,8 +27,12 @@ registerExtension({
     if (toast) toast.show('Расширение example-hello подключено', 3000);
 
     // Слушаем события ядра — так расширение реагирует на навигацию.
-    app.events.on('nav:changed', (payload) => {
+    navUnsubscribe = app.events.on('nav:changed', (payload) => {
       app.log.debug('extension: nav -> ' + payload.screen);
     });
+  },
+
+  dispose() {
+    if (navUnsubscribe) navUnsubscribe();
   },
 });

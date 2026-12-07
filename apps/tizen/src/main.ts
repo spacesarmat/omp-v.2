@@ -1,4 +1,5 @@
-import { createApp, startExtensions } from '@omp/core';
+import { createApp, detectCapabilities, startExtensions } from '@omp/core';
+import type { PlatformDescriptor } from '@omp/core';
 import { createWebPlatform } from '@omp/platform-web';
 import { createToast } from '@omp/ui-web';
 import { installPlatformHooks } from './platform-hooks.ts';
@@ -14,9 +15,20 @@ import { PLATFORM_SERVICE, TOAST_SERVICE } from './services.ts';
  */
 const web = createWebPlatform();
 
+// Desktop preview (plain Chrome on the documented dev URL) is detected as the
+// generic touch fallback, which makes the module registry skip the Tizen-only
+// module and turns focus navigation off. Override with the Tizen TV descriptor
+// so the preview exercises the same capabilities as a real device. The
+// real-device path (Tizen UA) keeps the detected descriptor unchanged.
+const platform: PlatformDescriptor =
+  web.platform.name === 'Unknown (touch fallback)'
+    ? { id: 'tizen', formFactor: 'tv', name: 'Samsung Tizen (desktop preview)', osVersion: null }
+    : web.platform;
+const capabilities = detectCapabilities(platform);
+
 const app = createApp({
-  platform: web.platform,
-  capabilities: web.capabilities,
+  platform,
+  capabilities,
   storage: web.storage,
   level: 'debug',
   scope: 'tizen',

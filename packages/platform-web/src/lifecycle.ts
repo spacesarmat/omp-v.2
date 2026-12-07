@@ -29,13 +29,22 @@ interface WebOSWindow extends Window {
 export function createLifecycle(target: Window, documentRef?: Document): Lifecycle {
   const doc = documentRef ? documentRef : target.document;
   const handlers: LifecycleHandler[] = [];
-  let current: LifecycleState = 'visible';
+  // Initialize from the real document state: the adapter may be created while
+  // the page is already hidden, and a late subscriber must not see 'visible'.
+  let current: LifecycleState = doc.visibilityState === 'hidden' ? 'hidden' : 'visible';
 
   const emit = (state: LifecycleState) => {
     current = state;
-    for (let i = 0; i < handlers.length; i += 1) {
-      const handler = handlers[i];
-      if (handler) handler(state);
+    // Iterate a snapshot: a handler may unsubscribe during dispatch (for
+    // example on 'terminating'). Splicing the live array shifts the next entry
+    // onto the current index and the loop would skip it; the membership check
+    // skips entries removed before their turn.
+    const snapshot = handlers.slice();
+    for (let i = 0; i < snapshot.length; i += 1) {
+      const handler = snapshot[i];
+      if (!handler) continue;
+      if (handlers.indexOf(handler) === -1) continue;
+      handler(state);
     }
   };
 

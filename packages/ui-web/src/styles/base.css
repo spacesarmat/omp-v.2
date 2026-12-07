@@ -36,6 +36,16 @@ p {
   outline: none;
 }
 
+/* Explicit focus indicator for the static tab bar buttons: components draw
+   their own focus style (see .omp-card:focus, which relies on the outline
+   reset above), but .omp-tab has no replacement rule, so without this the
+   selected tab is invisible to remote/keyboard users. Not :focus-visible -
+   old webOS/Tizen engines do not support it. */
+.omp-tab:focus {
+  outline: 2px solid var(--omp-color-brand);
+  outline-offset: 2px;
+}
+
 ::selection {
   background: var(--omp-color-brand);
   color: var(--omp-color-text);

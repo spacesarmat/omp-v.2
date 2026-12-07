@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// Tabs of the mobile template and the route stack above them.
 ///
@@ -10,6 +11,7 @@ enum AppTab: String, CaseIterable {
     case home
     case search
     case newTab
+    case library
     case settings
 
     var path: String {

@@ -28,6 +28,8 @@ const args = process.argv.slice(2);
 const positional = args.filter((arg) => !arg.startsWith('--'));
 const modeIndex = args.indexOf('--mode');
 const mode = modeIndex >= 0 ? args[modeIndex + 1] : 'submodule';
+const branchIndex = args.indexOf('--branch');
+const branch = branchIndex >= 0 ? args[branchIndex + 1] : 'HEAD';
 
 const [rawName, source] = positional;
 
@@ -61,7 +63,7 @@ mkdirSync(VENDOR_DIR, { recursive: true });
 if (mode === 'submodule') {
   git(['submodule', 'add', '--force', source, join('vendor', name)]);
 } else if (mode === 'subtree') {
-  git(['subtree', 'add', '--prefix', join('vendor', name), source, 'main', '--squash']);
+  git(['subtree', 'add', '--prefix', join('vendor', name), source, branch, '--squash']);
 } else if (mode === 'link') {
   const sourcePath = resolve(source);
   if (!existsSync(sourcePath)) {

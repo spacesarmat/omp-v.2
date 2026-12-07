@@ -17,7 +17,7 @@ node tools/add-vendor.mjs player-sdk https://github.com/example/player-sdk --mod
 node tools/add-vendor.mjs epg-lib https://github.com/example/epg-lib --mode subtree
 
 # локальный каталог без сети (Windows junction / symlink)
-node tools/add-vendor.mjs epg-lib C:\work\epg-lib --mode link
+node tools/add-vendor.mjs epg-lib 'C:\work\epg-lib' --mode link
 ```
 
 - `vendor/*` не коммитится (`.gitignore`), в git остаются `.gitmodules` и
@@ -30,11 +30,21 @@ node tools/add-vendor.mjs epg-lib C:\work\epg-lib --mode link
 - **JS/TS-библиотека** — импорт из расширения или модуля приложения.
   Для пакета из npm-совместимого репозитория добавьте его в
   `pnpm-workspace.yaml`, чтобы работал pnpm.
+  Note: adding a package to pnpm-workspace.yaml only enables pnpm
+  resolution. The web builder (tools/build-web.mjs) resolves imports as
+  relative paths or @omp/* aliases only; plain npm package names are not
+  importable in web apps.
 - **Расширение** — `extensions/<id>/index.ts` + `id` в `extensions/registry.json`.
 - **Android-библиотека** — `include(":vendor-<name>")` в `settings.gradle.kts`
   нужного Android-проекта и `implementation(project(":vendor-<name>"))`.
 - **SDK платформы (webOS/Tizen)** — подключайте `<script>` в `index.html`
   вне бандла: такие SDK не должны попадать в общую сборку.
+  Note: the web builder copies only the app's index.html (verbatim), the
+  `copy` list from app.config.json (paths relative to the app directory;
+  missing files are skipped with a warning) and the app's `assets/` folder
+  into dist/. The repo-root `vendor/` folder is never copied, so place the
+  SDK inside the app directory (e.g. apps/webos/assets/) and reference it
+  from index.html with a relative path.
 
 ## extensions/: встроенные расширения
 

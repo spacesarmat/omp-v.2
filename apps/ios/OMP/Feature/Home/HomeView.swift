@@ -22,7 +22,9 @@ struct HomeView: View {
             let hero = rows.first?.items.first
 
             if let hero = hero, ready {
-                MediaCard(item: hero, scale: scale, wide: true, fillWidth: true)
+                MediaCard(item: hero, scale: scale, wide: true, fillWidth: true) { target in
+                    navigator.open(path: "details", arg: target.id)
+                }
             } else {
                 SkeletonCard(scale: scale, wide: true)
                     .frame(maxWidth: .infinity)

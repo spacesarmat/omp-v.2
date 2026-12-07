@@ -69,7 +69,10 @@ function androidColor(value) {
       .map((char) => char + char)
       .join('');
   }
+  // 6-digit web colors get an opaque alpha prefix; original 8-digit web
+  // colors are RGBA and must be reordered to Android's ARGB layout.
   if (digits.length === 6) digits = 'FF' + digits;
+  else if (digits.length === 8) digits = digits.slice(6, 8) + digits.slice(0, 6);
   return '#' + digits.toUpperCase();
 }
 

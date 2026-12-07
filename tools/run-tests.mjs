@@ -12,14 +12,36 @@ import { readdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+/*
+ * Test files are TypeScript: importing them needs Node >= 22.18.0 (built-in
+ * type stripping) or the --experimental-strip-types flag on older runtimes.
+ * Fail fast with an actionable message instead of a wall of import errors.
+ */
+const nodeVersion = process.versions.node.split('.').map(Number);
+const hasStripTypes =
+  nodeVersion[0] > 22 ||
+  (nodeVersion[0] === 22 && nodeVersion[1] >= 18) ||
+  process.execArgv.indexOf('--experimental-strip-types') >= 0;
+if (!hasStripTypes) {
+  console.error(
+    '[test] Node ' +
+      process.version +
+      ' cannot import .ts test files: need Node >= 22.18.0, ' +
+      'or run with: node --experimental-strip-types tools/run-tests.mjs',
+  );
+  process.exit(1);
+}
+
 const roots = process.argv.slice(2);
 const targets = roots.length > 0 ? roots : ['packages'];
+const problems = [];
 
 function walk(dir, out) {
   let entries;
   try {
     entries = readdirSync(dir);
-  } catch {
+  } catch (error) {
+    problems.push('cannot read directory: ' + dir + ' (' + error.message + ')');
     return out;
   }
   for (const entry of entries) {
@@ -38,13 +60,15 @@ for (const root of targets) {
   try {
     if (statSync(abs).isDirectory()) walk(abs, files);
     else files.push(abs);
-  } catch {
+  } catch (error) {
+    problems.push('path not found: ' + root + ' (' + error.message + ')');
     console.error('[test] path not found: ' + root);
   }
 }
 
 if (files.length === 0) {
   console.error('[test] no *.test.ts files found in: ' + targets.join(', '));
+  for (const problem of problems) console.error('[test] ' + problem);
   process.exit(1);
 }
 
@@ -52,4 +76,8 @@ files.sort();
 console.log('[test] ' + files.length + ' file(s)');
 for (const file of files) {
   await import(pathToFileURL(file).href);
+}
+if (problems.length > 0) {
+  for (const problem of problems) console.error('[test] ' + problem);
+  process.exit(1);
 }

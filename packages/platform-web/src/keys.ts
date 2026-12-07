@@ -75,11 +75,21 @@ export function createKeyController(target: Window, options?: { preventDefault?:
     const action = actionForKeyCode(event.keyCode);
     if (!action) return;
     // Кнопки навигации не должны скроллить страницу — фокус двигаем сами.
-    if (prevent || action !== 'enter') event.preventDefault();
+    // Enter is never cancelled while interception is on: canceling keydown also
+    // cancels the native activation (click) of the focused element, which broke
+    // tab buttons on webOS. Cards cancel Enter themselves in their own handler,
+    // so they do not get activated twice.
+    if (prevent && action !== 'enter') event.preventDefault();
 
-    for (let i = 0; i < handlers.length; i += 1) {
-      const entry = handlers[i];
+    // Iterate a snapshot: a handler may unsubscribe during dispatch. Splicing
+    // the live array shifts the next entry onto the current index and the loop
+    // would skip it even though that subscription is still active; the
+    // membership check skips entries removed before their turn.
+    const snapshot = handlers.slice();
+    for (let i = 0; i < snapshot.length; i += 1) {
+      const entry = snapshot[i];
       if (!entry) continue;
+      if (handlers.indexOf(entry) === -1) continue;
       if (entry.action !== '*' && entry.action !== action) continue;
       entry.handler(action, event);
     }

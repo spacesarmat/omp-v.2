@@ -20,16 +20,20 @@ struct ActionButton: View {
         let fill = variant == .primary ? OmpTheme.accent : OmpTheme.surfaceRaised
         let content = variant == .primary ? Color(uiColor: OmpTokens.OmpColor.bg) : OmpTheme.text
 
+        // Height and background live inside the label so the tappable area equals
+        // the drawn pill; contentShape(Rectangle()) makes the whole rect tappable.
         Button(action: onClick) {
             Text(label)
                 .font(OmpTheme.meta())
                 .foregroundColor(enabled ? content : OmpTheme.textMuted)
                 .padding(.horizontal, OmpTokens.OmpSpace.s3 * scale)
                 .padding(.vertical, OmpTokens.OmpSpace.s1 * scale)
+                .frame(height: OmpTokens.OmpSpace.s7 * scale)
+                .background(fill)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .frame(height: OmpTokens.OmpSpace.s7 * scale)
-        .background(fill)
+        .disabled(!enabled)
         .cornerRadius(OmpTokens.OmpRadius.sm)
         .accessibilityLabel(label)
     }

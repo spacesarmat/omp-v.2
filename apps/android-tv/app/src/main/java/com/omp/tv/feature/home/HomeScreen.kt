@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,12 +53,25 @@ import com.omp.tv.data.Title
 @Composable
 fun TvHomeScreen(rows: List<Row>, modifier: Modifier = Modifier) {
     val firstCard = remember { FocusRequester() }
+    val listState = remember { LazyListState() }
 
-    LaunchedEffect(Unit) {
-        firstCard.requestFocus()
+    // Force focus on the first card only when the list starts at the top and
+    // a card actually exists to focus:
+    //  - a restored scroll position must not be overridden by jumping back
+    //    to the first card;
+    //  - with empty rows (or an empty first row) the FocusRequester is never
+    //    attached to a composed card, so there is nothing to focus.
+    // Keyed on rows so that data arriving later can still take the focus.
+    LaunchedEffect(rows) {
+        val atTop = listState.firstVisibleItemIndex == 0 &&
+            listState.firstVisibleItemScrollOffset == 0
+        if (atTop && rows.isNotEmpty() && rows.first().items.isNotEmpty()) {
+            firstCard.requestFocus()
+        }
     }
 
     LazyColumn(
+        state = listState,
         modifier = modifier
             .fillMaxSize()
             .background(OmpTokens.OmpColor.bg),

@@ -12,16 +12,50 @@ export function createCatalog(
   storedLocale: string | null | undefined,
   onPersistLocale?: (code: string) => void,
 ): I18n {
-  const packs = new Map<string, LocalePack>();
-  for (const pack of builtin) packs.set(pack.code, pack);
+  // Two layers: builtins are immutable origin; every addPack() lands in the
+  // override layer. A code present in both is served merged - override
+  // strings win key by key, built-in strings fill the gaps - so a partial
+  // custom pack can no longer erase the shipped text of that code.
+  const builtins = new Map<string, LocalePack>();
+  const overrides = new Map<string, LocalePack>();
+  for (const pack of builtin) builtins.set(pack.code, pack);
   if (custom) {
-    for (const pack of custom) packs.set(pack.code, pack); // custom overrides builtin code
+    for (const pack of custom) overrides.set(pack.code, pack);
+  }
+  // Merged views are derived state: cached per code and dropped whenever a
+  // layer changes, so t() never re-merges on every call.
+  const mergedViews = new Map<string, LocalePack>();
+
+  function effective(code: string): LocalePack | undefined {
+    const base = builtins.get(code);
+    const over = overrides.get(code);
+    if (base === undefined) return over;
+    if (over === undefined) return base;
+    let view = mergedViews.get(code);
+    if (view === undefined) {
+      const strings: Record<string, string> = {};
+      Object.assign(strings, base.strings); // no object spread: Chromium 56 target
+      Object.assign(strings, over.strings);
+      view = {
+        schema: over.schema,
+        code: over.code,
+        name: over.name,
+        englishName: over.englishName,
+        direction: over.direction,
+        version: over.version,
+        author: over.author,
+        pluralRule: over.pluralRule,
+        strings: strings,
+      };
+      mergedViews.set(code, view);
+    }
+    return view;
   }
 
   const warned = new Set<string>(); // one warning per missing param name
 
   function pick(code: string | null): boolean {
-    return code !== null && packs.has(code);
+    return code !== null && (builtins.has(code) || overrides.has(code));
   }
 
   let current: string;
@@ -57,12 +91,24 @@ export function createCatalog(
       const hasCount = params !== undefined && params.count !== undefined;
       const count = hasCount ? Number(params!.count) : 1;
       for (const code of chain()) {
-        const pack = packs.get(code);
+        const pack = effective(code);
         if (pack === undefined) continue;
-        let value = pack.strings[key];
-        if (value === undefined && hasCount) {
-          // plural variant by this pack's rule, whenever a count was supplied
-          value = pack.strings[key + '.' + pluralBucket(pack.pluralRule, count)];
+        const strings = pack.strings;
+        let value: string | undefined;
+        if (hasCount) {
+          // A counted call asks for the plural variant first: a plain
+          // "{count} results" key must not shadow the language-specific
+          // form for that count.
+          const variant = key + '.' + pluralBucket(pack.pluralRule, count);
+          if (Object.prototype.hasOwnProperty.call(strings, variant)) {
+            value = strings[variant];
+          }
+        }
+        if (value === undefined && Object.prototype.hasOwnProperty.call(strings, key)) {
+          // Own-property reads only: inherited members such as
+          // Object.prototype.constructor must fall through to the key
+          // fallback instead of being interpolated as a translation.
+          value = strings[key];
         }
         if (value === undefined) continue;
         return interpolate(value, params, (name: string) => warnMissing(name, key));
@@ -72,24 +118,48 @@ export function createCatalog(
     },
     available(): LocaleInfo[] {
       const out: LocaleInfo[] = [];
-      for (const pack of packs.values()) {
+      const seen = new Set<string>();
+      // Origin decides the builtin flag, not the optional author field: a
+      // user pack claiming author 'OMP' is not built-in, and a built-in pack
+      // with another author still is. Codes covered by both layers are
+      // listed once, from the builtin layer, with the merged view's names.
+      for (const pack of builtins.values()) {
+        seen.add(pack.code);
+        const view = effective(pack.code)!; // built-in codes always resolve
+        out.push({
+          code: pack.code,
+          name: view.name,
+          englishName: view.englishName,
+          builtin: true,
+        });
+      }
+      for (const pack of overrides.values()) {
+        if (seen.has(pack.code)) continue;
         out.push({
           code: pack.code,
           name: pack.name,
           englishName: pack.englishName,
-          builtin: pack.author === 'OMP',
+          builtin: false,
         });
       }
       return out;
     },
     addPack(pack: LocalePack): void {
-      packs.set(pack.code, pack);
+      // Runtime additions are overrides, even when they reuse a built-in
+      // code: the builtin layer stays untouched underneath and keeps
+      // filling the gaps of an incomplete pack.
+      overrides.set(pack.code, pack);
+      mergedViews.delete(pack.code);
     },
     removePack(code: string): void {
-      const pack = packs.get(code);
-      if (pack === undefined || pack.author === 'OMP') return; // built-ins are immutable
-      packs.delete(code);
-      if (current === code) current = 'en';
+      // Only the override layer is removable; built-ins are immutable.
+      // Removing an override of a built-in code restores the pure
+      // built-in (the code stays available); a code that disappears
+      // entirely resets the active locale.
+      if (!overrides.has(code)) return;
+      overrides.delete(code);
+      mergedViews.delete(code);
+      if (current === code && !pick(code)) current = 'en';
     },
   };
 }

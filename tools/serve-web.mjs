@@ -29,7 +29,14 @@ const TYPES = {
 };
 
 const server = createServer((req, res) => {
-  let urlPath = decodeURIComponent(req.url.split('?')[0]);
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent(req.url.split('?')[0]);
+  } catch (error) {
+    // Malformed percent-encoding in the request path: answer 400 instead of
+    // letting URIError escape the handler and take the dev server down.
+    res.writeHead(400); res.end('bad request uri'); return;
+  }
   if (urlPath === '/') urlPath = '/index.html';
   const file = normalize(join(dir, urlPath));
   if (!file.startsWith(dir + sep) || !existsSync(file) || !statSync(file).isFile()) {

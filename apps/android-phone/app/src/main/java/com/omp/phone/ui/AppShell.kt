@@ -4,13 +4,13 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -34,12 +34,13 @@ import com.omp.phone.ui.components.BottomTabBar
  * a details screen is pushed/popped. Back handling is the system Back (Android);
  * iOS shows the same state with a text control in the top bar.
  *
- * Safe-area pinning (docs/MOBILE_DESIGN.md): the Column uses safeDataPadding,
- * which excludes display cutouts and the hardware-control strip. The bottom tab
- * bar is the last child, so it is pinned to the bottom of the drawable area -
- * directly above the phone's control buttons (Android SafeArea, iPhone home
- * indicator area) - and never overlaps them. On iOS the same result comes from
- * SwiftUI's safe-area layout (AppShell.swift).
+ * Safe-area pinning (docs/MOBILE_DESIGN.md): the Column applies
+ * WindowInsets.safeDrawing, which excludes system bars, display cutouts and
+ * the IME. The bottom tab bar is the last child, so it is pinned to the
+ * bottom of the safe drawable area - directly above the phone's control
+ * buttons (Android SafeArea, iPhone home indicator area) - and never overlaps
+ * them. On iOS the same result comes from SwiftUI's safe-area layout
+ * (AppShell.swift).
  */
 @Composable
 fun AppShell(
@@ -60,27 +61,33 @@ fun AppShell(
         val availableWidth = maxWidth
 
         Surface(modifier = Modifier.fillMaxSize(), color = OmpTokens.OmpColor.bg) {
-            Column(modifier = Modifier.fillMaxSize().padding(OmpTokens.OmpLayout.screenPadding * scale)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(OmpTokens.OmpLayout.screenPadding * scale),
+            ) {
                 AppTopBar(
                     title = shellTitle(tab, path != tab.path),
                     canGoBack = canGoBack,
                     scale = scale,
                 )
 
-                // The content area scrolls: portrait height is variable (see
-                // docs/MOBILE_DESIGN.md - never fixed to a specific model) and the
-                // screen stays capped at layout.content-max-width, centered.
+                // The content area is height-bounded (weight) and stays capped at
+                // layout.content-max-width; each screen owns its own scrolling
+                // (verticalScroll column or a weighted LazyVerticalGrid), since
+                // portrait height is variable (see docs/MOBILE_DESIGN.md).
                 val screen = host.screen(path)
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    contentPadding = PaddingValues(top = OmpTokens.OmpSpace.s2 * scale),
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(top = OmpTokens.OmpSpace.s2 * scale),
                 ) {
                     if (screen != null) {
-                        item {
-                            val contentWidth = if (availableWidth <= OmpTokens.OmpLayout.contentMaxWidth) availableWidth else OmpTokens.OmpLayout.contentMaxWidth
-                            Box(modifier = Modifier.width(contentWidth).fillMaxHeight()) {
-                                screen.invoke(navigator)
-                            }
+                        val contentWidth = if (availableWidth <= OmpTokens.OmpLayout.contentMaxWidth) availableWidth else OmpTokens.OmpLayout.contentMaxWidth
+                        Box(modifier = Modifier.width(contentWidth).fillMaxHeight()) {
+                            screen.invoke(navigator)
                         }
                     }
                 }

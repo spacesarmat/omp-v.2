@@ -8,9 +8,10 @@ func posterRatio() -> CGFloat {
     OmpTokens.OmpLayout.cardWidth / OmpTokens.OmpLayout.cardHeight
 }
 
-/// Banner/hero ratio from layout.banner-ratio (16:9).
+/// Banner/hero ratio from layout.banner-ratio (16:9). The token stores height/width
+/// (0.5625 = 9/16), but SwiftUI's aspectRatio expects width/height, so invert it.
 func bannerRatio() -> CGFloat {
-    OmpTokens.OmpLayout.bannerRatio
+    1 / OmpTokens.OmpLayout.bannerRatio
 }
 
 /// Tablet breakpoint: portrait width at or above layout.content-max-width, so the

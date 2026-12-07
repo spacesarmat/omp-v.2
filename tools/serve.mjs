@@ -36,7 +36,17 @@ if (!existsSync(root) || !statSync(root).isDirectory()) {
 
 const server = createServer((request, response) => {
   const url = request.url ? request.url.split('?')[0] : '/';
-  const relative = normalize(decodeURIComponent(url)).replace(/^(\.\.[/\\])+/, '');
+  let decoded;
+  try {
+    decoded = decodeURIComponent(url);
+  } catch (error) {
+    // Malformed percent-encoding in the request path: answer 400 instead of
+    // letting URIError escape the handler and take the dev server down.
+    response.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+    response.end('400: bad request uri');
+    return;
+  }
+  const relative = normalize(decoded).replace(/^(\.\.[/\\])+/, '');
   let file = join(root, relative === '/' ? 'index.html' : relative);
 
   if (existsSync(file) && statSync(file).isDirectory()) file = join(file, 'index.html');

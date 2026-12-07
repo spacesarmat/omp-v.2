@@ -21,6 +21,7 @@ final class AppContainer {
                 NewFeature(catalog: catalog),
                 ProfileFeature(),
                 DetailsFeature(catalog: catalog),
+                LibraryFeature(catalog: catalog),
             ],
             platform: platform
         )

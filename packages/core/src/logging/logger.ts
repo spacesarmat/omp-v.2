@@ -70,7 +70,13 @@ export function createLogger(options?: LoggerOptions): LoggerFactory {
       if (filter && scope.indexOf(filter) !== 0) return;
       const record: LogRecord = { time: Date.now(), level: recordLevel, scope, message };
       if (data !== undefined) record.data = data;
-      sink(record);
+      try {
+        sink(record);
+      } catch (sinkError) {
+        // Сбой sink не должен ломать bookkeeping запуска/остановки модулей:
+        // повторного вызова этого же sink не делаем (иначе петля ошибок).
+        void sinkError;
+      }
     };
 
     return {

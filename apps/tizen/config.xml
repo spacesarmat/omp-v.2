@@ -5,7 +5,11 @@
         version="0.1.0"
         viewmodes="maximized">
 
-    <tizen:application id="com.omp.tizen" package="com.omp" required_version="4.0"/>
+    <!-- Tizen spec: package must be exactly 10 characters from [0-9a-zA-Z]
+         (the author certificate profile id) and id must be <package>.<project>.
+         Replace Ompapp0001 with the real profile id from Tizen Studio before
+         packaging the widget. -->
+    <tizen:application id="Ompapp0001.omp" package="Ompapp0001" required_version="4.0"/>
 
     <content src="index.html"/>
     <feature name="http://tizen.org/feature/screen.size.normal"/>

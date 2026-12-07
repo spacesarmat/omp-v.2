@@ -82,6 +82,175 @@ function specifierOf(statement) {
   return match ? match[1] : null;
 }
 
+/*
+ * Target-engine compatibility pass for the bundled JavaScript.
+ *
+ * stripTypeScriptTypes only removes type annotations; it does NOT transpile
+ * syntax that TV firmware (Chromium 53/56 on webOS, older engines on Tizen)
+ * rejects, while the host Node happily accepts it, so vm.Script cannot catch
+ * it either. Rewrites applied here:
+ *   - `catch {` -> `catch (__ompCatch) {` (binding-less catch is ES2019);
+ *   - trailing commas in arrays/objects/parameter lists are removed.
+ * String, template and regex literals are left untouched: a '/' opens a
+ * regex only when its closing '/' sits on the same line, which keeps division
+ * expressions and regex literals intact for this codebase.
+ */
+function compatifySource(js) {
+  let out = '';
+  let i = 0;
+  const n = js.length;
+  while (i < n) {
+    const ch = js[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && js[i + 1] === '/') {
+      let end = js.indexOf('\n', i);
+      if (end < 0) end = n;
+      out += js.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '/' && js[i + 1] === '*') {
+      let end = js.indexOf('*/', i + 2);
+      end = end < 0 ? n : end + 2;
+      out += js.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < n) {
+        if (js[j] === '\\') j += 2;
+        else if (js[j] === ch) {
+          j += 1;
+          break;
+        } else j += 1;
+      }
+      out += js.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '`') {
+      let j = i + 1;
+      while (j < n) {
+        if (js[j] === '\\') j += 2;
+        else if (js[j] === '`') {
+          j += 1;
+          break;
+        } else if (js[j] === '$' && js[j + 1] === '{') {
+          let depth = 1;
+          j += 2;
+          while (j < n && depth > 0) {
+            if (js[j] === '{') depth += 1;
+            else if (js[j] === '}') depth -= 1;
+            j += 1;
+          }
+        } else j += 1;
+      }
+      out += js.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '/') {
+      let j = i + 1;
+      let inClass = false;
+      let ok = false;
+      while (j < n) {
+        const c = js[j];
+        if (c === '\\') {
+          j += 2;
+          continue;
+        }
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if (c === '/' && !inClass) {
+          j += 1;
+          ok = true;
+          break;
+        } else if (c === '\n') break;
+        j += 1;
+      }
+      if (ok) {
+        while (j < n && /[a-z]/i.test(js[j])) j += 1;
+        out += js.slice(i, j);
+        i = j;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      let j = i;
+      while (j < n && /[A-Za-z0-9_$]/.test(js[j])) j += 1;
+      const word = js.slice(i, j);
+      if (word === 'catch') {
+        // Binding-less catch (ES2019) -> explicit binding. Done here, inside
+        // the literal-aware scan, so string contents are never rewritten.
+        let k = j;
+        while (k < n && /\s/.test(js[k])) k += 1;
+        if (js[k] === '{') {
+          out += 'catch (__ompCatch) ';
+          i = k; // consume the whitespace; the space is already included
+          continue;
+        }
+      }
+      out += word;
+      i = j;
+      continue;
+    }
+    if (ch === ',') {
+      // Drop a trailing comma before a closing bracket (ES2017+ syntax).
+      // This branch only runs outside literals (the scan above skips string,
+      // template and regex contents), so commas inside them are never judged.
+      let j = i + 1;
+      while (j < n && /[\s,;]/.test(js[j])) j += 1;
+      const next = js[j];
+      if (next === ')' || next === ']' || next === '}') {
+        i += 1;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+const BOOT_LOGO_ID = 'boot-logo';
+
+/*
+ * Build the boot-logo <svg> markup from the canonical brand source so that
+ * every change to packages/design/brand/logo-mark.svg is reflected in the
+ * boot logo shown by index.html (finding [40]). Tokenization must stay in
+ * sync with tools/gen-brand.mjs: drop style="display: block;", map the brand
+ * and text colors to CSS variables with the same fallbacks. Returns null when
+ * the canonical SVG is missing so callers can skip injection gracefully.
+ */
+function bootLogoSvgMarkup() {
+  const canonical = join(ROOT, 'packages/design/brand/logo-mark.svg');
+  if (!existsSync(canonical)) return null;
+  let svg = readFileSync(canonical, 'utf8');
+  svg = svg.replace(/\s*style="display:\s*block;?"/g, '');
+  svg = svg.replace(/#F5B700/gi, 'var(--omp-color-brand, #4f8cff)');
+  svg = svg.replace(/#E8EAF0/gi, 'var(--omp-color-text, #f4f6fb)');
+  const openTag = /^<svg\b[^>]*>/.exec(svg);
+  const closeTag = /<\/svg>\s*$/.exec(svg);
+  if (!openTag || !closeTag) return null;
+  const body = svg.slice(openTag[0].length, closeTag.index);
+  return (
+    '<svg id="' +
+    BOOT_LOGO_ID +
+    '" width="72" height="72" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+    body +
+    '</svg>'
+  );
+}
+
 function transformModule(file) {
   const raw = readFileSync(file, 'utf8');
   let js;
@@ -90,6 +259,8 @@ function transformModule(file) {
   } catch (error) {
     fail('не удалось снять типы с ' + rel(file) + ': ' + error.message);
   }
+
+  js = compatifySource(js);
 
   const lines = js.split(/\r?\n/);
   const deps = [];
@@ -112,6 +283,17 @@ function transformModule(file) {
       const specifier = specifierOf(trimmed);
       if (!specifier) fail('не разобрать import в ' + rel(file) + ': ' + trimmed);
       deps.push(specifier);
+      // Named imports may rename bindings ("import { a as b }"); the bundle
+      // is one shared scope, so re-export each local name explicitly.
+      const named = /^import\s*\{([^}]*)\}/.exec(trimmed);
+      if (named) {
+        for (const part of named[1].split(',')) {
+          const entry = part.trim();
+          if (!entry) continue;
+          const renamed = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(entry);
+          if (renamed) code.push('const ' + renamed[2] + ' = ' + renamed[1] + ';');
+        }
+      }
       continue;
     }
 
@@ -282,6 +464,21 @@ function buildApp(appId) {
   writeFileSync(join(outDir, 'styles.css'), cssParts.join('\n'), 'utf8');
 
   copyRecursive(join(appDir, config.html || 'index.html'), join(outDir, 'index.html'));
+  const htmlPath = join(outDir, 'index.html');
+  if (existsSync(htmlPath)) {
+    const bootLogo = bootLogoSvgMarkup();
+    if (bootLogo) {
+      const html = readFileSync(htmlPath, 'utf8');
+      const pattern = new RegExp(
+        '<svg\\s+id="' + BOOT_LOGO_ID + '"[\\s\\S]*?<\\/svg>',
+      );
+      if (pattern.test(html)) {
+        writeFileSync(htmlPath, html.replace(pattern, bootLogo), 'utf8');
+      } else {
+        console.warn('[build] ' + appId + ': boot-logo svg not found in ' + (config.html || 'index.html'));
+      }
+    }
+  }
   for (const item of config.copy || []) {
     const source = join(appDir, item);
     if (!existsSync(source)) {

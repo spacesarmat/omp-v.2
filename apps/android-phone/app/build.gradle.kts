@@ -50,13 +50,13 @@ android {
             if (file.exists()) {
                 val text = file.readText()
                 if (!text.contains("\"${defaultConfig.versionName}\"")) {
-                    file.writeText(text.replace("__OMP_VERSION__", "\"${defaultConfig.versionName}\""))
+                    file.writeText(text.replace("__OMP_VERSION__", defaultConfig.versionName!!))
                 }
             }
         }
     }
 
-    tasks.matching { it.name == "compileKotlin" }.configureEach { dependsOn(injectBuildInfo) }
+    tasks.matching { it.name.startsWith("compile") && it.name.endsWith("Kotlin") }.configureEach { dependsOn(injectBuildInfo) }
 
     // Дизайн-токены генерируются из packages/design (`npm run tokens`).
     // Тема mobile общая с iOS: один источник правды для телефонов и планшетов.

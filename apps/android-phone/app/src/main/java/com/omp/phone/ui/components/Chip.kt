@@ -1,13 +1,14 @@
 package com.omp.phone.ui.components
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import com.omp.design.mobile.OmpTokens
 import com.omp.phone.design.metaStyle
 
@@ -31,7 +32,7 @@ fun Chip(
     Surface(
         modifier = modifier
             .height(OmpTokens.OmpSpace.s7 * scale)
-            .clickable(onClick = onToggle),
+            .toggleable(value = selected, role = Role.Checkbox, onValueChange = { onToggle() }),
         color = fillColor,
         shape = RoundedCornerShape(OmpTokens.OmpRadius.sm),
     ) {

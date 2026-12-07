@@ -29,7 +29,11 @@ export function createMemoryStorage(): StorageAdapter {
 
 /** KeyValueStore в памяти (реализует интерфейс, совместимый с localStorage). */
 export function createMemoryKeyValue(): KeyValueStore {
-  const data: Record<string, string> = {};
+  // Null-prototype map: keys like '__proto__' or 'constructor' must be
+  // ordinary entries. On a plain object the assignment hits the inherited
+  // accessor instead of creating an own property, so the entry would be
+  // silently lost from keys()/length while still answering as "present".
+  const data: Record<string, string> = Object.create(null);
   return {
     getItem: (key) => (Object.prototype.hasOwnProperty.call(data, key) ? data[key] : null),
     setItem: (key, value) => {
@@ -68,7 +72,15 @@ export function createJsonStorage(backing: KeyValueStore, prefix?: string): Stor
       }
     },
     set<T>(key: string, value: T): void {
-      backing.setItem(fullKey(key), JSON.stringify(value));
+      // A passing probe write only proves localStorage exists, not that it
+      // keeps accepting writes: quota can be exceeded later. A failing
+      // write (or an unserializable value) degrades to a warning instead
+      // of crashing the caller, e.g. a locale persist mid-navigation.
+      try {
+        backing.setItem(fullKey(key), JSON.stringify(value));
+      } catch (error) {
+        console.warn('[omp:storage] write failed for key "' + key + '"', error);
+      }
     },
     remove(key: string): void {
       backing.removeItem(fullKey(key));
@@ -85,7 +97,9 @@ export function createJsonStorage(backing: KeyValueStore, prefix?: string): Stor
       const keys = this.keys();
       for (let i = 0; i < keys.length; i += 1) {
         const key = keys[i];
-        if (key) backing.removeItem(fullKey(key));
+        // null means "no such index", not "empty key": an empty-string key
+        // (stored under the bare prefix) must still be removable here.
+        if (key !== null) backing.removeItem(fullKey(key));
       }
     },
   };

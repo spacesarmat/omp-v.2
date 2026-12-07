@@ -16,9 +16,14 @@ export interface ModuleStartReport {
  */
 export class ModuleRegistry {
   private modules: Map<string, AppModule>;
+  // Forward order of the last successful startAll() resolution. stopAll()
+  // without a platform argument reuses it (reversed) instead of dropping back
+  // to registration order, which would lose the dependency-based release order.
+  private startedOrder: AppModule[];
 
   constructor() {
     this.modules = new Map();
+    this.startedOrder = [];
   }
 
   register(module: AppModule): void {
@@ -204,6 +209,9 @@ export class ModuleRegistry {
     } catch (error) {
       return Promise.reject(error);
     }
+    // Remember the computed order: stopAll() must release in its reverse even
+    // when the caller has no platform id to hand back.
+    this.startedOrder = ordered;
 
     // Required initialization vs. optional failure: startup order follows
     // manifest.requires, so when a required dependency ended up failed (or itself
@@ -239,12 +247,28 @@ export class ModuleRegistry {
             report.failed.push({ id, error });
             blocked.set(id, id);
             console.error('[omp:modules] failed to start "' + id + '"', error);
+            // The class comment promises a module:failed event; hosts subscribe
+            // to it instead of polling the report. Emitter.emit isolates
+            // listener errors, so a broken listener cannot stop this sequence:
+            // independent modules still start. The emitter itself is guarded:
+            // a host-supplied contextFor may hand back a context without one
+            // (test fixtures cast partial objects), and a missing emitter must
+            // not turn a start failure into a registry crash.
+            const events = contextFor(module).events;
+            if (events && typeof events.emit === 'function') {
+              events.emit('module:failed', { id, error });
+            }
           },
         );
       } catch (error) {
         report.failed.push({ id, error });
         blocked.set(id, id);
         console.error('[omp:modules] failed to start "' + id + '"', error);
+        // Same emitter guard as the async path above.
+        const events = contextFor(module).events;
+        if (events && typeof events.emit === 'function') {
+          events.emit('module:failed', { id, error });
+        }
         return Promise.resolve();
       }
     }).then(() => report);
@@ -254,11 +278,19 @@ export class ModuleRegistry {
   stopAll(platform?: PlatformId): Promise<string[]> {
     // Startup order follows manifest.requires (resolveOrder), so release runs in
     // the reverse of that order: a provider is let go only after everything that
-    // needed it has released. Reverse registration order stays as a fallback - a
-    // module graph that cannot be resolved must never block a shutdown.
+    // needed it has released. Without a platform argument the last computed
+    // start order is reused; reverse registration order stays as a fallback for
+    // when no order exists yet - a module graph that cannot be resolved must
+    // never block a shutdown.
     let ordered: AppModule[];
     try {
-      ordered = platform ? this.resolveOrder(platform).reverse() : this.list().reverse();
+      if (platform) {
+        ordered = this.resolveOrder(platform).reverse();
+      } else if (this.startedOrder.length > 0) {
+        ordered = this.startedOrder.slice().reverse();
+      } else {
+        ordered = this.list().reverse();
+      }
     } catch (error) {
       ordered = this.list().reverse();
       console.warn('[omp:modules] stop order falls back to registration order', error);

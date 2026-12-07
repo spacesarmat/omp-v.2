@@ -108,7 +108,7 @@ test('падение start у одного модуля не останавли�
   assert.equal(report.failed[0]?.id, 'broken');
 });
 
-test('пadyne required dependency blocks its dependents', async () => {
+test('failed required dependency blocks its dependents', async () => {
   const registry = new ModuleRegistry();
   const calls: string[] = [];
 

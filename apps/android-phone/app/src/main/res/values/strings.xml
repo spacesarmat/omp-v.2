@@ -6,14 +6,14 @@
     <string name="details_title">Details</string>
 
     <!-- bottom tab bar -->
-    <string name="tab_home">Кклалмве</string>
-    <string name="tab_new">Ооен</string>
-    <string name="new_title">Ооен</string>
-    <string name="new_empty_title">Ооен</string>
-    <string name="new_empty_hint">Кклалмве емрфщ</string>
-    <string name="tab_search">Скпезм</string>
+    <string name="tab_home">Каталог</string>
+    <string name="tab_new">Новинки</string>
+    <string name="new_title">Новинки</string>
+    <string name="new_empty_title">Новинки</string>
+    <string name="new_empty_hint">Каталог пуст</string>
+    <string name="tab_search">Поиск</string>
     <string name="tab_library">My library</string>
-    <string name="tab_settings">Sлевмио</string>
+    <string name="tab_settings">Настройки</string>
 
     <!-- navigation -->
     <string name="nav_back">Back</string>

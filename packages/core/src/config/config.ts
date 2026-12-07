@@ -21,19 +21,36 @@ export function createConfig(...layers: (AppConfig | undefined)[]): AppConfig {
   return result;
 }
 
+function hasOwn(target: AppConfig, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(target, key);
+}
+
+function setOwn(target: AppConfig, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 function mergeInto(target: AppConfig, source: AppConfig): void {
   const keys = Object.keys(source);
   for (const key of keys) {
     const value = source[key];
-    const current = target[key];
+    // Только собственное свойство: чтение target["__proto__"] без hasOwnProperty
+    // вернуло бы Object.prototype и испортило бы общий прототип.
+    const current = hasOwn(target, key) ? target[key] : undefined;
     if (isPlainObject(value) && isPlainObject(current)) {
-      mergeInto(current, value);
+      mergeInto(current as AppConfig, value);
     } else if (isPlainObject(value)) {
       const copy: AppConfig = {};
       mergeInto(copy, value);
-      target[key] = copy;
+      setOwn(target, key, copy);
     } else {
-      target[key] = value;
+      // defineProperty, а не target[key] = ...: даже для "__proto__" создаётся
+      // собственное data-свойство, без вызова унаследованных сеттеров.
+      setOwn(target, key, value);
     }
   }
 }
