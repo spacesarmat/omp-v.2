@@ -251,6 +251,27 @@ function bootLogoSvgMarkup() {
   );
 }
 
+// The bundle is one shared scope, so a renamed export ("export { a as b }")
+// must materialize the new binding, exactly like renamed imports do (see the
+// import branch in transformModule). Aliases are appended after the module
+// body: for re-exports the source module is emitted before this one, and for
+// local exports every declaration in the body is initialized by then, so the
+// alias never observes a TDZ binding.
+function renamedExportAliases(listText, file) {
+  const aliases = [];
+  for (const part of listText.split(',')) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const renamed = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(entry);
+    if (!renamed) continue;
+    if (renamed[1] === 'default') {
+      fail('default re-export is not supported by the builder: ' + rel(file));
+    }
+    aliases.push('const ' + renamed[2] + ' = ' + renamed[1] + ';');
+  }
+  return aliases;
+}
+
 function transformModule(file) {
   const raw = readFileSync(file, 'utf8');
   let js;
@@ -266,6 +287,7 @@ function transformModule(file) {
   const deps = [];
   const code = [];
   const declarations = [];
+  const exportAliases = [];
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -309,9 +331,25 @@ function transformModule(file) {
       const reexport = /^export\s+(?:\*|\{[^}]*\})\s+from\s+['"]([^'"]+)['"]/.exec(trimmed);
       if (reexport && reexport[1]) {
         deps.push(reexport[1]);
+        // "export { a as b } from '...'": keep the renamed binding alive in
+        // the shared scope. export * needs no alias, and plain names are
+        // already bound by the source module's own code.
+        const list = /^export\s+\{([^}]*)\}\s+from/.exec(trimmed);
+        if (list) {
+          const aliases = renamedExportAliases(list[1], file);
+          for (const alias of aliases) exportAliases.push(alias);
+        }
         continue;
       }
-      if (/^export\s+\{/.test(trimmed)) continue;
+      if (/^export\s+\{/.test(trimmed)) {
+        // Local "export { a as b }": same aliasing rule as the import branch.
+        const list = /^export\s+\{([^}]*)\}/.exec(trimmed);
+        if (list) {
+          const aliases = renamedExportAliases(list[1], file);
+          for (const alias of aliases) exportAliases.push(alias);
+        }
+        continue;
+      }
       code.push(line.replace(/^(\s*)export\s+/, '$1'));
       const declaration = /^(?:async\s+)?(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/.exec(
         line.replace(/^(\s*)export\s+/, '$1'),
@@ -325,7 +363,7 @@ function transformModule(file) {
     code.push(line);
   }
 
-  return { file, deps, code: code.join('\n'), declarations };
+  return { file, deps, code: code.concat(exportAliases).join('\n'), declarations };
 }
 
 /* ------------------------------- граф --------------------------------- */

@@ -314,6 +314,17 @@ for (const appId of ['webos', 'tizen']) {
 
   await new Promise((done) => setTimeout(done, 60));
 
+  // The toast node is detached by the first renderInto and re-attached only by
+  // show(), so trigger a real show path before asserting: one Back press. The
+  // window stub has no dispatch (only Element does), so call the keydown
+  // listeners directly; keyCode 8 maps to 'back' and the first press shows the
+  // exit hint on both platforms. This keeps the check independent of the
+  // optional example-hello extension, which used to be the only thing calling
+  // show() at startup.
+  for (const handler of (window.listeners['keydown'] || []).slice()) {
+    handler({ keyCode: 8, repeat: false, preventDefault() {} });
+  }
+
   const cards = mount.querySelectorAll('.omp-card');
   const rows = mount.querySelectorAll('.omp-row');
   const toasts = mount.querySelectorAll('.omp-toast');

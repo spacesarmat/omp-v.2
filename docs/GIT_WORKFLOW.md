@@ -104,3 +104,11 @@ git stash push -m "wip"
 git restore <file>            # отменить правки в файле
 git rm -r --cached vendor/<name>    # если vendor/ попал в индекс
 ```
+
+Note on `git rm -r --cached vendor/<name>`: it is only for files under
+`vendor/` that were accidentally staged as regular files. Never run it
+against a correctly connected submodule: that removes the submodule gitlink
+from the index, and after the commit a fresh clone will no longer receive
+the submodule via `git submodule update`. A properly connected submodule
+must keep its gitlink entry (verify with `git ls-files -s vendor/<name>`:
+the mode must be `160000`).

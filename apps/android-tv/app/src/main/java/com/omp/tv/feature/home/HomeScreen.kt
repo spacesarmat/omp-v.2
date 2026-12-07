@@ -55,21 +55,6 @@ fun TvHomeScreen(rows: List<Row>, modifier: Modifier = Modifier) {
     val firstCard = remember { FocusRequester() }
     val listState = remember { LazyListState() }
 
-    // Force focus on the first card only when the list starts at the top and
-    // a card actually exists to focus:
-    //  - a restored scroll position must not be overridden by jumping back
-    //    to the first card;
-    //  - with empty rows (or an empty first row) the FocusRequester is never
-    //    attached to a composed card, so there is nothing to focus.
-    // Keyed on rows so that data arriving later can still take the focus.
-    LaunchedEffect(rows) {
-        val atTop = listState.firstVisibleItemIndex == 0 &&
-            listState.firstVisibleItemScrollOffset == 0
-        if (atTop && rows.isNotEmpty() && rows.first().items.isNotEmpty()) {
-            firstCard.requestFocus()
-        }
-    }
-
     LazyColumn(
         state = listState,
         modifier = modifier
@@ -92,13 +77,17 @@ fun TvHomeScreen(rows: List<Row>, modifier: Modifier = Modifier) {
         }
 
         itemsIndexed(rows) { index, row ->
-            TvRow(row = row, firstFocus = if (index == 0) firstCard else null)
+            TvRow(
+                row = row,
+                firstFocus = if (index == 0) firstCard else null,
+                listState = listState,
+            )
         }
     }
 }
 
 @Composable
-private fun TvRow(row: Row, firstFocus: FocusRequester?) {
+private fun TvRow(row: Row, firstFocus: FocusRequester?, listState: LazyListState) {
     Column(verticalArrangement = Arrangement.spacedBy(OmpTokens.OmpSpace.s2)) {
         Text(
             text = row.title,
@@ -111,15 +100,35 @@ private fun TvRow(row: Row, firstFocus: FocusRequester?) {
             contentPadding = PaddingValues(vertical = OmpTokens.OmpSpace.s2),
         ) {
             itemsIndexed(row.items) { index, item ->
-                TvCard(item = item, focusRequester = if (index == 0) firstFocus else null)
+                TvCard(
+                    item = item,
+                    focusRequester = if (index == 0) firstFocus else null,
+                    listState = listState,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun TvCard(item: Title, focusRequester: FocusRequester?) {
+private fun TvCard(item: Title, focusRequester: FocusRequester?, listState: LazyListState) {
     var focused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(focusRequester) {
+        if (focusRequester != null) {
+            // This card is the initial-focus target. The effect only runs after this
+            // card's own composition has been applied, so its focus modifier is
+            // already attached -- unlike a request fired from a parent effect, which
+            // can run before the nested LazyRow card node exists. Still verify the
+            // vertical list is at the top before grabbing focus, so we never steal
+            // focus when the list is restored mid-scroll.
+            val atTop = listState.firstVisibleItemIndex == 0 &&
+                listState.firstVisibleItemScrollOffset == 0
+            if (atTop) {
+                focusRequester.requestFocus()
+            }
+        }
+    }
     val scale by animateFloatAsState(
         targetValue = if (focused) 1.08f else 1f,
         label = "tvCardScale",

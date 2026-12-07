@@ -5,7 +5,7 @@
   "description": "OMP v2 — мультиплатформенный клиент: Android Phone, Android TV, LG webOS, Samsung Tizen",
   "type": "module",
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22.18"
   },
   "workspaces": [
     "packages/*",

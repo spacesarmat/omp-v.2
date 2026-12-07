@@ -12,7 +12,7 @@ import { PLATFORM_SERVICE, TOAST_SERVICE } from './services.ts';
  * и модулей (createHomeModule). Всё остальное подключается как модуль или
  * расширение — этот файл должен оставаться коротким.
  */
-const web = createWebPlatform();
+const web = createWebPlatform(undefined, { preview: true });
 
 const app = createApp({
   platform: web.platform,

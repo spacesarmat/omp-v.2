@@ -1,6 +1,6 @@
 import type { AppModule } from '@omp/core';
 import { createCard, createFocusManager, createRow, createScreen, el, renderInto } from '@omp/ui-web';
-import type { Toast } from '@omp/ui-web';
+import type { FocusManager, Toast } from '@omp/ui-web';
 import type { WebPlatform } from '@omp/platform-web';
 import { demoRows } from '../data/demo.ts';
 import { PLATFORM_SERVICE, TOAST_SERVICE } from '../services.ts';
@@ -17,6 +17,7 @@ export interface HomeModuleDeps {
  */
 export function createHomeModule(deps: HomeModuleDeps): AppModule {
   const cleanups: (() => void)[] = [];
+  let focusManager: FocusManager | null = null;
 
   return {
     manifest: {
@@ -95,6 +96,10 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
         const rows = buildRows(tab);
         rowCount = rows.length;
         renderInto(screen.content, tab === 'home' ? [hero].concat(rows) : rows);
+        // renderInto replaced the cards the manager was tracking: re-collect
+        // and re-focus so the remote keeps working after a tab switch. No-op
+        // on the initial render, which runs before the manager is created.
+        if (focusManager) focusManager.focusFirst();
       };
 
       renderInto(deps.mount, [screen.root]);
@@ -131,6 +136,7 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
         // is reachable by the remote; #app precedes the bar in the DOM, so
         // focusFirst() still lands on the first content card.
         const manager = createFocusManager({ root: document.body });
+        focusManager = manager;
         cleanups.push(() => manager.dispose());
         cleanups.push(platform.keys.on('left', () => manager.move('left')));
         cleanups.push(platform.keys.on('right', () => manager.move('right')));
@@ -147,6 +153,7 @@ export function createHomeModule(deps: HomeModuleDeps): AppModule {
         const cleanup = cleanups.pop();
         if (cleanup) cleanup();
       }
+      focusManager = null;
     },
   };
 }

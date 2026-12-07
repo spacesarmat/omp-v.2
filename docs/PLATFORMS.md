@@ -212,7 +212,7 @@ ares-inspect --device tv --app com.omp.webos   # devtools
 
 ```
 apps/tizen/
-├─ config.xml            манифест Tizen (id com.omp.tizen, package com.omp)
+├─ config.xml            манифест Tizen (application id Ompapp0001.omp, package Ompapp0001)
 ├─ index.html
 ├─ app.config.json
 └─ src/
@@ -235,8 +235,12 @@ npm run tokens                      # required before the first build
 npm run build:web -- tizen
 tizen package -t wgt -s <profile> -o dist -- dist/tizen
 tizen install -n dist/OMP.wgt -t <target>
-tizen run -p com.omp.tizen -t <target>
+tizen run -p <package>.omp -t <target>
 ```
+
+Note: `Ompapp0001` in config.xml is a placeholder for the author certificate
+profile id: replace it before packaging. The installed application id then
+becomes `<package>.omp`, which is what `tizen run -p` expects.
 
 Подключение ТВ: `sdb connect <ip>:26101`, затем `sdb devices`.
 Кнопка Back приходит кодом `10009` и событием `tizenhwkey` (`keyName: "back"`).

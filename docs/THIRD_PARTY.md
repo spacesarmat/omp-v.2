@@ -37,6 +37,10 @@ node tools/add-vendor.mjs epg-lib 'C:\work\epg-lib' --mode link
 - **Расширение** — `extensions/<id>/index.ts` + `id` в `extensions/registry.json`.
 - **Android-библиотека** — `include(":vendor-<name>")` в `settings.gradle.kts`
   нужного Android-проекта и `implementation(project(":vendor-<name>"))`.
+  Note: `include(":vendor-<name>")` alone is not enough for a `vendor/`
+  checkout: settings.gradle.kts must also point the Gradle project at the
+  vendor folder, e.g. `project(":vendor-<name>").projectDir =
+  file("../../vendor/<name>")`.
 - **SDK платформы (webOS/Tizen)** — подключайте `<script>` в `index.html`
   вне бандла: такие SDK не должны попадать в общую сборку.
   Note: the web builder copies only the app's index.html (verbatim), the

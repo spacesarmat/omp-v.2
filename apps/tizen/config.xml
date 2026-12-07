@@ -30,7 +30,7 @@
          leaves the application interactive instead of dead. -->
     <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
 
-    <tizen:profile name="tizen"/>
+    <tizen:profile name="tv-samsung"/>
     <tizen:setting screen-orientation="landscape"
                    context-menu="disable"
                    background-support="disable"

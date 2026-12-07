@@ -106,7 +106,10 @@ export function create${pascal}Module(deps: ${pascal}ModuleDeps): AppModule {
         // Own the focus manager for this screen: initial focus, arrow-key
         // navigation, and every subscription goes through cleanups so stop()
         // releases them. Mirrors home-module.ts; the same template serves
-        // both webos and tizen.
+        // both webos and tizen. One mount has one focus owner: this module
+        // replaces the home module and the two are mutually exclusive -
+        // ModuleContext carries no registry handle, so a running module
+        // cannot stop another one.
         const manager = createFocusManager({
           root: screen.root,
           onChange: (element) => {
@@ -137,7 +140,12 @@ export function create${pascal}Module(deps: ${pascal}ModuleDeps): AppModule {
 
   console.log('');
   console.log('Осталось: зарегистрировать модуль в apps/' + platform + '/src/main.ts:');
-  console.log("  app.modules.register(create" + pascal + "Module({ mount }));");
+  console.log('  The new module REPLACES the home module - register it instead of');
+  console.log('  createHomeModule, not next to it: both render into the same mount');
+  console.log('  and subscribe to the arrow keys, ModuleContext gives a module no');
+  console.log('  handle to stop another one, and one mount must have one focus owner.');
+  console.log('    - remove the createHomeModule import and its registration');
+  console.log("    - add: app.modules.register(create" + pascal + "Module({ mount }));");
 } else if (platform === 'android-phone' || platform === 'android-tv') {
   const isTv = platform === 'android-tv';
   const pkg = isTv ? 'com.omp.tv' : 'com.omp.phone';

@@ -57,8 +57,10 @@ export interface ExtensionStartReport {
  * Passes are serialized through a module-level chain: the registry (and every
  * Extension object in it) is shared across calls and App instances, so a later
  * call's setup() must not overwrite extension.dispose while an earlier call has
- * not yet captured it. Each pass is also bound to the app cycle: after
- * app:stopped, extensions not started yet in this pass are skipped.
+ * not yet captured it. Each pass is also bound to the app cycle: the cycle is
+ * pinned at enqueue time, so if the pinned cycle stops before the pass runs
+ * (or while it is still running), extensions not started yet in this pass are
+ * skipped.
  */
 let startChain: Promise<unknown> = Promise.resolve();
 
@@ -67,18 +69,6 @@ export function startExtensions(app: App): Promise<ExtensionStartReport> {
     const report: ExtensionStartReport = { started: [], skipped: [], failed: [] };
     const extensions = registry.slice();
     const context = app.log.child('ext');
-
-    // Cycle binding: if the app stopped while this pass was still running
-    // (e.g. setup() itself triggered shutdown), the remaining extensions of
-    // this cycle were not started and must not start afterwards - they would
-    // create resources after their modules were released. They are marked
-    // skipped. Setups already in flight keep their cleanup: their shutdown
-    // tasks were enrolled before setup() ran. isRunning() alone is not
-    // enough: a new cycle could flip it back to true before this pass checks.
-    let cycleStopped = false;
-    const offStopped = app.events.on('app:stopped', () => {
-      cycleStopped = true;
-    });
 
     return sequence(extensions, (extension) => {
       const id = extension.manifest.id;
@@ -141,16 +131,7 @@ export function startExtensions(app: App): Promise<ExtensionStartReport> {
           context.error('extension failed: ' + id, error);
         },
       );
-    }).then(
-      () => {
-        offStopped();
-        return report;
-      },
-      (error) => {
-        offStopped();
-        throw error;
-      },
-    );
+    }).then(() => report);
   };
 
   // Serialization: the registry (and every Extension object in it) is shared
@@ -159,7 +140,33 @@ export function startExtensions(app: App): Promise<ExtensionStartReport> {
   // disposer it enrolled. Chaining the passes makes that ordering a guarantee
   // instead of a race. run() is invoked on both settle paths so a rejected
   // earlier pass cannot stall the chain; the chain itself never rejects.
+  // Cycle binding, pinned at enqueue time: every new cycle must pass through
+  // an armed stop() that emits app:stopped before start() can run, so
+  // subscribing here covers both "this pinned cycle stopped" and "the app
+  // moved on to a new cycle" without a separate cycle token. Setups already
+  // in flight keep their cleanup: their shutdown tasks were enrolled before
+  // setup() ran. A never-started app takes stop()'s !running branch, which
+  // never emits: the flag stays false and the pass runs. isRunning() alone
+  // would not be enough: a new cycle could flip it back to true before this
+  // pass checks.
+  let cycleStopped = false;
+  const offStopped = app.events.on('app:stopped', () => {
+    cycleStopped = true;
+  });
+
+  const settle = (pass: Promise<ExtensionStartReport>): Promise<ExtensionStartReport> =>
+    pass.then(
+      (report) => {
+        offStopped();
+        return report;
+      },
+      (error) => {
+        offStopped();
+        throw error;
+      },
+    );
+
   const queued = startChain.then(run, run);
   startChain = queued.catch(() => undefined);
-  return queued;
+  return settle(queued);
 }

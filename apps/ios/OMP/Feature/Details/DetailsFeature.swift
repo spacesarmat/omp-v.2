@@ -11,6 +11,7 @@ struct DetailsFeature: FeatureModule {
     func register(host: FeatureHost) {
         host.route("details") { navigator in
             DetailsView(catalog: catalog, navigator: navigator)
+                .id(navigator.currentArg ?? "")
         }
     }
 }

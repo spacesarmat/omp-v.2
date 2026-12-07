@@ -33,9 +33,29 @@ export function readPlatformEnv(target: Window): PlatformEnv {
   };
 }
 
-export function createWebPlatform(target?: Window): WebPlatform {
+export interface WebPlatformOptions {
+  /**
+   * Browser preview mode: when the UA does not identify a real TV, present
+   * the app as a webOS TV so the focus-driven layout can be exercised in a
+   * normal desktop browser. Real webOS/Tizen detection is never touched.
+   */
+  preview?: boolean;
+}
+
+export function createWebPlatform(target?: Window, opts?: WebPlatformOptions): WebPlatform {
   const win = target ? target : window;
-  const platform = detectPlatform(readPlatformEnv(win));
+  let platform = detectPlatform(readPlatformEnv(win));
+  // Preview override: only the generic touch fallback (android-phone, which
+  // also covers the "Unknown" UA) is rewritten to a TV; a real webOS/Tizen
+  // detection keeps its identity and form factor.
+  if (opts && opts.preview === true && platform.id === 'android-phone') {
+    platform = {
+      id: 'webos',
+      formFactor: 'tv',
+      name: 'LG webOS (browser preview)',
+      osVersion: null,
+    };
+  }
   const capabilities = detectCapabilities(platform);
   const keys = createKeyController(win, { preventDefault: true });
   const lifecycle = createLifecycle(win);
