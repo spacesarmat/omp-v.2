@@ -25,7 +25,7 @@ tags: [torrserver, integration]
    - mobile: форма A (экземпляр, установленный пользователем) до появления
      одобренной формы C.
 3. **TV (Tizen/webOS/Android TV)**: TorrServer НЕ устанавливается; только
-   сетевой экземпляер.
+   сетевой экземпляр.
 4. **Форма C (встроенная библиотека)** отложена до юридического заключения
    по GPL-3.0 и отдельного ADR (iOS XCFramework: iOS 18+, derivative work,
    риск App Store 5.2.3; Android: AAR отсутствует, нужен spike).

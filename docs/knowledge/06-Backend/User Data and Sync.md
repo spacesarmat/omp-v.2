@@ -1,5 +1,5 @@
 ---
-type: architecture
+type: domain
 status: approved
 date: 2026-12-08
 tags: [backend, userdata, sync, pairing]
@@ -121,8 +121,9 @@ QR (ADR-021).
 
 - `POST /v1/pairing/start` (TV, без сессии, rate limit)
   body: `{ deviceName, platform, appVersion }`
-  response: `{ pairingId, userCode, expiresAt, qrPayload }`
-- `GET /v1/pairing/{pairingId}` (TV polling)
+  response: `{ pairingId, userCode, pollSecret, expiresAt, qrPayload }`
+- `GET /v1/pairing/{pairingId}` (TV polling; TV предъявляет `pollSecret`
+  заголовком `X-Pairing-Secret` - механизм гейта CWE-287)
   response: `{ status: pending|approved|expired|cancelled, deviceToken?, accountId?, profileId?, sourceUrl? }`
 - `POST /v1/pairing/approve` (phone/desktop, авторизован)
   body: `{ pairingId, profileId, sourceUrl? }`
@@ -151,8 +152,13 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
    - CWE-287: poll-ответ (`GET /v1/pairing/{pairingId}`) должен быть
      привязан к TV-only секрету (poll secret, выданный в start и не
      попадающий в QR), иначе любой, узнавший pairingId, подменит результат;
+     механизм: `pollSecret` в ответе start, TV предъявляет его заголовком
+     `X-Pairing-Secret`; polling без валидного секрета -> `rejected`;
    - CWE-319: deviceToken/credentials - только по TLS; политика пересылки
      credentials на редиректах запрещает HTTPS-to-HTTP downgrade с creds.
+8. Механизм `pollSecret`/`X-Pairing-Secret` - уточнение спеки поверх плана
+   (план поддерживается внешне): при синхронизации плана этот пункт должен
+   быть внесён в исходный план до Phase 3.
 
 ## Retention и privacy
 

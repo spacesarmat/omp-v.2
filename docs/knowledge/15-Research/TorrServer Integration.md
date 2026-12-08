@@ -36,7 +36,7 @@ Roadmap Phase 3 требует воспроизведения потоков ч�
 
 ## Findings
 
-### 1. Лицензия и распространение
+### 1. Лицензионный анализ (GPL, распространение)
 
 - TorrServer распространяется под **GPL-3.0**. Любое распространение бинарника
   (sidecar, в комплекте с OMP, через OMP Cloud) - это conveyance: обязанность
@@ -157,7 +157,7 @@ Roadmap Phase 3 требует воспроизведения потоков ч�
 - Режимы on-device: A (user-installed) / B (managed install) / C (embedded) / D (cloud-proxy) -
   сравнение обязанностей GPL в разделе Findings 1-2; решение фиксируется ADR-015.
 - Обнаружение: mDNS + loopback + ручной URL; TV - native bridge / QR / cloud-список /
-  ручной URL; опциональный subnet probe только desktop/mobile - ADR-018.
+  ручной URL; опциональный subnet probe только desktop/mobile и Android TV - ADR-018.
 - Пейринг: A (backend device code, выбран) / B (прямой LAN) / C (QR только с URL) /
   D (ручной код) - ADR-021.
 - Локальная БД: IndexedDB v1 / SQLite-мосты / гибрид - ADR-016.
@@ -167,7 +167,7 @@ Roadmap Phase 3 требует воспроизведения потоков ч�
 
 v1: сетевой режим на всех платформах; on-device - A на мобильных и B (managed
 sidecar) на Windows/macOS до юридического заключения по GPL; C - только после
-отдельного ADR и юрзаключения; TV - только сетевой экземпляер. Обнаружение -
+отдельного ADR и юрзаключения; TV - только сетевой экземпляр. Обнаружение -
 mDNS `_torrserver._tcp` + loopback-проб + ручной URL; TV - нативный мост/QR/cloud.
 Пейринг - backend device-code flow с гейтами безопасности из Findings 6.
 Данные - IndexedDB + server-authoritative LWW sync. Соответствует решениям
@@ -184,7 +184,7 @@ ADR-015..021 (задачи 0.2-0.7, 0.9).
   (security); не отправлять креды найденным экземплярам автоматически.
 - Семантика `retained_seq`/purge и защита от stale-push в плане TorrServer уже
   имеет findings CodeRabbit (PR #5) - фиксы в исходном плане до Phase 3
-  (см. ledger Phase 1 и заметки Roadmap).
+  (см. заметки Roadmap Phase 3 и security-гейты CodeRabbit PR #5).
 
 ## Sources
 
