@@ -147,7 +147,10 @@ QR (ADR-021).
 12. После purge tombstone повторное добавление создаёт новую запись
     (обычный add). Bootstrap не подтверждает op'ы: snapshot - это revision
     сущности, а не ack операции (CodeRabbit PR #8 round 2). Outbox после
-    bootstrap сохраняет все pending op'ы и отправляет их повторно; сервер
+    bootstrap сохраняет все pending op'ы и отправляет их повторно
+    (исключение, CodeRabbit PR #8 round 7: unsent placeholder
+    profile-creation-op удаляется локально при маппинге - ADR-020
+    item 16); сервер
     разрешает каждый обычными правилами: `opId` идемпотентен (правило 2),
     устаревший `baseSeq` -> `conflict` (правило 3), update к tombstone ->
     `rejected TOMBSTONED` без `revive: true` (правило 11). Op'ы без
@@ -174,6 +177,11 @@ QR (ADR-021).
     `baseSeq` на S перед повторным push, чтобы последняя правка пользователя
     не терялась как устаревшая; `opId`-идемпотентность сохраняется для op'ов,
     которые могли уже дойти до сервера (CodeRabbit PR #8 round 3).
+    Исключение (CodeRabbit PR #8 round 7): revival-op'ы (`revive: true`)
+    не ребейзят - сохраняют `baseSeq` наблюдаемого tombstone; иначе
+    retry ранее применённой правки (сервер вернул seq, но ответ
+    потерян) сдвинул бы revival на устаревший seq -> ложный
+    `STALE_REVIVAL` без нового удаления.
 
 ## Контракт `/v1/pairing/*` (QR)
 
@@ -289,8 +297,9 @@ unique-индекс имён профилей case-insensitive среди неу
 1. Две симулированные устройства: push на одном -> pull на другом
    (progress, history, watchlist, profiles, torrents).
 2. Идемпотентность opId; конфликт baseSeq -> `conflict`; rejected-коды.
-3. Tombstone-удаление доставляется и не воскрешается; bootstrap после
-   разрыва курсора.
+3. Tombstone-удаление доставляется; update-op его не воскрешает, но
+   устаревший add после purge может восстать - принятое ограничение
+   (правило 12); bootstrap после разрыва курсора.
 4. Семейный экран read-only; kids-видимость по умолчанию скрыта.
 5. Pairing: QR без секретов; poll только с TV-secret; device token
    revocable; SSRF-валидация sourceUrl.

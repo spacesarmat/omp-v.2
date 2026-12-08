@@ -71,7 +71,10 @@ Approved. Decisions приняты в рамках Phase 0 плана
    удалённое (CodeRabbit PR #8). No-resurrection после purge: update-op
    (`intent: 'update'`, по умолчанию, независимо от `baseSeq`) к сущности,
    которой нет на сервере (purged) -> `rejected ENTITY_NOT_FOUND`;
-   создание только через `intent: 'add'`; push гейтится по `retained_seq`
+   создание только через `intent: 'add'` - однако устаревший оффлайн add
+   после purge создаёт новую запись и может воскресить удалённую
+   сущность (принятое ограничение retention vs consistency, spec
+   правило 12); push гейтится по `retained_seq`
    (CodeRabbit PR #8 round 3). Revival привязан к tombstone, который видел
    пользователь: revive-op несёт seq tombstone в `baseSeq`; сервер
    применяет revival только при равенстве текущего tombstone seq,
@@ -80,7 +83,10 @@ Approved. Decisions приняты в рамках Phase 0 плана
    push батчами; локальный `syncState.cursor` двигается только по ответам
    сервера. Реплей сохраняет последовательные правки одной сущности: после
    применения правки (seq S) последующие правки той же сущности ребейзят
-   `baseSeq` на S (CodeRabbit PR #8 round 3).
+   `baseSeq` на S (CodeRabbit PR #8 round 3). Исключение (CodeRabbit
+   PR #8 round 7): revival-op'ы (`revive: true`) не ребейзят - сохраняют
+   `baseSeq` наблюдаемого tombstone (иначе retry ранее применённой
+   правки дал бы ложный `STALE_REVIVAL`).
 6. **Слияние торрентов по `infohash`** и отдельные правила для профилей -
    ADR-019 и ADR-020.
 
