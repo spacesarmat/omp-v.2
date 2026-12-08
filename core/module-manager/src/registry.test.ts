@@ -180,4 +180,26 @@ describe('ModuleManager.register', () => {
     expect(manager.getManifest('org.omp.test.module')?.version).toBe('0.1.0');
     expect(manager.getManifest('org.omp.other')?.version).toBe('9.9.9');
   });
+
+  it('preserves prototype callbacks from class-instance definitions', async () => {
+    // CodeRabbit review round 3 (Major): object spread copies own enumerable
+    // properties only. A class-instance definition's prototype methods must
+    // survive registration, otherwise runPhase(undefined) reports a false
+    // success for a callback that should throw.
+    class FailingModule {
+      readonly manifest = validManifest();
+      init(): void {
+        throw new Error('prototype init boom');
+      }
+    }
+    const manager = makeManager();
+    expect(manager.register(new FailingModule()).ok).toBe(true);
+    expect(manager.resolve().ok).toBe(true);
+    const result = await manager.initialize('org.omp.test.module');
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe('INIT_FAILED');
+    }
+    expect(manager.getState('org.omp.test.module')).toBe('failed');
+  });
 });

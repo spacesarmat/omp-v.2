@@ -141,9 +141,17 @@ export class ModuleManager {
 
     // Snapshot the definition: the stored manifest is a deep copy, so later
     // caller mutations or reuse of the same object cannot change an
-    // already-registered entry (callbacks are captured as-is).
+    // already-registered entry. Callbacks are copied explicitly instead of
+    // via object spread: spread copies own enumerable properties only and
+    // would drop prototype methods on class-instance definitions, which
+    // runPhase(undefined) would then treat as a successful no-op.
     this.#entries.set(manifest.id, {
-      definition: { ...definition, manifest: cloneManifest(manifest) },
+      definition: {
+        manifest: cloneManifest(manifest),
+        init: definition.init,
+        start: definition.start,
+        stop: definition.stop,
+      },
       state: 'validated',
     });
     this.#logger.info(SCOPE, 'module registered', {

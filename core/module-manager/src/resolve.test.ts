@@ -167,5 +167,13 @@ describe('ModuleManager.resolve', () => {
     expect(manager.getState('org.omp.a')).toBe('failed');
     expect(manager.getState('org.omp.b')).toBe('failed');
     expect(manager.getState('org.omp.c')).toBe('blocked');
+
+    // CodeRabbit review round 3 (Major): a second, unrepaired resolve()
+    // must keep C blocked instead of promoting it onto the failed A.
+    const second = manager.resolve();
+    expect(second.ok).toBe(true);
+    expect(manager.getState('org.omp.c')).toBe('blocked');
+    expect(manager.getState('org.omp.a')).toBe('failed');
+    expect(manager.getState('org.omp.b')).toBe('failed');
   });
 });

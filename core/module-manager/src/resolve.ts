@@ -71,7 +71,7 @@ export function resolveDependencies(
       id = queue.shift();
       continue;
     }
-    const outcome = checkDependencies(current, byId);
+    const outcome = checkDependencies(current, byId, updates);
     processed.add(id);
     if (outcome.error !== undefined) errors.push(outcome.error);
     updates.set(id, outcome.state);
@@ -129,6 +129,7 @@ export function resolveDependencies(
 function checkDependencies(
   current: ResolveInput,
   byId: ReadonlyMap<string, ResolveInput>,
+  updates: ReadonlyMap<string, ModuleState>,
 ): { state: ModuleState; error?: OmpError } {
   for (const dep of current.manifest.dependencies ?? []) {
     const target = byId.get(dep.id);
@@ -142,6 +143,16 @@ function checkDependencies(
           details: { depId: dep.id },
         },
       };
+    }
+    // Effective dependency state, including updates from the current pass:
+    // a dependency that failed (e.g. cycle member) or is still blocked keeps
+    // this module blocked, so a later resolve() reprocesses it once the
+    // dependency recovers. Without this guard a second resolve() pass would
+    // promote a dependent onto a failed dependency (version checks alone
+    // accept a failed module whose manifest is still registered).
+    const effective = updates.get(dep.id) ?? target.state;
+    if (effective === 'failed' || effective === 'blocked') {
+      return { state: 'blocked' };
     }
     if (!satisfies(target.manifest.version, dep.version)) {
       return {
