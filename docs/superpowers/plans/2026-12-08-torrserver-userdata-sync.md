@@ -283,14 +283,14 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
 Правила удаления и sync:
 
 - `deleted=true` удаляет торрент из библиотеки OMP на всех устройствах, но **не** удаляет его с TorrServer. Удаление с сервера — отдельное явное действие, не синхронизируется.
-- Повторное добавление после tombstone разрешено: `deleted=false` с новым `seq` воскрешает запись; `addedAt` обновляется.
+- Повторное добавление после tombstone разрешено только явным revive: op с `deleted=false`, `revive: true`, `intent: 'add'` и `baseSeq` (seq наблюдаемого tombstone) воскрешает запись, `addedAt` обновляется. Update-op к tombstone без `revive: true` -> `rejected TOMBSTONED`; revive с устаревшим `baseSeq` -> `rejected STALE_REVIVAL`; revive без `baseSeq` -> `rejected`.
 - Если на другом устройстве нет source-ссылки, торрент отображается как «нет локальной копии»; поток с чужого устройства не поддерживается в v1.
 - Магнит-ссылки и трекеры по умолчанию не синхронизируются (приватность/размер); синхронизируются `infohash`, отображаемое имя, размер, категория и media links.
 
 ## Sync Protocol (контракт)
 
 - `POST /v1/sync/push`
-  body: `{ deviceId, ops: [{ opId: uuid, entity, entityKey, fields, deleted?, clientTime }] }`
+  body: `{ deviceId, ops: [{ opId: uuid, entity, entityKey, fields, deleted?, intent?, revive?, clientTime, baseSeq? }] }`
   response: `{ results: [{ opId, status: "applied"|"conflict"|"rejected", seq?, server? }], cursor }`
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
@@ -303,7 +303,7 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
 2. Один op = одна сущность; `opId` идемпотентен (повтор возвращает тот же `applied_seq`).
 3. LWW: применяется последний по `seq`; `conflict` возвращается, если клиент прислал устаревшую правку с `baseSeq` (опционально) — клиент принимает серверное значение.
 4. `history` — append-only, дедупликация по `eventId`; повторный push не создаёт дубль.
-5. Tombstones: удаление — это запись с `deleted=true` и новым `seq`; pull доставляет её; физическая чистка через 90 дней.
+5. Tombstones: удаление - это запись с `deleted=true` и новым `seq`; pull доставляет её; физическая чистка по retention: профили и их каскадные данные - 30 дней, остальные сущности - 90 дней.
 6. Если `cursor < min(retained_seq)`, сервер возвращает `full_resync_required`, клиент делает bootstrap.
 7. Push принимает только `entityKey` в каноническом виде; неизвестная сущность → `rejected` с кодом.
 8. `profile`: ключ `profileId`; семейный экран (`kind=family`) нельзя удалить/переименовать и нельзя писать под его `profileId`; имя уникально case-insensitive; лимит 8 личных профилей; `familyVisible` синхронизируется; удаление профиля tombstone-ит его данные.
