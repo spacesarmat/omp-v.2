@@ -232,6 +232,22 @@ importers:
 
   core/diagnostics: {}
 
+  core/module-manager:
+    dependencies:
+      '@omp/diagnostics':
+        specifier: workspace:*
+        version: link:../diagnostics
+      '@omp/module-contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      semver:
+        specifier: ^7.7.0
+        version: 7.8.6
+    devDependencies:
+      '@types/semver':
+        specifier: ^7.5.8
+        version: 7.8.0
+
 packages:
 
   '@apidevtools/json-schema-ref-parser@11.9.3':
@@ -621,6 +637,9 @@ packages:
 
   '@types/node@24.19.4':
     resolution: {integrity: sha512-s04odlR3ksJrLu7QLi+pddkWLD0RmSbcP9KuWn2/ozQKAp/YgwBC/6x9kJj8yAzZnGPfxePm7zm7nysVPCRagw==}
+
+  '@types/semver@7.8.0':
+    resolution: {integrity: sha512-1mAINjtQCXXeLkJ9ehXkwOcBpqtLxiVtKhpUf83DdRNdQKV0iXZpaHYqRr7nj+wvxuJzoAmAwXI+sCNMv1CzLQ==}
 
   '@typescript-eslint/eslint-plugin@8.74.0':
     resolution: {integrity: sha512-z3KXk1+Vm+d82ZRplOoC89ho4Rf1da5ju6sx8//92GnN532U62DGPjECXkkVqtYzIv0zoJlpO39SX2Z9tk6LVw==}
@@ -1521,6 +1540,8 @@ snapshots:
   '@types/node@24.19.4':
     dependencies:
       undici-types: 7.24.6
+
+  '@types/semver@7.8.0': {}
 
   '@typescript-eslint/eslint-plugin@8.74.0(@typescript-eslint/parser@8.74.0(eslint@9.39.5(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3))(eslint@9.39.5(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3)':
     dependencies:
