@@ -1,0 +1,39 @@
+// Root ESLint flat config for OMP v.2 monorepo.
+// Core/contracts runtime code must stay environment-agnostic (no Node APIs, no DOM).
+import eslint from '@eslint/js';
+import tseslint from 'typescript-eslint';
+
+const environmentAgnosticMessage =
+  'Core/contracts runtime code must be environment-agnostic (no Node APIs).';
+
+export default tseslint.config(
+  {
+    ignores: [
+      '**/dist/**',
+      '**/src/generated/**',
+      '**/node_modules/**',
+      '.superpowers/**',
+    ],
+  },
+  eslint.configs.recommended,
+  ...tseslint.configs.recommended,
+  {
+    files: ['contracts/**/*.ts', 'core/**/*.ts'],
+    ignores: ['**/*.test.ts', '**/generated/**'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            { group: ['node:*', 'fs', 'path'], message: environmentAgnosticMessage },
+          ],
+        },
+      ],
+      'no-restricted-globals': [
+        'error',
+        { name: 'document', message: environmentAgnosticMessage },
+        { name: 'window', message: environmentAgnosticMessage },
+      ],
+    },
+  },
+);
