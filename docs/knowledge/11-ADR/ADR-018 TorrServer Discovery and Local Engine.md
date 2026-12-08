@@ -52,7 +52,9 @@ dataDir, запуск/остановка, health, обновления.
 
 ### Discovery
 
-1. **Источники кандидатов**: loopback probe `127.0.0.1:8090`, mDNS
+1. **Источники кандидатов**: loopback probe диапазона
+   `127.0.0.1:8090..8100` (managed engine фиксирует фактический порт в
+   state-файле, OMP читает его первым; CodeRabbit PR #8), mDNS
    `_torrserver._tcp`, ручной URL. Дедупликация по `(host, port)` и имени
    экземпляра; приоритет: loopback -> LAN -> Cloud.
 2. **Платформенный mDNS**: desktop - Rust `mdns-sd` (Tauri); Android

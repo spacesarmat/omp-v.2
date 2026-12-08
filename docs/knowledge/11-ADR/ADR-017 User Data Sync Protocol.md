@@ -52,6 +52,8 @@ Approved. Decisions приняты в рамках Phase 0 плана
      ответы по op'ам: `applied | conflict | rejected` + `cursor`;
    - `GET /v1/sync/pull?cursor&limit` - изменения + `nextCursor`, `hasMore`;
    - `POST /v1/sync/bootstrap` - полный снапшот (эквивалент `cursor=0`);
+     ответ `{snapshot, cursor}` из одного транзакционного среза, клиент
+     применяет snapshot и cursor атомарно (CodeRabbit PR #8);
    - `GET /v1/sync/state` - `{cursor, devices, serverTime}`;
    - `WS /v1/events` - только уведомление `userdata.changed {seq}`; источник
      истины - pull, WS не доставляет данные.
@@ -61,7 +63,11 @@ Approved. Decisions приняты в рамках Phase 0 плана
    `baseSeq` → `conflict`, клиент принимает серверное значение; `history`
    append-only с дедупликацией по `eventId`; удаление = tombstone `deleted=true`
    с новым `seq`; `cursor < retained_seq` → `full_resync_required` → bootstrap;
-   неизвестная сущность или неканонический ключ → `rejected` с кодом.
+   неизвестная сущность или неканонический ключ → `rejected` с кодом;
+   tombstone-защита: update-op к tombstone-сущности → `rejected TOMBSTONED`,
+   если op не является явным повторным добавлением (`revive: true`,
+   пользовательское действие) - устаревшая оффлайн-правка не воскрешает
+   удалённое (CodeRabbit PR #8).
 5. **Device outbox**: ops с `opId` (uuid), ретраи с backoff, `nextAttemptAt`;
    push батчами; локальный `syncState.cursor` двигается только по ответам
    сервера.
@@ -81,9 +87,11 @@ Approved. Decisions приняты в рамках Phase 0 плана
 ## Privacy
 
 - История просмотров и библиотека торрентов - персональные данные:
-  - retention tombstones: профили 30 дней, прочие сущности 90 дней, затем
-    purge job; `retained_seq` поднимается purge'ом (см. findings CodeRabbit
-    PR #5 - фикс в исходном плане до Phase 3);
+  - retention tombstones: профили 30 дней, прочие сущности 90 дней;
+    tombstones, созданные каскадом при удалении профиля, - 30 дней (правило
+    профиля приоритетно, CodeRabbit PR #8); затем purge job;
+    `retained_seq` поднимается purge'ом (см. findings CodeRabbit PR #5 -
+    фикс в исходном плане до Phase 3);
   - удаление аккаунта каскадно удаляет все сущности и device-привязки;
   - запрет логов с историей/infohash/данными kids-профилей; `userCode`/
     `pairingId` не логируются в связке с accountId;

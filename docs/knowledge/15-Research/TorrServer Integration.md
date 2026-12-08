@@ -165,8 +165,9 @@ Roadmap Phase 3 требует воспроизведения потоков ч�
 
 ## Recommendation
 
-v1: сетевой режим на всех платформах; on-device - A на мобильных и B (managed
-sidecar) на Windows/macOS до юридического заключения по GPL; C - только после
+v1: сетевой режим на всех платформах; on-device - B (managed sidecar) на
+Windows/macOS; A на Android Phone только при наличии engine; iOS - только
+сетевой режим; до юридического заключения по GPL; C - только после
 отдельного ADR и юрзаключения; TV - только сетевой экземпляр. Обнаружение -
 mDNS `_torrserver._tcp` + loopback-проб + ручной URL; TV - нативный мост/QR/cloud.
 Пейринг - backend device-code flow с гейтами безопасности из Findings 6.

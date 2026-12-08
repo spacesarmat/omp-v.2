@@ -92,7 +92,10 @@ QR (ADR-021).
   response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor }`
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
-- `POST /v1/sync/bootstrap` - полный снапшот (эквивалент cursor=0).
+- `POST /v1/sync/bootstrap` - полный снапшот (эквивалент cursor=0);
+  ответ `{ snapshot, cursor }` из одного транзакционного среза; клиент
+  применяет snapshot и cursor атомарно и не берёт cursor отдельно из
+  `/v1/sync/state` (иначе concurrent write может быть пропущен).
 - `GET /v1/sync/state` - `{ cursor, devices, serverTime }`.
 - `WS /v1/events` - только уведомление `userdata.changed { seq }`;
   источник истины - pull, WS данные не доставляет.
@@ -116,6 +119,15 @@ QR (ADR-021).
     удаления tombstones за retention (гейт CodeRabbit PR #5: purge и
     поднятие retained_seq в одной транзакции, иначе pull может потерять
     изменения).
+11. Tombstone-защита: update-op к tombstone-сущности -> `rejected
+    TOMBSTONED`, если op не является явным повторным добавлением
+    (`revive: true`, пользовательское действие). Это отличает намеренное
+    добавление от устаревшей оффлайн-правки и не даёт push-before-pull
+    воскрешать удалённое; `baseSeq` при этом не обязателен.
+12. После purge tombstone повторное добавление создаёт новую запись
+    (обычный add); outbox после bootstrap сверяется с snapshot: op'ы, чья
+    сущность присутствует в snapshot с seq >= baseSeq op'а, отбрасываются,
+    остальные разрешаются сервером по правилу 11.
 
 ## Контракт `/v1/pairing/*` (QR)
 
@@ -126,7 +138,10 @@ QR (ADR-021).
   заголовком `X-Pairing-Secret` - механизм гейта CWE-287)
   response: `{ status: pending|approved|expired|cancelled, deviceToken?, accountId?, profileId?, sourceUrl? }`
 - `POST /v1/pairing/approve` (phone/desktop, авторизован)
-  body: `{ pairingId, profileId, sourceUrl? }`
+  body: `{ pairingId | userCode, profileId, sourceUrl? }` - телефон без
+  сканера QR передаёт только `userCode`; сервер резолвит pending-пейринг
+  по коду (unique index на code для pending) с теми же TTL/rate limit/
+  одноразовостью; неверный или истёкший код -> `rejected` с кодом.
   response: `{ status, deviceId }`
 - `POST /v1/pairing/{pairingId}/cancel` (TV или телефон)
 - `DELETE /v1/devices/{deviceId}` - отзыв устройства.
@@ -159,10 +174,17 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 8. Механизм `pollSecret`/`X-Pairing-Secret` - уточнение спеки поверх плана
    (план поддерживается внешне): при синхронизации плана этот пункт должен
    быть внесён в исходный план до Phase 3.
+9. Доверенный backend (гейт CodeRabbit PR #8, CWE-200): все pairing-запросы
+   и session credentials отправляются только настроенному доверенному
+   backend клиента; `api` из QR - информационное поле и не определяет адрес
+   запроса, если не сверено с доверенным backend origin; при несовпадении
+   origin клиент отклоняет подтверждение до отправки запроса.
 
 ## Retention и privacy
 
-- Tombstones: профили - 30 дней, прочие сущности - 90 дней; затем purge
+- Tombstones: профили - 30 дней, прочие сущности - 90 дней; tombstones,
+  созданные каскадом при удалении профиля, - 30 дней (правило профиля
+  приоритетно над правилом сущности, CodeRabbit PR #8); затем purge
   job; `retained_seq` поднимается purge'ом (см. правило 10 выше).
 - Удаление аккаунта каскадно удаляет все сущности, устройства и привязки.
 - Запрет логов с историей, infohash, данными kids-профилей, PIN,

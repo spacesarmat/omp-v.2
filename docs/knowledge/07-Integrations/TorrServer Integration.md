@@ -22,8 +22,9 @@ tags: [torrserver, integration]
    - Windows/macOS: форма B (managed sidecar) - загрузка официального
      релиза с явного согласия, SHA-256, запуск sidecar'ом, закреплённая
      версия, обновления с rollback;
-   - mobile: форма A (экземпляр, установленный пользователем) до появления
-     одобренной формы C.
+   - Android Phone: форма A (экземпляр, установленный пользователем) только
+     при наличии engine (AAR/exec spike), иначе только сетевой режим;
+   - iOS: только сетевой режим до появления одобренной формы C (ADR-015).
 3. **TV (Tizen/webOS/Android TV)**: TorrServer НЕ устанавливается; только
    сетевой экземпляр.
 4. **Форма C (встроенная библиотека)** отложена до юридического заключения
@@ -34,7 +35,8 @@ tags: [torrserver, integration]
 
 ## Подключение и discovery
 
-- Источники кандидатов: loopback probe `127.0.0.1:8090`, mDNS
+- Источники кандидатов: loopback probe диапазона `127.0.0.1:8090..8100`
+  (managed engine фиксирует фактический порт в state-файле), mDNS
   `_torrserver._tcp` (TXT: `version=`, `path=/`, `https=<port>`), ручной
   URL. Дедупликация по `(host, port)`; приоритет loopback -> LAN -> Cloud.
 - Проверка кандидата: `GET /echo`, `POST /settings {action:get}` (учёт
@@ -59,8 +61,9 @@ tags: [torrserver, integration]
 - HTTP Basic auth опционален (`--httpauth`, `accs.db`); TLS опционален, по
   умолчанию self-signed.
 - `/stream` и `/play/{hash}/{id}` объявлены БЕЗ Basic auth: любой в сети LAN
-  может открыть поток чужого экземпляра. Пользователь предупреждается о
-  модели доверия сети.
+  может открыть поток чужого экземпляра. Предупреждение о модели доверия
+  сети показывается всегда при подключении к не-loopback экземпляру, в том
+  числе когда Basic auth включён на других эндпоинтах (CodeRabbit PR #8).
 - TorrServer хранит собственный timecode (`/viewed`), но источником истины
   resume остаётся OMP (userdata-домен).
 
@@ -124,7 +127,8 @@ Tizen/webOS.
 4. TV-пейринг по ADR-021: QR без секретов, device token revocable.
 5. Креды никогда не попадают в IndexedDB и логи.
 6. Пользователь предупреждён о unauthenticated `/stream` при подключении к
-   LAN-экземпляру без auth.
+   любому не-loopback экземпляру (независимо от Basic auth на других
+   эндпоинтах).
 
 ## Related Documents
 

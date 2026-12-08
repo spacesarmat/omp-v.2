@@ -49,7 +49,10 @@ TorrServer. Телефон/десктоп и TV не обязаны быть в 
   задачу sync.
 - **D. Ручной код.** TV показывает 6-8-значный код, пользователь вводит его
   на телефоне/десктопе. Fallback, если камера/QR недоступны; не сам
-  достаточен (тот же device-code, но без QR).
+  достаточен (тот же device-code, но без QR). Путь одобрения по коду:
+  `POST /v1/pairing/approve` принимает `userCode` вместо `pairingId`;
+  сервер резолвит pending-пейринг по коду (unique index на code для
+  pending) с теми же TTL/rate limit/одноразовостью (CodeRabbit PR #8).
 
 ## Decision
 
@@ -66,7 +69,8 @@ TorrServer. Телефон/десктоп и TV не обязаны быть в 
 3. **Контракт** (детали в спеке `06-Backend/User Data and Sync.md`):
    `POST /v1/pairing/start`, `GET /v1/pairing/{pairingId}`,
    `POST /v1/pairing/approve`, `POST /v1/pairing/{pairingId}/cancel`,
-   `GET /v1/devices`, `DELETE /v1/devices/{deviceId}`.
+   `GET /v1/devices`, `DELETE /v1/devices/{deviceId}`; approve принимает
+   `pairingId` или `userCode` (путь ручного кода, вариант D).
 4. **Fallback-цепочка**: если backend недоступен - ручной URL + локальный
    вход невозможен; предложить LAN-пейринг (B) как fallback, если включён.
 
@@ -85,6 +89,11 @@ TorrServer. Телефон/десктоп и TV не обязаны быть в 
 - Rate limit на start/approve; после N неудач - блокировка.
 - Аудит привязки/отзыва; `pairingId`/`userCode` не логируются в связке с
   accountId.
+- **Доверенный backend (CodeRabbit PR #8, CWE-200):** все pairing-запросы
+  и session credentials отправляются только настроенному доверенному
+  backend клиента; `api` из QR - информационное поле и не определяет адрес
+  запроса, если не сверено с доверенным backend origin; при несовпадении
+  origin клиент отклоняет подтверждение до отправки.
 - **Гейты CodeRabbit PR #5 (блокирующие для Phase 3):**
   - CWE-287: poll-ответ должен быть привязан к TV-only секрету (poll
     secret, выданному в start и не попадающему в QR) - иначе любой,
