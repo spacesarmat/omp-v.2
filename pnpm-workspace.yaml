@@ -1,0 +1,7 @@
+packages:
+  - "contracts/*"
+  - "core/*"
+  - "tests/*"
+
+allowBuilds:
+  esbuild: true

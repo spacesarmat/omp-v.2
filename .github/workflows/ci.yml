@@ -26,3 +26,35 @@ jobs:
 
       - name: Run architecture checks
         run: node tools/ci/architecture-checks.mjs
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      # The repo's action policy allows only GitHub-owned / owner-owned /
+      # allowlisted actions, so pnpm/action-setup is not usable here.
+      # Corepack ships with Node and installs the exact version pinned in
+      # the root package.json "packageManager" field (single source of truth).
+      - name: Enable pnpm via corepack
+        run: |
+          corepack enable
+          corepack prepare "$(node -p 'require("./package.json").packageManager')" --activate
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Build
+        run: pnpm build
+
+      - name: Test
+        run: pnpm test

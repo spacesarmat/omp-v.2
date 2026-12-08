@@ -90,6 +90,8 @@ let structureOk = true;
 for (const entry of readdirSync(ROOT, { withFileTypes: true })) {
   if (!entry.isDirectory()) continue;
   if (entry.name.startsWith('.')) continue;
+  // Build artifacts and dependency dirs are not structural choices.
+  if (SKIP_DIRS.has(entry.name)) continue;
   if (!ALLOWED_TOP_DIRS.has(entry.name)) {
     fail(`unexpected top-level directory: ${entry.name}/`);
     structureOk = false;

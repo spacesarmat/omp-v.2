@@ -29,6 +29,12 @@ tags: [roadmap]
 - [ ] Player API.
 - [ ] TorrServer Local/Cloud adapters.
 - [ ] Jackett/jacred specifications and adapters.
+- План TorrServer + User Data + Sync: `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (Plans 0–6: TorrServer-адаптер, IndexedDB-хранилище пользовательских данных, sync engine, backend-домен `userdata`, playback/UI, платформенная приёмка; статус: proposed).
+
+## Phase 3.5 — Backend Catalog Gateway
+- [ ] OpenAPI-контракт каталога; Go-backend: TMDB gateway, кэш метаданных, image proxy.
+- План: `docs/superpowers/plans/2026-12-08-seerr-tmdb-integration.md` (Plans 0–5: документация/ADR, backend, клиентский каталог, Seerr-клиент, requests+billing, авто-fulfillment; статус: proposed).
+- Backend-срез каталога идёт раньше клиентского каталога и раньше Phase 4 (billing) — перестановка согласно решению №7 плана Seerr/TMDB.
 
 ## Phase 4 — Backend
 - [ ] Account/Auth.

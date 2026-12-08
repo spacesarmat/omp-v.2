@@ -1,0 +1,16 @@
+{
+  "name": "@omp/tests-integration",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@omp/diagnostics": "workspace:*",
+    "@omp/event-bus": "workspace:*",
+    "@omp/event-contracts": "workspace:*",
+    "@omp/module-contracts": "workspace:*",
+    "@omp/module-manager": "workspace:*"
+  }
+}
