@@ -104,6 +104,7 @@ test(contracts): cover compatibility checks
 - Не обходить branch protection, review requirements или CI gates.
 - Не использовать force-push в общей ветке.
 - Исправления замечаний review выполнять в том же PR, если это сохраняет его scope.
+- Дождаться проверки CodeRabbit по PR; исправить все его замечания независимо от severity и ответить в тредах перед merge.
 - Перед merge проверить целевую ветку, актуальность base и итоговый diff.
 
 ## 6. Merge, rebase и история
