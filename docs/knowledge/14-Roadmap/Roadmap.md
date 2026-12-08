@@ -30,7 +30,7 @@ tags: [roadmap]
 - [ ] TorrServer Local/Cloud adapters.
 - [ ] Jackett/jacred specifications and adapters.
 - План TorrServer + User Data + Sync: `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (Plans 0–6: TorrServer-адаптер, IndexedDB-хранилище пользовательских данных, sync engine, backend-домен `userdata`, playback/UI, платформенная приёмка; статус: proposed).
-- Security-гейты CodeRabbit (PR #5): до реализации исходный план TorrServer должен получить TV-only poll secret для QR-pairing, TLS-only credentials/tokens и политику пересылки credentials на редиректах (включая HTTPS-to-HTTP); остальные плановые findings записаны в SDD-ledger и будут исправлены в исходном плане с byte-identical re-sync.
+- Security-гейты CodeRabbit (PR #5): до реализации исходный план TorrServer должен получить TV-only poll secret для QR-pairing, TLS-only credentials/tokens и политику пересылки credentials на редиректах (включая HTTPS-to-HTTP); остальные плановые findings будут исправлены в исходном плане с byte-identical re-sync.
 
 ## Phase 3.5 — Backend Catalog Gateway
 - [ ] OpenAPI-контракт каталога; Go-backend: TMDB gateway, кэш метаданных, image proxy.
