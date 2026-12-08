@@ -144,16 +144,9 @@ function checkDependencies(
         },
       };
     }
-    // Effective dependency state, including updates from the current pass:
-    // a dependency that failed (e.g. cycle member) or is still blocked keeps
-    // this module blocked, so a later resolve() reprocesses it once the
-    // dependency recovers. Without this guard a second resolve() pass would
-    // promote a dependent onto a failed dependency (version checks alone
-    // accept a failed module whose manifest is still registered).
-    const effective = updates.get(dep.id) ?? target.state;
-    if (effective === 'failed' || effective === 'blocked') {
-      return { state: 'blocked' };
-    }
+    // Version compatibility is checked first: a dependency that failed for
+    // an unrelated reason still owes a DEP_VERSION_MISMATCH error when its
+    // version does not satisfy the requested range (SPEC-CORE-P1).
     if (!satisfies(target.manifest.version, dep.version)) {
       return {
         state: 'failed',
@@ -168,6 +161,16 @@ function checkDependencies(
           },
         },
       };
+    }
+    // Effective dependency state, including updates from the current pass:
+    // a dependency that failed (e.g. cycle member) or is still blocked keeps
+    // this module blocked, so a later resolve() reprocesses it once the
+    // dependency recovers. Without this guard a second resolve() pass would
+    // promote a dependent onto a failed dependency (version checks alone
+    // accept a failed module whose manifest is still registered).
+    const effective = updates.get(dep.id) ?? target.state;
+    if (effective === 'failed' || effective === 'blocked') {
+      return { state: 'blocked' };
     }
   }
   return { state: 'resolved' };

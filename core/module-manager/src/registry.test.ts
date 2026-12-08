@@ -202,4 +202,28 @@ describe('ModuleManager.register', () => {
     }
     expect(manager.getState('org.omp.test.module')).toBe('failed');
   });
+
+  it('preserves the instance receiver for prototype callbacks', async () => {
+    // CodeRabbit review round 4 (Major): capturing definition.init by
+    // reference drops the instance receiver; a method that touches `this`
+    // (including private fields) throws when runPhase calls it bare. The
+    // stored callbacks must be bound to the definition instance.
+    class CounterModule {
+      #initCount = 0;
+      readonly manifest = validManifest();
+      init(): void {
+        this.#initCount += 1;
+      }
+      getInitCount(): number {
+        return this.#initCount;
+      }
+    }
+    const instance = new CounterModule();
+    const manager = makeManager();
+    expect(manager.register(instance).ok).toBe(true);
+    expect(manager.resolve().ok).toBe(true);
+    const result = await manager.initialize('org.omp.test.module');
+    expect(result.ok).toBe(true);
+    expect(instance.getInitCount()).toBe(1);
+  });
 });

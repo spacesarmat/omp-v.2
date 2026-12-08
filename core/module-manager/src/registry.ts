@@ -54,6 +54,21 @@ interface Entry {
   state: ModuleState;
 }
 
+type LifecycleCallback = (ctx: ModuleContext) => void | Promise<void>;
+
+/**
+ * Binds a lifecycle callback to the definition instance so class-instance
+ * definitions keep their receiver (including private fields) when runPhase
+ * invokes the stored callback bare. Arrow-function and object-literal
+ * callbacks are unaffected by binding.
+ */
+function bindCallback(
+  callback: LifecycleCallback | undefined,
+  receiver: ModuleDefinition,
+): LifecycleCallback | undefined {
+  return callback === undefined ? undefined : callback.bind(receiver);
+}
+
 export class ModuleManager {
   readonly #entries = new Map<string, Entry>();
   readonly #inFlight = new Set<string>();
@@ -148,9 +163,9 @@ export class ModuleManager {
     this.#entries.set(manifest.id, {
       definition: {
         manifest: cloneManifest(manifest),
-        init: definition.init,
-        start: definition.start,
-        stop: definition.stop,
+        init: bindCallback(definition.init, definition),
+        start: bindCallback(definition.start, definition),
+        stop: bindCallback(definition.stop, definition),
       },
       state: 'validated',
     });
