@@ -1,11 +1,18 @@
 import {
+  canTransition,
   validateModuleManifest,
   type ModuleManifest,
   type ModuleState,
 } from '@omp/module-contracts';
 import { NOOP_LOGGER, type Logger, type OmpError } from '@omp/diagnostics';
+import {
+  PHASE_FAILURE_CODES,
+  runPhase,
+  type LifecyclePhase,
+} from './lifecycle.js';
 import { resolveDependencies, type ResolveInput } from './resolve.js';
 import type {
+  ModuleContext,
   ModuleDefinition,
   ModuleManagerOptions,
   Result,
@@ -131,6 +138,104 @@ export class ModuleManager {
       resolved: outcome.resolvedCount,
     });
     return { ok: true, value: outcome.resolvedCount };
+  }
+
+  async initialize(moduleId: string): Promise<Result> {
+    return this.#lifecycle('initialize', moduleId);
+  }
+
+  async start(moduleId: string): Promise<Result> {
+    return this.#lifecycle('start', moduleId);
+  }
+
+  async stop(moduleId: string): Promise<Result> {
+    return this.#lifecycle('stop', moduleId);
+  }
+
+  async #lifecycle(phase: LifecyclePhase, moduleId: string): Promise<Result> {
+    const target: ModuleState =
+      phase === 'initialize'
+        ? 'initialized'
+        : phase === 'start'
+          ? 'active'
+          : 'disabled';
+    const scope = `module:${moduleId}`;
+
+    const entry = this.#entries.get(moduleId);
+    if (entry === undefined) {
+      return this.#reject(
+        'UNKNOWN_MODULE',
+        `module '${moduleId}' is not registered`,
+        { moduleId },
+      );
+    }
+
+    // Idempotent stop on an already-disabled module: no callback, no state change.
+    if (phase === 'stop' && entry.state === 'disabled') {
+      this.#logger.debug(scope, 'stop requested on disabled module (no-op)');
+      return { ok: true };
+    }
+
+    const from = entry.state;
+    if (!canTransition(from, target)) {
+      // Plan rule: ANY lifecycle failure sets state `failed` (except the
+      // idempotent stop no-op); `from -> failed` is a legal transition for
+      // every non-terminal state.
+      entry.state = 'failed';
+      return this.#reject(
+        'INVALID_TRANSITION',
+        `transition ${from} -> ${target} is not allowed for module '${moduleId}'`,
+        { moduleId, details: { from, to: target } },
+      );
+    }
+
+    const callback =
+      phase === 'initialize'
+        ? entry.definition.init
+        : phase === 'start'
+          ? entry.definition.start
+          : entry.definition.stop;
+    const timeoutMs =
+      phase === 'initialize'
+        ? this.#timeouts.initializeMs
+        : phase === 'start'
+          ? this.#timeouts.startMs
+          : this.#timeouts.stopMs;
+
+    const ctx: ModuleContext = { moduleId, logger: this.#logger };
+    const outcome = await runPhase(callback, ctx, timeoutMs);
+
+    if (outcome.outcome === 'done') {
+      entry.state = target;
+      this.#logger.info(scope, `${phase} complete`);
+      return { ok: true };
+    }
+
+    entry.state = 'failed';
+    if (outcome.outcome === 'timeout') {
+      return this.#reject(
+        'TIMEOUT',
+        `${phase} timed out after ${timeoutMs}ms`,
+        { moduleId, details: { phase } },
+      );
+    }
+
+    const thrown = outcome.error;
+    const message = thrown instanceof Error ? thrown.message : String(thrown);
+    return this.#reject(
+      PHASE_FAILURE_CODES[phase],
+      `${phase} failed: ${message}`,
+      {
+        moduleId,
+        details: {
+          phase,
+          message,
+          ...(thrown instanceof Error && thrown.stack !== undefined
+            ? { stack: thrown.stack }
+            : {}),
+        },
+      },
+    );
   }
 
   #reject(
