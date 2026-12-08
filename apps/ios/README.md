@@ -8,7 +8,7 @@
 
 - macOS + Xcode 15+;
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen): `brew install xcodegen`;
-- Node.js 22.13+ (для генерации токенов).
+- Node.js 22.18+ (для генерации токенов).
 
 `OMP.xcodeproj` в git не хранится: он генерируется из `project.yml`.
 
