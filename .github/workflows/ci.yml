@@ -33,14 +33,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: pnpm
+
+      # The repo's action policy allows only GitHub-owned / owner-owned /
+      # allowlisted actions, so pnpm/action-setup is not usable here.
+      # Corepack ships with Node and installs the exact version pinned in
+      # the root package.json "packageManager" field (single source of truth).
+      - name: Enable pnpm via corepack
+        run: |
+          corepack enable
+          corepack prepare "$(node -p 'require("./package.json").packageManager')" --activate
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
