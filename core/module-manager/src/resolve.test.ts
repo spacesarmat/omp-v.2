@@ -214,4 +214,34 @@ describe('ModuleManager.resolve', () => {
     expect(manager.getState('org.omp.b')).toBe('resolved');
     expect(manager.getState('org.omp.c')).toBe('resolved');
   });
+
+  it('reports version mismatch against a failed dependency', () => {
+    // CodeRabbit review round 4 (Minor): the effective-state guard must not
+    // skip the version check. A failed dependency whose version does not
+    // satisfy the requested range still owes a DEP_VERSION_MISMATCH error.
+    const manager = makeManager();
+    manager.register({
+      manifest: manifest('org.omp.a', '1.0.0', [
+        { id: 'org.omp.b', version: '^1.0.0' },
+      ]),
+    });
+    manager.register({
+      manifest: manifest('org.omp.b', '1.0.0', [
+        { id: 'org.omp.a', version: '^1.0.0' },
+      ]),
+    });
+    manager.register({
+      manifest: manifest('org.omp.c', '1.0.0', [
+        { id: 'org.omp.a', version: '^2.0.0' },
+      ]),
+    });
+    expect(manager.resolve().ok).toBe(false); // cycle fails A and B
+
+    const retry = manager.resolve();
+    expect(retry.ok).toBe(false);
+    if (!retry.ok) {
+      expect(retry.error.code).toBe('DEP_VERSION_MISMATCH');
+    }
+    expect(manager.getState('org.omp.c')).toBe('failed');
+  });
 });
