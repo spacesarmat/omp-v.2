@@ -9,15 +9,15 @@ tags: [roadmap]
 Ориентировочная последовательность, без обещания дат.
 
 ## Phase 0 — Foundation
-- [ ] Проверить структуру репозитория и актуальность документации.
-- [ ] Утвердить архитектурные границы и ADR.
-- [ ] Минимальные CI architecture checks.
+- [x] Проверить структуру репозитория и актуальность документации.
+- [x] Утвердить архитектурные границы и ADR.
+- [x] Минимальные CI architecture checks.
 
 ## Phase 1 — Core
-- [ ] Module contracts и registry.
-- [ ] Lifecycle и dependency resolution.
-- [ ] Event contracts.
-- [ ] Diagnostics и fault isolation.
+- [x] Module contracts и registry.
+- [x] Lifecycle и dependency resolution.
+- [x] Event contracts.
+- [x] Diagnostics и fault isolation.
 
 ## Phase 2 — Client
 - [ ] Shared UI shell.
@@ -30,11 +30,13 @@ tags: [roadmap]
 - [ ] TorrServer Local/Cloud adapters.
 - [ ] Jackett/jacred specifications and adapters.
 - План TorrServer + User Data + Sync: `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (Plans 0–6: TorrServer-адаптер, IndexedDB-хранилище пользовательских данных, sync engine, backend-домен `userdata`, playback/UI, платформенная приёмка; статус: proposed).
+- Security-гейты CodeRabbit (PR #5): до реализации исходный план TorrServer должен получить TV-only poll secret для QR-pairing, TLS-only credentials/tokens и политику пересылки credentials на редиректах (включая HTTPS-to-HTTP); остальные плановые findings записаны в SDD-ledger и будут исправлены в исходном плане с byte-identical re-sync.
 
 ## Phase 3.5 — Backend Catalog Gateway
 - [ ] OpenAPI-контракт каталога; Go-backend: TMDB gateway, кэш метаданных, image proxy.
 - План: `docs/superpowers/plans/2026-12-08-seerr-tmdb-integration.md` (Plans 0–5: документация/ADR, backend, клиентский каталог, Seerr-клиент, requests+billing, авто-fulfillment; статус: proposed).
 - Backend-срез каталога идёт раньше клиентского каталога и раньше Phase 4 (billing) — перестановка согласно решению №7 плана Seerr/TMDB.
+- Плановые findings CodeRabbit (PR #5) до реализации будут исправлены в исходном плане Seerr/TMDB: helper контракт-тестов, дубль префикса /v1, разделение команд lint и test, scoping idempotency-ключа по аккаунту.
 
 ## Phase 4 — Backend
 - [ ] Account/Auth.

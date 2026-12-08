@@ -41,6 +41,11 @@ tags: [omp, dashboard]
 - Email и Telegram планируются как связанные способы входа в одну учётную запись.
 - Русский и английский — основные языки; English fallback.
 
+## Статус фаз
+- Phase 0 — Foundation: выполнено (структура репозитория, утверждённые ADR, CI architecture checks).
+- Phase 1 — Core: выполнено (PR #5, merge 2026-12-08): contracts, diagnostics, module-manager, event-bus, integration tests; ревью CodeRabbit пройдено.
+- Phase 2 и далее: не начаты. Подробности: [[14-Roadmap/Roadmap]].
+
 ## Открытые вопросы
 - Shared infrastructure: A — single instance, B — shared pool, C — hybrid. Решение не принято.
 - Детальная модель plugin sandbox и подписи.
