@@ -145,6 +145,13 @@ OMP - семейное приложение: несколько взрослых
     отклонённое скрытие (`familyVisible=false` отдельным op'ом под серверным
     UUID): если цель `familyVisible=true`, пушащиеся данные видны другим
     взрослым на семейном экране (CodeRabbit PR #8 round 8, CWE-200).
+    Повторно применённое скрытие (`familyVisible=false`) должно быть
+    применено сервером (applied/seq) прежде, чем продолжится пуш
+    pending profile-scoped данных этого профиля: replay отправляет
+    такой hide-op раньше profile-scoped data op'ов того же профиля
+    и удерживает data op'ы до ack скрытия - исключение из порядка
+    создания (правило 14 в User Data and Sync; CodeRabbit PR #8
+    round 9, CWE-200).
     Подтверждение маппинга не заменяет этого подтверждения. Сущности,
     у которых profileId входит в ключ, ре-кеятся под серверный UUID:
     `progress`, `watchlist`, `favorites`, `ratings`, `prefs`. Сущности
