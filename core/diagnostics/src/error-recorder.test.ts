@@ -26,6 +26,17 @@ describe('ErrorRecorder', () => {
     recorder.clear();
     expect(recorder.items.length).toBe(0);
   });
+
+  it('items() returns a defensive copy', () => {
+    const recorder = new ErrorRecorder();
+    recorder.record({ code: 'E', message: 'first' });
+    const snapshot = recorder.items;
+    recorder.record({ code: 'E', message: 'second' });
+    // A retained reference must not observe later records.
+    expect(snapshot.length).toBe(1);
+    expect(snapshot[0]?.message).toBe('first');
+    expect(recorder.items.length).toBe(2);
+  });
 });
 
 describe('formatError', () => {

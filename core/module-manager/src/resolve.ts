@@ -63,7 +63,14 @@ export function resolveDependencies(
 
   let id = queue.shift();
   while (id !== undefined) {
-    const current = byId.get(id) as ResolveInput;
+    const current = byId.get(id);
+    if (current === undefined) {
+      // Queue ids always come from `processable` (a subset of byId keys),
+      // so this cannot happen; the guard keeps the lookup type-safe without
+      // an `as` cast that would silently rot if the queue logic changes.
+      id = queue.shift();
+      continue;
+    }
     const outcome = checkDependencies(current, byId);
     processed.add(id);
     if (outcome.error !== undefined) errors.push(outcome.error);

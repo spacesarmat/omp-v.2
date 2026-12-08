@@ -18,7 +18,9 @@ export class ErrorRecorder {
   }
 
   get items(): readonly OmpError[] {
-    return this.#items;
+    // Defensive copy: a retained reference must not observe later records
+    // or the in-place mutation done by clear().
+    return [...this.#items];
   }
 
   clear(): void {
