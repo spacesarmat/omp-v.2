@@ -232,6 +232,15 @@ importers:
 
   core/diagnostics: {}
 
+  core/event-bus:
+    dependencies:
+      '@omp/diagnostics':
+        specifier: workspace:*
+        version: link:../diagnostics
+      '@omp/event-contracts':
+        specifier: workspace:*
+        version: link:../../contracts/events
+
   core/module-manager:
     dependencies:
       '@omp/diagnostics':
