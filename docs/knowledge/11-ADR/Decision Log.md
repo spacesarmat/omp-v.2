@@ -24,6 +24,7 @@ tags: [adr]
 - ADR-018: TorrServer discovery and local engine - mDNS `_torrserver._tcp` + loopback probe + ручной URL; TV - QR/cloud/ручной URL без секретов; subnet probe opt-in только desktop/mobile/Android TV; жизненный цикл локального экземпляра (порт 8090..8100, dataDir, health, checksum-обновления, GPL notice); найденные экземпляры недоверенные, creds никогда автоматически.
 - ADR-019: Torrent library sync and dedup - канонический ключ `infohash` (btih lowercase hex), слияние по infohash (вариант A); source-ссылки device-local; magnet/трекеры по умолчанию не синхронизируются; удаление из библиотеки не удаляет с TorrServer; fuzzy - только предупреждение; metadata mismatch - `conflict TORRENT_METADATA_MISMATCH`.
 - ADR-020: User profiles and family screen - личные профили (до 8, `adult|kids`) + виртуальный семейный экран-агрегат `FAMILY_PROFILE_ID` (read-only, не хранит данные); `familyVisible` (adult true / kids false по умолчанию); активный профиль per-device; PIN - только `pinHash` (Argon2id); legacy мигрирует в первый личный профиль.
+- ADR-021: QR pairing and TV discovery - TV/Android TV не устанавливают TorrServer; discovery TV: NsdManager / native mDNS-SSDP bridge, иначе QR/cloud/manual URL; пейринг через backend device-code flow (TV показывает QR, телефон подтверждает, TV получает revocable device token polling'ом); в QR нет секретов; гейты CWE-287 (TV-only poll secret) и CWE-319 (TLS-only creds).
 
 ## Открыто
 - Точная политика динамических расширений на каждой платформе (частично покрыто ADR-008).
