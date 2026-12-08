@@ -12,9 +12,22 @@ addFormats(ajv);
 
 const validate = ajv.compile<EventEnvelope>(eventEnvelopeSchema);
 
+/**
+ * Boundary guard: ajv's `type: object` also accepts class instances and
+ * prototype-chained objects. Only plain objects are valid envelopes.
+ */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 export function validateEventEnvelope(
   data: unknown,
 ): ValidationResult<EventEnvelope> {
+  if (!isPlainObject(data)) {
+    return { valid: false, errors: ['expected a plain object'] };
+  }
   if (validate(data)) {
     return { valid: true, value: data };
   }

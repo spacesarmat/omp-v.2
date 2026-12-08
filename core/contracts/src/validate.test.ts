@@ -95,6 +95,25 @@ describe('validateModuleManifest', () => {
     expect(result.valid).toBe(false);
   });
 
+  it('rejects non-plain objects (class instances)', () => {
+    // ajv's `type: object` accepts class instances; the boundary guard must
+    // reject them so only plain objects are valid manifests.
+    class HostileManifest {
+      id = minimalManifest.id;
+      version = minimalManifest.version;
+      apiVersion = minimalManifest.apiVersion;
+      platforms = minimalManifest.platforms;
+      entryPoint = minimalManifest.entryPoint;
+    }
+    const result = validateModuleManifest(new HostileManifest());
+    expect(result.valid).toBe(false);
+  });
+
+  it('rejects arrays', () => {
+    const result = validateModuleManifest([minimalManifest]);
+    expect(result.valid).toBe(false);
+  });
+
   it('validates the repository manifest example', () => {
     const url = new URL(
       '../../../examples/module-manifest.example.json',

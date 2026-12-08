@@ -12,9 +12,22 @@ addFormats(ajv);
 
 const validate = ajv.compile<ModuleManifest>(moduleManifestSchema);
 
+/**
+ * Boundary guard: ajv's `type: object` also accepts class instances and
+ * prototype-chained objects. Only plain objects are valid manifests.
+ */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 export function validateModuleManifest(
   data: unknown,
 ): ValidationResult<ModuleManifest> {
+  if (!isPlainObject(data)) {
+    return { valid: false, errors: ['expected a plain object'] };
+  }
   if (validate(data)) {
     return { valid: true, value: data };
   }

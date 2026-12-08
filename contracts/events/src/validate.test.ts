@@ -36,6 +36,16 @@ describe('validateEventEnvelope', () => {
     expect(result.valid).toBe(false);
   });
 
+  it('rejects naive local timestamp without offset', () => {
+    // Review Focus #4: ajv-formats date-time (strict) must reject naive
+    // local strings without a timezone offset, not just garbage.
+    const result = validateEventEnvelope({
+      ...minimalEnvelope,
+      timestamp: '2026-12-08T00:00:00',
+    });
+    expect(result.valid).toBe(false);
+  });
+
   it('rejects additional property', () => {
     const result = validateEventEnvelope({ ...minimalEnvelope, extra: 1 });
     expect(result.valid).toBe(false);
@@ -46,6 +56,24 @@ describe('validateEventEnvelope', () => {
       ...minimalEnvelope,
       schemaVersion: '1',
     });
+    expect(result.valid).toBe(false);
+  });
+
+  it('rejects non-plain objects (class instances)', () => {
+    // ajv's `type: object` accepts class instances; the boundary guard must
+    // reject them so only plain objects are valid envelopes.
+    class HostileEnvelope {
+      type = minimalEnvelope.type;
+      schemaVersion = minimalEnvelope.schemaVersion;
+      source = minimalEnvelope.source;
+      timestamp = minimalEnvelope.timestamp;
+    }
+    const result = validateEventEnvelope(new HostileEnvelope());
+    expect(result.valid).toBe(false);
+  });
+
+  it('rejects arrays', () => {
+    const result = validateEventEnvelope([minimalEnvelope]);
     expect(result.valid).toBe(false);
   });
 
