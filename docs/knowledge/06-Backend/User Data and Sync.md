@@ -149,8 +149,11 @@ QR (ADR-021).
     сущности, а не ack операции (CodeRabbit PR #8 round 2). Outbox после
     bootstrap сохраняет все pending op'ы и отправляет их повторно
     (исключение, CodeRabbit PR #8 round 7: unsent placeholder
-    profile-creation-op удаляется локально при маппинге - ADR-020
-    item 16); сервер
+    profile-op'ы (creation-op и profile-update op, напр.
+    `familyVisible` до привязки) удаляются локально при маппинге и
+    не пушатся - placeholder-UUID не пушится; все pending user-data
+    op'ы сохраняются; применение profile-правок к серверному профилю
+    требует явного подтверждения (ADR-020 item 16)); сервер
     разрешает каждый обычными правилами: `opId` идемпотентен (правило 2),
     устаревший `baseSeq` -> `conflict` (правило 3), update к tombstone ->
     `rejected TOMBSTONED` без `revive: true` (правило 11). Op'ы без
