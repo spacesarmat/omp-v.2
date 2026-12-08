@@ -151,15 +151,27 @@ OMP - семейное приложение: несколько взрослых
     такой hide-op раньше profile-scoped data op'ов того же профиля
     и удерживает data op'ы до ack скрытия - исключение из порядка
     создания (правило 14 в User Data and Sync; CodeRabbit PR #8
-    round 9, CWE-200).
-    Подтверждение маппинга не заменяет этого подтверждения. Сущности,
+    round 9, CWE-200). Если скрытие вернуло conflict/rejected (устаревший
+    `baseSeq`), data op'ы остаются в outbox (durable hold); восстановление
+    - повтор скрытия со свежим `baseSeq` после повторного подтверждения
+    пользователя либо явное согласие на видимую цель; выпуск данных только
+    после applied скрытия или подтверждённого восстановления (правило 14,
+    CodeRabbit PR #8 round 10).
+    Подтверждение действует и на момент пуша: если после ack скрытия
+    `familyVisible` профиля изменён на true (другое устройство того же
+    аккаунта), pending profile-scoped data op'ы удерживаются и
+    пользователь повторно подтверждает видимость данных уже в момент пуша
+    (правило 14; CodeRabbit PR #8 round 10, CWE-200). Подтверждение
+    маппинга не заменяет этого подтверждения. Сущности,
     у которых profileId входит в ключ, ре-кеятся под серверный UUID:
     `progress`, `watchlist`, `favorites`, `ratings`, `prefs`. Сущности
     `history` (ключ `eventId`) и `lists` (ключ `listId`) - profile-scoped
     через поле profileId: у них обновляется значение поля profileId, а
     ключ записи (`eventId`/`listId`) сохраняется. `listItems` (ключ
     `(listId, mediaType, tmdbId)`, без profileId) не меняются - ссылки на
-    `listId` остаются валидными. `torrents`/`torrentMediaLinks` - account-level (без
+    `listId` остаются валидными; владелец listItems резолвится через
+    родительский список по `listId` (правило 14 в User Data and Sync;
+    CodeRabbit PR #8 round 10). `torrents`/`torrentMediaLinks` - account-level (без
     profileId), не меняются. Явное подтверждение покрывает
     решение о маппинге, а не перезапись полей.
 
