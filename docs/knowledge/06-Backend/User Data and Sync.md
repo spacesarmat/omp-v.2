@@ -88,7 +88,9 @@ QR (ADR-021).
 ## Контракт `/v1/sync/*`
 
 - `POST /v1/sync/push`
-  body: `{ deviceId, ops: [{ opId, entity, entityKey, fields, deleted?, clientTime, baseSeq? }] }`
+  body: `{ deviceId, ops: [{ opId, entity, entityKey, fields, deleted?, revive?, clientTime, baseSeq? }] }`
+  (`revive: true` - явное пользовательское повторное добавление tombstone-
+  сущности, правила 11-12; CodeRabbit PR #8 round 2)
   response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor }`
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
@@ -125,9 +127,15 @@ QR (ADR-021).
     добавление от устаревшей оффлайн-правки и не даёт push-before-pull
     воскрешать удалённое; `baseSeq` при этом не обязателен.
 12. После purge tombstone повторное добавление создаёт новую запись
-    (обычный add); outbox после bootstrap сверяется с snapshot: op'ы, чья
-    сущность присутствует в snapshot с seq >= baseSeq op'а, отбрасываются,
-    остальные разрешаются сервером по правилу 11.
+    (обычный add). Bootstrap не подтверждает op'ы: snapshot - это revision
+    сущности, а не ack операции (CodeRabbit PR #8 round 2). Outbox после
+    bootstrap сохраняет все pending op'ы и отправляет их повторно; сервер
+    разрешает каждый обычными правилами: `opId` идемпотентен (правило 2),
+    устаревший `baseSeq` -> `conflict` (правило 3), update к tombstone ->
+    `rejected TOMBSTONED` без `revive: true` (правило 11). Op'ы без
+    `baseSeq` сохраняются и пушатся в том же порядке. Op отбрасывается
+    только явным результатом сервера (applied/conflict/rejected), но не
+    сравнением seq со snapshot.
 
 ## Контракт `/v1/pairing/*` (QR)
 
@@ -137,11 +145,19 @@ QR (ADR-021).
 - `GET /v1/pairing/{pairingId}` (TV polling; TV предъявляет `pollSecret`
   заголовком `X-Pairing-Secret` - механизм гейта CWE-287)
   response: `{ status: pending|approved|expired|cancelled, deviceToken?, accountId?, profileId?, sourceUrl? }`
+- `GET /v1/pairing/preview?userCode=<code>` или `?pairingId=<id>`
+  (phone/desktop, авторизован, rate limit) - pre-approval lookup
+  (CodeRabbit PR #8 round 2): данные pending-пейринга для показа
+  пользователю до подтверждения.
+  response: `{ pairingId, deviceName, platform, appVersion?, expiresAt }`
+  (без секретов; неверный/истёкший код -> `rejected` с кодом)
 - `POST /v1/pairing/approve` (phone/desktop, авторизован)
-  body: `{ pairingId | userCode, profileId, sourceUrl? }` - телефон без
-  сканера QR передаёт только `userCode`; сервер резолвит pending-пейринг
-  по коду (unique index на code для pending) с теми же TTL/rate limit/
-  одноразовостью; неверный или истёкший код -> `rejected` с кодом.
+  body: `{ pairingId, profileId, sourceUrl? }` - `pairingId` берётся из
+  preview текущего pending-пейринга; `userCode` используется только для
+  preview-lookup, approve по голому коду не принимается (подтверждение и
+  одобрение привязаны к одному instance, CodeRabbit PR #8 round 2);
+  сервер проверяет pairingId с теми же TTL/rate limit/одноразовостью;
+  истёкший или чужой pairingId -> `rejected` с кодом.
   response: `{ status, deviceId }`
 - `POST /v1/pairing/{pairingId}/cancel` (TV или телефон)
 - `DELETE /v1/devices/{deviceId}` - отзыв устройства.
@@ -153,7 +169,9 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 Правила:
 
 1. `pairingId` - uuid, `userCode` - 6-8 цифр, TTL 2-5 минут, одноразовый
-   (unique index на code только для pending).
+   (unique index на code только для pending); код истёкшего/отменённого
+   пейринга не переиздаётся новому пейрингу - каждый пейринг получает
+   новый код (CodeRabbit PR #8 round 2).
 2. В QR нет пароля/сессии/URL с credentials; `sourceUrl` передаётся только
    после подтверждения на телефоне и проходит SSRF-валидацию (http/https;
    локальные адреса - только как LAN-кандидат).
@@ -179,6 +197,10 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
    backend клиента; `api` из QR - информационное поле и не определяет адрес
    запроса, если не сверено с доверенным backend origin; при несовпадении
    origin клиент отклоняет подтверждение до отправки запроса.
+10. Preview-биндинг (CodeRabbit PR #8 round 2): телефон перед approve
+    вызывает preview и показывает пользователю `deviceName`/`platform`;
+    approve передаёт `pairingId` из этого preview - подтверждение и
+    одобрение привязаны к одному pending-пейринг instance.
 
 ## Retention и privacy
 

@@ -63,7 +63,10 @@ tags: [torrserver, integration]
 - `/stream` и `/play/{hash}/{id}` объявлены БЕЗ Basic auth: любой в сети LAN
   может открыть поток чужого экземпляра. Предупреждение о модели доверия
   сети показывается всегда при подключении к не-loopback экземпляру, в том
-  числе когда Basic auth включён на других эндпоинтах (CodeRabbit PR #8).
+  числе когда Basic auth включён на других эндпоинтах (CodeRabbit PR #8);
+  для формы A (user-installed) - всегда, независимо от host подключения:
+  OMP не может гарантировать bind принятого процесса (CodeRabbit PR #8
+  round 2).
 - TorrServer хранит собственный timecode (`/viewed`), но источником истины
   resume остаётся OMP (userdata-домен).
 
@@ -128,7 +131,7 @@ Tizen/webOS.
 5. Креды никогда не попадают в IndexedDB и логи.
 6. Пользователь предупреждён о unauthenticated `/stream` при подключении к
    любому не-loopback экземпляру (независимо от Basic auth на других
-   эндпоинтах).
+   эндпоинтах) и для любого экземпляра формы A.
 
 ## Related Documents
 

@@ -18,7 +18,7 @@ tags: [adr]
 - ADR-009: Платежи — фиат и крипта с начала через adapters; реализация заблокирована до юр. проверки и определения юрисдикции.
 - ADR-010: Deployment backend — Docker Compose на одном сервере с cloud-ready дисциплиной.
 - ADR-011: Core implementation stack — pnpm workspaces, JSON Schema + ajv, vitest + ESLint (SPEC-CORE-P1).
-- ADR-015: TorrServer integration mode - сетевой на всех платформах, on-device на desktop/mobile (desktop: managed sidecar B; mobile: user-installed A); на TV не устанавливается; бандлинг бинарника только после юрзаключения по GPL.
+- ADR-015: TorrServer integration mode - сетевой на всех платформах; on-device: desktop - managed sidecar B, Android Phone - user-installed A только при наличии engine (AAR/exec spike), iOS - только сетевой до появления одобренной формы C (XCFramework после юрзаключения); на TV не устанавливается; бандлинг бинарника только после юрзаключения по GPL.
 - ADR-016: Device user data store - IndexedDB v1 за интерфейсом UserDataStore на всех платформах; SQLite позже только как кэш за тем же интерфейсом; секреты в БД устройства запрещены; no at-rest encryption компенсируется минимизацией и backup-экспортом.
 - ADR-017: User data sync - server-authoritative LWW + outbox + cursor + tombstones, без CRDT; WS только уведомление; privacy: retention tombstones 30/90 дней, каскадное удаление аккаунта, запрет логов с историей/infohash.
 - ADR-018: TorrServer discovery and local engine - mDNS `_torrserver._tcp` + loopback probe + ручной URL; TV - QR/cloud/ручной URL без секретов; subnet probe opt-in только desktop/mobile/Android TV; жизненный цикл локального экземпляра (порт 8090..8100, dataDir, health, checksum-обновления, GPL notice); найденные экземпляры недоверенные, creds никогда автоматически.

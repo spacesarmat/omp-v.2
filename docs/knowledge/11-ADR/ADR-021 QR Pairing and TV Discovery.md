@@ -49,10 +49,12 @@ TorrServer. Телефон/десктоп и TV не обязаны быть в 
   задачу sync.
 - **D. Ручной код.** TV показывает 6-8-значный код, пользователь вводит его
   на телефоне/десктопе. Fallback, если камера/QR недоступны; не сам
-  достаточен (тот же device-code, но без QR). Путь одобрения по коду:
-  `POST /v1/pairing/approve` принимает `userCode` вместо `pairingId`;
-  сервер резолвит pending-пейринг по коду (unique index на code для
-  pending) с теми же TTL/rate limit/одноразовостью (CodeRabbit PR #8).
+  достаточен (тот же device-code, но без QR). Путь одобрения по коду
+  (CodeRabbit PR #8, round 2): код используется для preview-lookup
+  (`GET /v1/pairing/preview?userCode=`), который возвращает `pairingId` и
+  данные устройства; `POST /v1/pairing/approve` принимает `pairingId` из
+  preview - подтверждение привязано к тому же pending-пейринг instance;
+  approve по голому коду не принимается.
 
 ## Decision
 
@@ -68,21 +70,26 @@ TorrServer. Телефон/десктоп и TV не обязаны быть в 
    (без пароля); TV просит пароль сам, если нужно.
 3. **Контракт** (детали в спеке `06-Backend/User Data and Sync.md`):
    `POST /v1/pairing/start`, `GET /v1/pairing/{pairingId}`,
+   `GET /v1/pairing/preview` (pre-approval lookup по `userCode`/
+   `pairingId`; сессия + rate limit; CodeRabbit PR #8 round 2),
    `POST /v1/pairing/approve`, `POST /v1/pairing/{pairingId}/cancel`,
    `GET /v1/devices`, `DELETE /v1/devices/{deviceId}`; approve принимает
-   `pairingId` или `userCode` (путь ручного кода, вариант D).
+   `pairingId` из preview (путь ручного кода - вариант D).
 4. **Fallback-цепочка**: если backend недоступен - ручной URL + локальный
    вход невозможен; предложить LAN-пейринг (B) как fallback, если включён.
 
 ## Security
 
 - `pairingId` - uuid; `userCode` - 6-8 цифр; TTL 2-5 минут; одноразовый
-  (unique index на code только для pending).
+  (unique index на code только для pending); код истёкшего/отменённого
+  пейринга не переиздаётся (CodeRabbit PR #8 round 2).
 - **В QR нет пароля, токена сессии или URL с credentials**; `sourceUrl`
   передаётся только после подтверждения на телефоне и проходит
   SSRF-валидацию (http/https; локальные адреса - только как LAN-кандидат).
 - Показывать на телефоне имя/платформу TV и запрашивать явное
-  подтверждение.
+  подтверждение; данные превью берутся из `GET /v1/pairing/preview` -
+  единственный источник полей устройства до approve (CodeRabbit PR #8
+  round 2).
 - `deviceToken` - отдельный, ограниченный sync-скоуп, revocable; не равен
   refresh token пользователя; отзыв через `DELETE /v1/devices/{deviceId}`.
 - `approve` требует валидную сессию; профиль должен принадлежать аккаунту.
