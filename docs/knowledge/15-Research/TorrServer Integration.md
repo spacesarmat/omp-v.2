@@ -86,7 +86,7 @@ Roadmap Phase 3 требует воспроизведения потоков ч�
 - Сервис `_torrserver._tcp` (плюс `_http._tcp`/`_https._tcp` при TLS); TXT-поля:
   `version=`, `path=/`, `https=<port>`; включается настройкой `EnableBonjour`.
 - Loopback-интерфейсы исключаются из анонса - встроенный loopback-экземпляр по
-  mDNS не виден (нужен loopback-проб `127.0.0.1:8090`).
+  mDNS не виден (нужен loopback-проб `127.0.0.1:8090..8100`).
 - Embedded-режим (gomobile kit): `StartServer(port, dataDir)` слушает только
   `127.0.0.1`, ставит `settings.Embedded=true`; готовый kit только для iOS,
   Android-аналог нужно собирать отдельно.

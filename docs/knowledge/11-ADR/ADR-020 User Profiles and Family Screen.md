@@ -139,14 +139,20 @@ OMP - семейное приложение: несколько взрослых
     примениться, пользователь подтверждает его явно на серверном
     профиле после маппинга (отдельный op под серверным UUID), а не
     авто-применяется из placeholder-правки. Весь pending
-    profile-scoped привязывается к выбранному серверному UUID. Сущности,
+    profile-scoped привязывается к выбранному серверному UUID. Перед пушем
+    pending profile-scoped данных пользователь должен увидеть `familyVisible`
+    целевого серверного профиля и подтвердить его либо повторно применить
+    отклонённое скрытие (`familyVisible=false` отдельным op'ом под серверным
+    UUID): если цель `familyVisible=true`, пушащиеся данные видны другим
+    взрослым на семейном экране (CodeRabbit PR #8 round 8, CWE-200).
+    Подтверждение маппинга не заменяет этого подтверждения. Сущности,
     у которых profileId входит в ключ, ре-кеятся под серверный UUID:
     `progress`, `watchlist`, `favorites`, `ratings`, `prefs`. Сущности
     `history` (ключ `eventId`) и `lists` (ключ `listId`) - profile-scoped
     через поле profileId: у них обновляется значение поля profileId, а
     ключ записи (`eventId`/`listId`) сохраняется. `listItems` (ключ
-    `listId`, без profileId) не меняются - ссылки на `listId` остаются
-    валидными. `torrents`/`torrentMediaLinks` - account-level (без
+    `(listId, mediaType, tmdbId)`, без profileId) не меняются - ссылки на
+    `listId` остаются валидными. `torrents`/`torrentMediaLinks` - account-level (без
     profileId), не меняются. Явное подтверждение покрывает
     решение о маппинге, а не перезапись полей.
 
@@ -172,7 +178,8 @@ OMP - семейное приложение: несколько взрослых
 ## Implementation / Migration
 
 - Реализация: `modules/userdata` (План 2: store `profiles`, миграции),
-  sync-правило 8 контракта ADR-017; backend-домен `userdata` (План 4:
+  sync-правило 8 (profile) контракта (план 2026-12-08-torrserver-userdata-sync,
+  Sync Protocol); backend-домен `userdata` (План 4:
   таблица `profiles`, unique-индекс имён, `PROFILE_FAMILY_READONLY`).
 - Legacy-миграция в первый личный профиль выполняется один раз при первом
   запуске/входе.

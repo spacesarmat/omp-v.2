@@ -237,7 +237,7 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
                 unique index device_pairings_code on (user_code) where status = 'pending')
 ```
 
-`seq` выдаётся в транзакции через `UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`. Индексы `(account_id, seq)` на каждой синхронизируемой таблице. Tombstones (`deleted=true`): профили — 30 дней, остальные сущности — 90 дней, затем purge job. `FAMILY_PROFILE_ID` — виртуальный семейный экран; в пользовательских таблицах `profile_id` — `not null` и указывает только на личные профили. Legacy-данные мигрируют в первый личный профиль (при необходимости создаётся «Мой профиль»).
+`seq` выдаётся в транзакции через `UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`. Индексы `(account_id, seq)` на каждой синхронизируемой таблице. Tombstones (`deleted=true`): профили и их каскадные данные - 30 дней, остальные сущности - 90 дней, затем purge job. `FAMILY_PROFILE_ID` - виртуальный семейный экран; в пользовательских таблицах `profile_id` - `not null` и указывает только на личные профили. Legacy-данные мигрируют в первый личный профиль (при необходимости создаётся «Мой профиль»).
 
 ## Профили пользователей
 
@@ -290,7 +290,7 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
 ## Sync Protocol (контракт)
 
 - `POST /v1/sync/push`
-  body: `{ deviceId, ops: [{ opId: uuid, entity, entityKey, fields, deleted?, intent?, revive?, clientTime, baseSeq? }] }`
+  body: `{ deviceId, cursor, ops: [{ opId: uuid, entity, entityKey, fields, deleted?, intent?, revive?, clientTime, baseSeq? }] }`
   response: `{ results: [{ opId, status: "applied"|"conflict"|"rejected", seq?, server? }], cursor }`
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`

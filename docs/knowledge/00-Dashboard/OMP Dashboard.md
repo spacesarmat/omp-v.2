@@ -47,10 +47,8 @@ tags: [omp, dashboard]
 - Phase 2 и далее: не начаты. Подробности: [[14-Roadmap/Roadmap]].
 
 ## Открытые вопросы
-- Shared infrastructure: A — single instance, B — shared pool, C — hybrid. Решение не принято.
 - Детальная модель plugin sandbox и подписи.
-- Deployment topology backend.
-- Юридическая и техническая модель платежей YooMoney/crypto.
+- Юридическая модель и юрисдикция платежей (техническая модель - ADR-009: фиат и крипта через adapters).
 - Ограничения динамических расширений на TV и mobile платформах.
 
 Статусы: `idea` → `research` → `proposed` → `approved` → `designed` → `in-progress` → `testing` → `released` → `deprecated` / `archived`.

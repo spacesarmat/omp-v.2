@@ -35,7 +35,8 @@ QR (ADR-021).
   positionMs, durationMs, completed, startedAt, endedAt, deviceId.
 - `watchlist` / `favorites` / `ratings`: `(profileId, mediaType, tmdbId)`
   -> addedAt / value(1..10), deleted.
-- `lists` / `listItems`: `listId`, `(listId, mediaType, tmdbId)`.
+- `lists`: `listId` -> profileId, name, createdAt, deleted; `listItems`:
+  `(listId, mediaType, tmdbId)` -> addedAt, deleted.
 - `prefs`: `(profileId, key)` -> valueJson, deleted.
 - `torrents`: `infohash` (канонический lowercase hex btih) -> title,
   sizeBytes, category, addedAt, lastUsedAt, metadataConflict, deleted, seq.
@@ -184,7 +185,14 @@ QR (ADR-021).
     не ребейзят - сохраняют `baseSeq` наблюдаемого tombstone; иначе
     retry ранее применённой правки (сервер вернул seq, но ответ
     потерян) сдвинул бы revival на устаревший seq -> ложный
-    `STALE_REVIVAL` без нового удаления.
+    `STALE_REVIVAL` без нового удаления. Ожидание подтверждения своего
+    удаления (CodeRabbit PR #8 round 8): если revival-op поставлен для
+    сущности, чей delete-op всё ещё pending (не подтверждён сервером) в
+    том же outbox, revival не отправляется, пока delete-op не получит
+    ответ; получив seq tombstone S, revival привязывается к нему
+    (`baseSeq`=S) и отправляется - привязка к подтверждению конкретного
+    удаления, а уже наблюдаемый tombstone seq не измени (защита
+    последующего удаления сохраняется).
 
 ## Контракт `/v1/pairing/*` (QR)
 
@@ -260,6 +268,13 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
     вызывает preview и показывает пользователю `deviceName`/`platform`;
     approve передаёт `pairingId` из этого preview - подтверждение и
     одобрение привязаны к одному pending-пейринг instance.
+     Остаточный TV-identity риск (ADR-021, CodeRabbit PR #8 round 8):
+     биндинг не гарантирует, что код указывает на тот же TV - после
+     quarantine переиспользованный код может разрешиться в новый
+     pending-пейринг другого TV, и preview честно отразит данные этого
+     пейринга; введённый в заблуждение пользователь может одобрить
+     unintended устройство (принятое ограничение с митигациями, owner
+     подтвердил).
 
 ## Retention и privacy
 

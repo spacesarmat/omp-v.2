@@ -19,8 +19,9 @@ Approved. Decisions приняты в рамках Phase 0 плана
 ## Context
 
 OMP v.2 должен воспроизводить потоки через TorrServer. TorrServer распространяется
-под GPL-3.0; на TV-платформах (Tizen 4+, webOS 4+, Android TV) запуск серверного
-процесса невозможен; на iOS сервер возможен только in-process (XCFramework,
+под GPL-3.0; на TV-платформах запуск серверного процесса невозможен в
+принципе (Tizen 4+, webOS 4+) или ограничен (Android TV: запуск внешнего
+бинарника из data-каталога ограничен, готовой дистрибуции engine нет); на iOS сервер возможен только in-process (XCFramework,
 iOS 18+, derivative work GPL, риск App Store 5.2.3); на Android нет готового
 AAR. ADR-003 уже разделяет TorrServer Local и Cloud адаптеры; ADR-004 требует
 активной подписки для Cloud.
