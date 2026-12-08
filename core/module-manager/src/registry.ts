@@ -28,6 +28,27 @@ export const DEFAULT_TIMEOUTS = {
   stopMs: 5000,
 } as const;
 
+/**
+ * Deep copy of a manifest's mutable structure (arrays and nested objects).
+ * Manifests are schema-validated plain JSON data, so field-by-field cloning
+ * is complete: scalars are copied by the spread, containers by explicit
+ * copies. Used to snapshot the caller's manifest at registration and to
+ * hand out a detached copy from getManifest().
+ */
+function cloneManifest(manifest: ModuleManifest): ModuleManifest {
+  return {
+    ...manifest,
+    platforms: [...manifest.platforms],
+    capabilities:
+      manifest.capabilities === undefined
+        ? undefined
+        : [...manifest.capabilities],
+    dependencies: manifest.dependencies?.map((dep) => ({ ...dep })),
+    signature:
+      manifest.signature === undefined ? undefined : { ...manifest.signature },
+  };
+}
+
 interface Entry {
   readonly definition: ModuleDefinition;
   state: ModuleState;
@@ -118,7 +139,13 @@ export class ModuleManager {
       }
     }
 
-    this.#entries.set(manifest.id, { definition, state: 'validated' });
+    // Snapshot the definition: the stored manifest is a deep copy, so later
+    // caller mutations or reuse of the same object cannot change an
+    // already-registered entry (callbacks are captured as-is).
+    this.#entries.set(manifest.id, {
+      definition: { ...definition, manifest: cloneManifest(manifest) },
+      state: 'validated',
+    });
     this.#logger.info(SCOPE, 'module registered', {
       moduleId: manifest.id,
       version: manifest.version,
@@ -135,19 +162,7 @@ export class ModuleManager {
     if (manifest === undefined) return undefined;
     // Defensive copy: callers must not be able to mutate the registered
     // manifest (e.g. its dependencies) through the returned object.
-    return {
-      ...manifest,
-      platforms: [...manifest.platforms],
-      capabilities:
-        manifest.capabilities === undefined
-          ? undefined
-          : [...manifest.capabilities],
-      dependencies: manifest.dependencies?.map((dep) => ({ ...dep })),
-      signature:
-        manifest.signature === undefined
-          ? undefined
-          : { ...manifest.signature },
-    };
+    return cloneManifest(manifest);
   }
 
   list(): readonly string[] {

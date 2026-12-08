@@ -155,4 +155,29 @@ describe('ModuleManager.register', () => {
     ]);
     expect(again?.platforms).toEqual(['windows', 'macos']);
   });
+
+  it('snapshots the manifest at registration (caller mutations do not affect the entry)', () => {
+    // CodeRabbit review (Major): the entry must be a snapshot — a caller
+    // that mutates or reuses its manifest object after register() must not
+    // change an already-registered entry.
+    const manager = makeManager();
+    const manifestObj = validManifest();
+    manager.register({ manifest: manifestObj });
+
+    // Caller mutates the same object after registration.
+    manifestObj.version = '9.9.9';
+    manifestObj.displayName = 'mutated';
+    manifestObj.platforms.push('ios');
+
+    const stored = manager.getManifest('org.omp.test.module');
+    expect(stored?.version).toBe('0.1.0');
+    expect(stored?.displayName).toBeUndefined();
+    expect(stored?.platforms).toEqual(['windows', 'macos']);
+
+    // Reusing the mutated object for another module keeps entries independent.
+    manifestObj.id = 'org.omp.other';
+    expect(manager.register({ manifest: manifestObj }).ok).toBe(true);
+    expect(manager.getManifest('org.omp.test.module')?.version).toBe('0.1.0');
+    expect(manager.getManifest('org.omp.other')?.version).toBe('9.9.9');
+  });
 });
