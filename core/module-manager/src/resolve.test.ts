@@ -136,4 +136,36 @@ describe('ModuleManager.resolve', () => {
     expect(manager.getState('org.omp.a')).toBe('resolved');
     expect(manager.getState('org.omp.b')).toBe('resolved');
   });
+
+  it('keeps acyclic dependents of a cycle blocked, not failed', () => {
+    // CodeRabbit review (Minor): A <-> B form a cycle; C depends on A but
+    // is not part of the cycle. Only actual cycle members may be reported
+    // as cycles and marked failed; C must stay blocked so a later resolve()
+    // (after the cycle is corrected) can reprocess it.
+    const manager = makeManager();
+    manager.register({
+      manifest: manifest('org.omp.a', '1.0.0', [
+        { id: 'org.omp.b', version: '^1.0.0' },
+      ]),
+    });
+    manager.register({
+      manifest: manifest('org.omp.b', '1.0.0', [
+        { id: 'org.omp.a', version: '^1.0.0' },
+      ]),
+    });
+    manager.register({
+      manifest: manifest('org.omp.c', '1.0.0', [
+        { id: 'org.omp.a', version: '^1.0.0' },
+      ]),
+    });
+    const result = manager.resolve();
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe('CYCLE_DETECTED');
+      expect(result.error.details?.cycle).toEqual(['org.omp.a', 'org.omp.b']);
+    }
+    expect(manager.getState('org.omp.a')).toBe('failed');
+    expect(manager.getState('org.omp.b')).toBe('failed');
+    expect(manager.getState('org.omp.c')).toBe('blocked');
+  });
 });

@@ -83,19 +83,39 @@ export function resolveDependencies(
     id = queue.shift();
   }
 
-  // Leftover nodes with in-degree > 0 form cycles.
-  const leftover = processable
-    .filter((m) => !processed.has(m.id))
-    .map((m) => m.id)
-    .sort();
-  for (const cycleId of leftover) {
-    updates.set(cycleId, 'failed');
+  // Leftover nodes (in-degree > 0) split into two groups:
+  // - members of dependency cycles (SCCs of size >= 2, or self-loops):
+  //   marked `failed` with one CYCLE_DETECTED error per cycle;
+  // - acyclic dependents blocked by those cycles: kept `blocked`, so a
+  //   later resolve() reprocesses them once the cycle is corrected.
+  const leftover = processable.filter((m) => !processed.has(m.id));
+  const leftoverIds = new Set(leftover.map((m) => m.id));
+  const depsOf = (id: string): string[] => {
+    const m = byId.get(id);
+    return (m?.manifest.dependencies ?? [])
+      .map((dep) => dep.id)
+      .filter((depId) => leftoverIds.has(depId));
+  };
+  const cycles = findCycles(
+    [...leftoverIds].sort(),
+    depsOf,
+  );
+  const cycleMemberIds = new Set(cycles.flat());
+  for (const cycle of cycles) {
+    for (const memberId of cycle) {
+      updates.set(memberId, 'failed');
+    }
     errors.push({
       code: 'CYCLE_DETECTED',
-      message: `dependency cycle detected among: ${leftover.join(', ')}`,
-      moduleId: cycleId,
-      details: { cycle: leftover },
+      message: `dependency cycle detected among: ${cycle.join(', ')}`,
+      moduleId: cycle[0],
+      details: { cycle },
     });
+  }
+  for (const m of leftover) {
+    if (!cycleMemberIds.has(m.id)) {
+      updates.set(m.id, 'blocked');
+    }
   }
 
   const resolvedCount = modules.filter((m) => {
@@ -140,4 +160,67 @@ function checkDependencies(
     }
   }
   return { state: 'resolved' };
+}
+
+/**
+ * Tarjan's strongly connected components over a subgraph of dependency
+ * edges. An SCC of size >= 2 is a dependency cycle; a single node with a
+ * self-edge is also a cycle. Returned components are sorted for
+ * deterministic diagnostics.
+ */
+function findCycles(
+  ids: readonly string[],
+  depsOf: (id: string) => readonly string[],
+): string[][] {
+  const index = new Map<string, number>();
+  const lowlink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const cycles: string[][] = [];
+  let counter = 0;
+
+  const strongConnect = (v: string): void => {
+    index.set(v, counter);
+    lowlink.set(v, counter);
+    counter += 1;
+    stack.push(v);
+    onStack.add(v);
+    for (const w of depsOf(v)) {
+      const wIndex = index.get(w);
+      if (wIndex === undefined) {
+        strongConnect(w);
+        const lowV = lowlink.get(v);
+        const lowW = lowlink.get(w);
+        if (lowV !== undefined && lowW !== undefined) {
+          lowlink.set(v, Math.min(lowV, lowW));
+        }
+      } else if (onStack.has(w)) {
+        const lowV = lowlink.get(v);
+        if (lowV !== undefined) lowlink.set(v, Math.min(lowV, wIndex));
+      }
+    }
+    const vIndex = index.get(v);
+    const vLow = lowlink.get(v);
+    if (vIndex === undefined || vLow === undefined || vLow !== vIndex) {
+      return;
+    }
+    const component: string[] = [];
+    let w: string | undefined;
+    do {
+      w = stack.pop();
+      if (w === undefined) break;
+      onStack.delete(w);
+      component.push(w);
+    } while (w !== v);
+    const isSelfCycle = component.length === 1 && depsOf(v).includes(v);
+    if (component.length > 1 || isSelfCycle) {
+      cycles.push([...component].sort());
+    }
+  };
+
+  for (const id of ids) {
+    if (!index.has(id)) strongConnect(id);
+  }
+  cycles.sort((a, b) => (a[0] ?? '') < (b[0] ?? '') ? -1 : 1);
+  return cycles;
 }
