@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { validateModuleManifest } from './validate.js';
 
@@ -94,18 +95,12 @@ describe('validateModuleManifest', () => {
     expect(result.valid).toBe(false);
   });
 
-  it('validates the repository manifest example fixture', () => {
-    // Inline fixture matching examples/module-manifest.example.json as of
-    // Task 9 (Task 9 adds the real example-file test).
-    const example = {
-      id: 'org.example.sample-module',
-      version: '0.1.0',
-      apiVersion: 0,
-      platforms: ['windows'],
-      dependencies: [],
-      capabilities: [],
-      entryPoint: './dist/index.js',
-    };
+  it('validates the repository manifest example', () => {
+    const url = new URL(
+      '../../../examples/module-manifest.example.json',
+      import.meta.url,
+    );
+    const example: unknown = JSON.parse(readFileSync(url, 'utf8'));
     const result = validateModuleManifest(example);
     expect(result.valid).toBe(true);
   });
