@@ -78,6 +78,31 @@ describe('EventBus', () => {
     );
   });
 
+  it('records rejection from non-native thenable handlers', async () => {
+    // A handler returning a cross-realm/custom thenable must not escape as an
+    // unhandled rejection: its rejection is recorded like a native one.
+    const recorder = new ErrorRecorder();
+    const bus = new EventBus({ errorRecorder: recorder });
+    const thenable = {
+      then: (
+        _onFulfilled: unknown,
+        onRejected: (reason: unknown) => void,
+      ): void => {
+        onRejected(new Error('thenable boom'));
+      },
+    };
+    bus.subscribe(
+      baseEnvelope.type,
+      () => thenable as unknown as Promise<void>,
+    );
+    const result = bus.publish({ ...baseEnvelope });
+    expect(result.ok).toBe(true);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(recorder.items.some((e) => e.code === 'HANDLER_ERROR')).toBe(true);
+  });
+
   it('unsubscribe removes handler (idempotent)', () => {
     const bus = new EventBus();
     let calls = 0;

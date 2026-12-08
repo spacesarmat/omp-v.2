@@ -26,9 +26,9 @@ export interface EventBusOptions {
  * Dispatch semantics (fire-and-forget): publish() validates the envelope,
  * then invokes handlers synchronously in subscription order. A handler that
  * throws synchronously is caught, recorded (HANDLER_ERROR) and the dispatch
- * continues with the next handler. A handler returning a Promise is NOT
- * awaited; its rejection is recorded asynchronously (HANDLER_ERROR) and does
- * not affect publish()'s return value.
+ * continues with the next handler. A handler returning a Promise (or any
+ * thenable) is NOT awaited; its rejection is recorded asynchronously
+ * (HANDLER_ERROR) and does not affect publish()'s return value.
  */
 export class EventBus {
   readonly #handlers = new Map<string, EventHandler[]>();
@@ -88,11 +88,13 @@ export class EventBus {
       delivered += 1;
       try {
         const outcome = handler(event);
-        if (outcome instanceof Promise) {
-          outcome.catch((reason: unknown) => {
-            this.#recordHandlerError(event.type, index, reason);
-          });
-        }
+        // Promise.resolve() normalizes native promises AND foreign thenables
+        // (cross-realm objects, custom { then }); attaching .catch ensures a
+        // rejection is recorded instead of surfacing as an unhandled
+        // rejection.
+        void Promise.resolve(outcome).catch((reason: unknown) => {
+          this.#recordHandlerError(event.type, index, reason);
+        });
       } catch (thrown) {
         this.#recordHandlerError(event.type, index, thrown);
       }
