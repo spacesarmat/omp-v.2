@@ -130,11 +130,15 @@ OMP - семейное приложение: несколько взрослых
     результата не получит. Pending user-data op'ы сохраняются. Поля
     профиля creation-op (name/kind/avatar) отбрасываются - серверный
     профиль сохраняет свои поля (без LWW-перезаписи). Весь pending
-    profile-scoped ре-кеится под выбранный серверный UUID: `progress`,
-    `history`, `watchlist`, `favorites`, `ratings`, `prefs` (сущности с
-    ключом profileId). `lists`/`listItems` ключуются по `listId`
-    (account-level, не profile-scoped), а `torrents`/`torrentMediaLinks`
-    account-level, поэтому не ре-кеятся. Явное подтверждение покрывает
+    profile-scoped привязывается к выбранному серверному UUID. Сущности,
+    у которых profileId входит в ключ, ре-кеятся под серверный UUID:
+    `progress`, `watchlist`, `favorites`, `ratings`, `prefs`. Сущности
+    `history` (ключ `eventId`) и `lists` (ключ `listId`) - profile-scoped
+    через поле profileId: у них обновляется значение поля profileId, а
+    ключ записи (`eventId`/`listId`) сохраняется. `listItems` (ключ
+    `listId`, без profileId) не меняются - ссылки на `listId` остаются
+    валидными. `torrents`/`torrentMediaLinks` - account-level (без
+    profileId), не меняются. Явное подтверждение покрывает
     решение о маппинге, а не перезапись полей.
 
 ## Privacy
