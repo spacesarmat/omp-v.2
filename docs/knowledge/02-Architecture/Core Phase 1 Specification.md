@@ -99,7 +99,7 @@ interface Logger {
 }
 interface OmpError { code: string; message: string; moduleId?: string; details?: Record<string, unknown>; }
 ```
-Правила: без секретов, токенов и пользовательских медиаданных в context (§18 security rules).
+Правила: без секретов, токенов и пользовательских медиаданных в context.
 
 ### Timeout-политика (НФТ Module Manager spec)
 `ModuleManager` принимает конфигурацию таймаутов на фазу (`initializeMs`, `startMs`, `stopMs`, default 5000 мс). Превышение → `failed` c ошибкой `TIMEOUT`. Реализация: app-слой передаёт abort-signal; Core не использует Node-only таймеры там, где это возможно (совместимость с web-платформами).
@@ -113,7 +113,7 @@ Dev: `typescript` (strict), `vitest`, `eslint`, `typescript-eslint`, `json-schem
 - Валидация всех манифестов и событий на границе (ajv, `additionalProperties: false`).
 - Core не исполняет код плагинов (ADR-008); entry point loading — app-слой.
 - Логи: без секретов и PII; ErrorRecorder хранит структурированные ошибки с ограниченными context.
-- Зависимости: `pnpm audit` в контролируемом процессе обновлений (§17).
+- Зависимости: `pnpm audit` в контролируемом процессе обновлений.
 
 ## Platform Constraints
 - Рантайм-код `core/*` и `contracts/*`: без `node:*` API и без DOM — чистый TS (Tizen/webOS web-app, iOS/Android web-view).
