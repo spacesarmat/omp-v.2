@@ -17,6 +17,7 @@ tags: [adr]
 - ADR-008: Плагины — sandbox отложен; только официальные модули; contracts с manifest/permissions/signature закладываются с Phase 1.
 - ADR-009: Платежи — фиат и крипта с начала через adapters; реализация заблокирована до юр. проверки и определения юрисдикции.
 - ADR-010: Deployment backend — Docker Compose на одном сервере с cloud-ready дисциплиной.
+- ADR-011: Core implementation stack — pnpm workspaces, JSON Schema + ajv, vitest + ESLint (SPEC-CORE-P1).
 
 ## Открыто
 - Точная политика динамических расширений на каждой платформе (частично покрыто ADR-008).
