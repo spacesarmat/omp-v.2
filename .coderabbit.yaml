@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit review configuration for OMP v.2 (V2 schema).
+# CodeRabbit also reads AGENTS.md at the repository root automatically;
+# the project rules there (fix every finding, reply in English threads)
+# apply on top of this configuration.
+reviews:
+  # Default profile: security issues are always flagged, inline comments
+  # stay focused (no severity escalation).
+  profile: "chill"
+  path_instructions:
+    - path: "core/**"
+      instructions: |
+        Runtime code must be environment-agnostic (SPEC-CORE-P1, AGENTS.md):
+        no Node.js APIs (node:*, fs, path) and no DOM globals.
+        ESM only: every relative import must carry an explicit .js extension.
+        TypeScript strict mode; avoid `as` casts that hide unchecked lookups.
+    - path: "contracts/**"
+      instructions: |
+        Same environment-agnostic constraint as core/ (no Node.js APIs, no DOM).
+        The JSON Schema files under schemas/ are the source of truth;
+        TypeScript types and validators are generated from them.
+  path_filters:
+    # Codegen output. Already excluded by CodeRabbit default exclusions
+    # (folders named "generated"); listed explicitly so the intent survives
+    # any change to the defaults.
+    - "!**/src/generated/**"
