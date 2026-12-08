@@ -19,6 +19,7 @@ tags: [adr]
 - ADR-010: Deployment backend — Docker Compose на одном сервере с cloud-ready дисциплиной.
 - ADR-011: Core implementation stack — pnpm workspaces, JSON Schema + ajv, vitest + ESLint (SPEC-CORE-P1).
 - ADR-015: TorrServer integration mode — сетевой на всех платформах, on-device на desktop/mobile (desktop: managed sidecar B; mobile: user-installed A); на TV не устанавливается; бандлинг бинарника — только после юрзаключения по GPL.
+- ADR-016: Device user data store — IndexedDB v1 за интерфейсом UserDataStore на всех платформах; SQLite позже только как кэш за тем же интерфейсом; секреты в БД устройства запрещены; no at-rest encryption компенсируется минимизацией и backup-экспортом.
 
 ## Открыто
 - Точная политика динамических расширений на каждой платформе (частично покрыто ADR-008).
