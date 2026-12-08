@@ -176,4 +176,42 @@ describe('ModuleManager.resolve', () => {
     expect(manager.getState('org.omp.a')).toBe('failed');
     expect(manager.getState('org.omp.b')).toBe('failed');
   });
+
+  it('resolves dependents after the cycle is corrected', () => {
+    // CodeRabbit review round 3 (follow-up): retry AFTER correcting the
+    // cycle must promote the previously blocked dependent to resolved.
+    const manager = makeManager();
+    manager.register({
+      manifest: manifest('org.omp.a', '1.0.0', [
+        { id: 'org.omp.b', version: '^1.0.0' },
+      ]),
+    });
+    manager.register({
+      manifest: manifest('org.omp.b', '1.0.0', [
+        { id: 'org.omp.a', version: '^1.0.0' },
+      ]),
+    });
+    manager.register({
+      manifest: manifest('org.omp.c', '1.0.0', [
+        { id: 'org.omp.a', version: '^1.0.0' },
+      ]),
+    });
+    expect(manager.resolve().ok).toBe(false);
+
+    // Correct the cycle: A depends on nothing, B depends on A.
+    expect(manager.register({ manifest: manifest('org.omp.a', '1.0.0') }).ok).toBe(true);
+    expect(
+      manager.register({
+        manifest: manifest('org.omp.b', '1.0.0', [
+          { id: 'org.omp.a', version: '^1.0.0' },
+        ]),
+      }).ok,
+    ).toBe(true);
+
+    const retry = manager.resolve();
+    expect(retry.ok).toBe(true);
+    expect(manager.getState('org.omp.a')).toBe('resolved');
+    expect(manager.getState('org.omp.b')).toBe('resolved');
+    expect(manager.getState('org.omp.c')).toBe('resolved');
+  });
 });
