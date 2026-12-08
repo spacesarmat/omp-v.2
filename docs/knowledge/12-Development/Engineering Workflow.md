@@ -17,4 +17,6 @@ tags: [workflow]
 9. Release — релиз по принятому процессу.
 10. Learn — обновить Dashboard, каталог и roadmap.
 
+Экранний дизайн и подключение AI-агентов к дизайн-инструменту: [[Penpot MCP]]. Управление OpenCode из Qwen Code и изоляция двух агентных контуров (worktree на писателя): [[OpenCode]].
+
 Не совмещать несвязанный cleanup/refactor с feature без необходимости. Obsidian хранит знания; GitHub управляет задачами, review и релизами.
