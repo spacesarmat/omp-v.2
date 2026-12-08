@@ -22,5 +22,9 @@ tags: [modules]
 | Updates | Обновления | idea |
 | Subtitles | Субтитры | idea |
 | Metadata | Метаданные медиа | idea |
+| TorrServer | Подключение TorrServer: адаптеры Local/Cloud, discovery, локальный движок | proposed |
+| User Data | Пользовательские данные на устройстве (IndexedDB, outbox, sync engine) | proposed |
+| Profiles | Личные профили и семейный экран | proposed |
+| Pairing | QR-пейринг TV с телефоном/десктопом (device code flow) | proposed |
 
 Создавать страницу модуля после появления реального scope. Указывать contracts, зависимости, платформы, permissions, тесты и владельца.

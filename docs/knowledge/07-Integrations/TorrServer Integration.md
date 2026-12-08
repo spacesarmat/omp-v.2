@@ -1,0 +1,134 @@
+---
+type: integration-spec
+status: approved
+date: 2026-12-08
+tags: [torrserver, integration]
+---
+
+# TorrServer Integration
+
+Спецификация интеграции TorrServer. Решения: ADR-015 (режимы), ADR-018
+(discovery и локальный движок), ADR-021 (QR-пейринг TV). Исследование:
+`15-Research/TorrServer Integration.md`. Старая спека
+`TorrServer Local and Cloud.md` (ADR-003) сохраняется как описание
+адаптеров Local/Cloud; настоящий документ - полная спецификация
+интеграции вместе с user data sync.
+
+## Режимы
+
+1. **Сетевой (LAN/Cloud)** - на всех платформах. Экземпляр установлен
+   пользователем или управляется отдельно; OMP подключается по HTTP API.
+2. **On-device (loopback)** - только desktop/mobile:
+   - Windows/macOS: форма B (managed sidecar) - загрузка официального
+     релиза с явного согласия, SHA-256, запуск sidecar'ом, закреплённая
+     версия, обновления с rollback;
+   - mobile: форма A (экземпляр, установленный пользователем) до появления
+     одобренной формы C.
+3. **TV (Tizen/webOS/Android TV)**: TorrServer НЕ устанавливается; только
+   сетевой экземпляер.
+4. **Форма C (встроенная библиотека)** отложена до юридического заключения
+   по GPL-3.0 и отдельного ADR (iOS XCFramework: iOS 18+, derivative work,
+   риск App Store 5.2.3; Android: AAR отсутствует, нужен spike).
+5. **OMP не распространяет бинарник TorrServer** до юрзаключения по
+   conveyance; источник - только официальный GitHub/ghcr.
+
+## Подключение и discovery
+
+- Источники кандидатов: loopback probe `127.0.0.1:8090`, mDNS
+  `_torrserver._tcp` (TXT: `version=`, `path=/`, `https=<port>`), ручной
+  URL. Дедупликация по `(host, port)`; приоритет loopback -> LAN -> Cloud.
+- Проверка кандидата: `GET /echo`, `POST /settings {action:get}` (учёт
+  auth), проверка TLS; статусы `ok`, `auth_required`, `self_signed`,
+  `unreachable`.
+- Обновление списка: при старте, смене сети, ручном refresh; без постоянного
+  сканирования.
+- TV: нативный mDNS/SSDP-мост (Android TV `NsdManager`, Tizen DNSSD, webOS
+  Luna/SSDP - если доступен на прошивке), иначе QR-пейринг, список URL из
+  аккаунта (без секретов), ручной URL.
+- Subnet probe: opt-in, только desktop/mobile и Android TV, порт 8090,
+  таймаут, не по умолчанию.
+
+## API
+
+- TorrServer: HTTP API, swagger 2.0 (`/swagger/index.html`), basePath `/`,
+  порт 8090. Ключевые пути: `GET /echo`, `POST /settings`,
+  `POST /torrents` (add/get/set/rem/list/drop/wipe), `POST /torrent/upload`,
+  `GET /stat`, `GET /stream`, `GET /play/{hash}/{id}`, `POST /viewed`,
+  `GET /subs/{hash}/{id}`, `GET /playlist`, `GET /gst/{hash}/master.m3u8`,
+  `POST /cache`, `GET /storage/settings`, `POST /ssl/*`.
+- HTTP Basic auth опционален (`--httpauth`, `accs.db`); TLS опционален, по
+  умолчанию self-signed.
+- `/stream` и `/play/{hash}/{id}` объявлены БЕЗ Basic auth: любой в сети LAN
+  может открыть поток чужого экземпляра. Пользователь предупреждается о
+  модели доверия сети.
+- TorrServer хранит собственный timecode (`/viewed`), но источником истины
+  resume остаётся OMP (userdata-домен).
+
+## Локальный движок (формы A/B)
+
+- Порт 8090; если занят - 8091..8100 с проверкой bind; только `127.0.0.1`.
+- dataDir в app data, лимит кэша, очистка при удалении.
+- Запуск по требованию (перед playback) или вручную; остановка при выходе;
+  на mobile без фонового режима без разрешения ОС.
+- Health: `GET /echo` + версия; restart с backoff; crash handling.
+- Если на loopback уже есть экземпляр - второй не запускать.
+- Обновления (форма B): закреплённая версия, SHA-256, rollback; GPL-3.0
+  notice и ссылка на источник.
+- Предупреждение о CPU/RAM/батарее/трафике; ограничение одновременных раздач.
+
+## Безопасность
+
+- Найденные экземпляры недоверенные: креды не отправляются автоматически;
+  автоподключение без действия пользователя запрещено.
+- Basic-креды - только secure storage платформы (`secretRef` в источнике);
+  никогда в IndexedDB, конфигах или логах.
+- Self-signed TLS - только после явного подтверждения fingerprint.
+- credentials/tokens - только по TLS (гейт CWE-319, CodeRabbit PR #5);
+  политика пересылки credentials на редиректах запрещает HTTPS-to-HTTP
+  downgrade с creds.
+- SSRF-валидация пользовательских URL источников (http/https; локальные
+  адреса разрешены только как LAN-кандидат).
+- Cloud: entitlement проверяется Backend (ADR-004); metadata/listing Cloud
+  закрыты без активной подписки.
+
+## Платформенные ограничения
+
+| Платформа | On-device | Сеть | Discovery | QR |
+|---|---|---|---|---|
+| Windows/macOS | sidecar B / user A | LAN/Cloud | mDNS + loopback + ручной URL | сканирует QR с ТВ |
+| Android Phone | только при engine (spike) | LAN/Cloud | NsdManager + ручной URL | сканирует QR с ТВ |
+| Android TV | нет | LAN/Cloud | NsdManager + ручной URL + QR/cloud | показывает QR |
+| iOS | XCFramework, только после юррешения | LAN/Cloud | NWBrowser + ручной URL | сканирует QR с ТВ |
+| Tizen 4+ | нет | LAN/Cloud | native DNSSD-мост, иначе QR/cloud/manual | показывает QR |
+| webOS 4+ | нет | LAN/Cloud | Luna/SSDP-мост, иначе QR/cloud/manual | показывает QR |
+
+Не поддерживается в v1: установка TorrServer на любом TV; фоновый сервер в
+mobile-приложении без разрешения ОС; mDNS напрямую из браузерного контекста
+Tizen/webOS.
+
+## Лицензия
+
+- TorrServer - GPL-3.0. Распространение бинарника (sidecar, в комплекте,
+  через Cloud) - conveyance: исходный код (или письменное предложение),
+  текст лицензии, раскрытие изменений модифицированных сборок.
+- До юридического заключения OMP бинарник не распространяет; форма B
+  (runtime download) требует отдельного юрвопроса о conveyance.
+- OMP Cloud в v1 не распространяет модифицированный TorrServer.
+
+## Приёмка
+
+1. Сетевой режим работает на всех платформах; TV - только сетевой.
+2. On-device: managed sidecar на Windows/macOS с consent + checksum;
+   loopback-only bind; health и restart.
+3. Discovery находит loopback- и mDNS-экземпляры; ручной URL всегда доступен.
+4. TV-пейринг по ADR-021: QR без секретов, device token revocable.
+5. Креды никогда не попадают в IndexedDB и логи.
+6. Пользователь предупреждён о unauthenticated `/stream` при подключении к
+   LAN-экземпляру без auth.
+
+## Related Documents
+
+- ADR-003, ADR-004, ADR-015, ADR-018, ADR-021
+- `06-Backend/User Data and Sync.md` (userdata и sync)
+- `15-Research/TorrServer Integration.md`
+- `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`

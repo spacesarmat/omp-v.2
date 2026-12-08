@@ -1,0 +1,207 @@
+---
+type: architecture
+status: approved
+date: 2026-12-08
+tags: [backend, userdata, sync, pairing]
+---
+
+# User Data and Sync
+
+Спецификация домена пользовательских данных и синхронизации. Решения:
+ADR-016 (device store), ADR-017 (sync protocol), ADR-019 (torrent dedup),
+ADR-020 (profiles), ADR-021 (QR pairing). Интеграция TorrServer:
+`07-Integrations/TorrServer Integration.md`.
+
+## Назначение
+
+Пользовательские данные (профили и семейный экран, прогресс, история,
+watchlist, избранное, оценки, списки, prefs, библиотека торрентов) живут в
+локальной базе устройства (IndexedDB, ADR-016) и синхронизируются между
+устройствами одного аккаунта. Backend - Go-домен `userdata` + `pairing` в
+монолите (ADR-010). TV и Android TV сопрягаются с телефоном/десктопом по
+QR (ADR-021).
+
+## Сущности (логическая модель)
+
+Синхронизируемые (ключ -> поля):
+
+- `profiles`: `profileId` -> name, kind(adult|kids|family), avatar,
+  maturityRating, familyVisible, pinHash?, createdAt, deleted, seq.
+  `FAMILY_PROFILE_ID = 00000000-0000-0000-0000-000000000001` - виртуальный
+  семейный экран, не хранит данных.
+- `progress`: `(profileId, mediaType, tmdbId, season, episode)` ->
+  positionMs, durationMs, completed, updatedAt.
+- `history`: `eventId` -> profileId, mediaType, tmdbId, season, episode,
+  positionMs, durationMs, completed, startedAt, endedAt, deviceId.
+- `watchlist` / `favorites` / `ratings`: `(profileId, mediaType, tmdbId)`
+  -> addedAt / value(1..10), deleted.
+- `lists` / `listItems`: `listId`, `(listId, mediaType, tmdbId)`.
+- `prefs`: `(profileId, key)` -> valueJson, deleted.
+- `torrents`: `infohash` (канонический lowercase hex btih) -> title,
+  sizeBytes, category, addedAt, lastUsedAt, metadataConflict, deleted, seq.
+- `torrentMediaLinks`: `(infohash, mediaType, tmdbId, season, episode)` ->
+  fileIndex, preferred, addedAt, deleted, seq.
+
+`mediaType` in {movie, tv}; для фильмов season=episode=0; `tmdbId` -
+единственный идентификатор медиа. `torrents` - библиотека уровня аккаунта,
+общая для профилей.
+
+Не синхронизируются: URL и Basic-креды TorrServer, TLS-fingerprint,
+`sourceId`/доступность/fileIndex (`torrentSources`), magnet/трекеры (по
+умолчанию), `activeProfileId`, кэши, outbox, курсор.
+
+## Профили и семейный экран
+
+- Личные профили: до 8 на аккаунт, `kind=adult|kids`, уникальное
+  case-insensitive имя (server unique-индекс; конфликт -> `rejected
+  PROFILE_NAME_TAKEN`).
+- Семейный экран: виртуальный агрегат `FAMILY_PROFILE_ID`, read-only,
+  показывает только профили с `familyVisible=true` (adult true / kids false
+  по умолчанию); доступен только взрослым; запись под его profileId ->
+  `rejected PROFILE_FAMILY_READONLY`.
+- Агрегация: Continue Watching - карточка на медиа с самым поздним
+  updatedAt + бейдж профиля; история - объединённая лента с фильтром;
+  watchlist - объединение, действия через профиль-владельца; «Продолжить
+  как ...» - явное переключение профиля, для kids - PIN.
+- PIN kids-профиля опционален: синхронизируется только `pinHash` (Argon2id,
+  соль на аккаунт); офлайн-проверка по локальному хешу; смена - через
+  backend; PIN никогда не логируется.
+- Активный профиль per-device (`meta.activeProfileId`), не синхронизируется.
+- Удаление личного профиля: tombstone профиля и всех его данных, retention
+  30 дней, затем purge. Legacy-данные мигрируют в первый личный профиль.
+
+## Дубликаты торрентов
+
+- Канонический ключ - `infohash`; одинаковый infohash сливается в одну
+  запись (source-ссылки и media links добавляются, дубль не создаётся).
+- Разные торренты для одного медиа разрешены с предупреждением; пользователь
+  выбирает `preferred` (разрешается по seq).
+- Точный дубликат: `xt=urn:btih` + SHA-256 `.torrent` (локально).
+- Fuzzy (название + год + размер ±2%) - только предупреждение, без
+  автослияния.
+- Конфликт метаданных при sync (разные sizeBytes/title) -> `conflict
+  TORRENT_METADATA_MISMATCH`, серверное значение сохраняется,
+  `metadataConflict=true`, UI подтверждает.
+- Удаление из библиотеки не удаляет торрент с TorrServer (отдельное явное
+  действие). Tombstone воскрешается повторным добавлением.
+
+## Контракт `/v1/sync/*`
+
+- `POST /v1/sync/push`
+  body: `{ deviceId, ops: [{ opId, entity, entityKey, fields, deleted?, clientTime, baseSeq? }] }`
+  response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor }`
+- `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
+  response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
+- `POST /v1/sync/bootstrap` - полный снапшот (эквивалент cursor=0).
+- `GET /v1/sync/state` - `{ cursor, devices, serverTime }`.
+- `WS /v1/events` - только уведомление `userdata.changed { seq }`;
+  источник истины - pull, WS данные не доставляет.
+
+Правила:
+
+1. `seq` per account - единственный порядок (транзакционный счётчик
+   `sync_seq`); клиентские часы информационны.
+2. Один op = одна сущность; `opId` идемпотентен (`sync_ops`); повтор
+   возвращает тот же `applied_seq`.
+3. LWW по seq; устаревшая правка с `baseSeq` -> `conflict`, клиент
+   принимает серверное значение.
+4. `history` append-only, дедупликация по `eventId`.
+5. Удаление = tombstone `deleted=true` с новым seq; pull доставляет.
+6. `cursor < retained_seq` -> `full_resync_required` -> bootstrap.
+7. Невидомая сущность или неканонический ключ -> `rejected` с кодом.
+8. Клиент перед применением pull отбрасывает записи с невалидным
+   `infohash`/`profileId` (логируется код, не данные).
+9. Rate limit push/pull per account; защита от лавины ops после resync.
+10. `retained_seq` поднимается purge job'ом только после физического
+    удаления tombstones за retention (гейт CodeRabbit PR #5: purge и
+    поднятие retained_seq в одной транзакции, иначе pull может потерять
+    изменения).
+
+## Контракт `/v1/pairing/*` (QR)
+
+- `POST /v1/pairing/start` (TV, без сессии, rate limit)
+  body: `{ deviceName, platform, appVersion }`
+  response: `{ pairingId, userCode, expiresAt, qrPayload }`
+- `GET /v1/pairing/{pairingId}` (TV polling)
+  response: `{ status: pending|approved|expired|cancelled, deviceToken?, accountId?, profileId?, sourceUrl? }`
+- `POST /v1/pairing/approve` (phone/desktop, авторизован)
+  body: `{ pairingId, profileId, sourceUrl? }`
+  response: `{ status, deviceId }`
+- `POST /v1/pairing/{pairingId}/cancel` (TV или телефон)
+- `DELETE /v1/devices/{deviceId}` - отзыв устройства.
+- `GET /v1/devices` - список устройств аккаунта.
+
+QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
+секретов в QR нет.
+
+Правила:
+
+1. `pairingId` - uuid, `userCode` - 6-8 цифр, TTL 2-5 минут, одноразовый
+   (unique index на code только для pending).
+2. В QR нет пароля/сессии/URL с credentials; `sourceUrl` передаётся только
+   после подтверждения на телефоне и проходит SSRF-валидацию (http/https;
+   локальные адреса - только как LAN-кандидат).
+3. `deviceToken` - отдельный, ограниченный sync-скоуп, revocable; не равен
+   refresh token пользователя.
+4. `approve` требует валидную сессию; профиль принадлежит аккаунту.
+5. Rate limit на start/approve; после N неудач - блокировка.
+6. Аудит привязки/отзыва; `pairingId`/`userCode` не логируются в связке с
+   accountId.
+7. Security-гейты CodeRabbit PR #5 (блокирующие для Phase 3):
+   - CWE-287: poll-ответ (`GET /v1/pairing/{pairingId}`) должен быть
+     привязан к TV-only секрету (poll secret, выданный в start и не
+     попадающий в QR), иначе любой, узнавший pairingId, подменит результат;
+   - CWE-319: deviceToken/credentials - только по TLS; политика пересылки
+     credentials на редиректах запрещает HTTPS-to-HTTP downgrade с creds.
+
+## Retention и privacy
+
+- Tombstones: профили - 30 дней, прочие сущности - 90 дней; затем purge
+  job; `retained_seq` поднимается purge'ом (см. правило 10 выше).
+- Удаление аккаунта каскадно удаляет все сущности, устройства и привязки.
+- Запрет логов с историей, infohash, данными kids-профилей, PIN,
+  `userCode`/`pairingId` в связке с accountId.
+- Минимизация: magnet/трекеры не синхронизируются по умолчанию; PIN -
+  только `pinHash`; avatar - URL/идентификатор, не blob.
+- Секреты (Basic-креды TorrServer, токены) - только secure storage
+  платформы; в IndexedDB и на сервере в открытом виде не хранятся.
+
+## Device store (кратко)
+
+IndexedDB, база `omp-userdata`, за интерфейсом `UserDataStore` (ADR-016).
+Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`,
+`favorites`, `ratings`, `lists`, `listItems`, `prefs`, `torrents`,
+`torrentMediaLinks`, `outbox`, `syncState`, `torrserverSources`,
+`torrentSources`, `imageCache`. Device-local (не синхронизируются): `meta`
+(deviceId/activeProfileId), `outbox`, `syncState`, `torrserverSources`,
+`torrentSources`, `imageCache`. Миграции additive (`onupgradeneeded`).
+
+## Backend schema (кратко)
+
+Таблицы: `profiles`, `user_progress`, `user_history`, `user_watchlist`,
+`user_favorites`, `user_ratings`, `user_lists`, `user_list_items`,
+`user_prefs`, `torrents`, `torrent_media_links`, `sync_seq`, `sync_ops`,
+`devices`, `device_pairings`. `seq` выдаётся в транзакции
+(`UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`);
+индексы `(account_id, seq)` на каждой синхронизируемой таблице;
+unique-индекс имён профилей case-insensitive среди неудалённых.
+
+## Приёмка
+
+1. Две симулированные устройства: push на одном -> pull на другом
+   (progress, history, watchlist, profiles, torrents).
+2. Идемпотентность opId; конфликт baseSeq -> `conflict`; rejected-коды.
+3. Tombstone-удаление доставляется и не воскрешается; bootstrap после
+   разрыва курсора.
+4. Семейный экран read-only; kids-видимость по умолчанию скрыта.
+5. Pairing: QR без секретов; poll только с TV-secret; device token
+   revocable; SSRF-валидация sourceUrl.
+6. Логи не содержат историю/infohash/PIN/userCode+accountId.
+
+## Related Documents
+
+- ADR-016, ADR-017, ADR-019, ADR-020, ADR-021
+- `07-Integrations/TorrServer Integration.md`
+- `15-Research/TorrServer Integration.md`
+- `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`
+  (Data Model, Sync Protocol, Pairing Protocol)
