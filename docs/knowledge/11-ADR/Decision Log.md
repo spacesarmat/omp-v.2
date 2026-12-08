@@ -22,6 +22,7 @@ tags: [adr]
 - ADR-016: Device user data store - IndexedDB v1 за интерфейсом UserDataStore на всех платформах; SQLite позже только как кэш за тем же интерфейсом; секреты в БД устройства запрещены; no at-rest encryption компенсируется минимизацией и backup-экспортом.
 - ADR-017: User data sync - server-authoritative LWW + outbox + cursor + tombstones, без CRDT; WS только уведомление; privacy: retention tombstones 30/90 дней, каскадное удаление аккаунта, запрет логов с историей/infohash.
 - ADR-018: TorrServer discovery and local engine - mDNS `_torrserver._tcp` + loopback probe + ручной URL; TV - QR/cloud/ручной URL без секретов; subnet probe opt-in только desktop/mobile/Android TV; жизненный цикл локального экземпляра (порт 8090..8100, dataDir, health, checksum-обновления, GPL notice); найденные экземпляры недоверенные, creds никогда автоматически.
+- ADR-019: Torrent library sync and dedup - канонический ключ `infohash` (btih lowercase hex), слияние по infohash (вариант A); source-ссылки device-local; magnet/трекеры по умолчанию не синхронизируются; удаление из библиотеки не удаляет с TorrServer; fuzzy - только предупреждение; metadata mismatch - `conflict TORRENT_METADATA_MISMATCH`.
 
 ## Открыто
 - Точная политика динамических расширений на каждой платформе (частично покрыто ADR-008).
