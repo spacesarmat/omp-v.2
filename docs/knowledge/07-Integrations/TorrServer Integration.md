@@ -104,7 +104,7 @@ tags: [torrserver, integration]
 | Windows/macOS | sidecar B / user A | LAN/Cloud | mDNS + loopback + ручной URL | сканирует QR с ТВ |
 | Android Phone | только при engine (spike) | LAN/Cloud | NsdManager + ручной URL | сканирует QR с ТВ |
 | Android TV | нет | LAN/Cloud | NsdManager + ручной URL + QR/cloud | показывает QR |
-| iOS | XCFramework, только после юррешения | LAN/Cloud | NWBrowser + ручной URL | сканирует QR с ТВ |
+| iOS | XCFramework, только после решения | LAN/Cloud | NWBrowser + ручной URL | сканирует QR с ТВ |
 | Tizen 4+ | нет | LAN/Cloud | native DNSSD-мост, иначе QR/cloud/manual | показывает QR |
 | webOS 4+ | нет | LAN/Cloud | Luna/SSDP-мост, иначе QR/cloud/manual | показывает QR |
 
