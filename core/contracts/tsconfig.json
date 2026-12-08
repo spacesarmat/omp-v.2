@@ -1,12 +1,4 @@
 {
-  // Ruling (Task 2, applies here): ajv and ajv-formats are CJS packages
-  // without an exports map whose d.ts files use `export default`. Under
-  // NodeNext ESM, TypeScript types their default imports as the module
-  // namespace (TS2351/TS2349), while the runtime sets
-  // `module.exports = exports = <value>` so Node's default import IS the
-  // value itself. Bundler resolution matches runtime/bundler semantics;
-  // emit is unaffected (verbatimModuleSyntax + explicit .js relative
-  // extensions are used throughout).
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "outDir": "dist",
