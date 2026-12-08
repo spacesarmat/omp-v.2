@@ -1,0 +1,112 @@
+---
+type: adr
+id: ADR-015
+status: approved
+date: 2026-12-08
+decision_owner: spacesarmat (repository owner)
+tags: [adr, torrserver, integration, license]
+---
+
+# ADR-015: TorrServer Integration Mode
+
+## Status
+
+Approved. Decisions приняты в рамках Phase 0 плана
+`docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`; допущения
+владельца приняты как есть 2026-12-08. Исследование:
+`15-Research/TorrServer Integration.md`.
+
+## Context
+
+OMP v.2 должен воспроизводить потоки через TorrServer. TorrServer распространяется
+под GPL-3.0; на TV-платформах (Tizen 4+, webOS 4+, Android TV) запуск серверного
+процесса невозможен; на iOS сервер возможен только in-process (XCFramework,
+iOS 18+, derivative work GPL, риск App Store 5.2.3); на Android нет готового
+AAR. ADR-003 уже разделяет TorrServer Local и Cloud адаптеры; ADR-004 требует
+активной подписки для Cloud.
+
+## Decision Drivers
+
+- Минимизация GPL-обязательств OMP до юридического заключения (conveyance).
+- Единый UX воспроизведения на всех платформах при разных топологиях.
+- TV не может хостить сервер — только сетевой экземпляер.
+- Безопасность LAN-экземпляров (unauthenticated `/stream`, опциональный Basic auth).
+
+## Considered Options
+
+- **A. Только сеть (user-installed)**: минимум юридических обязанностей; минус —
+  нет «всё в одном» на iOS/Android.
+- **B. Сеть + managed install (desktop/mobile)**: OMP скачивает официальный
+  релиз, проверяет SHA-256 и запускает sidecar; юридически — вопрос conveyance
+  открыт; источник только официальный GitHub/ghcr.
+- **C. Встроенная библиотека** (iOS XCFramework / Android AAR): максимальный UX,
+  но derivative work GPL-3.0, iOS 18+, App Store 5.2.3, Android AAR отсутствует.
+- **D. OMP Cloud-прокси**: единый серверный TorrServer; расходы, злоупотребления,
+  ответственность за распространяемый контент; не в v1.
+
+## Decision
+
+1. **Поддерживаются оба режима**: сетевой (LAN/Cloud) — на всех платформах;
+   on-device (loopback) — только desktop/mobile. **На TV TorrServer не
+   устанавливается** (Tizen/webOS/Android TV работают только с сетевым
+   экземпляром).
+2. **Форма on-device**: Windows/macOS — **B (managed sidecar)**: скачивание
+   официального релиза в рантайме с явного согласия пользователя, проверка
+   SHA-256 (и подпись, если есть), запуск sidecar'ом (Tauri), закреплённая
+   версия, checksum-rollback. Мобильные платформы — **A (экземпляр,
+   установленный пользователем)** до появления одобренной формы C.
+3. **Форма C (встроенная библиотека)** отложена: только после отдельного
+   юридического заключения по GPL-3.0 и отдельного ADR.
+4. **OMP не распространяет бинарник TorrServer** (не включает его в установщик)
+   до юридического заключения по conveyance; источник загрузки — только
+   официальный GitHub/ghcr.
+5. **Жизненный цикл локального экземпляра**: порт 8090, при занятости
+   8091..8100 с проверкой bind; слушать только `127.0.0.1`; dataDir в app data
+   с лимитом кэша и очисткой при удалении; запуск по требованию (перед
+   playback) или вручную; остановка при выходе; health — `GET /echo` + версия;
+   restart с backoff; обновления по закреплённой версии с checksum и rollback;
+   если на loopback уже есть экземпляр — подключиться к существующему, второй
+   не запускать; на mobile фоновый сервер — только с разрешения ОС.
+6. **OMP Cloud** в v1 не распространяет модифицированный TorrServer; Cloud
+   экземпляры клиента подключаются к officially hosted/управляемым серверам
+   пользователя; подписочная модель — ADR-004.
+
+## Consequences
+
+- iOS/Android: ограничения формы C (iOS 18, GPL derivative work, App Store
+  5.2.3; Android — spike gomobile/AAR и юррешение) фиксируют «сеть + A/B» как
+  единственный путь в v1.
+- TV: только LAN/Cloud; обнаружение и пейринг — ADR-018 и ADR-021.
+- Managed install на desktop: поддержка жизненного цикла процесса (bind-проверки,
+  restart, обновления) — ответственность OMP-кода, не GPL-кода.
+- Пользовательские on-device экземпляры (форма A) не покрываются OMP-обновлениями;
+  онбординг и проверка `/echo` обязательны.
+
+## Security and Platform Impact
+
+- Basic-креды TorrServer хранятся только в secure storage платформы
+  (Keychain/Keystore/DPAPI); никогда в IndexedDB, конфигах или логах.
+- Self-signed TLS экземпляра — подключение только после явного подтверждения
+  fingerprint пользователем.
+- `/stream` и `/play/{hash}/{id}` не требуют Basic auth: при подключении к
+  LAN/Cloud экземпляру без auth пользователь предупреждается о модели доверия
+  сети (любой в LAN может открывать поток).
+- Найденные экземпляры недоверенные: креды не отправляются автоматически;
+  автоподключение без действия пользователя запрещено (ADR-018).
+- Локальный экземпляр слушает только loopback; embedded-режим upstream
+  (`StartServer`) тоже только loopback — совпадает с моделью.
+
+## Implementation / Migration
+
+- Клиентские адаптеры `modules/torrserver` (План 1) и платформенные sidecar-
+  адаптеры в `apps/*` следуют этому ADR.
+- Онбординг формы A: ссылка на официальные релизы, инструкция, проверка `/echo`.
+- Legacy-данные TorrServer-статуса не мигрируются: источником истины resume
+  остаётся OMP (`userdata`-домен, ADR-017).
+
+## Related Documents
+
+- `15-Research/TorrServer Integration.md` (лицензионный анализ, факты API/mDNS)
+- ADR-003 (TorrServer Local and Cloud), ADR-004 (Cloud Subscription Requirement)
+- ADR-018 (Discovery and Local Engine), ADR-021 (QR Pairing and TV Discovery)
+- `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (План 0, План 1)

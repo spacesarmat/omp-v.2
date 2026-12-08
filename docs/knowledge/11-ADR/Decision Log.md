@@ -18,6 +18,7 @@ tags: [adr]
 - ADR-009: Платежи — фиат и крипта с начала через adapters; реализация заблокирована до юр. проверки и определения юрисдикции.
 - ADR-010: Deployment backend — Docker Compose на одном сервере с cloud-ready дисциплиной.
 - ADR-011: Core implementation stack — pnpm workspaces, JSON Schema + ajv, vitest + ESLint (SPEC-CORE-P1).
+- ADR-015: TorrServer integration mode — сетевой на всех платформах, on-device на desktop/mobile (desktop: managed sidecar B; mobile: user-installed A); на TV не устанавливается; бандлинг бинарника — только после юрзаключения по GPL.
 
 ## Открыто
 - Точная политика динамических расширений на каждой платформе (частично покрыто ADR-008).
