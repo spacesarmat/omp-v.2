@@ -12,6 +12,6 @@ tags: [integrations]
 
 Seerr и TMDB: план интеграции — `docs/superpowers/plans/2026-12-08-seerr-tmdb-integration.md` (статус: proposed; решения фиксируются в ADR-012..014 и research-документе при выполнении Phase 0 плана).
 
-TorrServer: план интеграции (два режима: на устройстве для desktop/mobile и сетевой LAN/Cloud; на TV не устанавливается; mDNS-обнаружение) + хранение и синхронизация пользовательских данных — `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (статус: proposed; решения фиксируются в ADR-015..018 и research-документе при выполнении Phase 0 плана).
+TorrServer: план интеграции (два режима: на устройстве для desktop/mobile и сетевой LAN/Cloud; на TV не устанавливается; mDNS-обнаружение и QR-пейринг для ТВ) + хранение и синхронизация пользовательских данных (профили, семейный экран, библиотека торрентов с дедупликацией) — `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (статус: proposed; решения фиксируются в ADR-015..021 и research-документе при выполнении Phase 0 плана).
 
 Перед интеграцией проверить upstream repository, license, актуальную версию, API, packaging, security boundary, deployment/update model и стоимость сопровождения. Не предполагать API jacred без анализа upstream.
