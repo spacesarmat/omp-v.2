@@ -162,4 +162,50 @@ describe('ModuleManager lifecycle', () => {
     expect(finished).toBe(true);
     expect(manager.getState('org.omp.a')).toBe('initialized');
   });
+
+  it('rejects concurrent lifecycle calls without corrupting state', async () => {
+    const manager = makeManager();
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await registerAndResolve(manager, 'org.omp.a', {
+      init: async () => {
+        await gate;
+      },
+    });
+
+    const first = manager.initialize('org.omp.a');
+    // While init is in flight, further lifecycle calls must be rejected
+    // WITHOUT touching the state owned by the in-flight phase.
+    const second = await manager.initialize('org.omp.a');
+    expect(second.ok).toBe(false);
+    if (!second.ok) {
+      expect(second.error.code).toBe('INVALID_TRANSITION');
+      expect(second.error.details?.concurrent).toBe(true);
+    }
+    const startDuringInit = await manager.start('org.omp.a');
+    expect(startDuringInit.ok).toBe(false);
+    expect(manager.getState('org.omp.a')).toBe('resolved');
+
+    if (release !== undefined) release();
+    expect((await first).ok).toBe(true);
+    expect(manager.getState('org.omp.a')).toBe('initialized');
+  });
+
+  it('treats explicitly undefined timeouts as absent (defaults apply)', async () => {
+    // `{ initializeMs: undefined }` must not override the 5000ms default:
+    // setTimeout(resolve, undefined) would fire immediately and produce a
+    // spurious TIMEOUT.
+    const manager = makeManager({ timeouts: { initializeMs: undefined } });
+    await registerAndResolve(manager, 'org.omp.a', {
+      init: async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 5);
+        });
+      },
+    });
+    expect((await manager.initialize('org.omp.a')).ok).toBe(true);
+    expect(manager.getState('org.omp.a')).toBe('initialized');
+  });
 });

@@ -86,4 +86,73 @@ describe('ModuleManager.register', () => {
     manager.register({ manifest: validManifest('org.omp.second') });
     expect(manager.list()).toEqual(['org.omp.first', 'org.omp.second']);
   });
+
+  it('allows re-registering a failed module as a new cycle', async () => {
+    // SPEC-CORE-P1: `failed` is terminal within a session, and re-registration
+    // starts a NEW cycle — so a failed id must be replaceable.
+    const manager = makeManager();
+    expect(manager.register({ manifest: validManifest() }).ok).toBe(true);
+    const failed = await manager.initialize('org.omp.test.module');
+    expect(failed.ok).toBe(false);
+    expect(manager.getState('org.omp.test.module')).toBe('failed');
+
+    const again = manager.register({ manifest: validManifest() });
+    expect(again.ok).toBe(true);
+    expect(manager.getState('org.omp.test.module')).toBe('validated');
+
+    // The new cycle is fully usable.
+    expect(manager.resolve().ok).toBe(true);
+    expect((await manager.initialize('org.omp.test.module')).ok).toBe(true);
+    expect(manager.getState('org.omp.test.module')).toBe('initialized');
+  });
+
+  it('rejects invalid dependency semver range at registration', () => {
+    const manager = makeManager();
+    const result = manager.register({
+      manifest: {
+        ...validManifest(),
+        dependencies: [{ id: 'org.omp.other', version: 'not a range' }],
+      },
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe('MANIFEST_INVALID');
+      expect(result.error.details?.depId).toBe('org.omp.other');
+      expect(result.error.details?.range).toBe('not a range');
+    }
+    expect(manager.getState('org.omp.test.module')).toBeUndefined();
+  });
+
+  it('does not mutate the caller options object afterwards', () => {
+    const options: ModuleManagerOptions = {
+      supportedApiVersions: [0],
+      platform: 'windows',
+    };
+    const manager = new ModuleManager(options);
+    options.platform = 'ios';
+    options.supportedApiVersions.push(1);
+    // Mutating the caller's object after construction must not change
+    // behavior: the manager still works for windows/apiVersion 0.
+    expect(manager.register({ manifest: validManifest() }).ok).toBe(true);
+  });
+
+  it('getManifest returns a defensive copy', () => {
+    const manager = makeManager();
+    manager.register({
+      manifest: {
+        ...validManifest(),
+        dependencies: [{ id: 'org.omp.other', version: '^1.0.0' }],
+      },
+    });
+    const manifest = manager.getManifest('org.omp.test.module');
+    expect(manifest).toBeDefined();
+    // Mutating the returned copy must not affect the registered manifest.
+    manifest?.dependencies?.push({ id: 'org.omp.injected', version: '^9.9.9' });
+    manifest?.platforms.push('ios');
+    const again = manager.getManifest('org.omp.test.module');
+    expect(again?.dependencies).toEqual([
+      { id: 'org.omp.other', version: '^1.0.0' },
+    ]);
+    expect(again?.platforms).toEqual(['windows', 'macos']);
+  });
 });

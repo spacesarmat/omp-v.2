@@ -1,3 +1,4 @@
+import { validRange } from 'semver';
 import {
   canTransition,
   validateModuleManifest,
@@ -9,6 +10,7 @@ import {
   PHASE_FAILURE_CODES,
   runPhase,
   type LifecyclePhase,
+  type PhaseOutcome,
 } from './lifecycle.js';
 import { resolveDependencies, type ResolveInput } from './resolve.js';
 import type {
@@ -33,6 +35,7 @@ interface Entry {
 
 export class ModuleManager {
   readonly #entries = new Map<string, Entry>();
+  readonly #inFlight = new Set<string>();
   readonly #options: ModuleManagerOptions;
   readonly #logger: Logger;
   readonly #timeouts: {
@@ -42,9 +45,22 @@ export class ModuleManager {
   };
 
   constructor(options: ModuleManagerOptions) {
-    this.#options = options;
+    // Defensive copy: later mutation of the caller's object must not change
+    // manager behavior (platform is a primitive copied by the spread; the
+    // supportedApiVersions array is copied explicitly).
+    this.#options = {
+      ...options,
+      supportedApiVersions: [...options.supportedApiVersions],
+    };
     this.#logger = options.logger ?? NOOP_LOGGER;
-    this.#timeouts = { ...DEFAULT_TIMEOUTS, ...options.timeouts };
+    // `??` treats an explicitly-present `undefined` (e.g. from a config
+    // builder) as absent, so the 5000ms defaults always apply.
+    this.#timeouts = {
+      initializeMs:
+        options.timeouts?.initializeMs ?? DEFAULT_TIMEOUTS.initializeMs,
+      startMs: options.timeouts?.startMs ?? DEFAULT_TIMEOUTS.startMs,
+      stopMs: options.timeouts?.stopMs ?? DEFAULT_TIMEOUTS.stopMs,
+    };
   }
 
   register(definition: ModuleDefinition): Result {
@@ -76,10 +92,30 @@ export class ModuleManager {
       });
     }
 
-    if (this.#entries.has(manifest.id)) {
+    // SPEC-CORE-P1: `failed` is terminal within a session, and re-registration
+    // starts a NEW cycle — so a failed id may be re-registered. Any other
+    // existing state rejects with DUPLICATE_ID.
+    const existing = this.#entries.get(manifest.id);
+    if (existing !== undefined && existing.state !== 'failed') {
       return this.#reject('DUPLICATE_ID', `module '${manifest.id}' is already registered`, {
         moduleId: manifest.id,
       });
+    }
+
+    // Dependency ranges are semver ranges; validate them at the boundary so
+    // an invalid range is reported as MANIFEST_INVALID (with depId/range)
+    // instead of surfacing later as a misleading DEP_VERSION_MISMATCH.
+    for (const dep of manifest.dependencies ?? []) {
+      if (validRange(dep.version) === null) {
+        return this.#reject(
+          'MANIFEST_INVALID',
+          `dependency '${dep.id}' has invalid semver range '${dep.version}'`,
+          {
+            moduleId: manifest.id,
+            details: { depId: dep.id, range: dep.version },
+          },
+        );
+      }
     }
 
     this.#entries.set(manifest.id, { definition, state: 'validated' });
@@ -95,7 +131,23 @@ export class ModuleManager {
   }
 
   getManifest(moduleId: string): ModuleManifest | undefined {
-    return this.#entries.get(moduleId)?.definition.manifest;
+    const manifest = this.#entries.get(moduleId)?.definition.manifest;
+    if (manifest === undefined) return undefined;
+    // Defensive copy: callers must not be able to mutate the registered
+    // manifest (e.g. its dependencies) through the returned object.
+    return {
+      ...manifest,
+      platforms: [...manifest.platforms],
+      capabilities:
+        manifest.capabilities === undefined
+          ? undefined
+          : [...manifest.capabilities],
+      dependencies: manifest.dependencies?.map((dep) => ({ ...dep })),
+      signature:
+        manifest.signature === undefined
+          ? undefined
+          : { ...manifest.signature },
+    };
   }
 
   list(): readonly string[] {
@@ -170,6 +222,18 @@ export class ModuleManager {
       );
     }
 
+    // Re-entrancy guard: while a lifecycle phase is in flight, further
+    // lifecycle calls for the same module are rejected WITHOUT touching the
+    // state owned by the in-flight phase (no double callback invocation, no
+    // state corruption, and no `failed` transition for the rejected call).
+    if (this.#inFlight.has(moduleId)) {
+      return this.#reject(
+        'INVALID_TRANSITION',
+        `lifecycle phase '${phase}' is already in flight for module '${moduleId}'`,
+        { moduleId, details: { concurrent: true, phase } },
+      );
+    }
+
     // Idempotent stop on an already-disabled module: no callback, no state change.
     if (phase === 'stop' && entry.state === 'disabled') {
       this.#logger.debug(scope, 'stop requested on disabled module (no-op)');
@@ -203,7 +267,13 @@ export class ModuleManager {
           : this.#timeouts.stopMs;
 
     const ctx: ModuleContext = { moduleId, logger: this.#logger };
-    const outcome = await runPhase(callback, ctx, timeoutMs);
+    this.#inFlight.add(moduleId);
+    let outcome: PhaseOutcome;
+    try {
+      outcome = await runPhase(callback, ctx, timeoutMs);
+    } finally {
+      this.#inFlight.delete(moduleId);
+    }
 
     if (outcome.outcome === 'done') {
       entry.state = target;
