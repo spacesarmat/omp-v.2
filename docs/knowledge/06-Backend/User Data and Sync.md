@@ -88,9 +88,15 @@ QR (ADR-021).
 ## Контракт `/v1/sync/*`
 
 - `POST /v1/sync/push`
-  body: `{ deviceId, ops: [{ opId, entity, entityKey, fields, deleted?, revive?, clientTime, baseSeq? }] }`
-  (`revive: true` - явное пользовательское повторное добавление tombstone-
-  сущности, правила 11-12; CodeRabbit PR #8 round 2)
+  body: `{ deviceId, cursor, ops: [{ opId, entity, entityKey, fields, deleted?, intent?, revive?, clientTime, baseSeq? }] }`
+  - `cursor` - последний применённый клиентом seq; push с `cursor <
+    retained_seq` не применяется целиком -> `full_resync_required`
+    (гейт CodeRabbit PR #8 round 3, симметрично правилу 6 для pull);
+  - `intent: 'add' | 'update'` (по умолчанию `'update'`) - намерение op'а:
+    `add` намеренно создаёт/перезаписывает сущность; `update` требует
+    существующей сущности и её не создаёт (правила 7, 12);
+  - `revive: true` - явное пользовательское повторное добавление
+    tombstone-сущности в рамках `intent: 'add'` (правила 11-12).
   response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor }`
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
@@ -112,8 +118,14 @@ QR (ADR-021).
    принимает серверное значение.
 4. `history` append-only, дедупликация по `eventId`.
 5. Удаление = tombstone `deleted=true` с новым seq; pull доставляет.
-6. `cursor < retained_seq` -> `full_resync_required` -> bootstrap.
+6. `cursor < retained_seq` -> `full_resync_required` -> bootstrap;
+    гейт действует и для pull, и для push: push с устаревшим `cursor` не
+    применяется целиком (CodeRabbit PR #8 round 3).
 7. Невидомая сущность или неканонический ключ -> `rejected` с кодом.
+    Update-op (`intent: 'update'`, в т.ч. по умолчанию и без `baseSeq`) к
+    сущности, которой нет на сервере (purged или никогда не было), ->
+    `rejected ENTITY_NOT_FOUND`; сервер не создаёт сущность из update-op
+    (гейт CodeRabbit PR #8 round 3). Создание - только `intent: 'add'`.
 8. Клиент перед применением pull отбрасывает записи с невалидным
    `infohash`/`profileId` (логируется код, не данные).
 9. Rate limit push/pull per account; защита от лавины ops после resync.
@@ -125,7 +137,13 @@ QR (ADR-021).
     TOMBSTONED`, если op не является явным повторным добавлением
     (`revive: true`, пользовательское действие). Это отличает намеренное
     добавление от устаревшей оффлайн-правки и не даёт push-before-pull
-    воскрешать удалённое; `baseSeq` при этом не обязателен.
+    воскрешать удалённое; отклонение не требует `baseSeq`. Revival
+    привязан к tombstone, который видел пользователь: revive-op несёт seq
+    наблюдаемого tombstone в `baseSeq`; сервер применяет revival, только
+    если текущий tombstone seq сущности равен `baseSeq`, иначе
+    `rejected STALE_REVIVAL` (есть более новое удаление); revive без
+    `baseSeq` -> `rejected` (нельзя привязать) (CodeRabbit PR #8
+    round 3).
 12. После purge tombstone повторное добавление создаёт новую запись
     (обычный add). Bootstrap не подтверждает op'ы: snapshot - это revision
     сущности, а не ack операции (CodeRabbit PR #8 round 2). Outbox после
@@ -135,7 +153,19 @@ QR (ADR-021).
     `rejected TOMBSTONED` без `revive: true` (правило 11). Op'ы без
     `baseSeq` сохраняются и пушатся в том же порядке. Op отбрасывается
     только явным результатом сервера (applied/conflict/rejected), но не
-    сравнением seq со snapshot.
+    сравнением seq со snapshot. При повторной отправке op'ы несут
+    намерение: `intent: 'add'` (и `revive: true` для tombstone) намеренно
+    пересоздаёт сущность; `intent: 'update'` к сущности, отсутствующей в
+    snapshot (purged), -> `rejected ENTITY_NOT_FOUND` - устаревшая
+    оффлайн-правка не воскрешает и не пересоздаёт удалённое после purge
+    (CodeRabbit PR #8 round 3). Так reconciliation различает намеренное
+    повторное добавление и устаревшую правку.
+13. Последовательные оффлайн-правки одной сущности сохраняются: клиент
+    реплеит outbox в порядке создания; после применения правки (сервер
+    вернул seq S) последующие pending-правки той же сущности ребейзят свой
+    `baseSeq` на S перед повторным push, чтобы последняя правка пользователя
+    не терялась как устаревшая; `opId`-идемпотентность сохраняется для op'ов,
+    которые могли уже дойти до сервера (CodeRabbit PR #8 round 3).
 
 ## Контракт `/v1/pairing/*` (QR)
 
@@ -169,9 +199,14 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 Правила:
 
 1. `pairingId` - uuid, `userCode` - 6-8 цифр, TTL 2-5 минут, одноразовый
-   (unique index на code только для pending); код истёкшего/отменённого
-   пейринга не переиздаётся новому пейрингу - каждый пейринг получает
-   новый код (CodeRabbit PR #8 round 2).
+   (unique index на code только для pending). Bounded reuse кода (CodeRabbit
+   PR #8 round 3, заменяет «не переиздаётся» из round 2, чтобы не
+   исчерпать 6-8-значный пул): код освобождается, когда его пейринг вышел
+   из pending (истёк/отменён/одобрен), и может использоваться новым
+   пейрингом; не более одного pending-пейринга на код. Reuse сохраняет
+   preview-to-`pairingId` биндинг: `preview(code)` возвращает текущий
+   pending pairingId, а `approve` требует именно его, поэтому пере
+   использованный код не может одобрить устаревший или чужой пейринг.
 2. В QR нет пароля/сессии/URL с credentials; `sourceUrl` передаётся только
    после подтверждения на телефоне и проходит SSRF-валидацию (http/https;
    локальные адреса - только как LAN-кандидат).

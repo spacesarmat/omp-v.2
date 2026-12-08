@@ -48,8 +48,9 @@ Approved. Decisions приняты в рамках Phase 0 плана
    торрентов и связи торрент↔медиа; кандидаты в тот же протокол (избранное,
    оценки, списки, prefs) - additive-миграции схемы sync без смены модели.
 3. **Контракт** (детали в спецификации Task 0.8):
-   - `POST /v1/sync/push` - батч ops `{opId, entity, entityKey, fields, deleted?, clientTime}`;
-     ответы по op'ам: `applied | conflict | rejected` + `cursor`;
+   - `POST /v1/sync/push` - батч ops `{opId, entity, entityKey, fields, deleted?, intent?, revive?, clientTime, baseSeq?}` + клиентский `cursor`;
+     ответы по op'ам: `applied | conflict | rejected` + `cursor`; push с
+     `cursor < retained_seq` -> `full_resync_required` (не применяется);
    - `GET /v1/sync/pull?cursor&limit` - изменения + `nextCursor`, `hasMore`;
    - `POST /v1/sync/bootstrap` - полный снапшот (эквивалент `cursor=0`);
      ответ `{snapshot, cursor}` из одного транзакционного среза, клиент
@@ -67,10 +68,19 @@ Approved. Decisions приняты в рамках Phase 0 плана
    tombstone-защита: update-op к tombstone-сущности → `rejected TOMBSTONED`,
    если op не является явным повторным добавлением (`revive: true`,
    пользовательское действие) - устаревшая оффлайн-правка не воскрешает
-   удалённое (CodeRabbit PR #8).
+   удалённое (CodeRabbit PR #8). No-resurrection после purge: update-op
+   (`intent: 'update'`, по умолчанию, независимо от `baseSeq`) к сущности,
+   которой нет на сервере (purged) -> `rejected ENTITY_NOT_FOUND`;
+   создание только через `intent: 'add'`; push гейтится по `retained_seq`
+   (CodeRabbit PR #8 round 3). Revival привязан к tombstone, который видел
+   пользователь: revive-op несёт seq tombstone в `baseSeq`; сервер
+   применяет revival только при равенстве текущего tombstone seq,
+   иначе `rejected STALE_REVIVAL` (CodeRabbit PR #8 round 3).
 5. **Device outbox**: ops с `opId` (uuid), ретраи с backoff, `nextAttemptAt`;
    push батчами; локальный `syncState.cursor` двигается только по ответам
-   сервера.
+   сервера. Реплей сохраняет последовательные правки одной сущности: после
+   применения правки (seq S) последующие правки той же сущности ребейзят
+   `baseSeq` на S (CodeRabbit PR #8 round 3).
 6. **Слияние торрентов по `infohash`** и отдельные правила для профилей -
    ADR-019 и ADR-020.
 
