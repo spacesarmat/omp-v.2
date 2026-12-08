@@ -230,6 +230,8 @@ importers:
         specifier: ^15.0.4
         version: 15.0.4
 
+  core/diagnostics: {}
+
 packages:
 
   '@apidevtools/json-schema-ref-parser@11.9.3':
