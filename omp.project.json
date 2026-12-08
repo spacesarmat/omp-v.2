@@ -1,0 +1,52 @@
+{
+  "name": "omp-v2",
+  "displayName": "OMP v.2",
+  "stage": "starter-scaffold",
+  "implementationStatus": "not-implemented",
+  "knowledgeVault": "docs/knowledge",
+  "platforms": [
+    "windows",
+    "macos",
+    "android-phone",
+    "android-tv",
+    "ios",
+    "tizen-4-plus",
+    "webos-4-plus"
+  ],
+  "architecture": {
+    "client": [
+      "typescript",
+      "preact",
+      "vite"
+    ],
+    "desktop": [
+      "tauri-2"
+    ],
+    "android": [
+      "native-host",
+      "kotlin-bridge"
+    ],
+    "ios": [
+      "native-host",
+      "swift-bridge",
+      "avfoundation"
+    ],
+    "tv": [
+      "web-app"
+    ],
+    "backend": [
+      "go",
+      "rest",
+      "websocket",
+      "postgresql",
+      "redis",
+      "docker"
+    ]
+  },
+  "openDecisions": [
+    "shared-infrastructure-topology",
+    "plugin-sandbox",
+    "payment-compliance",
+    "backend-deployment-topology"
+  ]
+}

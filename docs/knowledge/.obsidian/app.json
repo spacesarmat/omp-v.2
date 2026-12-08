@@ -1,0 +1,9 @@
+{
+  "alwaysUpdateLinks": true,
+  "newFileLocation": "folder",
+  "newFileFolderPath": "15-Research",
+  "attachmentFolderPath": "assets",
+  "promptDelete": true,
+  "showLineNumber": true,
+  "readableLineLength": true
+}

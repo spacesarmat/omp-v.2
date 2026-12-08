@@ -1,0 +1,61 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Obsidian transient workspace state
+docs/knowledge/.obsidian/workspace.json
+docs/knowledge/.obsidian/workspace-mobile.json
+docs/knowledge/.obsidian/cache/
+
+# Node / frontend
+node_modules/
+dist/
+build/
+coverage/
+.vite/
+.turbo/
+*.tsbuildinfo
+
+# Go
+bin/
+*.exe
+*.test
+*.out
+/vendor/
+
+# Rust / Tauri
+target/
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.jks
+*.keystore
+
+# iOS / Xcode
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.ipa
+*.app
+
+# Secrets / local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+.local/
+
+# Logs / temp
+*.log
+tmp/
+temp/
+.cache/

@@ -1,0 +1,17 @@
+---
+type: architecture
+status: proposed
+tags: [backend]
+---
+
+# Backend Overview
+
+Домены: Account/Auth, Billing, Subscriptions/Entitlements, Gateway, Provisioning, Service Adapters, DHT coordination, Administration/Audit.
+
+Технологии-ориентиры: Go, REST + WebSocket, PostgreSQL, Redis, Docker.
+
+На старте — модульный монолит с доменными границами. Выделять отдельные сервисы при доказанной необходимости масштабирования, отказоустойчивости или независимых релизов.
+
+PostgreSQL — долговременное хранилище; Redis — кэш/координация по заданным правилам. Tenant isolation должна быть проверяема тестами.
+
+Физическая модель shared-инфраструктуры A/B/C пока не выбрана.

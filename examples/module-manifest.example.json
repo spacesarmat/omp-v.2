@@ -1,0 +1,10 @@
+{
+  "id": "org.example.sample-module",
+  "version": "0.1.0",
+  "apiVersion": "0",
+  "platforms": [
+    "windows"
+  ],
+  "dependencies": [],
+  "capabilities": []
+}

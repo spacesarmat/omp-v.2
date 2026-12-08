@@ -1,0 +1,7 @@
+{
+  "type": "org.omp.example.event",
+  "schemaVersion": 1,
+  "source": "example.module",
+  "timestamp": "2026-12-08T00:00:00Z",
+  "payload": {}
+}

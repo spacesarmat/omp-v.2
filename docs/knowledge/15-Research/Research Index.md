@@ -1,0 +1,19 @@
+---
+type: index
+status: active
+tags: [research]
+---
+
+# Research Index
+
+Приоритетные исследования:
+- ограничения Tizen/webOS для модулей, обновлений и локальных сервисов;
+- 2160player: API, лицензия, packaging и playback lifecycle;
+- Jackett/jacred: upstream API, лицензии, deployment;
+- iOS playback и App Store compliance;
+- Android TV playback и background restrictions;
+- shared infrastructure A/B/C;
+- платежи и юридические требования;
+- plugin sandbox, подпись и permissions.
+
+Для каждого исследования использовать `99-Templates/Research Template.md`, отделять факты от предположений, указывать дату и источники.
