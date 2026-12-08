@@ -4,6 +4,7 @@ import {
   type ModuleState,
 } from '@omp/module-contracts';
 import { NOOP_LOGGER, type Logger, type OmpError } from '@omp/diagnostics';
+import { resolveDependencies, type ResolveInput } from './resolve.js';
 import type {
   ModuleDefinition,
   ModuleManagerOptions,
@@ -92,6 +93,44 @@ export class ModuleManager {
 
   list(): readonly string[] {
     return [...this.#entries.keys()];
+  }
+
+  /**
+   * Resolves all registered modules topologically (re-entrant: only
+   * `validated`/`blocked` modules are reprocessed). Returns the number of
+   * modules in `resolved` state on success; on failure the FIRST error is
+   * returned (recorded in the ErrorRecorder) and the rest are logged.
+   */
+  resolve(): Result<number> {
+    const modules: ResolveInput[] = [];
+    for (const [id, entry] of this.#entries) {
+      modules.push({
+        id,
+        manifest: entry.definition.manifest,
+        state: entry.state,
+      });
+    }
+
+    const outcome = resolveDependencies(modules);
+    for (const [id, state] of outcome.updates) {
+      const entry = this.#entries.get(id);
+      if (entry !== undefined) entry.state = state;
+    }
+
+    const [first, ...rest] = outcome.errors;
+    if (first !== undefined) {
+      for (const error of rest) {
+        this.#logger.error(SCOPE, error.message, error);
+      }
+      this.#options.errorRecorder?.record(first);
+      this.#logger.error(SCOPE, first.message, first);
+      return { ok: false, error: first };
+    }
+
+    this.#logger.info(SCOPE, 'dependency resolution complete', {
+      resolved: outcome.resolvedCount,
+    });
+    return { ok: true, value: outcome.resolvedCount };
   }
 
   #reject(
