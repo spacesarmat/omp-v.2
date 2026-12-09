@@ -12,7 +12,7 @@ tags: [research]
 - Jackett/jacred: upstream API, лицензии, deployment;
 - iOS playback и App Store compliance;
 - Android TV playback и background restrictions;
-- shared infrastructure A/B/C;
+- shared infrastructure A/B/C - выполнено (ADR-007, модель C);
 - платежи и юридические требования;
 - plugin sandbox, подпись и permissions.
 

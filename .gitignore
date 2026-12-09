@@ -53,6 +53,8 @@ xcuserdata/
 *.key
 secrets/
 .local/
+# OpenCode project config (contains MCP secrets)
+opencode.jsonc
 
 # Logs / temp
 *.log

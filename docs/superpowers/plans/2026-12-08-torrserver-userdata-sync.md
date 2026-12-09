@@ -159,13 +159,16 @@
 ```
 profiles   key: profileId (uuid; FAMILY_PROFILE_ID — виртуальный семейный экран)
            fields: name, kind(adult|kids|family), avatar, maturityRating,
-                   familyVisible, pinHash?, createdAt, deleted, seq
+                   familyVisible, pinHash?, dataEpoch, progressHistoryWiped?,
+                   createdAt, deleted, seq
 
 progress   key: (profileId, mediaType, tmdbId, season, episode)
-           fields: positionMs, durationMs, completed, updatedAt(serverSeq)
+           fields: positionMs, durationMs, completed, updatedAt(serverSeq),
+                   dataEpoch(write-epoch)
 history    key: eventId (uuid)
            fields: profileId, mediaType, tmdbId, season, episode, positionMs,
-                   durationMs, completed, startedAt, endedAt, deviceId
+                   durationMs, completed, startedAt, endedAt, deviceId,
+                   dataEpoch(write-epoch)
 watchlist  key: (profileId, mediaType, tmdbId)
            fields: addedAt, deleted(bool), updatedAt(serverSeq)
 favorites  key: (profileId, mediaType, tmdbId)   fields: addedAt, deleted
@@ -187,10 +190,10 @@ torrentMediaLinks key: (infohash, mediaType, tmdbId, season, episode)
 
 Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`, `favorites`, `ratings`, `lists`, `listItems`, `prefs`, `torrents`, `torrentMediaLinks`, `outbox`, `syncState`, `torrserverSources`, `torrentSources`, `imageCache`.
 
-- `meta`: `{ key: "schemaVersion" | "accountId" | "deviceId" | "activeProfileId", value }`.
-- `profiles`: синхронизируемая копия профилей; `activeProfileId` хранится только в `meta` и не синхронизируется.
-- `outbox`: `{ opId, entity, entityKey, fields, deleted, clientTime, attempts, nextAttemptAt }`.
-- `syncState`: `{ accountId, cursor, lastSyncAt, fullResyncRequired }`.
+- `meta`: `{ key: "schemaVersion" | "accountId" | "deviceId" | "activeProfileId" | "localOrder", value }`; `localOrder` - монотонный локальный счётчик устройства (инкремент при каждой постановке op'а в outbox и при каждой локальной записи progress/history); граница pull'а - значение счётчика на момент его начала (ordering без зависимости от системных часов).
+- `profiles`: синхронизируемая копия профилей; `activeProfileId` хранится только в `meta` и не синхронизируется. `progressHistoryWiped` - серверный маркер зачистки при удалении профиля: хранится на сервере на записи профиля и может быть повторно доставлен последующим pull/bootstrap, поэтому устройство применяет каждую зачистку один раз: локально запоминает на профиль последнюю применённую эпоху удаления (`lastAppliedWipeEpoch`, хранится в `syncState.appliedWipeEpochs`) и применяет зачистку только если `dataEpoch` доставленного профиля новее; зачистка (применяемая после разрешения удерживаемых op'ов, правило 16 spec) удаляет только устаревшие локальные записи, существовавшие до доставки wipe-маркера: локальные записи progress/history несут epoch профиля, под которым записаны (локальная запись - текущий известный epoch; запись, доставленная pull/bootstrap, - её write-epoch `dataEpoch`, сохранённый сервером при коммите op'а и доставленный в changes/snapshot), поэтому зачистка для восстановленного профиля с epoch E удаляет записи с epoch < E и сохраняет записи с epoch >= E, включая записанные pull'ом в период отсрочки зачистки и доставленные в том же bootstrap-снапшоте. Запись, сделанная до подтверждения оффлайн-созданного профиля, write-epoch не несёт (epoch ещё неизвестен) и при подтверждении создания штампуетсся доставленным epoch вместе со своим op'ом; placeholder-записи progress/history, созданные до привязки аккаунта, при маппинге на существующий профиль штампуются epoch этого профиля вместе со своими retained op'ами, причём штамп проставляется до применения wipe-маркера профиля - тогда зачистка (< E / >= E) классифицирует эти записи (epoch >= E, сохраняются); при явном выборе пользователя (правило 16 spec): «отбросить» - удаляется удерживаемый op и его локальная запись, но только если запись по entityKey всё ещё содержит версию op'а (не перезаписана более свежей серверной версией, доставленной pull'ом); если запись перезаписана - удаляется только op, а более свежая запись сохраняется; «сохранить» - запись штампуетсся epoch E восстановленного профиля и зачисткой для E сохраняется. Устройство, применившее зачистку, считает удаление профиля обнаруженным (правило 16 spec).
+- `outbox`: `{ opId, entity, entityKey, fields, deleted, intent?, revive?, baseSeq?, profileDataEpoch?, queueOrder, clientTime, attempts, nextAttemptAt }`; `intent`/`revive`/`baseSeq` сохраняются для revival-операций (правила revive ниже), `profileDataEpoch` - `dataEpoch` профиля, известный устройству на момент постановки op'а в outbox (progress/history: обязательно, правило 2 ниже). Если `dataEpoch` профиля ещё неизвестен (профиль создан оффлайн и создание не подтверждено сервером), progress/history op'и удерживаются в outbox и не пушатся; после подтверждения создания профиля и доставки `dataEpoch` через pull/bootstrap удерживаемые op'ы штампуются текущим epoch и пушатся, если удаление профиля не обнаружено (правило 16 spec).
+- `syncState`: `{ accountId, cursor, lastSyncAt, fullResyncRequired, recoveryBoundaries, appliedWipeEpochs }`; обе карты device-local, ключ - `profileId`. `recoveryBoundaries[profileId]` - значение монотонного счётчика `localOrder` (см. `meta`) на момент начала pull, доставившего tombstone профиля (фиксируется в момент доставки tombstone; это и есть «первый pull» правила 2, а не первая синхронизация устройства): cleanup по этой границе отличает op'и, записанные до неё (queueOrder <= граница; могут удаляться при подтверждённом tombstone), от op'ов, записанных после её начала (queueOrder > граница; остаются в outbox до явного выбора пользователя сохранить/отбросить, правило 2); сравнение по счётчику, а не по часам - устойчиво к сдвигу системных часов; граница персистентна, переживает перезапуск приложения и сбрасывается после разрешения восстановления. `appliedWipeEpochs[profileId]` - последняя применённая эпоха зачистки wipe-маркера (см. `profiles` выше); зачистка применяется только если `dataEpoch` доставленного профиля больше `appliedWipeEpochs[profileId]`, иначе пропускается.
 - `torrserverSources` (device-local): `{ sourceId, kind: "local"|"lan"|"cloud", instanceName, baseUrl, discovery: "manual"|"mdns"|"loopback", version, basicUser, secretRef, tlsFingerprint, lastSeenAt, label }`. Сам пароль — в Keychain/Keystore, не в IndexedDB. URL-адреса по умолчанию не синхронизируются (открытое решение); пароли — никогда.
 - `torrents`: синхронизируемая библиотека; `infohash` — первичный ключ, `metadataConflict` выставляется сервером при расхождении метаданных.
 - `torrentMediaLinks`: синхронизируемая связь `infohash ↔ media`; индекс по `(mediaType, tmdbId, season, episode)`.
@@ -206,17 +209,19 @@ Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`, `favorites`, `ra
 ```
 profiles(account_id uuid, profile_id uuid, name text, kind text, avatar text,
          maturity_rating text, family_visible bool not null default true,
-         pin_hash text null, created_at timestamptz,
+         pin_hash text null, data_epoch bigint not null default 1,
+         progress_history_wiped bool not null default false,
+         created_at timestamptz,
          deleted bool, seq bigint, primary key(account_id, profile_id),
          unique index profiles_name_unique on (account_id, lower(name)) where deleted = false)
 user_progress(id uuid pk, account_id uuid, profile_id uuid not null, media_type text,
               tmdb_id int, season int, episode int, position_ms bigint, duration_ms bigint,
-              completed bool, seq bigint, updated_at timestamptz,
+              completed bool, data_epoch bigint not null default 1, seq bigint, updated_at timestamptz,
               unique(account_id, profile_id, media_type, tmdb_id, season, episode))
 user_history(id uuid pk, account_id uuid, profile_id uuid not null, media_type text, tmdb_id int,
              season int, episode int, position_ms bigint, duration_ms bigint, completed bool,
              started_at timestamptz, ended_at timestamptz, device_id text,
-             seq bigint, unique(account_id, id))
+             seq bigint, data_epoch bigint not null default 1, unique(account_id, id))
 user_watchlist(... same key ..., added_at, deleted bool, seq bigint)
 user_favorites / user_ratings / user_lists / user_list_items / user_prefs
 torrents(account_id uuid, infohash text, title text, size_bytes bigint, category text,
@@ -237,7 +242,7 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
                 unique index device_pairings_code on (user_code) where status = 'pending')
 ```
 
-`seq` выдаётся в транзакции через `UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`. Индексы `(account_id, seq)` на каждой синхронизируемой таблице. Tombstones (`deleted=true`): профили — 30 дней, остальные сущности — 90 дней, затем purge job. `FAMILY_PROFILE_ID` — виртуальный семейный экран; в пользовательских таблицах `profile_id` — `not null` и указывает только на личные профили. Legacy-данные мигрируют в первый личный профиль (при необходимости создаётся «Мой профиль»).
+`seq` выдаётся в транзакции через `UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`. Индексы `(account_id, seq)` на каждой синхронизируемой таблице. Tombstones (`deleted=true`): профили и их каскадные данные - 30 дней, остальные сущности - 90 дней, затем purge job. `FAMILY_PROFILE_ID` - виртуальный семейный экран; в пользовательских таблицах `profile_id` - `not null` и указывает только на личные профили. Legacy-данные мигрируют в первый личный профиль (при необходимости создаётся «Мой профиль»).
 
 ## Профили пользователей
 
@@ -283,27 +288,31 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
 Правила удаления и sync:
 
 - `deleted=true` удаляет торрент из библиотеки OMP на всех устройствах, но **не** удаляет его с TorrServer. Удаление с сервера — отдельное явное действие, не синхронизируется.
-- Повторное добавление после tombstone разрешено: `deleted=false` с новым `seq` воскрешает запись; `addedAt` обновляется.
+- Повторное добавление после tombstone разрешено только явным revive: op с `deleted=false`, `revive: true`, `intent: 'add'` и `baseSeq` (seq наблюдаемого tombstone) воскрешает запись, `addedAt` обновляется. Update-op к tombstone без `revive: true` -> `rejected TOMBSTONED`; revive с устаревшим `baseSeq` -> `rejected STALE_REVIVAL`; revive без `baseSeq` -> `rejected`.
 - Если на другом устройстве нет source-ссылки, торрент отображается как «нет локальной копии»; поток с чужого устройства не поддерживается в v1.
 - Магнит-ссылки и трекеры по умолчанию не синхронизируются (приватность/размер); синхронизируются `infohash`, отображаемое имя, размер, категория и media links.
 
 ## Sync Protocol (контракт)
 
 - `POST /v1/sync/push`
-  body: `{ deviceId, ops: [{ opId: uuid, entity, entityKey, fields, deleted?, clientTime }] }`
-  response: `{ results: [{ opId, status: "applied"|"conflict"|"rejected", seq?, server? }], cursor }`
+  body: `{ deviceId, cursor, ops: [{ opId: uuid, entity, entityKey, fields, deleted?, intent?, revive?, consentToken?, profileDataEpoch?, clientTime, baseSeq? }] }`
+  response: `{ results: [{ opId, status: "applied"|"conflict"|"rejected", seq?, server?, code? }], cursor }`
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
+   progress/history changes несут write-epoch строки (`dataEpoch` в `fields`,
+   сохранён при коммите op'а из `profileDataEpoch`, правило 2); в bootstrap -
+   то же для snapshot.
 - `POST /v1/sync/bootstrap` — полный снапшот (эквивалент `cursor=0`); используется при потере курсора или новой установке.
 - `GET /v1/sync/state` — `{ cursor, devices, serverTime }`.
 - `WS /v1/events` — `userdata.changed { seq }`; клиент делает pull.
+- `POST /v1/sync/consent` (авторизованная сессия устройства) - выдача consent token для profile data op'ов (правило 15 spec): body `{ profileId }` (выдаётся только после явного подтверждения пользователем видимости данных этого профиля на семейном экране; endpoint требует авторизованной сессии, профиль принадлежит аккаунту сессии); response `{ consentToken, expiresAt }` - токен привязан к аккаунту, `profileId` и устройству сессии (`deviceId`), короткий TTL, одноразовый; profile data op'ы целевого профиля требуют валидный токен, пока у профиля статус ожидания согласия видимости (иначе -> `rejected PROFILE_VISIBLE_REQUIRES_CONSENT`); любая смена видимости профиля аннулирует outstanding токены.
 
 Правила:
 1. `seq` — единственный порядок; клиентские часы не используются для разрешения конфликтов (только информационно).
-2. Один op = одна сущность; `opId` идемпотентен (повтор возвращает тот же `applied_seq`).
+2. Один op = одна сущность; `opId` идемпотентен (повтор возвращает тот же `applied_seq`); исключение: progress/history op обязан нести `profileDataEpoch` (отсутствие или невалидное значение -> `rejected PROFILE_DATA_EPOCH_REQUIRED`), а op с устаревшим `profileDataEpoch` (создан до удаления профиля) отклоняется `PROFILE_DATA_STALE_EPOCH` и не получает сохранённый `applied_seq`: op'и, записанные после начала первого pull (окно, пока устройство всё ещё считает профиль активным), очисткой не удаляются и остаются в outbox до явного выбора пользователя сохранить/отбросить; если после подтверждающего pull профиль всё ещё удалён (tombstone), удаляются только op'и, записанные до первого pull; если профиль восстановлен - op остаётся в удержании до явного выбора пользователя сохранить/отбросить (правило 16 spec User Data and Sync, CodeRabbit PR #8 rounds 24-27).
 3. LWW: применяется последний по `seq`; `conflict` возвращается, если клиент прислал устаревшую правку с `baseSeq` (опционально) — клиент принимает серверное значение.
 4. `history` — append-only, дедупликация по `eventId`; повторный push не создаёт дубль.
-5. Tombstones: удаление — это запись с `deleted=true` и новым `seq`; pull доставляет её; физическая чистка через 90 дней.
+5. Tombstones: удаление - это запись с `deleted=true` и новым `seq`; pull доставляет её; физическая чистка по retention: профили и их каскадные данные - 30 дней, остальные сущности - 90 дней.
 6. Если `cursor < min(retained_seq)`, сервер возвращает `full_resync_required`, клиент делает bootstrap.
 7. Push принимает только `entityKey` в каноническом виде; неизвестная сущность → `rejected` с кодом.
 8. `profile`: ключ `profileId`; семейный экран (`kind=family`) нельзя удалить/переименовать и нельзя писать под его `profileId`; имя уникально case-insensitive; лимит 8 личных профилей; `familyVisible` синхронизируется; удаление профиля tombstone-ит его данные.
@@ -639,7 +648,7 @@ export class SyncEngine {
 
 ### Task 3.1: Push с идемпотентностью
 
-- [ ] Тест: 3 ops → один push; `applied` → ack и удаление из outbox; `conflict` → применяется `server`-состояние, op удаляется; `rejected` → op удаляется с логом причины; сеть упала → ops остаются, `attempts++`, backoff растёт экспоненциально.
+- [ ] Тест: 3 ops → один push; `applied` → ack и удаление из outbox; `conflict` → применяется `server`-состояние, op удаляется; исключение - op, сохранённый пользователем при восстановлении профиля: остаётся в outbox для явного разрешения конфликта (клиент показывает серверное и оффлайн-значения, перезапись только после явного действия пользователя, правило 16 spec); `rejected` → обработка по коду: `PROFILE_VISIBLE_REQUIRES_CONSENT` → op остаётся в удержании outbox до согласия (токен через `POST /v1/sync/consent`); `PROFILE_DATA_STALE_EPOCH` → op остаётся в удержании и разрешается по правилу 2 (op, записанный после первого pull, либо восстановленный профиль → явный выбор пользователя сохранить/отбросить; op, записанный до первого pull, при подтверждённом tombstone → удаляется; различие до/после recovery-pull - по персистентной границе восстановления (syncState.recoveryBoundaries + queueOrder op'а, монотонный счётчик, не часы), переживает перезапуск приложения); прочие rejected → op удаляется с логом причины; сеть упала → ops остаются, `attempts++`, backoff растёт экспоненциально.
 - [ ] Run → PASS.
 
 ### Task 3.2: Pull и применение
