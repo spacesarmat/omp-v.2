@@ -76,10 +76,13 @@ Approved. Decisions приняты в рамках Phase 0 плана
    `entityKey` нет -> создаётся; живая запись с тем же ключом есть ->
    `conflict` (перезапись live-записи - только явное действие
    пользователя с `baseSeq` наблюдавшейся записи, CodeRabbit PR #8
-   round 19); исключение - `torrent`: add существующего `infohash`
-   сливается с существующей записью по ADR-019 (детерминированное
-   слияние source-ссылок и media links, дубль не создаётся), а не
-   конфликт (CodeRabbit PR #8 round 20); однако устаревший оффлайн add
+   round 19); исключение - `torrent` и `torrentMediaLinks`: add
+   существующего `infohash` сливается с существующей записью по
+   ADR-019 (на сервере сливаются media links, дубль не создаётся;
+   source-ссылки device-local и на сервере не меняются), а не конфликт;
+   exact duplicate media link идемпотентен, изменение полей связи
+   (preferred/fileIndex) обновляет связь (CodeRabbit PR #8 rounds
+   20-21); однако устаревший оффлайн add
    после purge создаёт новую запись и может воскресить удалённую
    сущность (принятое ограничение retention vs consistency, spec
    правило 12); push гейтится по `retained_seq`

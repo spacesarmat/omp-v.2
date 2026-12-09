@@ -100,9 +100,10 @@ QR (ADR-021).
     tombstone требует revival - правило 11); на момент коммита add
     срабатывает как атомарный create-if-absent: живой записи с тем же
     ключом нет -> создаётся, есть -> `conflict` - add не перезаписывает
-    живую запись; исключение - `torrent`: add существующего `infohash`
-    сливается с существующей записью по ADR-019 (правило 7;
-    CodeRabbit PR #8 round 20);
+    живую запись; исключение - `torrent` и `torrentMediaLinks` (правило
+    7: слияние по `infohash` - на сервере media links, exact duplicate
+    media link идемпотентен; source-ссылки device-local; CodeRabbit
+    PR #8 rounds 20-21);
     `update` требует существующей сущности и её не создаёт (правила 7, 12);
   - `revive: true` - явное пользовательское повторное добавление
     tombstone-сущности в рамках `intent: 'add'` (правила 11-12);
@@ -180,13 +181,22 @@ QR (ADR-021).
     `add` - атомарный create-if-absent на момент коммита: запись
     создаётся, только если живой записи с таким `entityKey` нет на момент
     коммита, иначе `conflict` - add не перезаписывает живую запись
-    (CodeRabbit PR #8 round 19). Исключение - сущность `torrent`: add
-    существующего `infohash` не конфликт, а детерминированно сливается с
-    существующей записью по ADR-019 (добавляются/обновляются
-    source-ссылки и media links, дубль не создаётся; конфликт метаданных
-    - `TORRENT_METADATA_MISMATCH`); create-if-absent с `conflict`
-    действует для всех прочих сущностей, включая progress/history
-    (восстановление профиля) (CodeRabbit PR #8 round 20);
+    (CodeRabbit PR #8 round 19). Исключение - сущности `torrent` и
+    `torrentMediaLinks`. `torrent`: add существующего `infohash` не
+    конфликт, а детерминированно сливается с существующей записью по
+    ADR-019 - на сервере сливаются media links, дубль не создаётся;
+    source-ссылки (`torrentSources`) device-local и на сервере не
+    меняются (CodeRabbit PR #8 round 21); конфликт метаданных -
+    `TORRENT_METADATA_MISMATCH`. `torrentMediaLinks`: exact duplicate
+    add (все поля связи совпадают) идемпотентен - вторая запись не
+    создаётся, conflict не возвращается; add с изменёнными
+    синхронизируемыми полями связи (`preferred`, `fileIndex`) обновляет
+    существующую связь (LWW по seq; `preferred` между торрентами одного
+    медиа разрешается по seq, ADR-019); tombstone-защита правила 11
+    сохраняется (CodeRabbit PR #8 round 21). create-if-absent с кодом
+    `conflict` сохраняется для всех прочих сущностей, включая
+    progress/history (восстановление профиля) (CodeRabbit PR #8
+    rounds 20-21);
     add к tombstone-сущности не создаёт и не перезаписывает - tombstone-
     защита действует для любой записи (правило 11).
 8. Клиент перед применением pull отбрасывает записи с невалидным
