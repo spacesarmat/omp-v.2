@@ -60,7 +60,9 @@ Approved. Decisions приняты в рамках Phase 0 плана
      истины - pull, WS не доставляет данные.
 4. **Правила применения**: `seq` - единственный порядок (часы клиента -
    информационно); один op = одна сущность; `opId` идемпотентен (повтор
-   возвращает тот же `applied_seq`); LWW по `seq`; устаревшая правка с
+   возвращает тот же `applied_seq`; исключение - progress/history op с
+   устаревшим `profileDataEpoch` отклоняется `PROFILE_DATA_STALE_EPOCH`
+   и остаётся в удержании, правило 16 spec); LWW по `seq`; устаревшая правка с
    `baseSeq` → `conflict`, клиент принимает серверное значение; `history`
    append-only с дедупликацией по `eventId`; удаление = tombstone `deleted=true`
    с новым `seq`; `cursor < retained_seq` → `full_resync_required` → bootstrap;

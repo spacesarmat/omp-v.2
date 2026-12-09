@@ -165,7 +165,10 @@ QR (ADR-021).
 1. `seq` per account - единственный порядок (транзакционный счётчик
    `sync_seq`); клиентские часы информационны.
 2. Один op = одна сущность; `opId` идемпотентен (`sync_ops`); повтор
-   возвращает тот же `applied_seq`.
+   возвращает тот же `applied_seq` - исключение: progress/history op с
+   устаревшим `profileDataEpoch` отклоняется `PROFILE_DATA_STALE_EPOCH`
+   и остаётся в удержании, а не получает сохранённый `applied_seq`
+   (правило 16, CodeRabbit PR #8 round 24).
 3. LWW по seq; устаревшая правка с `baseSeq` -> `conflict`, клиент
    принимает серверное значение.
 4. `history` append-only, дедупликация по `eventId`.
