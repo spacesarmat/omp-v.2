@@ -71,7 +71,12 @@ Approved. Decisions приняты в рамках Phase 0 плана
    удалённое (CodeRabbit PR #8). No-resurrection после purge: update-op
    (`intent: 'update'`, по умолчанию, независимо от `baseSeq`) к сущности,
    которой нет на сервере (purged) -> `rejected ENTITY_NOT_FOUND`;
-   создание только через `intent: 'add'` - однако устаревший оффлайн add
+   создание только через `intent: 'add'` - add является
+   атомарным create-if-absent на момент коммита: живой записи с тем же
+   `entityKey` нет -> создаётся; живая запись с тем же ключом есть ->
+   `conflict` (перезапись live-записи - только явное действие
+   пользователя с `baseSeq` наблюдавшейся записи, CodeRabbit PR #8
+   round 19); однако устаревший оффлайн add
    после purge создаёт новую запись и может воскресить удалённую
    сущность (принятое ограничение retention vs consistency, spec
    правило 12); push гейтится по `retained_seq`
