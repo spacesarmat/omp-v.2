@@ -43,18 +43,27 @@ QR (ADR-021).
   существовавшие до доставки wipe-маркера: локальные записи
   `progress` и `history` несут epoch профиля, под которым
   записаны (локальная запись - текущий известный epoch; запись,
-  доставленная pull/bootstrap, - epoch профиля на момент записи),
+  доставленная pull/bootstrap, - её write-epoch `dataEpoch`, сохранённый
+  сервером при коммите op'а и доставленный в changes/snapshot),
   поэтому зачистка для восстановленного профиля с epoch E удаляет
   записи с epoch < E и сохраняет записи с epoch >= E, включая
   записанные pull'ом в период отсрочки зачистки и доставленные в
-  том же bootstrap-снапшоте; устройство, применившее зачистку,
-  считает удаление профиля обнаруженным (правило 16).
+  том же bootstrap-снапшоте. Запись, сделанная до подтверждения
+  оффлайн-созданного профиля, write-epoch не несёт (epoch ещё
+  неизвестен) и при подтверждении создания штампуетсся
+  доставленным epoch вместе со своим op'ом; при явном выборе
+  пользователя (правило 16): «отбросить» - удаляются и
+  удерживаемый op, и его локальная запись; «сохранить» - запись
+  штампуетсся epoch E восстановленного профиля и зачисткой для
+  E сохраняется. Устройство, применившее зачистку, считает
+  удаление профиля обнаруженным (правило 16).
   `FAMILY_PROFILE_ID = 00000000-0000-0000-0000-000000000001` - виртуальный
   семейный экран, не хранит данных.
 - `progress`: `(profileId, mediaType, tmdbId, season, episode)` ->
-  positionMs, durationMs, completed, updatedAt.
+  positionMs, durationMs, completed, updatedAt, dataEpoch(write-epoch).
 - `history`: `eventId` -> profileId, mediaType, tmdbId, season, episode,
-  positionMs, durationMs, completed, startedAt, endedAt, deviceId.
+  positionMs, durationMs, completed, startedAt, endedAt, deviceId,
+  dataEpoch(write-epoch).
 - `watchlist` / `favorites` / `ratings`: `(profileId, mediaType, tmdbId)`
   -> addedAt / value(1..10), deleted.
 - `lists`: `listId` -> profileId, name, createdAt, deleted; `listItems`:
@@ -158,6 +167,10 @@ QR (ADR-021).
     (CodeRabbit PR #8 round 11).
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
+   progress/history в `changes` и в snapshot несут write-epoch строки
+   (`dataEpoch` в `fields`, сохранён сервером при коммите op'а -
+   правило 2); клиент классифицирует строки по доставленному write-epoch,
+   а не по текущему epoch профиля (зачистка, см. сущности).
 - `POST /v1/sync/bootstrap` - полный снапшот (эквивалент cursor=0);
   ответ `{ snapshot, cursor }` из одного транзакционного среза; клиент
   применяет snapshot и cursor атомарно и не берёт cursor отдельно из
@@ -650,6 +663,9 @@ Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`,
 (`UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`);
 индексы `(account_id, seq)` на каждой синхронизируемой таблице;
 unique-индекс имён профилей case-insensitive среди неудалённых.
+У `user_progress` и `user_history` есть колонка write-epoch `data_epoch`
+(сохраняется при коммите op'а из `profileDataEpoch`, правило 2); pull и
+bootstrap доставляют её в `fields` каждой строки (включая paginated pull).
 
 ## Приёмка
 

@@ -163,10 +163,12 @@ profiles   key: profileId (uuid; FAMILY_PROFILE_ID — виртуальный с
                    createdAt, deleted, seq
 
 progress   key: (profileId, mediaType, tmdbId, season, episode)
-           fields: positionMs, durationMs, completed, updatedAt(serverSeq)
+           fields: positionMs, durationMs, completed, updatedAt(serverSeq),
+                   dataEpoch(write-epoch)
 history    key: eventId (uuid)
            fields: profileId, mediaType, tmdbId, season, episode, positionMs,
-                   durationMs, completed, startedAt, endedAt, deviceId
+                   durationMs, completed, startedAt, endedAt, deviceId,
+                   dataEpoch(write-epoch)
 watchlist  key: (profileId, mediaType, tmdbId)
            fields: addedAt, deleted(bool), updatedAt(serverSeq)
 favorites  key: (profileId, mediaType, tmdbId)   fields: addedAt, deleted
@@ -189,7 +191,7 @@ torrentMediaLinks key: (infohash, mediaType, tmdbId, season, episode)
 Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`, `favorites`, `ratings`, `lists`, `listItems`, `prefs`, `torrents`, `torrentMediaLinks`, `outbox`, `syncState`, `torrserverSources`, `torrentSources`, `imageCache`.
 
 - `meta`: `{ key: "schemaVersion" | "accountId" | "deviceId" | "activeProfileId" | "localOrder", value }`; `localOrder` - монотонный локальный счётчик устройства (инкремент при каждой постановке op'а в outbox и при каждой локальной записи progress/history); граница pull'а - значение счётчика на момент его начала (ordering без зависимости от системных часов).
-- `profiles`: синхронизируемая копия профилей; `activeProfileId` хранится только в `meta` и не синхронизируется. `progressHistoryWiped` - серверный маркер зачистки при удалении профиля: хранится на сервере на записи профиля и может быть повторно доставлен последующим pull/bootstrap, поэтому устройство применяет каждую зачистку один раз: локально запоминает на профиль последнюю применённую эпоху удаления (`lastAppliedWipeEpoch`, хранится в `syncState.appliedWipeEpochs`) и применяет зачистку только если `dataEpoch` доставленного профиля новее; зачистка (применяемая после разрешения удерживаемых op'ов, правило 16 spec) удаляет только устаревшие локальные записи, существовавшие до доставки wipe-маркера: локальные записи progress/history несут epoch профиля, под которым записаны (локальная запись - текущий известный epoch; запись, доставленная pull/bootstrap, - epoch профиля на момент записи), поэтому зачистка для восстановленного профиля с epoch E удаляет записи с epoch < E и сохраняет записи с epoch >= E, включая записанные pull'ом в период отсрочки зачистки и доставленные в том же bootstrap-снапшоте; устройство, применившее зачистку, считает удаление профиля обнаруженным (правило 16 spec).
+- `profiles`: синхронизируемая копия профилей; `activeProfileId` хранится только в `meta` и не синхронизируется. `progressHistoryWiped` - серверный маркер зачистки при удалении профиля: хранится на сервере на записи профиля и может быть повторно доставлен последующим pull/bootstrap, поэтому устройство применяет каждую зачистку один раз: локально запоминает на профиль последнюю применённую эпоху удаления (`lastAppliedWipeEpoch`, хранится в `syncState.appliedWipeEpochs`) и применяет зачистку только если `dataEpoch` доставленного профиля новее; зачистка (применяемая после разрешения удерживаемых op'ов, правило 16 spec) удаляет только устаревшие локальные записи, существовавшие до доставки wipe-маркера: локальные записи progress/history несут epoch профиля, под которым записаны (локальная запись - текущий известный epoch; запись, доставленная pull/bootstrap, - её write-epoch `dataEpoch`, сохранённый сервером при коммите op'а и доставленный в changes/snapshot), поэтому зачистка для восстановленного профиля с epoch E удаляет записи с epoch < E и сохраняет записи с epoch >= E, включая записанные pull'ом в период отсрочки зачистки и доставленные в том же bootstrap-снапшоте. Запись, сделанная до подтверждения оффлайн-созданного профиля, write-epoch не несёт (epoch ещё неизвестен) и при подтверждении создания штампуетсся доставленным epoch вместе со своим op'ом; при явном выборе пользователя (правило 16 spec): «отбросить» - удаляются и удерживаемый op, и его локальная запись; «сохранить» - запись штампуетсся epoch E восстановленного профиля и зачисткой для E сохраняется. Устройство, применившее зачистку, считает удаление профиля обнаруженным (правило 16 spec).
 - `outbox`: `{ opId, entity, entityKey, fields, deleted, intent?, revive?, baseSeq?, profileDataEpoch?, queueOrder, clientTime, attempts, nextAttemptAt }`; `intent`/`revive`/`baseSeq` сохраняются для revival-операций (правила revive ниже), `profileDataEpoch` - `dataEpoch` профиля, известный устройству на момент постановки op'а в outbox (progress/history: обязательно, правило 2 ниже). Если `dataEpoch` профиля ещё неизвестен (профиль создан оффлайн и создание не подтверждено сервером), progress/history op'и удерживаются в outbox и не пушатся; после подтверждения создания профиля и доставки `dataEpoch` через pull/bootstrap удерживаемые op'ы штампуются текущим epoch и пушатся, если удаление профиля не обнаружено (правило 16 spec).
 - `syncState`: `{ accountId, cursor, lastSyncAt, fullResyncRequired, recoveryBoundaries, appliedWipeEpochs }`; обе карты device-local, ключ - `profileId`. `recoveryBoundaries[profileId]` - значение монотонного счётчика `localOrder` (см. `meta`) на момент начала pull, доставившего tombstone профиля (фиксируется в момент доставки tombstone; это и есть «первый pull» правила 2, а не первая синхронизация устройства): cleanup по этой границе отличает op'и, записанные до неё (queueOrder <= граница; могут удаляться при подтверждённом tombstone), от op'ов, записанных после её начала (queueOrder > граница; остаются в outbox до явного выбора пользователя сохранить/отбросить, правило 2); сравнение по счётчику, а не по часам - устойчиво к сдвигу системных часов; граница персистентна, переживает перезапуск приложения и сбрасывается после разрешения восстановления. `appliedWipeEpochs[profileId]` - последняя применённая эпоха зачистки wipe-маркера (см. `profiles` выше); зачистка применяется только если `dataEpoch` доставленного профиля больше `appliedWipeEpochs[profileId]`, иначе пропускается.
 - `torrserverSources` (device-local): `{ sourceId, kind: "local"|"lan"|"cloud", instanceName, baseUrl, discovery: "manual"|"mdns"|"loopback", version, basicUser, secretRef, tlsFingerprint, lastSeenAt, label }`. Сам пароль — в Keychain/Keystore, не в IndexedDB. URL-адреса по умолчанию не синхронизируются (открытое решение); пароли — никогда.
@@ -214,12 +216,12 @@ profiles(account_id uuid, profile_id uuid, name text, kind text, avatar text,
          unique index profiles_name_unique on (account_id, lower(name)) where deleted = false)
 user_progress(id uuid pk, account_id uuid, profile_id uuid not null, media_type text,
               tmdb_id int, season int, episode int, position_ms bigint, duration_ms bigint,
-              completed bool, seq bigint, updated_at timestamptz,
+              completed bool, data_epoch bigint not null default 1, seq bigint, updated_at timestamptz,
               unique(account_id, profile_id, media_type, tmdb_id, season, episode))
 user_history(id uuid pk, account_id uuid, profile_id uuid not null, media_type text, tmdb_id int,
              season int, episode int, position_ms bigint, duration_ms bigint, completed bool,
              started_at timestamptz, ended_at timestamptz, device_id text,
-             seq bigint, unique(account_id, id))
+             seq bigint, data_epoch bigint not null default 1, unique(account_id, id))
 user_watchlist(... same key ..., added_at, deleted bool, seq bigint)
 user_favorites / user_ratings / user_lists / user_list_items / user_prefs
 torrents(account_id uuid, infohash text, title text, size_bytes bigint, category text,
@@ -297,6 +299,9 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
   response: `{ results: [{ opId, status: "applied"|"conflict"|"rejected", seq?, server?, code? }], cursor }`
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
+   progress/history changes несут write-epoch строки (`dataEpoch` в `fields`,
+   сохранён при коммите op'а из `profileDataEpoch`, правило 2); в bootstrap -
+   то же для snapshot.
 - `POST /v1/sync/bootstrap` — полный снапшот (эквивалент `cursor=0`); используется при потере курсора или новой установке.
 - `GET /v1/sync/state` — `{ cursor, devices, serverTime }`.
 - `WS /v1/events` — `userdata.changed { seq }`; клиент делает pull.
