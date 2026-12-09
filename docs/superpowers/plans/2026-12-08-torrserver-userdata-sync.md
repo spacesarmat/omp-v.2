@@ -290,17 +290,18 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
 ## Sync Protocol (контракт)
 
 - `POST /v1/sync/push`
-  body: `{ deviceId, cursor, ops: [{ opId: uuid, entity, entityKey, fields, deleted?, intent?, revive?, profileDataEpoch?, clientTime, baseSeq? }] }`
-  response: `{ results: [{ opId, status: "applied"|"conflict"|"rejected", seq?, server? }], cursor }`
+  body: `{ deviceId, cursor, ops: [{ opId: uuid, entity, entityKey, fields, deleted?, intent?, revive?, consentToken?, profileDataEpoch?, clientTime, baseSeq? }] }`
+  response: `{ results: [{ opId, status: "applied"|"conflict"|"rejected", seq?, server?, code? }], cursor }`
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
 - `POST /v1/sync/bootstrap` — полный снапшот (эквивалент `cursor=0`); используется при потере курсора или новой установке.
 - `GET /v1/sync/state` — `{ cursor, devices, serverTime }`.
 - `WS /v1/events` — `userdata.changed { seq }`; клиент делает pull.
+- `POST /v1/sync/consent` (авторизованная сессия устройства) - выдача consent token для profile data op'ов (правило 15 spec): body `{ profileId }` (выдаётся только после явного подтверждения пользователем видимости данных этого профиля на семейном экране; endpoint требует авторизованной сессии, профиль принадлежит аккаунту сессии); response `{ consentToken, expiresAt }` - токен привязан к аккаунту, `profileId` и устройству сессии (`deviceId`), короткий TTL, одноразовый; profile data op'ы целевого профиля требуют валидный токен, пока у профиля статус ожидания согласия видимости (иначе -> `rejected PROFILE_VISIBLE_REQUIRES_CONSENT`); любая смена видимости профиля аннулирует outstanding токены.
 
 Правила:
 1. `seq` — единственный порядок; клиентские часы не используются для разрешения конфликтов (только информационно).
-2. Один op = одна сущность; `opId` идемпотентен (повтор возвращает тот же `applied_seq`); исключение: progress/history op обязан нести `profileDataEpoch` (отсутствие или невалидное значение -> `rejected PROFILE_DATA_EPOCH_REQUIRED`), а op с устаревшим `profileDataEpoch` (создан до удаления профиля) отклоняется `PROFILE_DATA_STALE_EPOCH` и не получает сохранённый `applied_seq`: если профиль всё ещё удалён (tombstone), op удаляется после подтверждающего pull; если профиль восстановлен - op остаётся в удержании до явного выбора пользователя сохранить/отбросить (правило 16 spec User Data and Sync, CodeRabbit PR #8 rounds 24-26).
+2. Один op = одна сущность; `opId` идемпотентен (повтор возвращает тот же `applied_seq`); исключение: progress/history op обязан нести `profileDataEpoch` (отсутствие или невалидное значение -> `rejected PROFILE_DATA_EPOCH_REQUIRED`), а op с устаревшим `profileDataEpoch` (создан до удаления профиля) отклоняется `PROFILE_DATA_STALE_EPOCH` и не получает сохранённый `applied_seq`: op'и, записанные после начала первого pull (окно, пока устройство всё ещё считает профиль активным), очисткой не удаляются и остаются в outbox до явного выбора пользователя сохранить/отбросить; если после подтверждающего pull профиль всё ещё удалён (tombstone), удаляются только op'и, записанные до первого pull; если профиль восстановлен - op остаётся в удержании до явного выбора пользователя сохранить/отбросить (правило 16 spec User Data and Sync, CodeRabbit PR #8 rounds 24-27).
 3. LWW: применяется последний по `seq`; `conflict` возвращается, если клиент прислал устаревшую правку с `baseSeq` (опционально) — клиент принимает серверное значение.
 4. `history` — append-only, дедупликация по `eventId`; повторный push не создаёт дубль.
 5. Tombstones: удаление - это запись с `deleted=true` и новым `seq`; pull доставляет её; физическая чистка по retention: профили и их каскадные данные - 30 дней, остальные сущности - 90 дней.
