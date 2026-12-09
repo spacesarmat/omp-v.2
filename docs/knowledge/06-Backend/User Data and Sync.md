@@ -26,7 +26,9 @@ QR (ADR-021).
 Синхронизируемые (ключ -> поля):
 
 - `profiles`: `profileId` -> name, kind(adult|kids|family), avatar,
-  maturityRating, familyVisible, pinHash?, createdAt, deleted, seq.
+  maturityRating, familyVisible, pinHash?, createdAt, deleted, dataEpoch,
+  seq. `dataEpoch` - серверный счётчик эпох данных профиля, увеличивается
+  при каждом удалении профиля (правило 16).
   `FAMILY_PROFILE_ID = 00000000-0000-0000-0000-000000000001` - виртуальный
   семейный экран, не хранит данных.
 - `progress`: `(profileId, mediaType, tmdbId, season, episode)` ->
@@ -89,7 +91,7 @@ QR (ADR-021).
 ## Контракт `/v1/sync/*`
 
 - `POST /v1/sync/push`
-  body: `{ deviceId, cursor, ops: [{ opId, entity, entityKey, fields, deleted?, intent?, revive?, consentToken?, clientTime, baseSeq? }] }`
+  body: `{ deviceId, cursor, ops: [{ opId, entity, entityKey, fields, deleted?, intent?, revive?, consentToken?, profileDataEpoch?, clientTime, baseSeq? }] }`
   - `cursor` - последний применённый клиентом seq; push с `cursor <
     retained_seq` не применяется целиком -> `full_resync_required`
     (гейт CodeRabbit PR #8 round 3, симметрично правилу 6 для pull);
@@ -105,7 +107,12 @@ QR (ADR-021).
     профилю и устройству сессии, короткий TTL, одноразовый (правило 15;
     CodeRabbit PR #8 round 13); требуется для
     profile data op'а, если у целевого профиля на момент коммита статус
-    ожидания согласия видимости (CodeRabbit PR #8 rounds 11-12).
+    ожидания согласия видимости (CodeRabbit PR #8 rounds 11-12); любая
+    смена видимости профиля аннулирует outstanding токены (правило 15,
+    CodeRabbit PR #8 round 14).
+  - `profileDataEpoch` - последний известный клиенту `dataEpoch` профиля на
+    момент постановки op'а в outbox; несут только op'и `progress` и
+    `history` (правило 16; CodeRabbit PR #8 round 14).
   response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor }`
   - `cursor` в ответе push - информационный серверный seq на момент
     коммита, это не безопасный курсор для pull: двигать `syncState.cursor`
@@ -133,7 +140,9 @@ QR (ADR-021).
   `profileId` и устройству сессии (`deviceId`), короткий TTL,
   одноразовый: при коммите profile data op'а с этим токеном статус
   ожидания согласия видимости сбрасывается только для устройства пуша
-  (правило 15; CodeRabbit PR #8 round 13).
+  (правило 15; CodeRabbit PR #8 round 13). Токен привязан к последней
+  смене видимости профиля: любая последующая смена видимости (hide или
+  show) аннулирует токен (правило 15; CodeRabbit PR #8 round 14).
 
 Правила:
 
@@ -284,7 +293,12 @@ QR (ADR-021).
     (`familyVisible=false`), статус ожидания сбрасывается, а data op'ы
     выпускаются по правилу 14 без токена (на семейном экране они
     невидимы); последующий show снова выставляет статус ожидания
-    (CodeRabbit PR #8 round 13). Профили без статуса ожидания
+    (CodeRabbit PR #8 round 13). Любая смена видимости профиля (hide или
+    show) аннулирует все outstanding consent tokens этого профиля: гейт
+    принимает токен, только если он выдан после последней смены видимости;
+    токен, полученный до смены видимости, не может сбросить статус
+    ожидания, выставленный этой сменой (CodeRabbit PR #8 round 14).
+    Профили без статуса ожидания
     (никогда не скрывавшиеся, либо подтвердившие видимость на данном
     устройстве) не гейтятся: routine-синхронизация не требует повторных
     подтверждений (CodeRabbit PR #8 round 12). Путь восстановления
@@ -312,7 +326,21 @@ QR (ADR-021).
     удалении): устройство удаляет локальные `progress` и `history`
     профиля - это не даёт устаревшему локальному состоянию повторно
     создать зачищенные записи push'ом (ADR-020 item 13; CodeRabbit
-    PR #8 round 13).
+    PR #8 round 13). Операции до удаления (CodeRabbit PR #8 round 14):
+    профиль несёт серверный `dataEpoch` (увеличивается при каждом
+    удалении профиля, синхронизируется pull/bootstrap); op'и
+    `progress`/`history` несут `profileDataEpoch`, известный клиенту на
+    момент постановки в outbox. Сервер на коммите отклоняет
+    progress/history op с epoch меньше текущего (`rejected
+    PROFILE_DATA_STALE_EPOCH`) - op создан до удаления профиля и не
+    должен воскрешать зачищенные записи (закрывает push-before-pull:
+    offline-add истории, созданный до удаления, не проходит после
+    восстановления профиля); клиент при таком отклонении удаляет op из
+    outbox. Применение tombstone профиля или wipe-маркера через pull
+    также удаляет из outbox pending progress/history op'и, созданные до
+    удаления (replay разрешает их до push). Op'и, созданные после
+    восстановления профиля, несут текущий epoch и применяются - свежая
+    история, созданная после восстановления, сохраняется.
 
 ## Контракт `/v1/pairing/*` (QR)
 
