@@ -199,7 +199,11 @@ OMP - семейное приложение: несколько взрослых
     родительский список по `listId` (правило 14 в User Data and Sync;
     CodeRabbit PR #8 round 10). `torrents`/`torrentMediaLinks` - account-level (без
     profileId), не меняются. Явное подтверждение покрывает
-    решение о маппинге, а не перезапись полей.
+    решение о маппинге, а не перезапись полей. Placeholder op'и
+    `progress`/`history` (созданы до привязки, epoch неизвестен) при
+    подтверждении маппинга получают текущий `dataEpoch` серверного
+    профиля (правило 16 в User Data and Sync; CodeRabbit PR #8
+    round 15).
 
 ## Privacy
 
