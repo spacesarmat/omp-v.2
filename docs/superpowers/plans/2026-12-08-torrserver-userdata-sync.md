@@ -159,7 +159,8 @@
 ```
 profiles   key: profileId (uuid; FAMILY_PROFILE_ID — виртуальный семейный экран)
            fields: name, kind(adult|kids|family), avatar, maturityRating,
-                   familyVisible, pinHash?, dataEpoch, createdAt, deleted, seq
+                   familyVisible, pinHash?, dataEpoch, progressHistoryWiped?,
+                   createdAt, deleted, seq
 
 progress   key: (profileId, mediaType, tmdbId, season, episode)
            fields: positionMs, durationMs, completed, updatedAt(serverSeq)
@@ -188,9 +189,9 @@ torrentMediaLinks key: (infohash, mediaType, tmdbId, season, episode)
 Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`, `favorites`, `ratings`, `lists`, `listItems`, `prefs`, `torrents`, `torrentMediaLinks`, `outbox`, `syncState`, `torrserverSources`, `torrentSources`, `imageCache`.
 
 - `meta`: `{ key: "schemaVersion" | "accountId" | "deviceId" | "activeProfileId", value }`.
-- `profiles`: синхронизируемая копия профилей; `activeProfileId` хранится только в `meta` и не синхронизируется.
-- `outbox`: `{ opId, entity, entityKey, fields, deleted, intent?, revive?, baseSeq?, profileDataEpoch?, clientTime, attempts, nextAttemptAt }`; `intent`/`revive`/`baseSeq` сохраняются для revival-операций (правила revive ниже), `profileDataEpoch` - `dataEpoch` профиля, известный устройству на момент постановки op'а в outbox (progress/history: обязательно, правило 2 ниже). Если `dataEpoch` профиля ещё неизвестен (профиль создан оффлайн и создание не подтверждено сервером), progress/history op'и удерживаются в outbox и не пушатся; после подтверждения создания профиля и доставки `dataEpoch` через pull/bootstrap удерживаемые op'ы штампуются текущим epoch и пушатся, если удаление профиля не обнаружено (правило 16 spec).
-- `syncState`: `{ accountId, cursor, lastSyncAt, fullResyncRequired }`.
+- `profiles`: синхронизируемая копия профилей; `activeProfileId` хранится только в `meta` и не синхронизируется. `progressHistoryWiped` - серверный маркер зачистки при удалении профиля: хранится на сервере на записи профиля и доставляется через pull/bootstrap (применение идемпотентно); устройство, увидевшее маркер, удаляет локальные progress/history профиля и считает удаление профиля обнаруженным (правило 16 spec).
+- `outbox`: `{ opId, entity, entityKey, fields, deleted, intent?, revive?, baseSeq?, profileDataEpoch?, queuedAfterFirstPull?, clientTime, attempts, nextAttemptAt }`; `intent`/`revive`/`baseSeq` сохраняются для revival-операций (правила revive ниже), `profileDataEpoch` - `dataEpoch` профиля, известный устройству на момент постановки op'а в outbox (progress/history: обязательно, правило 2 ниже). Если `dataEpoch` профиля ещё неизвестен (профиль создан оффлайн и создание не подтверждено сервером), progress/history op'и удерживаются в outbox и не пушатся; после подтверждения создания профиля и доставки `dataEpoch` через pull/bootstrap удерживаемые op'ы штампуются текущим epoch и пушатся, если удаление профиля не обнаружено (правило 16 spec).
+- `syncState`: `{ accountId, cursor, lastSyncAt, fullResyncRequired, firstPullStartedAt }`; `firstPullStartedAt` - момент начала первого pull (null до начала первого pull). Вместе с per-op флагом `queuedAfterFirstPull` (выставляется при постановке op'а в outbox: true, если первый pull уже начался) образует персистентный ordering marker: cleanup отличает op'и, записанные до первого pull (могут удаляться при подтверждённом tombstone), от op'ов, записанных после начала первого pull (остаются в outbox до явного выбора пользователя сохранить/отбросить, правило 2), и это переживает перезапуск приложения.
 - `torrserverSources` (device-local): `{ sourceId, kind: "local"|"lan"|"cloud", instanceName, baseUrl, discovery: "manual"|"mdns"|"loopback", version, basicUser, secretRef, tlsFingerprint, lastSeenAt, label }`. Сам пароль — в Keychain/Keystore, не в IndexedDB. URL-адреса по умолчанию не синхронизируются (открытое решение); пароли — никогда.
 - `torrents`: синхронизируемая библиотека; `infohash` — первичный ключ, `metadataConflict` выставляется сервером при расхождении метаданных.
 - `torrentMediaLinks`: синхронизируемая связь `infohash ↔ media`; индекс по `(mediaType, tmdbId, season, episode)`.
@@ -207,6 +208,7 @@ Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`, `favorites`, `ra
 profiles(account_id uuid, profile_id uuid, name text, kind text, avatar text,
          maturity_rating text, family_visible bool not null default true,
          pin_hash text null, data_epoch bigint not null default 1,
+         progress_history_wiped bool not null default false,
          created_at timestamptz,
          deleted bool, seq bigint, primary key(account_id, profile_id),
          unique index profiles_name_unique on (account_id, lower(name)) where deleted = false)
@@ -641,7 +643,7 @@ export class SyncEngine {
 
 ### Task 3.1: Push с идемпотентностью
 
-- [ ] Тест: 3 ops → один push; `applied` → ack и удаление из outbox; `conflict` → применяется `server`-состояние, op удаляется; исключение - op, сохранённый пользователем при восстановлении профиля: остаётся в outbox для явного разрешения конфликта (клиент показывает серверное и оффлайн-значения, перезапись только после явного действия пользователя, правило 16 spec); `rejected` → обработка по коду: `PROFILE_VISIBLE_REQUIRES_CONSENT` → op остаётся в удержании outbox до согласия (токен через `POST /v1/sync/consent`); `PROFILE_DATA_STALE_EPOCH` → op остаётся в удержании и разрешается по правилу 2 (op, записанный после первого pull, либо восстановленный профиль → явный выбор пользователя сохранить/отбросить; op, записанный до первого pull, при подтверждённом tombstone → удаляется); прочие rejected → op удаляется с логом причины; сеть упала → ops остаются, `attempts++`, backoff растёт экспоненциально.
+- [ ] Тест: 3 ops → один push; `applied` → ack и удаление из outbox; `conflict` → применяется `server`-состояние, op удаляется; исключение - op, сохранённый пользователем при восстановлении профиля: остаётся в outbox для явного разрешения конфликта (клиент показывает серверное и оффлайн-значения, перезапись только после явного действия пользователя, правило 16 spec); `rejected` → обработка по коду: `PROFILE_VISIBLE_REQUIRES_CONSENT` → op остаётся в удержании outbox до согласия (токен через `POST /v1/sync/consent`); `PROFILE_DATA_STALE_EPOCH` → op остаётся в удержании и разрешается по правилу 2 (op, записанный после первого pull, либо восстановленный профиль → явный выбор пользователя сохранить/отбросить; op, записанный до первого pull, при подтверждённом tombstone → удаляется; различие до/после первого pull - по персистентным маркерам queuedAfterFirstPull/firstPullStartedAt, переживает перезапуск приложения); прочие rejected → op удаляется с логом причины; сеть упала → ops остаются, `attempts++`, backoff растёт экспоненциально.
 - [ ] Run → PASS.
 
 ### Task 3.2: Pull и применение
