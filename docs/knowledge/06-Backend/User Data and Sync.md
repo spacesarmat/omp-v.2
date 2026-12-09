@@ -89,16 +89,28 @@ QR (ADR-021).
 ## Контракт `/v1/sync/*`
 
 - `POST /v1/sync/push`
-  body: `{ deviceId, cursor, ops: [{ opId, entity, entityKey, fields, deleted?, intent?, revive?, clientTime, baseSeq? }] }`
+  body: `{ deviceId, cursor, ops: [{ opId, entity, entityKey, fields, deleted?, intent?, revive?, consentToken?, clientTime, baseSeq? }] }`
   - `cursor` - последний применённый клиентом seq; push с `cursor <
     retained_seq` не применяется целиком -> `full_resync_required`
     (гейт CodeRabbit PR #8 round 3, симметрично правилу 6 для pull);
   - `intent: 'add' | 'update'` (по умолчанию `'update'`) - намерение op'а:
-    `add` намеренно создаёт/перезаписывает сущность; `update` требует
-    существующей сущности и её не создаёт (правила 7, 12);
+    `add` намеренно создаёт/перезаписывает сущность, не являющуюся
+    tombstone (запись в tombstone требует revival - правило 11);
+    `update` требует существующей сущности и её не создаёт (правила 7, 12);
   - `revive: true` - явное пользовательское повторное добавление
-    tombstone-сущности в рамках `intent: 'add'` (правила 11-12).
+    tombstone-сущности в рамках `intent: 'add'` (правила 11-12);
+  - `consentToken` - токен свежего пользовательского согласия на видимые
+    данные: выдаётся backend'ом при подтверждении пользователем видимости
+    в момент пуша, привязан к аккаунту и профилю, короткий TTL; требуется
+    для profile data op'а, если целевой профиль `familyVisible=true` на
+    момент коммита (правило 15, CodeRabbit PR #8 round 11).
   response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor }`
+  - `cursor` в ответе push - информационный серверный seq на момент
+    коммита, это не безопасный курсор для pull: двигать `syncState.cursor`
+    на это значение можно только после того, как pull доставит все изменения
+    до него (иначе изменения других устройств между старым курсором и этим
+    seq будут пропущены); курсор двигается ответами pull/bootstrap
+    (CodeRabbit PR #8 round 11).
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
 - `POST /v1/sync/bootstrap` - полный снапшот (эквивалент cursor=0);
@@ -126,7 +138,9 @@ QR (ADR-021).
     Update-op (`intent: 'update'`, в т.ч. по умолчанию и без `baseSeq`) к
     сущности, которой нет на сервере (purged или никогда не было), ->
     `rejected ENTITY_NOT_FOUND`; сервер не создаёт сущность из update-op
-    (гейт CodeRabbit PR #8 round 3). Создание - только `intent: 'add'`.
+    (гейт CodeRabbit PR #8 round 3). Создание - только `intent: 'add'`;
+    add к tombstone-сущности не создаёт и не перезаписывает - tombstone-
+    защита действует для любой записи (правило 11).
 8. Клиент перед применением pull отбрасывает записи с невалидным
    `infohash`/`profileId` (логируется код, не данные).
 9. Rate limit push/pull per account; защита от лавины ops после resync.
@@ -134,9 +148,12 @@ QR (ADR-021).
     удаления tombstones за retention (гейт CodeRabbit PR #5: purge и
     поднятие retained_seq в одной транзакции, иначе pull может потерять
     изменения).
-11. Tombstone-защита: update-op к tombstone-сущности -> `rejected
+11. Tombstone-защита действует для любой write-op (`intent: 'add'`
+    и `'update'`): запись в tombstone-сущность -> `rejected
     TOMBSTONED`, если op не является явным повторным добавлением
-    (`revive: true`, пользовательское действие). Это отличает намеренное
+    (`revive: true`, пользовательское действие); `intent: 'add'` не обходит
+    tombstone-защиту - создание/перезапись применяются только к сущностям,
+    не являющимся tombstone (CodeRabbit PR #8 round 11). Это отличает намеренное
     добавление от устаревшей оффлайн-правки и не даёт push-before-pull
     воскрешать удалённое; отклонение не требует `baseSeq`. Revival
     привязан к tombstone, который видел пользователь: revive-op несёт seq
@@ -230,6 +247,23 @@ QR (ADR-021).
     видимыми на семейном экране до вступления скрытия в силу и не
     «воскрешаются» после смены видимости (ADR-020 item 16; CodeRabbit
     PR #8 round 9-10).
+15. Серверный гейт видимости на коммите (CWE-367, CodeRabbit PR #8
+    round 11): клиентская push-time проверка из правила 14 не является
+    гарантией. Сервер в одной транзакции с коммитом profile data op'а
+    проверяет текущий `familyVisible` целевого профиля: если `true` и у op
+    нет валидного `consentToken` (привязан к аккаунту и профилю, короткий
+    TTL, выдан backend'ом при подтверждении видимости в момент пуша) ->
+    `rejected PROFILE_VISIBLE_REQUIRES_CONSENT`; проверка и коммит
+    атомарны (без TOCTOU-окна). Путь восстановления клиента: при таком
+    отклонении op остаётся в удержании (durable hold, не отбрасывается),
+    пользователь подтверждается повторно, op пушится заново со свежим
+    токеном.
+16. Каскад восстановления профиля (CodeRabbit PR #8 round 11): revival
+    tombstone профиля в пределах retention каскаден на сервере: в той же
+    транзакции сервер воскрешает все tombstone-записи с этим `profileId`,
+    не вычищенные purge'ом (идентификация: `profile_id` + `deleted=true`);
+    записи, вычищенные до восстановления, не восстанавливаются
+    (ADR-020 item 13).
 
 ## Контракт `/v1/pairing/*` (QR)
 

@@ -81,7 +81,9 @@ Approved. Decisions приняты в рамках Phase 0 плана
    иначе `rejected STALE_REVIVAL` (CodeRabbit PR #8 round 3).
 5. **Device outbox**: ops с `opId` (uuid), ретраи с backoff, `nextAttemptAt`;
    push батчами; локальный `syncState.cursor` двигается только по ответам
-   сервера. Реплей сохраняет последовательные правки одной сущности: после
+   сервера (cursor в ответе push - информационный: двигать курсор дальше
+   изменений, не доставленных pull'ом, запрещено - сначала pull
+   промежуточных изменений, CodeRabbit PR #8 round 11). Реплей сохраняет последовательные правки одной сущности: после
    применения правки (seq S) последующие правки той же сущности ребейзят
    `baseSeq` на S (CodeRabbit PR #8 round 3). Исключение (CodeRabbit
    PR #8 round 7): revival-op'ы (`revive: true`) не ребейзят - сохраняют
