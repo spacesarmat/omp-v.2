@@ -159,7 +159,7 @@
 ```
 profiles   key: profileId (uuid; FAMILY_PROFILE_ID — виртуальный семейный экран)
            fields: name, kind(adult|kids|family), avatar, maturityRating,
-                   familyVisible, pinHash?, createdAt, deleted, seq
+                   familyVisible, pinHash?, dataEpoch?, createdAt, deleted, seq
 
 progress   key: (profileId, mediaType, tmdbId, season, episode)
            fields: positionMs, durationMs, completed, updatedAt(serverSeq)
@@ -189,7 +189,7 @@ Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`, `favorites`, `ra
 
 - `meta`: `{ key: "schemaVersion" | "accountId" | "deviceId" | "activeProfileId", value }`.
 - `profiles`: синхронизируемая копия профилей; `activeProfileId` хранится только в `meta` и не синхронизируется.
-- `outbox`: `{ opId, entity, entityKey, fields, deleted, clientTime, attempts, nextAttemptAt }`.
+- `outbox`: `{ opId, entity, entityKey, fields, deleted, intent?, revive?, baseSeq?, profileDataEpoch?, clientTime, attempts, nextAttemptAt }`; `intent`/`revive`/`baseSeq` сохраняются для revival-операций (правила revive ниже), `profileDataEpoch` - `dataEpoch` профиля, известный устройству на момент постановки op'а в outbox (progress/history: обязательно, правило 2 ниже).
 - `syncState`: `{ accountId, cursor, lastSyncAt, fullResyncRequired }`.
 - `torrserverSources` (device-local): `{ sourceId, kind: "local"|"lan"|"cloud", instanceName, baseUrl, discovery: "manual"|"mdns"|"loopback", version, basicUser, secretRef, tlsFingerprint, lastSeenAt, label }`. Сам пароль — в Keychain/Keystore, не в IndexedDB. URL-адреса по умолчанию не синхронизируются (открытое решение); пароли — никогда.
 - `torrents`: синхронизируемая библиотека; `infohash` — первичный ключ, `metadataConflict` выставляется сервером при расхождении метаданных.
@@ -640,7 +640,7 @@ export class SyncEngine {
 
 ### Task 3.1: Push с идемпотентностью
 
-- [ ] Тест: 3 ops → один push; `applied` → ack и удаление из outbox; `conflict` → применяется `server`-состояние, op удаляется; `rejected` → op удаляется с логом причины; сеть упала → ops остаются, `attempts++`, backoff растёт экспоненциально.
+- [ ] Тест: 3 ops → один push; `applied` → ack и удаление из outbox; `conflict` → применяется `server`-состояние, op удаляется; `rejected` → обработка по коду: `PROFILE_VISIBLE_REQUIRES_CONSENT` → op остаётся в удержании outbox до согласия (токен через `POST /v1/sync/consent`); `PROFILE_DATA_STALE_EPOCH` → op остаётся в удержании и разрешается по правилу 2 (op, записанный после первого pull, либо восстановленный профиль → явный выбор пользователя сохранить/отбросить; op, записанный до первого pull, при подтверждённом tombstone → удаляется); прочие rejected → op удаляется с логом причины; сеть упала → ops остаются, `attempts++`, backoff растёт экспоненциально.
 - [ ] Run → PASS.
 
 ### Task 3.2: Pull и применение
