@@ -1,0 +1,74 @@
+/*
+ * Design tokens - single source of CSS values for the OMP client.
+ * Source of truth: Penpot "OMP" file, token set "Global".
+ * Value table: client mobile TZ section 5.4 (that document's docs-PR is
+ * pending; splash plan Task 1.2 carries the 1:1 values). Penpot-first order
+ * respected: Penpot tokens color.logo / color.logoAccent were created before
+ * this file (splash TZ section 4; splash plan Task 0.1 evidence, 2026-12-10).
+ *
+ * Naming: kebab-case variables, omp prefix, categories color / radius /
+ * spacing / font / weight. Token NAMES beyond the splash-referenced ones are
+ * a reconstruction: the authoritative name table (mobile TZ 5.4) is not in
+ * the repo yet, so names follow the plan's usage sites (bg, text, muted,
+ * active, spacing-2/3/4, font-xs/md/2xl/base, weight-semibold) and stay
+ * monotonic over the 1:1 value table. Font-size md = 11px is anchored by
+ * splash TZ section 5.1 (tagline 11px). When the mobile TZ docs-PR lands,
+ * reconcile names there if they differ (values are authoritative here).
+ */
+:root {
+  /* Color (7) - mobile TZ 5.4 table. */
+  --omp-color-bg: #101115;
+  --omp-color-surface: #181b22;
+  --omp-color-text: #eeeeee;
+  --omp-color-muted: #9aa1ab;
+  --omp-color-active: #3add83;
+  --omp-color-important: #f5b700;
+  --omp-color-button-text: #101115;
+
+  /* Color - logo. Penpot tokens (owner-confirmed names): color.logo,
+     Penpot ID 3f1dcd51-11fe-802e-8009-1270f94931de; color.logoAccent,
+     Penpot ID 3f1dcd51-11fe-802e-8009-128f8acd4570. Splash-specific
+     addition to the 1:1 table, owner-approved 2026-12-10. */
+  --omp-color-logo: #e8eaf0;
+  --omp-color-logoAccent: #f5b700;
+
+  /* Border radius (8) - mobile TZ 5.4 table: 2/4/6/8/9/11/16/20 px.
+     The retry button (plan Task 1.3) uses the largest radius: on a
+     touch-target-height button (>= 40 px, mobile TZ section 6) the
+     border-radius clamps to half the height, rendering a full pill. */
+  --omp-radius-xs: 2px;
+  --omp-radius-sm: 4px;
+  --omp-radius-md: 6px;
+  --omp-radius-lg: 8px;
+  --omp-radius-xl: 9px;
+  --omp-radius-2xl: 11px;
+  --omp-radius-3xl: 16px;
+  --omp-radius-4xl: 20px;
+
+  /* Spacing (6) - mobile TZ 5.4 table: 4/6/8/12/16/20 px. */
+  --omp-spacing-1: 4px;
+  --omp-spacing-2: 6px;
+  --omp-spacing-3: 8px;
+  --omp-spacing-4: 12px;
+  --omp-spacing-5: 16px;
+  --omp-spacing-6: 20px;
+
+  /* Font size (7) - mobile TZ 5.4 table: 9/10/11/12/14/16/20 px.
+     Splash usage: xs = version, md = tagline (11 px per splash TZ 5.1),
+     base = retry button, 2xl = title (largest, splash title). */
+  --omp-font-xs: 9px;
+  --omp-font-sm: 10px;
+  --omp-font-md: 11px;
+  --omp-font-base: 12px;
+  --omp-font-lg: 14px;
+  --omp-font-xl: 16px;
+  --omp-font-2xl: 20px;
+
+  /* Font weight (2) - mobile TZ 5.4 table: 400/600.
+     Owner decision 2026-12-10 (splash plan decision 25): the splash title
+     uses Roboto Bold 700 from the font bundle; the semibold weight token
+     stays defined for client TZ screens and is NOT applied to the splash
+     title (see styles.css comment). */
+  --omp-weight-regular: 400;
+  --omp-weight-semibold: 600;
+}
