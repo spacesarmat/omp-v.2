@@ -200,10 +200,10 @@ export function formatVersion(raw: string): string; // «v{semver}» (ТЗ §3)
 
 **Files:** Create `apps/client/src/splash/phase.test.ts`, `apps/client/src/version.test.ts`.
 
-- [ ] **Решение владельца, 2026-12-10 (открытый вопрос 4 закрыт, решение 27):** никаких новых зависимостей — vitest-тесты логики (fake timers) + grep-проверки CSS/классов + ручной чеклист по 10 критериям приёмки (Task 3.3); @testing-library/preact и happy-dom НЕ вводятся (в репозитории нет прецедента jsdom/happy-dom — tests/integration — чистый vitest). DOM-критерии (классы, aria, фокус) проверяются grep + ручным чеклистом (Task 3.3); логические — юнит-тесты с fake timers.
-- [ ] phase.test.ts (vitest fake timers): init resolved до 10 с → 'ready' (через 'leaving'); нет ответа 10 с → 'error' (критерий приёмки 8); `retry()` после ошибки → 'initializing' + новый таймер + init вызван повторно; init rejected → 'error'; `dispose()` отменяет таймер (после dispose нет переходов состояния); параметр timeoutMs соблюдается (например, 500 мс); поздний resolve устаревшей попытки (таймаут истёк, запущена повторная попытка, новый init ещё не завершён) → без переходов состояния; поздний reject устаревшей попытки → игнорируется, состояние 'error' не наступает.
-- [ ] version.test.ts: formatVersion('1.0.0') → 'v1.0.0'; формат «v» + semver (regex).
-- [ ] Run: `pnpm --filter @omp/client test` → PASS. Критерий приёмки ТЗ: #8.
+- [x] **Решение владельца, 2026-12-10 (открытый вопрос 4 закрыт, решение 27):** никаких новых зависимостей — vitest-тесты логики (fake timers) + grep-проверки CSS/классов + ручной чеклист по 10 критериям приёмки (Task 3.3); @testing-library/preact и happy-dom НЕ вводятся (в репозитории нет прецедента jsdom/happy-dom — tests/integration — чистый vitest). DOM-критерии (классы, aria, фокус) проверяются grep + ручным чеклистом (Task 3.3); логические — юнит-тесты с fake timers.
+- [x] phase.test.ts (vitest fake timers): init resolved до 10 с → 'ready' (через 'leaving'); нет ответа 10 с → 'error' (критерий приёмки 8); `retry()` после ошибки → 'initializing' + новый таймер + init вызван повторно; init rejected → 'error'; `dispose()` отменяет таймер (после dispose нет переходов состояния); параметр timeoutMs соблюдается (например, 500 мс); поздний resolve устаревшей попытки (таймаут истёк, запущена повторная попытка, новый init ещё не завершён) → без переходов состояния; поздний reject устаревшей попытки → игнорируется, состояние 'error' не наступает.
+- [x] version.test.ts: formatVersion('1.0.0') → 'v1.0.0'; формат «v» + semver (regex).
+- [x] Run: `pnpm --filter @omp/client test` → PASS. Критерий приёмки ТЗ: #8.
 
 ## План 2 — Нативные слои (технические спецификации; скаффолды пусты)
 
