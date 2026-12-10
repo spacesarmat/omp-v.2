@@ -1,0 +1,131 @@
+// App shell (app shell plan Task 6). Replaces the <main /> placeholder
+// once wired into App (Task 8): navigation (NavBar) + active screen +
+// mobile FAB. Layout (bottom bar / side bar / top rail) is owned by CSS
+// via [data-omp-platform]; this component owns input routing only.
+//
+// Input model per PlatformAdapter.input (platform.ts, decisions 1-2):
+// - touch (mobile): taps; FAB "MOE" -> mine route.
+// - pointer-keyboard (desktop): native Tab/Shift+Tab and Enter/Space on
+//   the focused button; Escape = back.
+// - d-pad (TV): ArrowLeft/Right move the focus ring (wrap), Enter opens
+//   the focused item, Escape = back. webOS Back button codes (8/461) are
+//   deferred to the TV device verification slice (plan Task 6/risk).
+//
+// State: router and focus are pure stores (router.ts, focus.ts); Shell
+// mirrors them into useState for rendering. The settings store is read
+// per render for the current language; re-render on language change is
+// driven by App recreating the translator (settings subscription).
+//
+// No unit tests (owner decision: no DOM test libraries); verification is
+// typecheck + build + the Task 8 manual matrix.
+
+import { useEffect, useState } from 'preact/hooks';
+import type { FocusModel } from '../navigation/focus';
+import type { RouteId, Router } from '../navigation/router';
+import { ROUTE_IDS } from '../navigation/router';
+import type { Platform, PlatformAdapter } from '../platform/platform';
+import type { Language, SettingsStore } from '../settings/settings';
+import type { Translate } from '../i18n/i18n';
+import { NavBar } from './NavBar';
+import { StubScreen } from './StubScreen';
+import { SettingsScreen } from './SettingsScreen';
+
+// Structural subset of KeyboardEvent: avoids coupling to Preact's JSX
+// event type names (repo style: Splash.tsx uses inline handlers only).
+interface KeyLikeEvent {
+  key: string;
+  preventDefault(): void;
+}
+
+export interface ShellProps {
+  platform: Platform;
+  adapter: PlatformAdapter;
+  router: Router;
+  focus: FocusModel;
+  settings: SettingsStore;
+  translate: Translate;
+}
+
+function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
+  if (props.adapter.input === 'd-pad') {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      props.focus.move(event.key === 'ArrowRight' ? 1 : -1);
+    } else if (event.key === 'Enter') {
+      const target = ROUTE_IDS[props.focus.current()];
+      if (target) {
+        props.router.go(target);
+      }
+    } else if (event.key === 'Escape') {
+      props.router.back();
+    }
+  } else if (props.adapter.input === 'pointer-keyboard') {
+    // Tab/Shift+Tab focus movement and Enter/Space activation are native
+    // button behavior; the shell only adds Escape = back.
+    if (event.key === 'Escape') {
+      props.router.back();
+    }
+  }
+  // touch (mobile): no keyboard handling in v1.
+}
+
+export function Shell(props: ShellProps) {
+  const [route, setRoute] = useState<RouteId>(props.router.current());
+  const [focusIndex, setFocusIndex] = useState<number>(props.focus.current());
+
+  useEffect(() => {
+    const unsubscribeRoute = props.router.subscribe(setRoute);
+    const unsubscribeFocus = props.focus.subscribe(setFocusIndex);
+    return () => {
+      unsubscribeRoute();
+      unsubscribeFocus();
+    };
+  }, [props.router, props.focus]);
+
+  const showFocus = props.adapter.input === 'd-pad';
+  const language: Language = props.settings.get().language;
+
+  return (
+    <div
+      class="omp-shell"
+      onKeyDown={(event: KeyLikeEvent) => {
+        handleKeyDown(props, event);
+      }}
+    >
+      <NavBar
+        route={route}
+        focusIndex={focusIndex}
+        showFocus={showFocus}
+        translate={props.translate}
+        onSelect={(id: RouteId) => {
+          props.router.go(id);
+        }}
+      />
+      {props.platform === 'mobile' && (
+        <button
+          type="button"
+          class="omp-fab"
+          onClick={() => {
+            props.router.go('mine');
+          }}
+        >
+          {props.translate('fab.mine')}
+        </button>
+      )}
+      <main class="omp-main">
+        {route === 'settings' ? (
+          <SettingsScreen
+            settings={props.settings}
+            language={language}
+            translate={props.translate}
+          />
+        ) : (
+          <StubScreen
+            title={props.translate('nav.' + route)}
+            body={props.translate('screen.stub')}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

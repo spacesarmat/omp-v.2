@@ -17,6 +17,7 @@ type Catalog = Record<string, string>;
 
 export const catalogs: Record<Language, Catalog> = {
   ru: {
+    'nav.label': 'Разделы',
     'nav.catalog': 'Каталог',
     'nav.new': 'Новинки',
     'nav.mine': 'Моё',
@@ -29,6 +30,7 @@ export const catalogs: Record<Language, Catalog> = {
     'settings.language.en': 'English',
   },
   en: {
+    'nav.label': 'Sections',
     'nav.catalog': 'Catalog',
     'nav.new': 'New',
     'nav.mine': 'My',
