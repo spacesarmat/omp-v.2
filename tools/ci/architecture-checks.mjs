@@ -24,6 +24,9 @@ const SKIP_DIRS = new Set([
 const ALLOWED_TOP_DIRS = new Set([
   'apps', 'backend', 'contracts', 'core', 'docs', 'examples',
   'infrastructure', 'modules', 'platform', 'plugins', 'tests', 'tools',
+  // test-app: device test harness for the catalog mockup (PR #18);
+  // not part of the product runtime, excluded from product structure.
+  'test-app',
 ]);
 
 let failures = 0;
