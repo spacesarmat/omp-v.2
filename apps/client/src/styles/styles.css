@@ -125,6 +125,31 @@ body {
   margin-bottom: var(--omp-spacing-3);
 }
 
+/*
+ * Logo SVG part colors (plan Task 1.4, ledger ruling R4): token fills for
+ * the inline SVG in Splash.tsx. var() inside SVG presentation attributes
+ * is not a verified mechanism on the Chromium 53/56 baseline (it resolves
+ * on modern Chromium, but the TV baseline cannot be checked here), and
+ * inline styles are forbidden (mobile TZ 5.2 rule 1), so part colors live
+ * here as BEM classes (mobile TZ 5.1: styles.css carries all classes).
+ * Values are the Penpot tokens color.logoAccent and color.logo - identical
+ * to the logo.svg literals, so rendering is 1:1 (TZ splash 4: zero hex
+ * literals outside tokens.css; this file stays hex-free).
+ */
+.omp-splash__logo-frame {
+  fill: none;
+  stroke: var(--omp-color-logoAccent);
+}
+
+.omp-splash__logo-perf {
+  fill: var(--omp-color-logoAccent);
+}
+
+.omp-splash__logo-play {
+  fill: var(--omp-color-logo);
+  stroke: var(--omp-color-logo);
+}
+
 .omp-splash__title {
   /* h1 reset + stack spacing (plan Task 1.3: margin-bottom spacing-2). */
   margin: 0 0 var(--omp-spacing-2);
