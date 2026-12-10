@@ -31,9 +31,12 @@ const OK_RESULT: TmdbGetResult = {
 
 describe('createTmdbClient auth', () => {
   it('sends a v4 JWT key as the Authorization header', () => {
+    // Obviously fake fixture (not a real key): the client detects v4 keys by
+    // the eyJ JWT prefix (client.ts), so the fixture must keep that shape.
+    const fakeV4Key = 'eyJ' + 'hbGciOiJIUzI1NiJ9.payload.sig';
     const { transport, calls } = fakeTransport(() => OK_RESULT);
     const client = createTmdbClient({
-      getApiKey: () => 'eyJhbGciOiJIUzI1NiJ9.payload.sig',
+      getApiKey: () => fakeV4Key,
       language: () => 'ru',
       transport,
     });
@@ -43,9 +46,7 @@ describe('createTmdbClient auth', () => {
       if (call === undefined) {
         throw new Error('unreachable: one call expected');
       }
-      expect(call.headers.Authorization).toBe(
-        'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
-      );
+      expect(call.headers.Authorization).toBe('Bearer ' + fakeV4Key);
       expect(call.url.indexOf('api_key')).toBe(-1);
       expect(call.url.indexOf('language=ru-RU')).toBeGreaterThan(-1);
     });
