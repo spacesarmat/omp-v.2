@@ -91,6 +91,9 @@ export function Shell(props: ShellProps) {
   // there never bubble through .omp-shell - the manual TV matrix caught
   // dead arrow keys this way. A window listener receives every key
   // regardless of where focus is. (ruling, app shell plan Task 8)
+  // Deps are the stable stores (created once in App; the adapter is
+  // memoized there), so the listener attaches once and handleKeyDown's
+  // closure reads only these stable references. (review finding)
   useEffect(() => {
     function onWindowKeyDown(event: KeyboardEvent) {
       handleKeyDown(props, event);
@@ -99,7 +102,7 @@ export function Shell(props: ShellProps) {
     return () => {
       window.removeEventListener('keydown', onWindowKeyDown);
     };
-  }, [props]);
+  }, [props.adapter, props.router, props.focus]);
 
   const showFocus = props.adapter.input === 'd-pad';
   const language: Language = props.settings.get().language;

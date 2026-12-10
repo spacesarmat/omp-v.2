@@ -102,15 +102,17 @@ export function createSettingsStore(
       }
       const changed = next.language !== state.language;
       state = next;
-      if (storage) {
-        try {
-          storage.setItem(key, JSON.stringify({ language: state.language }));
-        } catch (error) {
-          // Private mode / full storage: state stays in memory only.
-          void error;
-        }
-      }
       if (changed) {
+        // Review finding (app shell): persist only on an actual change -
+        // a no-op set must not rewrite storage.
+        if (storage) {
+          try {
+            storage.setItem(key, JSON.stringify({ language: state.language }));
+          } catch (error) {
+            // Private mode / full storage: state stays in memory only.
+            void error;
+          }
+        }
         for (let i = 0; i < listeners.length; i += 1) {
           const listener = listeners[i];
           if (listener) {

@@ -81,6 +81,28 @@ describe('createSettingsStore', () => {
     expect(createSettingsStore({ storage }).get().language).toBe('en');
   });
 
+  it('does not rewrite storage when the value is unchanged', () => {
+    // Review finding (app shell): a no-op set must not touch localStorage.
+    const storage = fakeStorage();
+    let writes = 0;
+    const counting = {
+      getItem(key: string) {
+        return storage.getItem(key);
+      },
+      setItem(key: string, value: string) {
+        writes += 1;
+        storage.setItem(key, value);
+      },
+    };
+    const store = createSettingsStore({ storage: counting });
+    store.set({ language: 'ru' });
+    expect(writes).toBe(0);
+    store.set({ language: 'en' });
+    expect(writes).toBe(1);
+    store.set({ language: 'en' });
+    expect(writes).toBe(1);
+  });
+
   it('a throwing storage never breaks the store', () => {
     const throwing = {
       getItem() {

@@ -68,7 +68,12 @@ export function App(props: AppProps) {
   }, [settings]);
 
   const translate = useMemo(() => createTranslator(language), [language]);
-  const adapter = getAdapter(props.platform);
+  // Memoized so the adapter identity is stable across re-renders: Shell's
+  // window-keydown listener depends on it (review finding).
+  const adapter = useMemo(
+    () => getAdapter(props.platform),
+    [props.platform],
+  );
 
   return (
     <>

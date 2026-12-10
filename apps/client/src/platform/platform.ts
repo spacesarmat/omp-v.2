@@ -15,6 +15,11 @@ export type Platform = 'mobile' | 'desktop' | 'tv';
 
 export interface PlatformAdapter {
   input: 'touch' | 'pointer-keyboard' | 'd-pad';
+  // Declarative nav layout per platform (plan Task 1). Not consumed by
+  // TS code in the skeleton: the layout is owned by CSS via
+  // [data-omp-platform] selectors (styles.css, desktop.css, tv.css), and
+  // Shell branches on `input` only. Kept as the canonical description for
+  // future JS consumers (runtime bridge, native hosts) - review finding.
   navLayout: 'bottom-bar' | 'side-bar' | 'top-rail';
 }
 
