@@ -97,6 +97,24 @@
 }
 
 /*
+ * Icon nav is mobile-only (owner decision 2026-12-11): the TV top rail
+ * keeps text labels (TV TZ) - hide the icons/logo, restore the label
+ * span. justify-content: flex-start undoes the mobile icon centering.
+ */
+[data-omp-platform="tv"] .omp-nav__item {
+  justify-content: flex-start;
+}
+
+[data-omp-platform="tv"] .omp-nav__icon,
+[data-omp-platform="tv"] .omp-nav__logo-icon {
+  display: none;
+}
+
+[data-omp-platform="tv"] .omp-nav__label {
+  display: inline;
+}
+
+/*
  * Focus ring (TV TZ 5.2): 3px --omp-color-active on the item the focus
  * model marks (NavBar data-focused). DOM :focus is not styled here: the
  * remote has no focus-visible semantics and the ring must be visible on

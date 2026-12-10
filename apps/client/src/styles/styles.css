@@ -336,6 +336,11 @@ body {
   border: 0;
   background: none;
   color: var(--omp-color-muted);
+  /* Icon nav (owner decision 2026-12-11): center the inline SVG in the
+     bar cell. Desktop/tv restore text labels in their overrides. */
+  display: flex;
+  align-items: center;
+  justify-content: center;
   /* Buttons do not inherit the font stack by default (splash retry
      precedent). */
   font-family: inherit;
@@ -344,11 +349,67 @@ body {
   cursor: pointer;
 }
 
+/*
+ * Icon nav (owner decision 2026-12-11): the mobile bottom bar renders
+ * owner-supplied inline-SVG icons (nav-icons.tsx, 24x24 viewBox,
+ * stroke=currentColor) instead of text labels. Derived: 24x24 matches the
+ * asset viewBox. The label span stays in the DOM for desktop/tv (their
+ * overrides flip visibility) and for future text modes.
+ */
+.omp-nav__icon {
+  display: block;
+  width: 24px;
+  height: 24px;
+}
+
+/* Hidden on mobile: the button aria-label carries the accessible name
+   (display:none removes the text from assistive tech as well). */
+.omp-nav__label {
+  display: none;
+}
+
+/*
+ * App logo in the nav (owner decision 2026-12-11): Splash geometry 1:1 at
+ * nav scale. Derived: 36x36 box - the logo content occupies 72x56 of the
+ * 100x100 viewBox, so the visible mark is ~26x20, balanced against the
+ * 24px icons inside the 56px bar.
+ */
+.omp-nav__logo-icon {
+  display: block;
+  width: 36px;
+  height: 36px;
+}
+
+/* Logo part colors (splash precedent, styles.css logo block): tokens
+   only, no hex here, no var() in SVG presentation attributes. */
+.omp-nav-logo__frame {
+  fill: none;
+  stroke: var(--omp-color-logoAccent);
+}
+
+.omp-nav-logo__perf {
+  fill: var(--omp-color-logoAccent);
+}
+
+.omp-nav-logo__play {
+  fill: var(--omp-color-logo);
+  stroke: var(--omp-color-logo);
+}
+
 /* Owner decision 2026-12-10: the active nav item is gold (important),
-   not the green active token (device test showed green on S21). */
+   not the green active token (device test showed green on S21). Icons
+   inherit the gold through currentColor. */
 .omp-nav__item--active {
   color: var(--omp-color-important);
   font-weight: var(--omp-weight-semibold);
+}
+
+/* Active logo: the play triangle turns gold (same active=gold rule as
+   the icons; frame/perf keep their gold brand color). Assistant
+   decision 2026-12-11 - owner may adjust. */
+.omp-nav__item--active .omp-nav-logo__play {
+  fill: var(--omp-color-logoAccent);
+  stroke: var(--omp-color-logoAccent);
 }
 
 /*

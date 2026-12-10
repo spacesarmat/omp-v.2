@@ -39,6 +39,21 @@
   flex: 0 0 auto;
   padding: var(--omp-spacing-4) var(--omp-spacing-5);
   text-align: left;
+  /* Undo the mobile icon centering: sidebar text stays left-aligned. */
+  justify-content: flex-start;
+}
+
+/*
+ * Icon nav is mobile-only (owner decision 2026-12-11): the desktop side
+ * bar keeps text labels - hide the icons/logo, restore the label span.
+ */
+[data-omp-platform="desktop"] .omp-nav__icon,
+[data-omp-platform="desktop"] .omp-nav__logo-icon {
+  display: none;
+}
+
+[data-omp-platform="desktop"] .omp-nav__label {
+  display: inline;
 }
 
 [data-omp-platform="desktop"] .omp-nav__item:hover {
