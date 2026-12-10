@@ -213,31 +213,31 @@ export function formatVersion(raw: string): string; // «v{semver}» (ТЗ §3)
 
 **Files (создаются при появлении host-скаффолда):** `apps/android/app/src/main/res/values/themes.xml`, `apps/android/app/src/main/res/drawable/omp_splash_logo.xml`, `apps/android/app/src/main/AndroidManifest.xml` (тема), Activity (выход из splash-анимации).
 
-- [ ] Зависимость: `androidx.core:core-splashscreen` (стабильная ветка 1.x; точная версия фиксируется при реализации) — ТЗ §2.1.
-- [ ] Тема: parent Theme.SplashScreen; `windowSplashScreenBackground` = #101115 (зеркало --omp-color-bg: нативный слой не потребляет CSS-переменные — значение дублируется с комментарием «источник: tokens.css»; риск 3); `windowSplashScreenAnimatedIcon` = vector drawable логотипа из `apps/client/src/assets/logo.svg` (существующий бренд, новый дизайн запрещён — ТЗ §3); postSplashScreenTheme → тема приложения.
-- [ ] Выход: `setKeepOnScreenCondition` удерживает splash до сигнала готовности WebView (bridge), затем условие снимается → exit-анимация → splash удаляется через `setOnExitAnimationListener` / `SplashScreenView.remove()` — ТЗ §2.1: слой закрывает разрыв до инициализации UI.
-- [ ] Минимальные версии (ТЗ §2.2, решение владельца 2026-12-09): Android 12+ (API 31) Phone; Android 8+ (API 26) TV-приставки — те же слои (правило устройств ТЗ §2.2).
-- [ ] Примечание Android 12+: системный splash налагает собственную анимацию — compat-библиотека + windowSplashScreenBackground закрывают белую вспышку (критерий приёмки 9).
+- [x] Зависимость: `androidx.core:core-splashscreen` (стабильная ветка 1.x; точная версия фиксируется при реализации) — ТЗ §2.1.
+- [x] Тема: parent Theme.SplashScreen; `windowSplashScreenBackground` = #101115 (зеркало --omp-color-bg: нативный слой не потребляет CSS-переменные — значение дублируется с комментарием «источник: tokens.css»; риск 3); `windowSplashScreenAnimatedIcon` = vector drawable логотипа из `apps/client/src/assets/logo.svg` (существующий бренд, новый дизайн запрещён — ТЗ §3); postSplashScreenTheme → тема приложения.
+- [x] Выход: `setKeepOnScreenCondition` удерживает splash до сигнала готовности WebView (bridge), затем условие снимается → exit-анимация → splash удаляется через `setOnExitAnimationListener` / `SplashScreenView.remove()` — ТЗ §2.1: слой закрывает разрыв до инициализации UI.
+- [x] Минимальные версии (ТЗ §2.2, решение владельца 2026-12-09): Android 12+ (API 31) Phone; Android 8+ (API 26) TV-приставки — те же слои (правило устройств ТЗ §2.2).
+- [x] Примечание Android 12+: системный splash налагает собственную анимацию — compat-библиотека + windowSplashScreenBackground закрывают белую вспышку (критерий приёмки 9).
 - [ ] Verification: ревью спецификации против ТЗ §2.1/§2.2; на устройстве (после скаффолда): запись холодного запуска — нет белого кадра (критерий приёмки 9), чеклист Task 3.3.
 
 ### Task 2.2: iOS — LaunchScreen (статичный, нативный слой)
 
 **Files (при появлении скаффолда):** `apps/ios/.../LaunchScreen.storyboard` (или эквивалент), image asset логотипа.
 
-- [ ] LaunchScreen: фон #101115 (зеркало --omp-color-bg, то же примечание о синхронизации, что в Task 2.1); логотип по центру (asset из logo.svg); статичный — системное ограничение: системный launch screen не анимируется и не содержит индикаторов (ТЗ §2.1/§3.1 фаза 1).
-- [ ] Минимальная версия: iOS 16+ («не меньше 16» — ТЗ §2.2, решение владельца).
-- [ ] Фаза 1 (cold start) показывает только нативный слой; фаза 2 и все 5 элементов — in-UI splash (shared-компонент, Task 1.4).
-- [ ] Шрифты (ТЗ шрифтов `docs/superpowers/specs/2026-12-09-tz-fonts.md`, п.2 — iOS включён решением владельца 2026-12-09): Roboto 400/500/700 в бандле iOS-приложения (Info.plist `UIAppFonts`) — указание владельца 2026-12-09; тот же запрет сетевых загрузок (п.3/18); fallback с поддержкой кириллицы (п.9); shared-UI (WebView) получает шрифты из веб-бандла apps/client; верификация рендеринга кириллицы/латиницы на iOS 16+ (критерии 12/13/18/22 ТЗ шрифтов) — device-шаг Task 3.3.
+- [x] LaunchScreen: фон #101115 (зеркало --omp-color-bg, то же примечание о синхронизации, что в Task 2.1); логотип по центру (asset из logo.svg); статичный — системное ограничение: системный launch screen не анимируется и не содержит индикаторов (ТЗ §2.1/§3.1 фаза 1).
+- [x] Минимальная версия: iOS 16+ («не меньше 16» — ТЗ §2.2, решение владельца).
+- [x] Фаза 1 (cold start) показывает только нативный слой; фаза 2 и все 5 элементов — in-UI splash (shared-компонент, Task 1.4).
+- [x] Шрифты (ТЗ шрифтов `docs/superpowers/specs/2026-12-09-tz-fonts.md`, п.2 — iOS включён решением владельца 2026-12-09): Roboto 400/500/700 в бандле iOS-приложения (Info.plist `UIAppFonts`) — указание владельца 2026-12-09; тот же запрет сетевых загрузок (п.3/18); fallback с поддержкой кириллицы (п.9); shared-UI (WebView) получает шрифты из веб-бандла apps/client; верификация рендеринга кириллицы/латиницы на iOS 16+ (критерии 12/13/18/22 ТЗ шрифтов) — device-шаг Task 3.3.
 - [ ] Verification: ревью спецификации; на устройстве после скаффолда: нет белой вспышки между запуском ОС и in-UI splash (критерий приёмки 9); рендеринг шрифтов на iOS 16+ (критерии 12/13/18/22 ТЗ шрифтов).
 
 ### Task 2.3: Desktop — фон окна Tauri (против белой вспышки)
 
 **Files (при появлении скаффолда):** `apps/desktop/src-tauri/tauri.conf.json`.
 
-- [ ] Фон окна = #101115 (зеркало --omp-color-bg): конфигурация окна Tauri 2 (`backgroundColor`, hex) — **решение ассистента**: точный механизм уточняется при реализации (если backgroundColor недоступен на платформе — fallback: прозрачное окно + фон body из styles.css, Task 1.3).
-- [ ] In-UI splash — единственный UI-слой на desktop (ТЗ §2.1/§5).
-- [ ] Минимальная версия: Windows 11 (ТЗ §2.2, решение владельца); macOS/Linux не заданы — примечание без блокировки (ТЗ §2.2/§8.1).
-- [ ] Скаффолд-состояние: apps/desktop — только README.md; Tauri runtime не реализован (desktop-ТЗ §8).
+- [x] Фон окна = #101115 (зеркало --omp-color-bg): конфигурация окна Tauri 2 (`backgroundColor`, hex) — **решение ассистента**: точный механизм уточняется при реализации (если backgroundColor недоступен на платформе — fallback: прозрачное окно + фон body из styles.css, Task 1.3).
+- [x] In-UI splash — единственный UI-слой на desktop (ТЗ §2.1/§5).
+- [x] Минимальная версия: Windows 11 (ТЗ §2.2, решение владельца); macOS/Linux не заданы — примечание без блокировки (ТЗ §2.2/§8.1).
+- [x] Скаффолд-состояние: apps/desktop — только README.md; Tauri runtime не реализован (desktop-ТЗ §8).
 - [ ] Verification: ревью спецификации; ручной тест на Windows 11 (VM): запись холодного запуска — нет белой вспышки; минимальная версия Win11 зафиксирована.
 
 ### Task 2.4: TV — только in-UI splash (нативного слоя нет)
@@ -246,15 +246,15 @@ export function formatVersion(raw: string): string; // «v{semver}» (ТЗ §3)
 
 **Основание:** ТЗ splash §2.1/§5 + блоки владельца «OMP v.2 — LG webOS 4.0» (89 пунктов) и «OMP v.2 — Samsung Tizen 4.0» (143 пункта), владелец 2026-12-09 (будет Приложением A splash-ТЗ): webOS 4.0 пункты 23–32 (интерфейс), Tizen 4.0 пункты 28–41 (интерфейс), блоки производительности (webOS 62–69, Tizen 94–104), уточнение Tizen-блока (Chromium M56).
 
-- [ ] TV — только shared in-UI splash (ТЗ §2.1/§5): нативного слоя нет; начало — запуск Web App, конец — готовность первого интерактивного экрана.
-- [ ] Safe zone 5%: padding var(--omp-tv-safe) (tv.css, Task 1.5) — критерий приёмки 10; кросс-маппинг: webOS 30 (читаемость с 2–3 м), Tizen 37/39 (читаемость, корректное масштабирование 1920×1080/3840×2160).
-- [ ] Состояние ошибки: D-pad-фокус на «Повторить» (focus-ring; Task 1.4) — критерий приёмки 10; кросс-маппинг: webOS 24/25/27/28 (пульт, D-pad, выделение активного элемента, предсказуемый фокус), Tizen 29/30/34/35; splash вне состояния ошибки неинтерактивен (фокусируемых элементов нет).
-- [ ] Типографика TV: --omp-tv-font-scale 1.75 (tv.css; TV-ТЗ §5.3).
-- [ ] Минимизация тяжёлых анимаций: webOS 31 / Tizen 40 усиливают ТЗ splash §5.1 (reduced-motion) и TV-ТЗ §5.3 (анимации только transform/opacity): спиннер — одна CSS-анимация на transform; reduced-motion — статичное кольцо (решение 6).
-- [ ] Шрифты на ТВ (ТЗ шрифтов, критерий 20): проверка отображения Roboto/кириллицы на физических устройствах LG webOS 4.x / Samsung Tizen 4.x — отложенная device-верификация (Task 3.3); результаты не выдумываются.
-- [ ] Ограниченные ресурсы (webOS 5/62–69, Tizen 5/94–104): ноль JS-таймеров в splash (спиннер CSS-only), один небольшой SVG, без code splitting (Task 1.1); dispose() освобождает таймеры (Task 1.4).
-- [ ] Минимальные версии: Tizen 4+ / webOS 4+ (ТЗ §2.2); базовые движки Chromium 56 (Tizen 4.0 — уточнение владельца) и Chromium 53 (webOS 4.0): см. блоки «TV-ограничения совместимости» и «Шрифтовые ограничения» Плана 1.
-- [ ] **Toolchain scope (решение 17):** полные пайплайны упаковки ТВ — работа TV-client-phase, не задачи splash: webOS — CLI, appinfo.json, IPK, Developer Mode, ares-install/launch/inspect (пункты 53–61); Tizen — Tizen Studio/CLI, config.xml, подписание, WGT, SDB, Seller Office (пункты 80–93, 143). Splash-артефакты toolchain-agnostic. Документация совместимости (WEBOS-4-COMPATIBILITY.md — пункты 83–89; TIZEN-4-COMPATIBILITY.md — пункты 128–137) — будущая работа, трекается в задачах TV-клиента, не в этом плане.
+- [x] TV — только shared in-UI splash (ТЗ §2.1/§5): нативного слоя нет; начало — запуск Web App, конец — готовность первого интерактивного экрана.
+- [x] Safe zone 5%: padding var(--omp-tv-safe) (tv.css, Task 1.5) — критерий приёмки 10; кросс-маппинг: webOS 30 (читаемость с 2–3 м), Tizen 37/39 (читаемость, корректное масштабирование 1920×1080/3840×2160).
+- [x] Состояние ошибки: D-pad-фокус на «Повторить» (focus-ring; Task 1.4) — критерий приёмки 10; кросс-маппинг: webOS 24/25/27/28 (пульт, D-pad, выделение активного элемента, предсказуемый фокус), Tizen 29/30/34/35; splash вне состояния ошибки неинтерактивен (фокусируемых элементов нет).
+- [x] Типографика TV: --omp-tv-font-scale 1.75 (tv.css; TV-ТЗ §5.3).
+- [x] Минимизация тяжёлых анимаций: webOS 31 / Tizen 40 усиливают ТЗ splash §5.1 (reduced-motion) и TV-ТЗ §5.3 (анимации только transform/opacity): спиннер — одна CSS-анимация на transform; reduced-motion — статичное кольцо (решение 6).
+- [x] Шрифты на ТВ (ТЗ шрифтов, критерий 20): проверка отображения Roboto/кириллицы на физических устройствах LG webOS 4.x / Samsung Tizen 4.x — отложенная device-верификация (Task 3.3); результаты не выдумываются.
+- [x] Ограниченные ресурсы (webOS 5/62–69, Tizen 5/94–104): ноль JS-таймеров в splash (спиннер CSS-only), один небольшой SVG, без code splitting (Task 1.1); dispose() освобождает таймеры (Task 1.4).
+- [x] Минимальные версии: Tizen 4+ / webOS 4+ (ТЗ §2.2); базовые движки Chromium 56 (Tizen 4.0 — уточнение владельца) и Chromium 53 (webOS 4.0): см. блоки «TV-ограничения совместимости» и «Шрифтовые ограничения» Плана 1.
+- [x] **Toolchain scope (решение 17):** полные пайплайны упаковки ТВ — работа TV-client-phase, не задачи splash: webOS — CLI, appinfo.json, IPK, Developer Mode, ares-install/launch/inspect (пункты 53–61); Tizen — Tizen Studio/CLI, config.xml, подписание, WGT, SDB, Seller Office (пункты 80–93, 143). Splash-артефакты toolchain-agnostic. Документация совместимости (WEBOS-4-COMPATIBILITY.md — пункты 83–89; TIZEN-4-COMPATIBILITY.md — пункты 128–137) — будущая работа, трекается в задачах TV-клиента, не в этом плане.
 - [ ] Verification: ревью спецификации; на TV-устройстве/эмуляторе после скаффолда apps/tv: safe zone, D-pad-фокус на «Повторить» (критерий приёмки 10), шрифты/кириллица (критерий 20 ТЗ шрифтов), чеклист Task 3.3; совместимость Preact на реальном ТВ (Tizen 17) — не выдумывать результаты.
 
 ## План 3 — Приёмочная верификация и CI
