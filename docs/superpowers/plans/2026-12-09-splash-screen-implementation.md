@@ -183,7 +183,7 @@ export function formatVersion(raw: string): string; // «v{semver}» (ТЗ §3)
 - [ ] Приватность (ТЗ §5.2, критерий приёмки 5): ноль fetch/XHR/IndexedDB/чтений user data в модулях Splash/phase — только статичный рендер; единственный не-брендовый элемент — версия сборки. Grep: `git grep --untracked -n -E "fetch\(|XMLHttpRequest|indexedDB" -- apps/client/src/components/Splash.tsx apps/client/src/splash/` → ноль совпадений (--untracked: файлы создаются в этой задаче, ещё не в индексе git).
 - [ ] Reduced-motion: без JS-анимаций; только CSS media-query (Task 1.3) + мгновенное снятие в phase.ts через matchMedia (решение ассистента).
 - [ ] Шрифты splash-текста (заголовок, слоган, версия, «Повторить», сообщение ошибки): рендер не зависит от успеха загрузки Roboto — резервный стек с кириллицей гарантирует читаемость (критерий 22 ТЗ шрифтов; блок «Шрифтовые ограничения» Плана 1); таймаут 10 с измеряет инициализацию, не загрузку шрифтов (локальные ассеты, без сети); начертание splash-заголовка — Roboto Bold 700 (решение владельца, 2026-12-10; открытый вопрос 7 закрыт, решение 25; см. Task 1.3).
-- [ ] Verification: `pnpm --filter @omp/client typecheck`; grep-проверки приватности; визуальная проверка: splash рендерит все 5 элементов (dev server). Критерии приёмки ТЗ: #1, #4, #5, #6, #8.
+- [ ] Verification: `pnpm --filter @omp/client typecheck`; grep-проверки приватности. Визуальная проверка splash (все 5 элементов, dev server) перенесена в Task 1.5 после интеграции: в этой задаче App.tsx рендерит только placeholder, Splash не смонтирован, поэтому проверить его в dev server невозможно. Критерии приёмки ТЗ: #1, #4, #5, #6, #8.
 
 ### Task 1.5: Интеграция в shell, платформенная обработка, версия
 
@@ -194,7 +194,7 @@ export function formatVersion(raw: string): string; // «v{semver}» (ТЗ §3)
 - [ ] desktop.css: `[data-omp-platform="desktop"] .omp-splash__logo { width: 96px; height: 96px; }` (ТЗ §3 — решение ассистента: desktop 96×96; комментарий-обоснование).
 - [ ] tv.css: производные значения с комментариями (TV-ТЗ §5.3 — не токены Penpot): `--omp-tv-font-scale: 1.75`, `--omp-tv-safe: 5%`; `[data-omp-platform="tv"] .omp-splash__logo { width: 144px; height: 144px; }` (ТЗ §3: 10-foot); padding контейнера splash var(--omp-tv-safe) на TV (safe zone 5% — критерий приёмки 10); типографика TV через --omp-tv-font-scale. Отдельное смещение версии на TV: `[data-omp-platform="tv"] .omp-splash__version { right: var(--omp-tv-safe); bottom: var(--omp-tv-safe); }` — `.omp-splash` имеет position:fixed и является containing block, поэтому процентные смещения резолвятся от вьюпорта (safe zone 5%, критерий приёмки 10).
 - [ ] Версия: «v{semver}» из build-define; критерий приёмки 7 — значение соответствует версии сборки.
-- [ ] Verification: `pnpm --filter @omp/client build` → PASS; ручная проверка: `?platform=desktop` / `?platform=tv` — размеры логотипа 96/144, TV safe zone; root `pnpm lint && pnpm build` → PASS (`pnpm test` на этом шаге не выполняем: юнит-тесты @omp/client создаются в Task 1.6, а `vitest run` без тестов завершается ошибкой; полный прогон тестов — Task 1.6). Критерии приёмки ТЗ: #1, #2, #7, #10 (частично; полный TV-чек — на устройстве, Task 3.3).
+- [ ] Verification: `pnpm --filter @omp/client build` → PASS; визуальная проверка splash в dev server: все 5 элементов рендерятся — для проверки временно подставить pending-инициализатор (Promise без resolve), чтобы splash оставался в состоянии 'initializing' и не снимался после первого кадра (после проверки вернуть scaffoldInit); ручная проверка: `?platform=desktop` / `?platform=tv` — размеры логотипа 96/144, TV safe zone; root `pnpm lint && pnpm build` → PASS (`pnpm test` на этом шаге не выполняем: юнит-тесты @omp/client создаются в Task 1.6, а `vitest run` без тестов завершается ошибкой; полный прогон тестов — Task 1.6). Критерии приёмки ТЗ: #1, #2, #7, #10 (частично; полный TV-чек — на устройстве, Task 3.3).
 
 ### Task 1.6: Юнит-тесты фазовой логики
 
@@ -302,7 +302,7 @@ export function formatVersion(raw: string): string; // «v{semver}» (ТЗ §3)
 | tokens.css | `git grep -c -- "--omp-" -- apps/client/src/styles/tokens.css` | 32 переменных, #e8eaf0 (color.logo) и --omp-color-logoAccent присутствуют | 2, 3, 4 |
 | Hex вне tokens.css | `git grep --untracked -n "#[0-9a-fA-F]" -- apps/client/src/styles/styles.css apps/client/src/styles/desktop.css apps/client/src/styles/tv.css` | ноль совпадений | 4 |
 | Инлайн-стили | `git grep -n "style=" -- apps/client/src/components apps/client/src/*.tsx` | ноль совпадений | 4 |
-| Сеть/user data в splash | `git grep --untracked -n -E "fetch\(\|XMLHttpRequest\|indexedDB" -- apps/client/src/components/Splash.tsx apps/client/src/splash/` + код-ревью | ноль совпадений | 5 |
+| Сеть/user data в splash | `git grep --untracked -n -E -e "fetch\(" -e "XMLHttpRequest" -e "indexedDB" -- apps/client/src/components/Splash.tsx apps/client/src/splash/` + код-ревью | ноль совпадений | 5 |
 | Фазовая логика | `pnpm --filter @omp/client test` | PASS | 8 |
 | Формат версии | version.test.ts + визуальная сверка | «v{semver}» = версия сборки | 7 |
 | Сборка/линт/тесты | `pnpm lint && pnpm build && pnpm test` | PASS | фундамент |
