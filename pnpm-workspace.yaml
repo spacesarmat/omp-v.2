@@ -6,3 +6,15 @@ packages:
 
 allowBuilds:
   esbuild: true
+
+# Security: css-what <8.1.0 is vulnerable (CVE-2026-141399, CVE-2026-141400,
+# CVE-2026-141401). The only path into the tree is
+# @preact/preset-vite > vite-prerender-plugin > node-html-parser > css-select@5.2.2,
+# which pins css-what ^6.1.0; no upstream release widens that range, so
+# Dependabot cannot compute the update. Override forces the patched major.
+# css-what 8.1.0 types/signatures are identical to 6.2.2 for the surface
+# css-select uses (parse, SelectorType, AttributeAction); css-what is ESM-only
+# (engines node >=20.19.0), loaded via require() from CJS css-select — supported
+# by require(esm) on Node >=20.19/22.12 (repo: local Node 24, CI Node 22).
+overrides:
+  css-what: "^8.1.0"
