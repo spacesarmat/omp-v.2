@@ -268,3 +268,118 @@ body {
     transition: none;
   }
 }
+
+/*
+ * App shell (app shell plan Task 7): mobile baseline + shared classes.
+ * Platform overrides live in desktop.css (side bar) and tv.css (top
+ * rail). Chromium 53 baseline: no flex gap (Chrome 84+), no inset
+ * shorthand (Chrome 87+) - same exceptions as the splash block above.
+ * Every literal value below is a documented derived layout value
+ * (tv.css precedent); colors/spacing/typography go through tokens.
+ */
+.omp-shell {
+  min-height: 100vh;
+  /* Derived: reserve the fixed 56px bottom bar + 12px margin so content
+     never hides behind it (mobile TZ 6 touch targets). */
+  padding-bottom: 68px;
+}
+
+.omp-nav {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  /* Derived: 56px bottom bar; mobile TZ 6 requires >= 40px touch
+     targets, 56px keeps labels comfortable (assistant decision, plan
+     Task 7). */
+  height: 56px;
+  display: flex;
+  background: var(--omp-color-surface);
+}
+
+.omp-nav__item {
+  flex: 1 1 0;
+  margin: 0;
+  border: 0;
+  background: none;
+  color: var(--omp-color-muted);
+  /* Buttons do not inherit the font stack by default (splash retry
+     precedent). */
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+  font-weight: var(--omp-weight-regular);
+  cursor: pointer;
+}
+
+.omp-nav__item--active {
+  color: var(--omp-color-active);
+  font-weight: var(--omp-weight-semibold);
+}
+
+/*
+ * FAB (mobile only; Shell.tsx renders it for touch platforms): 56px
+ * circle floating above the bar. Derived: 56px matches the bar height;
+ * border-radius 50% is a layout exception (token radius scale tops out
+ * at 20px, plan Task 7); bottom 68px = bar 56px + 12px margin
+ * (spacing-4).
+ */
+.omp-fab {
+  position: fixed;
+  right: var(--omp-spacing-5);
+  bottom: 68px;
+  width: 56px;
+  height: 56px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--omp-color-active);
+  color: var(--omp-color-button-text);
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+  font-weight: var(--omp-weight-semibold);
+  cursor: pointer;
+}
+
+.omp-main {
+  padding: var(--omp-spacing-5);
+}
+
+.omp-screen__title {
+  margin: 0 0 var(--omp-spacing-4);
+  font-size: var(--omp-font-2xl);
+  font-weight: var(--omp-weight-semibold);
+}
+
+.omp-screen__body {
+  margin: 0;
+  color: var(--omp-color-muted);
+  font-size: var(--omp-font-base);
+}
+
+.omp-settings__label {
+  margin: var(--omp-spacing-5) 0 var(--omp-spacing-3);
+  font-size: var(--omp-font-lg);
+  font-weight: var(--omp-weight-semibold);
+}
+
+.omp-settings__option {
+  /* Derived: 40px minimum touch target (mobile TZ 6). */
+  min-height: 40px;
+  padding: var(--omp-spacing-3) var(--omp-spacing-5);
+  border: 0;
+  border-radius: var(--omp-radius-lg);
+  background: var(--omp-color-surface);
+  color: var(--omp-color-text);
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+  cursor: pointer;
+}
+
+/* Sibling margin instead of flex gap (Chromium 84+, splash precedent). */
+.omp-settings__option + .omp-settings__option {
+  margin-left: var(--omp-spacing-3);
+}
+
+.omp-settings__option--active {
+  background: var(--omp-color-active);
+  color: var(--omp-color-button-text);
+}
