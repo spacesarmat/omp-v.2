@@ -20,10 +20,11 @@ tags: [roadmap]
 - [x] Diagnostics и fault isolation.
 
 ## Phase 2 — Client
-- [ ] Shared UI shell.
-- [ ] Platform adapters.
-- [ ] Navigation/input model.
-- [ ] Settings/localization.
+- [x] Shared UI shell.
+- [x] Platform adapters.
+- [x] Navigation/input model.
+- [x] Settings/localization.
+- Выполнено skeleton-срезом (ветка `feat/client-app-shell`, план `docs/superpowers/plans/2026-12-10-client-app-shell.md`, 2026-12-10): shell с nav-моделью трёх платформ (bottom-bar / side-bar / top-rail), адаптеры платформ (touch / pointer-keyboard / d-pad), настройки ru/en с localStorage-персистентностью, i18n с English fallback. Экраны-заглушки заменяются по своим ТЗ (каталог — отдельный workstream); TV-верификация на устройстве отложена.
 
 ## Phase 3 — Media & Services
 - [ ] Player API.
