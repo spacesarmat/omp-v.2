@@ -52,6 +52,10 @@ function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
       event.preventDefault();
       props.focus.move(event.key === 'ArrowRight' ? 1 : -1);
     } else if (event.key === 'Enter') {
+      // preventDefault: a DOM-focused button would natively fire click on
+      // Enter (default action), navigating to the DOM-focused button and
+      // fighting the focus-ring target. The shell owns navigation here.
+      event.preventDefault();
       const target = ROUTE_IDS[props.focus.current()];
       if (target) {
         props.router.go(target);
@@ -82,16 +86,26 @@ export function Shell(props: ShellProps) {
     };
   }, [props.router, props.focus]);
 
+  // Key handling lives on window, not on the shell container: at start
+  // (and on TV after load) DOM focus sits on <body>, and keydown events
+  // there never bubble through .omp-shell - the manual TV matrix caught
+  // dead arrow keys this way. A window listener receives every key
+  // regardless of where focus is. (ruling, app shell plan Task 8)
+  useEffect(() => {
+    function onWindowKeyDown(event: KeyboardEvent) {
+      handleKeyDown(props, event);
+    }
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onWindowKeyDown);
+    };
+  }, [props]);
+
   const showFocus = props.adapter.input === 'd-pad';
   const language: Language = props.settings.get().language;
 
   return (
-    <div
-      class="omp-shell"
-      onKeyDown={(event: KeyLikeEvent) => {
-        handleKeyDown(props, event);
-      }}
-    >
+    <div class="omp-shell">
       <NavBar
         route={route}
         focusIndex={focusIndex}

@@ -12,14 +12,14 @@ import './styles/tv.css';
 // platform via ?platform= or override it through the Phase 2+ bridge.
 // Canonical parser lives in ./platform/platform (moved from here, behavior
 // unchanged). Allowlist: mobile|desktop|tv, default mobile (splash TZ
-// section 2 platform matrix).
+// section 2 platform matrix). Parsed once here (app shell plan Task 8):
+// the value drives both the CSS gate attribute and the App/Shell props.
 import { parsePlatform } from './platform/platform';
 
-document.documentElement.dataset.ompPlatform = parsePlatform(
-  window.location.search,
-);
+const platform = parsePlatform(window.location.search);
+document.documentElement.dataset.ompPlatform = platform;
 
 const root = document.getElementById('root');
 if (root) {
-  render(<App />, root);
+  render(<App platform={platform} />, root);
 }
