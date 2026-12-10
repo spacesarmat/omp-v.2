@@ -23,6 +23,20 @@ OpenCode Desktop 2.4.6 с локальной моделью Strata исполь�
 3. **HTTP-сервер для scripted-задач:** `opencode serve --port 4096` → API (`/doc`, `/app` отвечают 200) и клиент `opencode run --server http://127.0.0.1:4096 ...`.
    **Важно:** сервер требует пароль. Если `OPENCODE_PASSWORD` не задан, `serve` генерирует случайный и печатает его в stderr — то есть секрет попадает в логи; для управления из скриптов задавать `OPENCODE_PASSWORD` явно и не светить значение. Привязка — только `127.0.0.1`.
 
+## Мост OpenCode → Qwen Code (чат с Qwen из интерфейса OpenCode)
+
+С 2026-12-08 в глобальный конфиг OpenCode добавлены плагин `./plugins/qwen-bridge` и первичный агент `qwen` (релей; `edit`/`shell` агенту запрещены). Откат — убрать плагин и агента из `~\.config\opencode\opencode.json` (бэкап `opencode.json.bak-20261209-qwen-bridge`) и удалить каталог плагина.
+
+- Как это работает: агент `qwen` передаёт каждое сообщение пользователя инструменту `qwen`; тот обращается к HTTP-API демона Qwen Code (`127.0.0.1:4170`): `POST /session` (attach к общей сессии workspace) → подписка SSE `GET /session/:id/events` → `POST /session/:id/prompt` (ответ `202` с `promptId`) → сбор `agent_message_chunk` до `turn_complete`.
+- Цели по умолчанию (переопределяются env процесса `opencode`): `QWEN_BRIDGE_URL` = `http://127.0.0.1:4170`; `QWEN_BRIDGE_CWD` = `C:/Users/ANDYBUM/Projects/omp v.2`. При `sessionScope: single` это та же живая сессия, что открыта в Web Shell, — сообщения из OpenCode попадают в текущий диалог.
+- Использование: выбрать агента `qwen` при создании сессии в OpenCode Desktop/TUI либо CLI: `opencode run --agent qwen "…"`.
+- Проверено 2026-12-08: юнит `ask.mjs` (`BRIDGE-OK`, ~2 с) и полный релей `opencode run --agent qwen` (`RELAY-OK`, `stopReason: end_turn`) — целевой workspace `omp`, чтобы не создавать взаимное ожидание с активным ходом основной сессии.
+
+Ограничения моста:
+- Пока активный ход Qwen Code не завершён, сообщение из OpenCode встаёт в очередь (до 5 промптов); синхронный вызов моста изнутри активного хода той же сессии даёт взаимное ожидание до таймаута (`QWEN_BRIDGE_TIMEOUT_MS`, по умолчанию 600 с).
+- Запросы разрешений (permission) мост не голосует — их нужно закрыть в Web Shell (first-responder).
+- Локальная Strata-модель релея иногда делает лишние шаги (code-mode `search` перед вызовом) — задержка на ход.
+
 ## Правила для двух агентных контуров
 
 - Писательские задачи OpenCode запускать только с `--worktree <name>` (встроенная изоляция git worktree) или в отдельном worktree вручную; в общем дереве одновременно работает один писатель (правило координации: [[12-Development/Engineering Workflow|Engineering Workflow]]).
