@@ -10,7 +10,10 @@
 import type { Language, SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
 
-const LANGUAGES: Language[] = ['ru', 'en'];
+// Language options (ru/en). Exported: Shell's d-pad key handling cycles
+// these on the Settings screen (CodeRabbit finding, PR #14), so the list
+// stays a single source of truth.
+export const LANGUAGES: Language[] = ['ru', 'en'];
 
 export interface SettingsScreenProps {
   settings: SettingsStore;

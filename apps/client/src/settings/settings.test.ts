@@ -3,8 +3,11 @@
 // decision: no new test dependencies). The browser wrapper in settings.ts
 // is a thin adapter over the same core.
 
-import { describe, expect, it, vi } from 'vitest';
-import { createSettingsStore } from './settings';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  createBrowserSettingsStore,
+  createSettingsStore,
+} from './settings';
 
 function fakeStorage(initial?: Record<string, string>) {
   const data: Record<string, string> = Object.assign({}, initial || {});
@@ -127,5 +130,64 @@ describe('createSettingsStore', () => {
       initial: { language: 'ru' },
     });
     expect(both.get().language).toBe('en');
+  });
+});
+
+// Browser wrapper tests (CodeRabbit finding on PR #14). The localStorage
+// global getter itself can throw SecurityError in restricted WebViews
+// (sandboxed iframes, locked-down TV/WebView policies) - not just getItem /
+// setItem. `typeof localStorage` evaluates that getter, so the availability
+// guard must live inside the try or the throw aborts the caller before the
+// memory fallback runs. These cases pin all three paths.
+describe('createBrowserSettingsStore', () => {
+  const originalDescriptor = Reflect.getOwnPropertyDescriptor(
+    globalThis,
+    'localStorage',
+  );
+
+  afterEach(() => {
+    Reflect.deleteProperty(globalThis, 'localStorage');
+    if (originalDescriptor !== undefined) {
+      Object.defineProperty(globalThis, 'localStorage', originalDescriptor);
+    }
+  });
+
+  it('returns null when localStorage is absent (non-browser context)', () => {
+    Reflect.deleteProperty(globalThis, 'localStorage');
+    expect(createBrowserSettingsStore()).toBeNull();
+  });
+
+  it('returns null when the localStorage getter throws (restricted WebView)', () => {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() {
+        throw new DOMException('denied', 'SecurityError');
+      },
+    });
+    // Must not throw: the guard is inside the try, so the SecurityError is
+    // caught and the memory fallback (null) is returned.
+    expect(createBrowserSettingsStore()).toBeNull();
+  });
+
+  it('returns a working store that persists when localStorage is readable', () => {
+    const storage = fakeStorage();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() {
+        return storage;
+      },
+    });
+    const store = createBrowserSettingsStore();
+    expect(store).not.toBeNull();
+    // Narrow without optional chaining: the repo keeps ES2020 optional
+    // chaining and nullish coalescing out of apps/client/src (Chromium 53
+    // baseline). Tests are not shipped, but the source-wide grep invariant
+    // stays at zero.
+    if (store === null) {
+      throw new Error('unreachable: store must exist when storage works');
+    }
+    store.set({ language: 'en' });
+    expect(store.get().language).toBe('en');
+    expect(storage.data['omp.settings.v1']).toBe('{"language":"en"}');
   });
 });

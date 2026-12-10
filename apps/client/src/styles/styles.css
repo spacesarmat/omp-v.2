@@ -92,6 +92,14 @@ body {
  * Splash block (TZ section 4: dark theme default, centered column).
  * No `inset` shorthand (Chrome 87+) and no flex `gap` (Chrome 84+):
  * Chromium 53/56 baseline (webOS 4 / Tizen 4). Zero inline styles.
+ *
+ * Stacking (CodeRabbit finding, PR #14): the splash is the topmost startup
+ * overlay and must paint ABOVE the shell controls (.omp-nav, .omp-fab),
+ * which are position:fixed with z-index:auto. App renders <Splash> before
+ * <Shell>, so with no explicit z-index the later shell controls paint on
+ * top and stay tappable while startup is still running. z-index 30 keeps
+ * the overlay above them; the shell controls stay at auto, so there is no
+ * value to collide with.
  */
 .omp-splash {
   position: fixed;
@@ -99,6 +107,7 @@ body {
   right: 0;
   bottom: 0;
   left: 0;
+  z-index: 30;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -109,8 +118,16 @@ body {
   transition: opacity 180ms;
 }
 
+/*
+ * While fading out (phase 'leaving', 180 ms) the splash is still in the
+ * DOM at opacity 0; pointer-events:none lets taps reach the shell again
+ * immediately instead of being swallowed by the invisible overlay. The
+ * 'error' state keeps pointer events (no --hiding class): the retry
+ * button must stay clickable.
+ */
 .omp-splash--hiding {
   opacity: 0;
+  pointer-events: none;
 }
 
 /*

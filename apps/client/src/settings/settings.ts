@@ -142,10 +142,16 @@ export function createSettingsStore(
 // when localStorage is unavailable (restricted WebViews, non-browser
 // contexts): callers fall back to a memory-only store.
 export function createBrowserSettingsStore(): SettingsStore | null {
-  if (typeof localStorage === 'undefined') {
-    return null;
-  }
+  // The availability guard must live INSIDE the try: in restricted WebViews
+  // (sandboxed iframes, some TV/WebView policies) reading the localStorage
+  // global getter itself throws SecurityError - not just getItem/setItem.
+  // `typeof localStorage` evaluates that getter, so a guard outside the try
+  // would abort the caller before the memory fallback could run (CodeRabbit
+  // finding on PR #14; regression test in settings.test.ts).
   try {
+    if (typeof localStorage === 'undefined') {
+      return null;
+    }
     return createSettingsStore({ storage: localStorage });
   } catch (error) {
     void error;

@@ -8,8 +8,9 @@
 // - pointer-keyboard (desktop): native Tab/Shift+Tab and Enter/Space on
 //   the focused button; Escape = back.
 // - d-pad (TV): ArrowLeft/Right move the focus ring (wrap), Enter opens
-//   the focused item, Escape = back. webOS Back button codes (8/461) are
-//   deferred to the TV device verification slice (plan Task 6/risk).
+//   the focused item, Up/Down cycle the language on the Settings screen,
+//   Escape = back. webOS Back button codes (8/461) are deferred to the TV
+//   device verification slice (plan Task 6/risk).
 //
 // State: router and focus are pure stores (router.ts, focus.ts); Shell
 // mirrors them into useState for rendering. The settings store is read
@@ -28,7 +29,7 @@ import type { Language, SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
 import { NavBar } from './NavBar';
 import { StubScreen } from './StubScreen';
-import { SettingsScreen } from './SettingsScreen';
+import { SettingsScreen, LANGUAGES } from './SettingsScreen';
 
 // Structural subset of KeyboardEvent: avoids coupling to Preact's JSX
 // event type names (repo style: Splash.tsx uses inline handlers only).
@@ -47,10 +48,44 @@ export interface ShellProps {
 }
 
 function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
+  // The splash overlay owns ALL input while it is mounted (initializing,
+  // error, leaving). In the error state the retry button is focused, and
+  // preventDefault() below would cancel the native click that calls
+  // retry() - TV users could not restart initialization (CodeRabbit
+  // finding, PR #14). Splash returns null once dismissed, so this live
+  // query comes up empty afterwards and the shell handles keys again,
+  // including while DOM focus sits on <body> (the listener stays
+  // attached; it just stays inert behind the splash).
+  if (document.querySelector('.omp-splash') !== null) {
+    return;
+  }
   if (props.adapter.input === 'd-pad') {
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       event.preventDefault();
       props.focus.move(event.key === 'ArrowRight' ? 1 : -1);
+    } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      // TV content input (CodeRabbit finding, PR #14): the Settings screen
+      // is the only screen with interactive content in the skeleton (the
+      // ru/en language options), and before this a TV remote had no way to
+      // reach them - Left/Right moved only the nav ring and Enter always
+      // routed the ring. Up/Down now cycle the language directly; the
+      // active option is highlighted via the --active class, so the change
+      // is visible at once. Route/language are read from the stores
+      // (props.router/settings), not React state, so this stays correct
+      // under the attach-once window listener (no stale closure). A full
+      // nav/content focus-scope model is a larger design decision and is
+      // left to the TV device-verification slice.
+      if (props.router.current() === 'settings') {
+        event.preventDefault();
+        const current = props.settings.get().language;
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        const next =
+          LANGUAGES[
+            (LANGUAGES.indexOf(current) + delta + LANGUAGES.length) %
+              LANGUAGES.length
+          ];
+        props.settings.set({ language: next });
+      }
     } else if (event.key === 'Enter') {
       // preventDefault: a DOM-focused button would natively fire click on
       // Enter (default action), navigating to the DOM-focused button and
