@@ -233,9 +233,9 @@ body {
 }
 
 /*
- * :focus, not :focus-visible: :focus-visible is Chromium 87+ (plan
- * decision 19). Outline width 2 px: documented layout exception (plan
- * Task 1.3); ring color = active token (TV TZ 5.3 convention).
+ * :focus, not the focus-visible pseudo-class: the latter is Chromium 87+
+ * (plan decision 19). Outline width 2 px: documented layout exception
+ * (plan Task 1.3); ring color = active token (TV TZ 5.3 convention).
  */
 .omp-splash__retry:focus {
   outline: 2px solid var(--omp-color-active);
