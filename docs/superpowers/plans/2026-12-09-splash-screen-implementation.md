@@ -265,10 +265,10 @@ export function formatVersion(raw: string): string; // «v{semver}» (ТЗ §3)
 
 ### Task 3.2: CI
 
-- [ ] `node tools/ci/architecture-checks.mjs` → «All architecture checks passed» (этот план — UTF-8 без BOM, проверка 2; никаких новых top-level каталогов; ADR не затрагиваются).
-- [ ] `pnpm lint && pnpm build && pnpm test` → PASS (CI job `test`; после Task 1.1 apps/client включён в `pnpm -r`).
-- [ ] Никаких новых зависимостей сверх обоснованной таблицы Task 1.1 (preact, @preact/preset-vite, vite; typescript/vitest — существующие root-зависимости).
-- [ ] Никакого ослабления CI/lint/тестов/ревью (root AGENTS.md); новых CI-джобов не требуется.
+- [x] `node tools/ci/architecture-checks.mjs` → «All architecture checks passed» (этот план — UTF-8 без BOM, проверка 2; никаких новых top-level каталогов; ADR не затрагиваются).
+- [x] `pnpm lint && pnpm build && pnpm test` → PASS (CI job `test`; после Task 1.1 apps/client включён в `pnpm -r`).
+- [x] Никаких новых зависимостей сверх обоснованной таблицы Task 1.1 (preact, @preact/preset-vite, vite; typescript/vitest — существующие root-зависимости).
+- [x] Никакого ослабления CI/lint/тестов/ревью (root AGENTS.md); новых CI-джобов не требуется.
 
 ### Task 3.3: Ручной чеклист с требованиями к evidence
 
