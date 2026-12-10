@@ -1,0 +1,270 @@
+@import './tokens.css';
+
+/*
+ * Roboto static instances (fonts TZ 2026-12-09, owner-approved):
+ * weights 400/500/700, subsets cyrillic + latin, bundled with the app
+ * (fonts TZ 3), zero network loads at runtime (fonts TZ 18).
+ *
+ * Provenance: static TTF instances served by the Google Fonts v1 API
+ * legacy-UA path (fonts.googleapis.com/css?family=Roboto:400,500,700 with
+ * subset=cyrillic and subset=latin, fetched 2026-12-10 from
+ * fonts.gstatic.com, Roboto v51). Variable font files were rejected: the
+ * Chromium 53/56 TV baseline (webOS 4 / Tizen 4) predates variable font
+ * support (Chrome 62+), so all weights would collapse into one instance
+ * (violates fonts TZ criterion 15). TTF is an allowed format (fonts TZ 6).
+ * License: SIL OFL 1.1, see OFL.txt in this directory (upstream source:
+ * github.com/googlefonts/roboto-classic). unicode-range values copied from
+ * the Google Fonts css2 API response.
+ *
+ * font-display: swap is a progressive enhancement: Chromium 53/56 ignore
+ * it (default behavior, plan risk 10), so the splash never blocks on font
+ * load; the fallback stack below guarantees readability (fonts TZ 22).
+ */
+@font-face {
+  font-family: 'Roboto';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../assets/fonts/roboto-400-cyrillic.ttf') format('truetype');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+  font-family: 'Roboto';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../assets/fonts/roboto-400-latin.ttf') format('truetype');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'Roboto';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('../assets/fonts/roboto-500-cyrillic.ttf') format('truetype');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+  font-family: 'Roboto';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('../assets/fonts/roboto-500-latin.ttf') format('truetype');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'Roboto';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('../assets/fonts/roboto-700-cyrillic.ttf') format('truetype');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+  font-family: 'Roboto';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('../assets/fonts/roboto-700-latin.ttf') format('truetype');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/*
+ * Base. Font fallback stack (fonts TZ 9, plan Task 1.3): 'Segoe UI'
+ * (Windows desktop, Cyrillic support), system-ui (treated as an unknown
+ * family name on Chromium 53/56, degrades gracefully), sans-serif.
+ * Exception documented per mobile TZ 5.2 rule 3: Penpot carries no
+ * font-family token.
+ */
+body {
+  margin: 0;
+  background: var(--omp-color-bg);
+  color: var(--omp-color-text);
+  font-family: 'Roboto', 'Segoe UI', system-ui, sans-serif;
+}
+
+/*
+ * Splash block (TZ section 4: dark theme default, centered column).
+ * No `inset` shorthand (Chrome 87+) and no flex `gap` (Chrome 84+):
+ * Chromium 53/56 baseline (webOS 4 / Tizen 4). Zero inline styles.
+ */
+.omp-splash {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  background: var(--omp-color-bg);
+  /* TZ 3.1: fade-out <= 200 ms; 180 ms chosen (plan Task 1.3). */
+  transition: opacity 180ms;
+}
+
+.omp-splash--hiding {
+  opacity: 0;
+}
+
+/*
+ * Stack spacing via margin (flex gap is Chromium 84+, plan Task 1.3).
+ */
+.omp-splash__logo {
+  /* Layout exception (mobile TZ 5.2 rule 3): 72x72 mobile-baseline size
+     (TZ 3, assistant decision); desktop 96 / TV 144 override in the
+     Task 1.5 platform stylesheets. */
+  width: 72px;
+  height: 72px;
+  margin-bottom: var(--omp-spacing-3);
+}
+
+/*
+ * Logo SVG part colors (plan Task 1.4, ledger ruling R4): token fills for
+ * the inline SVG in Splash.tsx. var() inside SVG presentation attributes
+ * is not a verified mechanism on the Chromium 53/56 baseline (it resolves
+ * on modern Chromium, but the TV baseline cannot be checked here), and
+ * inline styles are forbidden (mobile TZ 5.2 rule 1), so part colors live
+ * here as BEM classes (mobile TZ 5.1: styles.css carries all classes).
+ * Values are the Penpot tokens color.logoAccent and color.logo - identical
+ * to the logo.svg literals, so rendering is 1:1 (TZ splash 4: zero hex
+ * literals outside tokens.css; this file stays hex-free).
+ */
+.omp-splash__logo-frame {
+  fill: none;
+  stroke: var(--omp-color-logoAccent);
+}
+
+.omp-splash__logo-perf {
+  fill: var(--omp-color-logoAccent);
+}
+
+.omp-splash__logo-play {
+  fill: var(--omp-color-logo);
+  stroke: var(--omp-color-logo);
+}
+
+.omp-splash__title {
+  /* h1 reset + stack spacing (plan Task 1.3: margin-bottom spacing-2). */
+  margin: 0 0 var(--omp-spacing-2);
+  font-size: var(--omp-font-2xl);
+  /* Owner decision 2026-12-10 (plan decision 25): Bold 700 from the
+     bundled Roboto. The semibold token (600) stays defined in tokens.css
+     for client TZ screens but is not applied here. */
+  font-weight: 700;
+  color: var(--omp-color-text);
+}
+
+.omp-splash__tagline {
+  /* p reset. */
+  margin: 0;
+  font-size: var(--omp-font-md);
+  color: var(--omp-color-muted);
+}
+
+.omp-splash__version {
+  position: absolute;
+  right: var(--omp-spacing-4);
+  bottom: var(--omp-spacing-4);
+  margin: 0;
+  font-size: var(--omp-font-xs);
+  color: var(--omp-color-muted);
+}
+
+/*
+ * Indeterminate progress ring: transparent track + arc (plan Task 1.3).
+ * One CSS animation on transform only (TV TZ 5.3, plan Task 2.4).
+ * Layout exceptions (mobile TZ 5.2 rule 3): 24 px ring size, 2 px border
+ * width, border-box sizing. Palette per TZ 4: text color on bg is a
+ * deliberately high-contrast pair.
+ */
+.omp-splash__progress {
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  margin-top: var(--omp-spacing-4);
+  border: 2px solid transparent;
+  border-top-color: var(--omp-color-text);
+  border-radius: 50%;
+  animation: omp-splash-spin 1s linear infinite;
+}
+
+@keyframes omp-splash-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/*
+ * Error state (TZ 3.1): message + retry shown, progress hidden.
+ * __error/__retry are named BEM extensions of the TZ section 4 class
+ * list (plan decision 14): the error state requires named elements.
+ */
+.omp-splash__error {
+  display: none;
+  margin: var(--omp-spacing-4) 0 0;
+  font-size: var(--omp-font-base);
+  color: var(--omp-color-text);
+}
+
+.omp-splash__retry {
+  display: none;
+  margin: var(--omp-spacing-4) 0 0;
+  /* 16 px padding (spacing-5) + font-base keeps the button >= 40 px tall
+     (touch target, mobile TZ 6, plan Task 1.3). */
+  padding: var(--omp-spacing-5);
+  border: 0;
+  background: var(--omp-color-text);
+  color: var(--omp-color-bg);
+  /* Pill shape (ledger ruling R3): the 1:1 token table carries no pill
+     value; radius-4xl (20 px) clamps to half the button height on a
+     >= 40 px touch target, rendering a full pill. */
+  border-radius: var(--omp-radius-4xl);
+  /* Buttons do not inherit the font stack by default. */
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+  cursor: pointer;
+}
+
+/*
+ * :focus, not the focus-visible pseudo-class: the latter is Chromium 87+
+ * (plan decision 19). Outline width 2 px: documented layout exception
+ * (plan Task 1.3); ring color = active token (TV TZ 5.3 convention).
+ */
+.omp-splash__retry:focus {
+  outline: 2px solid var(--omp-color-active);
+}
+
+.omp-splash--error .omp-splash__progress {
+  display: none;
+}
+
+.omp-splash--error .omp-splash__error {
+  display: block;
+}
+
+.omp-splash--error .omp-splash__retry {
+  display: block;
+}
+
+/*
+ * Reduced motion (plan Task 1.3): static ring kept (all 5 elements remain
+ * per acceptance criterion 1), transition removed for instant dismissal.
+ * Chromium 53/56 ignore the query (plan risk 2: degrades to
+ * animation-always).
+ */
+@media (prefers-reduced-motion: reduce) {
+  .omp-splash__progress {
+    animation: none;
+  }
+
+  .omp-splash {
+    transition: none;
+  }
+}

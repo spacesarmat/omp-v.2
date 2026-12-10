@@ -1,0 +1,14 @@
+/*
+ * Desktop platform overrides (plan Task 1.5). Loaded after styles.css
+ * from main.tsx; active only when <html data-omp-platform="desktop">
+ * is set by the ?platform= gate (main.tsx, plan decision 4).
+ */
+
+/*
+ * Logo size (splash TZ section 3, assistant decision, owner may
+ * adjust): desktop 96x96 CSS px (mobile baseline 72, TV 144).
+ */
+[data-omp-platform="desktop"] .omp-splash__logo {
+  width: 96px;
+  height: 96px;
+}

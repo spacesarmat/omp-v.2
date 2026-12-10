@@ -1,0 +1,70 @@
+/*
+ * TV platform overrides (plan Task 1.5; TV TZ section 5.3). These are
+ * derived layout values, NOT Penpot tokens (TV TZ 5.3 keeps them
+ * outside the token set); every value carries its justification.
+ * Loaded after styles.css and desktop.css from main.tsx; active only
+ * when <html data-omp-platform="tv"> is set by the ?platform= gate.
+ */
+
+:root {
+  /* TV typography scale (splash TZ section 2 matrix, TV row:
+     "типографика TV-масштаба (--omp-tv-font-scale)"; TV TZ 5.3).
+     1.75x for 10-foot viewing (assistant decision; owner may adjust). */
+  --omp-tv-font-scale: 1.75;
+  /* Safe zone (TV TZ 5.3; acceptance criterion 10): 5% inset on every
+     side of the splash content. */
+  --omp-tv-safe: 5%;
+}
+
+/*
+ * Logo size (splash TZ section 3): TV 144x144 CSS px for 10-foot
+ * viewing distance (assistant decision; owner may adjust).
+ */
+[data-omp-platform="tv"] .omp-splash__logo {
+  width: 144px;
+  height: 144px;
+}
+
+/*
+ * Safe zone (acceptance criterion 10): the splash content keeps a 5%
+ * inset on every side. .omp-splash is position:fixed with all offsets
+ * 0, so the border box stays full-viewport and the padding only
+ * insets the flex content. Percentage padding resolves against the
+ * containing block inline size (the viewport).
+ */
+[data-omp-platform="tv"] .omp-splash {
+  padding: var(--omp-tv-safe);
+}
+
+/*
+ * Version placement (splash TZ section 3, row "Номер версии": on TV -
+ * in the safe zone) + TV typography. .omp-splash is the containing
+ * block (position:fixed), so percentage offsets resolve against the
+ * viewport (plan Task 1.5).
+ */
+[data-omp-platform="tv"] .omp-splash__version {
+  right: var(--omp-tv-safe);
+  bottom: var(--omp-tv-safe);
+  font-size: calc(var(--omp-font-xs) * var(--omp-tv-font-scale));
+}
+
+/*
+ * TV typography via --omp-tv-font-scale (TV TZ 5.3): splash text scaled
+ * for 10-foot viewing. calc() with var() multiplication is supported
+ * on the Chromium 53/56 baseline (custom properties since Chrome 49).
+ */
+[data-omp-platform="tv"] .omp-splash__title {
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale));
+}
+
+[data-omp-platform="tv"] .omp-splash__tagline {
+  font-size: calc(var(--omp-font-md) * var(--omp-tv-font-scale));
+}
+
+[data-omp-platform="tv"] .omp-splash__error {
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale));
+}
+
+[data-omp-platform="tv"] .omp-splash__retry {
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale));
+}
