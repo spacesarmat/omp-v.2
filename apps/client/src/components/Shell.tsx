@@ -29,6 +29,7 @@ import type { Language, SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
 import { NavBar } from './NavBar';
 import { StubScreen } from './StubScreen';
+import { CatalogScreen } from './CatalogScreen';
 import { SettingsScreen, LANGUAGES } from './SettingsScreen';
 
 // Structural subset of KeyboardEvent: avoids coupling to Preact's JSX
@@ -153,7 +154,7 @@ export function Shell(props: ShellProps) {
           props.router.go(id);
         }}
       />
-      {props.platform === 'mobile' && (
+      {props.platform === 'mobile' && route !== 'catalog' && (
         <button
           type="button"
           class="omp-fab"
@@ -165,7 +166,15 @@ export function Shell(props: ShellProps) {
         </button>
       )}
       <main class="omp-main">
-        {route === 'settings' ? (
+        {route === 'catalog' ? (
+          <CatalogScreen
+            translate={props.translate}
+            settings={props.settings}
+            onOpenSettings={() => {
+              props.router.go('settings');
+            }}
+          />
+        ) : route === 'settings' ? (
           <SettingsScreen
             settings={props.settings}
             language={language}

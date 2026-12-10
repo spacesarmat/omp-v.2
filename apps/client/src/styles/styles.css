@@ -1,6 +1,19 @@
 @import './tokens.css';
 
 /*
+ * Scaling mechanism (owner request 2026-12-10, device test S21):
+ * root font-size = viewport width / 360px design base, times the
+ * --omp-ui-scale knob (tokens.css). Type tokens are rem, so the whole
+ * type scale grows proportionally on wider devices; at the 360px design
+ * width with scale 1 the root is 16px and every rem equals its px value.
+ * Geometry stays px (TZ layout is absolute dp). Chromium 53 baseline:
+ * vw, calc, rem and var() are all supported.
+ */
+html {
+  font-size: calc(100vw / 360 * 16 * var(--omp-ui-scale, 1));
+}
+
+/*
  * Roboto static instances (fonts TZ 2026-12-09, owner-approved):
  * weights 400/500/700, subsets cyrillic + latin, bundled with the app
  * (fonts TZ 3), zero network loads at runtime (fonts TZ 18).
@@ -308,8 +321,11 @@ body {
   left: 0;
   /* Derived: 56px bottom bar; mobile TZ 6 requires >= 40px touch
      targets, 56px keeps labels comfortable (assistant decision, plan
-     Task 7). */
+     Task 7). z-index: the fixed bottom menu must paint ABOVE scrolling
+     content (owner decision 2026-12-10: fixed menus; device test S21
+     showed catalog posters painting over the bar). */
   height: 56px;
+  z-index: 30;
   display: flex;
   background: var(--omp-color-surface);
 }
@@ -328,8 +344,10 @@ body {
   cursor: pointer;
 }
 
+/* Owner decision 2026-12-10: the active nav item is gold (important),
+   not the green active token (device test showed green on S21). */
 .omp-nav__item--active {
-  color: var(--omp-color-active);
+  color: var(--omp-color-important);
   font-weight: var(--omp-weight-semibold);
 }
 
@@ -399,4 +417,525 @@ body {
 .omp-settings__option--active {
   background: var(--omp-color-active);
   color: var(--omp-color-button-text);
+}
+
+/* Module sections (mechanics TZ 2.2, owner 2026-12-10): one place per
+   connectable module with settings. The TMDB section is the first entry
+   of the settings/modules.ts registry. */
+.omp-settings__section {
+  margin-top: var(--omp-spacing-5);
+}
+
+.omp-settings__hint {
+  margin: 0 0 var(--omp-spacing-3);
+  color: var(--omp-color-muted);
+  font-size: var(--omp-font-sm);
+}
+
+.omp-settings__field {
+  display: block;
+}
+
+.omp-settings__field-label {
+  display: block;
+  margin-bottom: var(--omp-spacing-2);
+  color: var(--omp-color-muted);
+  font-size: var(--omp-font-sm);
+}
+
+.omp-settings__input {
+  /* Derived: 40px minimum touch target (mobile TZ 6). */
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 40px;
+  padding: var(--omp-spacing-2) var(--omp-spacing-3);
+  border: 0;
+  border-radius: var(--omp-radius-lg);
+  background: var(--omp-color-surface);
+  color: var(--omp-color-text);
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+}
+
+.omp-settings__actions {
+  display: flex;
+  align-items: center;
+  margin-top: var(--omp-spacing-3);
+}
+
+/* Sibling margin instead of flex gap (Chromium 53 baseline). */
+.omp-settings__actions > * + * {
+  margin-left: var(--omp-spacing-3);
+}
+
+.omp-settings__status {
+  color: var(--omp-color-muted);
+  font-size: var(--omp-font-base);
+}
+
+.omp-settings__status--ok {
+  color: var(--omp-color-active);
+}
+
+.omp-settings__status--fail {
+  color: var(--omp-color-important);
+}
+
+/*
+ * Catalog screen (TZ «Дизайн каталога TMDB» 2026-12-10, variant C;
+ * Penpot «OMP» / «Каталог TMDB»). TEST-ONLY device-mockup styling:
+ * values follow the TZ geometry (360px design width). Chromium 53
+ * baseline: no flex/grid gap (margins), no inset shorthand. Every
+ * literal is a documented derived layout value from the TZ (mobile TZ
+ * 5.2 rule 3); colors/typography go through tokens.
+ *
+ * Poster gradients: placeholder art (TZ section 3 - real TMDB covers
+ * are a separate phase). Derived layout values: poster 104x156 (2:3),
+ * badge 18px tall, tab height 30, icon buttons 30x30, FAB 40x40.
+ */
+.omp-catalog {
+  /* The shell main already carries 16px padding; the catalog fills the
+     viewport width like the mock (360px design). padding-top clears the
+     two fixed zones (header 56 + tabs 46 + 8 gap); owner decision
+     2026-12-10: top and bottom menus are fixed, content scrolls between. */
+  margin: calc(var(--omp-spacing-5) * -1);
+  padding: 110px 0 var(--omp-spacing-6);
+}
+
+/* Fixed top zone, part 1: title + account (owner decision 2026-12-10:
+   fixed menu). Full-bleed strip, opaque bg so content scrolls under. */
+.omp-catalog__header {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 25;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  height: 56px;
+  padding: 0 var(--omp-spacing-5);
+  background: var(--omp-color-bg);
+}
+
+.omp-catalog__title {
+  /* TZ 5.1: 22/700 -> 1.375rem so the title participates in the
+     root-font-size scaling mechanism (tokens.css). */
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 700;
+  color: var(--omp-color-text);
+}
+
+/* Account icon: 40x40 circle, top-right, glyph = head + shoulders
+   (TZ 5.1, owner decision 2026-12-10). Derived: glyph geometry. */
+.omp-catalog__account {
+  position: absolute;
+  top: 8px;
+  right: var(--omp-spacing-5);
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--omp-color-surface);
+  cursor: pointer;
+}
+
+.omp-catalog__account-head {
+  position: absolute;
+  top: 9px;
+  left: 15px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--omp-color-muted);
+}
+
+.omp-catalog__account-body {
+  position: absolute;
+  top: 19px;
+  left: 10px;
+  width: 20px;
+  height: 12px;
+  border-radius: 10px 10px 0 0;
+  background: var(--omp-color-muted);
+}
+
+/* Fixed top zone, part 2 (owner decision 2026-12-10): the tab rail is a
+   full-bleed strip (edge to edge, owner: «по всей ширине экрана»),
+   fixed under the header, and scrolls horizontally when the pills plus
+   the two icon buttons do not fit (narrow devices / scaled type).
+   TZ 5.1: tabs h30 r5, gap 4 (margin), icon buttons 30x30. */
+.omp-catalog__tabs {
+  position: fixed;
+  top: 56px;
+  left: 0;
+  right: 0;
+  z-index: 25;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  height: 46px;
+  padding: 0 var(--omp-spacing-5);
+  background: var(--omp-color-bg);
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  /* Children must not shrink away in the scroll strip. */
+}
+
+.omp-catalog__tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.omp-catalog__tab {
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 var(--omp-spacing-2);
+  margin: 0;
+  border: 0;
+  /* Owner decision 2026-12-10: buttons/chips radius 5px. The token scale
+     (2/4/6/8/...) has no 5 - literal derived value; open question in TZ
+     about adding a token. */
+  border-radius: 5px;
+  background: var(--omp-color-surface);
+  color: var(--omp-color-muted);
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+  font-weight: var(--omp-weight-regular);
+  cursor: pointer;
+}
+
+.omp-catalog__tab + .omp-catalog__tab,
+.omp-catalog__tab + .omp-catalog__icon-btn,
+.omp-catalog__icon-btn + .omp-catalog__icon-btn {
+  margin-left: var(--omp-spacing-1);
+}
+
+.omp-catalog__tab--active {
+  background: var(--omp-color-important);
+  color: var(--omp-color-button-text);
+  font-weight: var(--omp-weight-semibold);
+}
+
+/* Sort + mode-toggle icon buttons: 30x30, surface, r5 (TZ 5.1/5.2). */
+.omp-catalog__icon-btn {
+  flex: 0 0 auto;
+  position: relative;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  /* Owner decision 2026-12-10: buttons/chips radius 5px (no 5px token;
+     see .omp-catalog__tab comment). */
+  border-radius: 5px;
+  background: var(--omp-color-surface);
+  cursor: pointer;
+}
+
+/* Sort glyph: three descending bars (TZ 5.2). Derived geometry. */
+.omp-catalog__sort-bar {
+  position: absolute;
+  left: 7px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--omp-color-muted);
+}
+
+.omp-catalog__sort-bar--1 { top: 8px; width: 16px; }
+.omp-catalog__sort-bar--2 { top: 14px; width: 11px; }
+.omp-catalog__sort-bar--3 { top: 20px; width: 6px; }
+
+/* Mode-toggle glyph: 2x2 cells 9x9, gap 4 (TZ 5.1). Derived geometry. */
+.omp-catalog__icon-btn--mode .omp-catalog__mode-cell {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: var(--omp-color-muted);
+}
+
+.omp-catalog__icon-btn--mode .omp-catalog__mode-cell:nth-child(1) { top: 4px; left: 4px; }
+.omp-catalog__icon-btn--mode .omp-catalog__mode-cell:nth-child(2) { top: 4px; left: 17px; }
+.omp-catalog__icon-btn--mode .omp-catalog__mode-cell:nth-child(3) { top: 17px; left: 4px; }
+.omp-catalog__icon-btn--mode .omp-catalog__mode-cell:nth-child(4) { top: 17px; left: 17px; }
+
+/* Rails (owner decision 2026-12-10): tabs Все/Фильмы/Сериалы render
+   four horizontal rails. Vertical scroll between rails is the page
+   scroll; horizontal scroll inside a rail. Derived: rail pitch 212,
+   header 20 + 2 gap, chip pitch 112 (104 + 8 margin). */
+/* The fixed top zones reserve their own gap via .omp-catalog padding-top
+   (110 = 56 header + 46 tabs + 8), so the rails start flush. */
+.omp-catalog__rails {
+  padding: 0;
+}
+
+/* Rail states (mechanics TZ 6): loading text, error row with retry. */
+.omp-catalog__state {
+  margin: 0;
+  padding: var(--omp-spacing-3) 0;
+  color: var(--omp-color-muted);
+  font-size: var(--omp-font-base);
+}
+
+.omp-catalog__state-row {
+  display: flex;
+  align-items: center;
+}
+
+.omp-catalog__state-row .omp-catalog__state {
+  padding-right: var(--omp-spacing-3);
+}
+
+.omp-catalog__retry {
+  min-height: 32px;
+  padding: 0 var(--omp-spacing-3);
+  border: 0;
+  /* Owner decision 2026-12-10: buttons/chips radius 5px (no token; see
+     .omp-catalog__tab). */
+  border-radius: 5px;
+  background: var(--omp-color-surface);
+  color: var(--omp-color-text);
+  font-family: inherit;
+  font-size: var(--omp-font-sm);
+  cursor: pointer;
+}
+
+/* Real posters (mechanics TZ 5): the native host serves image.tmdb.org
+   from the on-device cache folder; the gradient placeholder stays as the
+   no-poster_path fallback. */
+.omp-catalog__poster-img {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Lazy poster wrapper (mechanics TZ open question 7, decided 2026-12-11):
+   fills the poster slot; the <img> inside appears near the viewport. */
+.omp-catalog__poster-lazy {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* No-key hint (mechanics TZ 6, owner decision 2026-12-11): replaces the
+   rails until a TMDB key is added in Settings. */
+.omp-catalog__nokey {
+  padding: var(--omp-spacing-6) var(--omp-spacing-4);
+  text-align: center;
+}
+
+.omp-catalog__nokey-title {
+  margin: 0 0 var(--omp-spacing-2);
+  color: var(--omp-color-text);
+  font-size: var(--omp-font-lg);
+  font-weight: var(--omp-weight-semibold);
+}
+
+.omp-catalog__nokey-hint {
+  margin: 0 auto var(--omp-spacing-4);
+  max-width: 280px;
+  color: var(--omp-color-muted);
+  font-size: var(--omp-font-base);
+}
+
+.omp-catalog__nokey-btn {
+  /* Derived: 40px minimum touch target (mobile TZ 6). */
+  min-height: 40px;
+  padding: 0 var(--omp-spacing-4);
+  border: 0;
+  border-radius: 5px;
+  background: var(--omp-color-important);
+  color: var(--omp-color-button-text);
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+  font-weight: var(--omp-weight-semibold);
+  cursor: pointer;
+}
+
+.omp-catalog__rail + .omp-catalog__rail {
+  margin-top: var(--omp-spacing-5);
+}
+
+.omp-catalog__rail-header {
+  display: flex;
+  align-items: center;
+  padding: 0 var(--omp-spacing-5);
+  margin-bottom: var(--omp-spacing-2);
+}
+
+.omp-catalog__rail-title {
+  margin: 0;
+  font-size: var(--omp-font-base);
+  font-weight: var(--omp-weight-semibold);
+  color: var(--omp-color-text);
+}
+
+/* Live indicator for «Смотрят сейчас» (TZ mechanics note, Penpot board
+   «Каталог TMDB — рельсы»). Derived: 8px dot, 4px gap. */
+.omp-catalog__live-dot {
+  width: 8px;
+  height: 8px;
+  margin-right: 4px;
+  border-radius: 50%;
+  background: var(--omp-color-important);
+}
+
+.omp-catalog__rail-more {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--omp-color-muted);
+  font-family: inherit;
+  font-size: var(--omp-font-sm);
+  cursor: pointer;
+}
+
+/* Horizontal scroll strip. Chromium 53: overflow-x + touch scrolling
+   works; hide the scrollbar (webkit + scrollbar-width for future
+   engines). Right fade hint is a separate overlay (::after on the rail
+   would need position context; kept simple for the mock). */
+.omp-catalog__rail-scroll {
+  display: flex;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0 var(--omp-spacing-5);
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.omp-catalog__rail-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.omp-catalog__chip {
+  flex: 0 0 auto;
+  width: 104px;
+  margin: 0 var(--omp-spacing-3) 0 0;
+}
+
+.omp-catalog__poster {
+  position: relative;
+  width: 104px;
+  height: 156px;
+  /* TZ 5.4: poster radius 10 (token scale has no 10; derived literal,
+     matches the Penpot board). */
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+/* Placeholder gradients (TZ section 3: real covers later). Derived
+   palette pairs, dark-to-mid, per-chip hue rotation. */
+.omp-catalog__poster--g1 { background: linear-gradient(160deg, #2b3a55, #141a26); }
+.omp-catalog__poster--g2 { background: linear-gradient(160deg, #553a2b, #261a14); }
+.omp-catalog__poster--g3 { background: linear-gradient(160deg, #2b5546, #14261f); }
+.omp-catalog__poster--g4 { background: linear-gradient(160deg, #3a2b55, #1a1426); }
+.omp-catalog__poster--g5 { background: linear-gradient(160deg, #55492b, #262214); }
+.omp-catalog__poster--g6 { background: linear-gradient(160deg, #2b4a55, #141f26); }
+.omp-catalog__poster--g7 { background: linear-gradient(160deg, #4a2b55, #1f1426); }
+.omp-catalog__poster--g8 { background: linear-gradient(160deg, #2b5550, #142624); }
+.omp-catalog__poster--g9 { background: linear-gradient(160deg, #55302b, #261714); }
+
+/* Rating badge (TZ 5.5): top-right, 6px insets, h18 r6, bg 0.75 black,
+   star important + number text, 10/500. */
+.omp-catalog__badge {
+  position: absolute;
+  top: var(--omp-spacing-2);
+  right: var(--omp-spacing-2);
+  display: flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 var(--omp-spacing-2);
+  border-radius: var(--omp-radius-md);
+  background: rgba(16, 17, 21, 0.75);
+  font-size: var(--omp-font-sm);
+  font-weight: var(--omp-weight-semibold);
+}
+
+.omp-catalog__badge-star {
+  color: var(--omp-color-important);
+  margin-right: 2px;
+}
+
+.omp-catalog__badge-value {
+  color: var(--omp-color-text);
+}
+
+/* Chip title (TZ 5.4 + owner 2026-12-10): 12/400, max 2 lines with
+   ellipsis, fixed 28px block so the grid stays even. -webkit-line-clamp
+   is a prefixed property (Chromium baseline supports it); the standard
+   line-clamp is not in the 53 baseline. */
+.omp-catalog__chip-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin: var(--omp-spacing-2) 0 0;
+  height: 28px;
+  font-size: var(--omp-font-base);
+  font-weight: var(--omp-weight-regular);
+  color: var(--omp-color-text);
+  line-height: 14px;
+}
+
+.omp-catalog__chip-meta {
+  margin: 2px 0 0;
+  font-size: var(--omp-font-sm);
+  font-weight: var(--omp-weight-regular);
+  color: var(--omp-color-muted);
+}
+
+/* «Смотрят сейчас» meta: gold, with the live-dot accent implied by the
+   rail header dot. Derived: same size, important color. */
+.omp-catalog__chip-meta--watching {
+  color: var(--omp-color-important);
+}
+
+/* Search FAB (TZ 7.1): 40x40 gold circle, magnifier glyph, floats above
+   content above the nav (owner: topmost layer). Derived: glyph geometry,
+   bottom = nav 56 + 12 (matches .omp-fab offset convention). */
+.omp-catalog__fab {
+  position: fixed;
+  right: var(--omp-spacing-5);
+  bottom: 68px;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--omp-color-important);
+  cursor: pointer;
+  /* Above the fixed bottom bar (z 30) and the fixed top zones (z 25). */
+  z-index: 40;
+}
+
+.omp-catalog__fab-lens {
+  position: absolute;
+  top: 12px;
+  left: 13px;
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  border: 2px solid var(--omp-color-button-text);
+  border-radius: 50%;
+}
+
+.omp-catalog__fab-handle {
+  position: absolute;
+  top: 24px;
+  left: 24px;
+  width: 7px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--omp-color-button-text);
+  transform: rotate(45deg);
 }
