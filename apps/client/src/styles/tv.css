@@ -68,3 +68,50 @@
 [data-omp-platform="tv"] .omp-splash__retry {
   font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale));
 }
+
+/*
+ * App shell TV overrides (app shell plan Task 7, TV TZ 5.1-5.3):
+ * top-rail nav, 3px focus ring on the d-pad focused item, NO hover
+ * rules anywhere (TV TZ: no hover).
+ */
+[data-omp-platform="tv"] .omp-shell {
+  /* Safe zone 5% on every side (TV TZ 5.3, --omp-tv-safe). */
+  padding: var(--omp-tv-safe);
+}
+
+[data-omp-platform="tv"] .omp-nav {
+  position: static;
+  /* Derived: 64px top-rail height (TV TZ 5.1; assistant decision, plan
+     Task 7). */
+  height: 64px;
+  align-items: center;
+  background: none;
+}
+
+/* Rail spacing without flex gap (Chromium 84+, splash precedent). */
+[data-omp-platform="tv"] .omp-nav__item {
+  flex: 0 0 auto;
+  margin-right: var(--omp-spacing-6);
+  /* TV typography scale (TV TZ 5.3, 10-foot viewing). */
+  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale));
+}
+
+/*
+ * Focus ring (TV TZ 5.2): 3px --omp-color-active on the item the focus
+ * model marks (NavBar data-focused). DOM :focus is not styled here: the
+ * remote has no focus-visible semantics and the ring must be visible on
+ * the d-pad-focused item only. outline-offset 2px: derived (no token;
+ * keeps the ring off the label).
+ */
+[data-omp-platform="tv"] .omp-nav__item[data-focused="true"] {
+  outline: 3px solid var(--omp-color-active);
+  outline-offset: 2px;
+}
+
+[data-omp-platform="tv"] .omp-main {
+  padding: 0;
+}
+
+[data-omp-platform="tv"] .omp-screen__title {
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale));
+}

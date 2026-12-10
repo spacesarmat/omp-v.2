@@ -1,30 +1,91 @@
-// App shell (plan Task 1.5): the splash overlay renders until its phase
-// reaches 'ready' (Splash returns null then), leaving the minimal
-// placeholder <main> as the shell. Client TZ screens replace the
-// placeholder in later phases.
+// App (app shell plan Task 8): wires the skeleton together - platform
+// (parsed by the host entry from ?platform=), settings store, router,
+// focus model and translator. The splash overlay renders until init
+// resolves; Shell is the shell behind it (replaces the former <main />
+// placeholder). Splash and splash/phase.ts are untouched: the
+// init: () => Promise<void> contract is preserved.
 
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import { Splash } from './components/Splash';
+import { Shell } from './components/Shell';
+import { createRouter, ROUTE_IDS } from './navigation/router';
+import { createFocusModel } from './navigation/focus';
+import type { Platform } from './platform/platform';
+import { getAdapter } from './platform/platform';
+import type { Language, SettingsStore } from './settings/settings';
+import {
+  createBrowserSettingsStore,
+  createSettingsStore,
+} from './settings/settings';
+import { createTranslator } from './i18n/i18n';
 import { APP_VERSION } from './version';
 
-// Phase-2 initialization seam (plan Task 1.5, assistant decision): the
-// real initialization (tokens/styles, auth, profile, TorrServer state -
-// splash TZ section 3.1) is client TZ scope; the splash only provides
-// the seam and does not depend on it. Scaffold for now: resolve after
-// the first frame (requestAnimationFrame; Chromium 53 supports it).
-function scaffoldInit(): Promise<void> {
-  return new Promise<void>((resolve) => {
-    requestAnimationFrame(() => {
-      resolve();
-    });
-  });
+export interface AppProps {
+  // Parsed once by main.tsx (single source of truth, shared with the
+  // [data-omp-platform] CSS gate) and passed down.
+  platform: Platform;
 }
 
-export function App() {
+// Phase-2 initialization seam (app shell plan Task 8). Step (1) - reading
+// persisted settings from localStorage - happens synchronously in the
+// store constructor (createBrowserSettingsStore) before the first render,
+// so the splash does not need to await it. Step (2): resolve after the
+// first frame; there is no network/async work in the skeleton (decision:
+// no data yet; the 10 s splash timeout is unaffected).
+function createAppInit(): () => Promise<void> {
+  return () =>
+    new Promise<void>((resolve) => {
+      requestAnimationFrame(() => {
+        resolve();
+      });
+    });
+}
+
+export function App(props: AppProps) {
+  // Stores are created once per mount (lazy useState initializers); the
+  // settings store persists to localStorage when available and degrades
+  // to memory-only otherwise (settings.ts).
+  const [settings] = useState<SettingsStore>(
+    () => createBrowserSettingsStore() || createSettingsStore(),
+  );
+  const [language, setLanguage] = useState<Language>(
+    () => settings.get().language,
+  );
+  const [router] = useState(() => createRouter());
+  // The focus model wraps: the TV top rail loops (d-pad left/right);
+  // desktop uses native Tab, mobile has no focus ring (Shell.showFocus).
+  const [focus] = useState(() =>
+    createFocusModel(ROUTE_IDS.length, { wrap: true }),
+  );
+  const [init] = useState(createAppInit);
+
+  // Language changes re-create the translator below, so every label
+  // updates immediately (acceptance criterion 4).
+  useEffect(() => {
+    return settings.subscribe((state) => {
+      setLanguage(state.language);
+    });
+  }, [settings]);
+
+  const translate = useMemo(() => createTranslator(language), [language]);
+  // Memoized so the adapter identity is stable across re-renders: Shell's
+  // window-keydown listener depends on it (review finding).
+  const adapter = useMemo(
+    () => getAdapter(props.platform),
+    [props.platform],
+  );
+
   return (
     <>
-      <Splash version={APP_VERSION} init={scaffoldInit} />
-      {/* Minimal placeholder shell (plan Task 1.1); client TZ replaces it. */}
-      <main />
+      <Splash version={APP_VERSION} init={init} />
+      <Shell
+        platform={props.platform}
+        adapter={adapter}
+        router={router}
+        focus={focus}
+        settings={settings}
+        translate={translate}
+      />
     </>
   );
 }

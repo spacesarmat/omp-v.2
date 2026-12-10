@@ -12,3 +12,45 @@
   width: 96px;
   height: 96px;
 }
+
+/*
+ * App shell desktop overrides (app shell plan Task 7): side-bar nav
+ * (desktop TZ: left sidebar + keyboard). Derived layout values carry
+ * their justification (tv.css precedent).
+ */
+[data-omp-platform="desktop"] .omp-shell {
+  /* Derived: 220px side bar + spacing-5 (16px) so content clears it. */
+  padding-top: 0;
+  padding-bottom: var(--omp-spacing-5);
+  padding-left: 236px;
+}
+
+[data-omp-platform="desktop"] .omp-nav {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  right: auto;
+  width: 220px;
+  height: auto;
+  flex-direction: column;
+}
+
+[data-omp-platform="desktop"] .omp-nav__item {
+  flex: 0 0 auto;
+  padding: var(--omp-spacing-4) var(--omp-spacing-5);
+  text-align: left;
+}
+
+[data-omp-platform="desktop"] .omp-nav__item:hover {
+  background: var(--omp-color-surface);
+}
+
+/*
+ * Keyboard focus ring (desktop TZ). :focus, not :focus-visible: the
+ * latter is Chromium 87+ (splash retry precedent, styles.css). Ring
+ * width 2px: documented layout exception (splash plan Task 1.3).
+ */
+[data-omp-platform="desktop"] .omp-nav__item:focus,
+[data-omp-platform="desktop"] .omp-settings__option:focus {
+  outline: 2px solid var(--omp-color-active);
+}

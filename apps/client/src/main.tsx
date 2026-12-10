@@ -7,23 +7,19 @@ import './styles/styles.css';
 import './styles/desktop.css';
 import './styles/tv.css';
 
-// Platform gate (plan decision 4): one bundle without template forks
-// (client TZ criteria). Hosts may pass the platform via ?platform= or
-// override it through the Phase 2+ bridge. Allowlist: mobile|desktop|tv,
-// default mobile (splash TZ section 2 platform matrix).
-type Platform = 'mobile' | 'desktop' | 'tv';
+// Platform gate (splash plan decision 4; app shell plan Task 1): one
+// bundle without template forks (client TZ criteria). Hosts may pass the
+// platform via ?platform= or override it through the Phase 2+ bridge.
+// Canonical parser lives in ./platform/platform (moved from here, behavior
+// unchanged). Allowlist: mobile|desktop|tv, default mobile (splash TZ
+// section 2 platform matrix). Parsed once here (app shell plan Task 8):
+// the value drives both the CSS gate attribute and the App/Shell props.
+import { parsePlatform } from './platform/platform';
 
-function detectPlatform(): Platform {
-  const requested = new URLSearchParams(window.location.search).get('platform');
-  if (requested === 'mobile' || requested === 'desktop' || requested === 'tv') {
-    return requested;
-  }
-  return 'mobile';
-}
-
-document.documentElement.dataset.ompPlatform = detectPlatform();
+const platform = parsePlatform(window.location.search);
+document.documentElement.dataset.ompPlatform = platform;
 
 const root = document.getElementById('root');
 if (root) {
-  render(<App />, root);
+  render(<App platform={platform} />, root);
 }
