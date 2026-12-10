@@ -12,10 +12,11 @@ tags: [architecture]
 3. **OMP Account & Billing** — аккаунты, аутентификация, подписки, entitlement, платежи.
 
 ## Технологические ориентиры
-- Клиент: TypeScript, Preact, Vite.
+- Клиент (TV/desktop): TypeScript, Preact, Vite.
 - Windows/macOS: Tauri 2.
-- Android: Native Host + Kotlin bridge.
-- iOS: Native Host + Swift bridge.
+- Android Phone: React Native (ADR-022).
+- Android TV: Native Host + Kotlin bridge (ADR-022 не затрагивает).
+- iOS: React Native (ADR-022).
 - Tizen/webOS: Web App.
 - Backend: Go, REST + WebSocket, PostgreSQL, Redis, Docker.
 

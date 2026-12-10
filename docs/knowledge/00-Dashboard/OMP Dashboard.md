@@ -26,10 +26,9 @@ tags: [omp, dashboard]
 - [[15-Research/Research Index|Исследования]]
 
 ## Технологические ориентиры
-- Клиент: TypeScript + Preact + Vite.
+- Клиент (TV/desktop): TypeScript + Preact + Vite.
 - Desktop: Tauri 2.
-- Android: Native Host + Kotlin bridge; 2160player рассматривается для нативного playback.
-- iOS: Native Host + Swift bridge; AVFoundation.
+- Mobile (Android Phone, iOS): React Native, Hermes (ADR-022); плеер — research открыт (`15-Research/Media Player Candidates.md`).
 - TV: Samsung Tizen 4+ и LG webOS 4+.
 - Backend: Go; REST + WebSocket; PostgreSQL; Redis; Docker; GitHub Actions.
 

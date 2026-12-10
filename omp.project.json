@@ -23,12 +23,12 @@
       "tauri-2"
     ],
     "android": [
-      "native-host",
-      "kotlin-bridge"
+      "react-native",
+      "hermes"
     ],
     "ios": [
-      "native-host",
-      "swift-bridge",
+      "react-native",
+      "hermes",
       "avfoundation"
     ],
     "tv": [

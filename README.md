@@ -25,10 +25,9 @@ Windows, macOS, Android Phone, Android TV, iOS/iPhone, Samsung Tizen 4+, LG webO
 
 ## Технологические ориентиры
 
-- Client: TypeScript + Preact + Vite.
+- Client (TV/desktop): TypeScript + Preact + Vite.
 - Desktop: Tauri 2.
-- Android: Native Host + Kotlin bridge.
-- iOS: Native Host + Swift bridge / AVFoundation.
+- Mobile (Android Phone, iOS): React Native, Hermes (ADR-022).
 - TV: Web App.
 - Backend: Go.
 - API: REST + WebSocket.

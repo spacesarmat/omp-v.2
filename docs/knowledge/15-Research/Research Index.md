@@ -8,7 +8,7 @@ tags: [research]
 
 Приоритетные исследования:
 - ограничения Tizen/webOS для модулей, обновлений и локальных сервисов;
-- 2160player: API, лицензия, packaging и playback lifecycle;
+- 2160player: API, лицензия, packaging и playback lifecycle — обзор кандидатов создан: `15-Research/Media Player Candidates.md` (одобрено как направление 2026-12-11; фактическая верификация открыта);
 - Jackett/jacred: upstream API, лицензии, deployment;
 - iOS playback и App Store compliance;
 - Android TV playback и background restrictions;

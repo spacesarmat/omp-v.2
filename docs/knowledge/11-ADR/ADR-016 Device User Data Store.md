@@ -15,6 +15,11 @@ Approved. Decisions приняты в рамках Phase 0 плана
 `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`; допущения
 владельца приняты как есть 2026-12-08.
 
+Amended by ADR-023 (approved 2026-12-11) в части mobile: IndexedDB
+остаётся для TV/desktop WebView-рантаймов; mobile (React Native, ADR-022)
+использует SQLite/Storage за тем же интерфейсом `UserDataStore`.
+Формулировки ADR-016 для TV/desktop не изменены.
+
 ## Context
 
 Пользовательские данные (профили, прогресс, история, watchlist, библиотека

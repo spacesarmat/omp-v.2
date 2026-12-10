@@ -55,3 +55,8 @@ tags: [roadmap]
 - [ ] Official extension contracts.
 - [ ] Plugin trust/permissions.
 - [ ] Compatibility and release policy.
+
+## Mobile migration (React Native, ADR-022)
+- [x] ADR-022 (mobile stack) и ADR-023 (mobile storage, поправка ADR-016) — approved 2026-12-11; аудит миграции `docs/architecture/react-native-migration-audit.md` — approved.
+- [ ] Плеер: верификация `15-Research/Media Player Candidates.md` + ADR «Player API + engine».
+- [ ] Фазы 2–7 миграции: bare RN-проект `apps/mobile` (аудит §8).
