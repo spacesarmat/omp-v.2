@@ -4,23 +4,74 @@
 //
 // Endpoint choice per rail/tab (mechanics TZ 4): tv «upcoming» has no
 // /tv/upcoming endpoint on TMDB, the on-the-air feed is its equivalent.
-// «Все» merges movie + tv per rail with a kind:id dedupe (numeric ids can
-// collide across kinds); no artificial cap - the rail scrolls horizontally.
+// The legacy merged rails (films/series tabs) combine movie + tv with a
+// kind:id dedupe (numeric ids can collide across kinds); the «Все» tab
+// rails (owner structure 2026-12-11) are single-kind. No artificial cap -
+// the rail scrolls horizontally.
 
 import type { Language } from '../settings/settings';
 import { TMDB_IMAGE_BASE } from './client';
 import type { TmdbClient, TmdbItem, TmdbResult } from './client';
 
 export type TabId = 'all' | 'films' | 'series';
-export type RailId = 'popular' | 'watching' | 'upcoming' | 'best';
+export type RailId =
+  | 'popular'
+  | 'watching'
+  | 'upcoming'
+  | 'best'
+  | 'trending'
+  | 'moviesPopular'
+  | 'seriesPopular'
+  | 'nowPlaying'
+  | 'comingSoon'
+  | 'onTv'
+  | 'airingToday'
+  | 'topRatedMovies'
+  | 'topRatedSeries';
 export type MediaKind = 'movie' | 'tv';
 
-export const RAIL_IDS: RailId[] = ['popular', 'watching', 'upcoming', 'best'];
+// «Фильмы»/«Сериалы» keep the original four merged rails; «Все» carries the
+// owner's nine-rail structure (owner decision 2026-12-11, design TZ 5.3).
+export const FILMS_SERIES_RAIL_IDS: RailId[] = [
+  'popular',
+  'watching',
+  'upcoming',
+  'best',
+];
+export const ALL_RAIL_IDS: RailId[] = [
+  'trending',
+  'moviesPopular',
+  'seriesPopular',
+  'nowPlaying',
+  'comingSoon',
+  'onTv',
+  'airingToday',
+  'topRatedMovies',
+  'topRatedSeries',
+];
+
+export function railsForTab(tab: TabId): RailId[] {
+  return tab === 'all' ? ALL_RAIL_IDS : FILMS_SERIES_RAIL_IDS;
+}
 
 export interface RailSpec {
   kind: MediaKind;
   path: string;
 }
+
+// Single-kind endpoints for the «Все» tab rails (owner structure
+// 2026-12-11): no movie+tv merge needed - each rail is kind-pure.
+const ALL_TAB_SPECS: Record<string, RailSpec> = {
+  trending: { kind: 'movie', path: '/trending/all/week' },
+  moviesPopular: { kind: 'movie', path: '/movie/popular' },
+  seriesPopular: { kind: 'tv', path: '/tv/popular' },
+  nowPlaying: { kind: 'movie', path: '/movie/now_playing' },
+  comingSoon: { kind: 'movie', path: '/movie/upcoming' },
+  onTv: { kind: 'tv', path: '/tv/on_the_air' },
+  airingToday: { kind: 'tv', path: '/tv/airing_today' },
+  topRatedMovies: { kind: 'movie', path: '/movie/top_rated' },
+  topRatedSeries: { kind: 'tv', path: '/tv/top_rated' },
+};
 
 export function railSpecs(tab: TabId, rail: RailId): RailSpec[] {
   let kinds: MediaKind[];
@@ -30,6 +81,10 @@ export function railSpecs(tab: TabId, rail: RailId): RailSpec[] {
     kinds = ['tv'];
   } else {
     kinds = ['movie', 'tv'];
+  }
+  const allTabSpec = ALL_TAB_SPECS[rail];
+  if (allTabSpec !== undefined && tab === 'all') {
+    return [allTabSpec];
   }
   const specs: RailSpec[] = [];
   for (let i = 0; i < kinds.length; i += 1) {

@@ -1,5 +1,9 @@
-// Catalog screen - four horizontal rails per tab (design TZ «Дизайн
+// Catalog screen - horizontal rails per tab (design TZ «Дизайн
 // каталога TMDB» 2026-12-10, variant C; Penpot «Каталог TMDB — рельсы»).
+// Rail lists (owner decision 2026-12-11): «Все» shows nine rails in the
+// owner's order (trending, popular movies/series, cinema now/upcoming,
+// on TV, airing today, top rated movies/series); «Фильмы»/«Сериалы» keep
+// the original four merged rails.
 //
 // Data (mechanics TZ «Механика каталога TMDB» 2026-12-10):
 // - with a TMDB key in settings: real rails (loading/ok/empty/error per
@@ -16,7 +20,7 @@ import type { Translate } from '../i18n/i18n';
 import type { Language, SettingsStore } from '../settings/settings';
 import { createTmdbClient } from '../tmdb/client';
 import type { TmdbClient } from '../tmdb/client';
-import { RAIL_IDS, airingNow, fetchRailChips } from '../tmdb/catalog';
+import { airingNow, fetchRailChips, railsForTab } from '../tmdb/catalog';
 import type { Chip, RailId, TabId } from '../tmdb/catalog';
 import { LazyImage } from './LazyImage';
 
@@ -40,12 +44,24 @@ const TABS: Array<{ id: CatalogTab; key: string }> = [
 ];
 
 // Rail metadata: title key + which chip field feeds the meta line
-// (mechanics TZ 5: year / watching counter / premiere date).
+// (mechanics TZ 5: year / watching counter / premiere date). The «Все» tab
+// rails follow the owner's nine-rail structure (2026-12-11): live-style
+// rails (trending, on TV, airing today) carry the watching counter + dot,
+// cinema rails the premiere date, popularity/rating rails the year.
 const RAIL_TITLE_KEY: Record<RailId, string> = {
   popular: 'catalog.rail.popular',
   watching: 'catalog.rail.watching',
   upcoming: 'catalog.rail.upcoming',
   best: 'catalog.rail.best',
+  trending: 'catalog.rail.trending',
+  moviesPopular: 'catalog.rail.moviesPopular',
+  seriesPopular: 'catalog.rail.seriesPopular',
+  nowPlaying: 'catalog.rail.nowPlaying',
+  comingSoon: 'catalog.rail.comingSoon',
+  onTv: 'catalog.rail.onTv',
+  airingToday: 'catalog.rail.airingToday',
+  topRatedMovies: 'catalog.rail.topRatedMovies',
+  topRatedSeries: 'catalog.rail.topRatedSeries',
 };
 
 const RAIL_META: Record<RailId, 'year' | 'watching' | 'date'> = {
@@ -53,6 +69,15 @@ const RAIL_META: Record<RailId, 'year' | 'watching' | 'date'> = {
   watching: 'watching',
   upcoming: 'date',
   best: 'year',
+  trending: 'watching',
+  moviesPopular: 'year',
+  seriesPopular: 'year',
+  nowPlaying: 'date',
+  comingSoon: 'date',
+  onTv: 'watching',
+  airingToday: 'watching',
+  topRatedMovies: 'year',
+  topRatedSeries: 'year',
 };
 
 type RailStatus = 'loading' | 'ok' | 'error' | 'empty';
@@ -63,8 +88,12 @@ interface RailState {
   chips: Chip[];
 }
 
-function loadingRails(): RailState[] {
-  return RAIL_IDS.map((id) => ({ id, status: 'loading' as RailStatus, chips: [] }));
+function loadingRails(tab: TabId): RailState[] {
+  return railsForTab(tab).map((id) => ({
+    id,
+    status: 'loading' as RailStatus,
+    chips: [],
+  }));
 }
 
 function replaceRail(
@@ -180,9 +209,10 @@ export function CatalogScreen(props: CatalogScreenProps) {
       setRails([]);
       return;
     }
-    setRails(loadingRails());
-    for (let i = 0; i < RAIL_IDS.length; i += 1) {
-      const id = RAIL_IDS[i];
+    setRails(loadingRails(contentTab));
+    const ids = railsForTab(contentTab);
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
       if (id === undefined) {
         continue;
       }
@@ -277,7 +307,7 @@ export function CatalogScreen(props: CatalogScreenProps) {
           return (
             <section class="omp-catalog__rail" key={rail.id}>
               <div class="omp-catalog__rail-header">
-                {rail.id === 'watching' ? (
+                {RAIL_META[rail.id] === 'watching' ? (
                   <span class="omp-catalog__live-dot" aria-hidden="true" />
                 ) : null}
                 <h2 class="omp-catalog__rail-title">

@@ -4,11 +4,13 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  RAIL_IDS,
+  ALL_RAIL_IDS,
+  FILMS_SERIES_RAIL_IDS,
   airingNow,
   fetchRailChips,
   mapChip,
   railSpecs,
+  railsForTab,
   watchingCount,
 } from './catalog';
 import type { TmdbClient, TmdbResult } from './client';
@@ -61,8 +63,57 @@ describe('railSpecs', () => {
     ]);
   });
 
-  it('covers all four rails', () => {
-    expect(RAIL_IDS).toEqual(['popular', 'watching', 'upcoming', 'best']);
+  it('maps the «Все» tab rails to single-kind endpoints (owner 2026-12-11)', () => {
+    expect(railSpecs('all', 'trending')).toEqual([
+      { kind: 'movie', path: '/trending/all/week' },
+    ]);
+    expect(railSpecs('all', 'moviesPopular')).toEqual([
+      { kind: 'movie', path: '/movie/popular' },
+    ]);
+    expect(railSpecs('all', 'seriesPopular')).toEqual([
+      { kind: 'tv', path: '/tv/popular' },
+    ]);
+    expect(railSpecs('all', 'nowPlaying')).toEqual([
+      { kind: 'movie', path: '/movie/now_playing' },
+    ]);
+    expect(railSpecs('all', 'comingSoon')).toEqual([
+      { kind: 'movie', path: '/movie/upcoming' },
+    ]);
+    expect(railSpecs('all', 'onTv')).toEqual([
+      { kind: 'tv', path: '/tv/on_the_air' },
+    ]);
+    expect(railSpecs('all', 'airingToday')).toEqual([
+      { kind: 'tv', path: '/tv/airing_today' },
+    ]);
+    expect(railSpecs('all', 'topRatedMovies')).toEqual([
+      { kind: 'movie', path: '/movie/top_rated' },
+    ]);
+    expect(railSpecs('all', 'topRatedSeries')).toEqual([
+      { kind: 'tv', path: '/tv/top_rated' },
+    ]);
+  });
+
+  it('covers the per-tab rail lists', () => {
+    expect(railsForTab('all')).toEqual(ALL_RAIL_IDS);
+    expect(ALL_RAIL_IDS).toEqual([
+      'trending',
+      'moviesPopular',
+      'seriesPopular',
+      'nowPlaying',
+      'comingSoon',
+      'onTv',
+      'airingToday',
+      'topRatedMovies',
+      'topRatedSeries',
+    ]);
+    expect(railsForTab('films')).toEqual(FILMS_SERIES_RAIL_IDS);
+    expect(railsForTab('series')).toEqual(FILMS_SERIES_RAIL_IDS);
+    expect(FILMS_SERIES_RAIL_IDS).toEqual([
+      'popular',
+      'watching',
+      'upcoming',
+      'best',
+    ]);
   });
 });
 
