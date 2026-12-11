@@ -72,7 +72,10 @@ tags: [module, core, rust, torrent-engine]
   enum (охватывает struct-варианты — проверено на serde 1.0.230); вариант
   `EngineStopped` — zero-field struct variant (`{}`), т.к. unit-вариант
   молча отбрасывает лишние поля; wire-формат не изменился
-  (`{"type": "engine-stopped"}`).
+  (`{"type": "engine-stopped"}`). `downloadRateBps` ветки `TorrentProgress`
+  парсится целым-парсером (`deserialize_integral_u64` → `IntegralU64`):
+  принимает `1` и `1.0` по schema `type: integer` (CodeRabbit PR #23,
+  раунд 3).
 
 ## Dependencies
 
@@ -145,8 +148,9 @@ unknown/duplicate поля (зеркало `additionalProperties: false`), seq-�
     раунды 1–2): omitted vs `null` vs valid `infoHash`; integral-float
     написание integer-полей (u64/u32, границы диапазонов); отклонение
     seq-входа для object-моделей; unknown fields в struct- и unit-ветках
-    `EngineEvent`; string-only десериализация строковых enum-ов.
-- Итого 24 теста (2 + 9 + 13), локально: clippy `-D warnings` и `cargo fmt`
+    `EngineEvent`; string-only десериализация строковых enum-ов;
+    integral-float `downloadRateBps` в событии `torrent-progress`.
+- Итого 25 тестов (2 + 9 + 14), локально: clippy `-D warnings` и `cargo fmt`
   чистые. Критерий выхода Фазы 2 «кросс-языковые contract-тесты зелёные
   в CI (ajv + cargo test на общем fixture-наборе)» — ajv-сторона уже зелёная
   в CI (PR #22), cargo-сторона проверяется джобом `rust`.

@@ -137,6 +137,18 @@ macro_rules! integral_deserialize {
 integral_deserialize!(IntegralU64, u64, "an integer within the u64 range");
 integral_deserialize!(IntegralU32, u32, "an integer within the u32 range");
 
+/// `deserialize_with` helper for derived-enum fields: parses a `u64` through
+/// [`IntegralU64`], accepting the integer and integral-float spellings of
+/// JSON Schema `type: integer` (CodeRabbit PR #23 round 3: the internally
+/// tagged `EngineEvent::TorrentProgress` variant buffered its `u64` field,
+/// where the derived parser rejected `1.0`).
+pub fn deserialize_integral_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    IntegralU64::deserialize(deserializer).map(|v| v.0)
+}
+
 // ---------------------------------------------------------------------------
 // Contract-object deserialization (map-only, exact property set)
 // ---------------------------------------------------------------------------
@@ -553,6 +565,7 @@ pub enum EngineEvent {
     TorrentProgress {
         info_hash: String,
         progress: f64,
+        #[serde(deserialize_with = "deserialize_integral_u64")]
         download_rate_bps: u64,
     },
     EngineStopped {},

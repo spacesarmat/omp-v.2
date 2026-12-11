@@ -11,6 +11,11 @@
 //! Round 2:
 //! - F7: schema string enums must accept only string input; the derived
 //!   unit-enum form `{"variant": null}` must be rejected.
+//!
+//! Round 3:
+//! - F9: `EngineEvent::TorrentProgress.downloadRateBps` must accept the
+//!   integral-float spelling (schema `type: integer`), like the object
+//!   models do through `IntegralU64`.
 
 use omp_engine::models::{
     EngineCapabilities, EngineError, EngineErrorCode, EngineEvent, EngineFallbackPolicy,
@@ -301,4 +306,35 @@ fn f7_string_forms_still_accepted() {
 
     // Unknown strings are still rejected.
     assert!(serde_json::from_value::<EngineState>(json!("nope")).is_err());
+}
+
+// --- F9: integral-float downloadRateBps in EngineEvent ----------------------
+
+#[test]
+fn f9_event_integral_float_download_rate() {
+    let ok: serde_json::Value = json!({
+        "type": "torrent-progress",
+        "infoHash": "0123456789abcdef0123456789abcdef01234567",
+        "progress": 0.5,
+        "downloadRateBps": 1.0
+    });
+    let ev: EngineEvent =
+        serde_json::from_value(ok).expect("integral float accepted for event u64 field");
+    match ev {
+        EngineEvent::TorrentProgress {
+            download_rate_bps, ..
+        } => assert_eq!(download_rate_bps, 1),
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let bad: serde_json::Value = json!({
+        "type": "torrent-progress",
+        "infoHash": "0123456789abcdef0123456789abcdef01234567",
+        "progress": 0.5,
+        "downloadRateBps": 1.5
+    });
+    assert!(
+        serde_json::from_value::<EngineEvent>(bad).is_err(),
+        "fractional value must be rejected"
+    );
 }
