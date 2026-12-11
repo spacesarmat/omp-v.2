@@ -31,7 +31,9 @@ use rand::{TryRngCore, rngs::OsRng};
 // device loopback, so the documented workflow is unaffected. Loopback does
 // NOT isolate apps on Android (any app with INTERNET can reach this port),
 // hence basic auth with a random per-session token by default — see
-// `--api-auth` and CodeRabbit PR #24 (CWE-306).
+// `--api-auth` and CodeRabbit PR #24 (CWE-306). Non-loopback `--listen`
+// values are rejected outright: the API is plain HTTP, so an external bind
+// would expose credentials in cleartext (CWE-319, CodeRabbit PR #24 r5).
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:18080";
 
 fn main() -> ExitCode {
@@ -104,7 +106,9 @@ fn usage() {
     eprintln!("serve runs a librqbit session with the built-in HTTP API (plan Phase 3 checks):");
     eprintln!("  --dir              session state dir (persistence JSON lives here)");
     eprintln!("  --downloads        torrent download folder");
-    eprintln!("  --listen           HTTP API listen address (default {DEFAULT_LISTEN_ADDR})");
+    eprintln!(
+        "  --listen           HTTP API listen address, loopback-only (default {DEFAULT_LISTEN_ADDR})"
+    );
     eprintln!("  --api-auth         HTTP basic-auth credentials 'user:pass'; without it a random");
     eprintln!("                     per-session password is generated and printed to stdout");
     eprintln!("  --disable-trackers session-wide tracker disable (DHT-only proof)");
@@ -169,6 +173,23 @@ fn parse_serve_args(args: &mut impl Iterator<Item = String>) -> Result<ServeArgs
             "--no-persistence" => no_persistence = true,
             other => bail!("unknown argument: {other}"),
         }
+    }
+
+    // CodeRabbit PR #24 round 5 (CWE-319): the built-in HTTP API is plain
+    // HTTP and basic auth adds no encryption, so a non-loopback bind would
+    // expose the credentials (and torrent payloads) to network observers.
+    // The listener is therefore restricted to loopback addresses; remote
+    // access uses `adb forward` (or an operator-chosen encrypted tunnel)
+    // to reach the device loopback.
+    let loopback = match listen.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    };
+    if !loopback {
+        bail!(
+            "--listen: the plaintext spike HTTP API is loopback-only (got {listen}); \
+             use `adb forward tcp:<port> tcp:<port>` for access from the PC"
+        );
     }
 
     Ok(ServeArgs {

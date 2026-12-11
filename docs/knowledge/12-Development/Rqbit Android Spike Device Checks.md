@@ -64,9 +64,12 @@ $adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
 Либо задать creds явно: `--api-auth user:pass` в команде `serve`. Все HTTP-
 запросы ниже выполняются с `-u spike:<token>` (или заданными creds).
 
-API по умолчанию слушает **только loopback** (`127.0.0.1:18080`);
-`adb forward` работает через loopback устройства. Внешний bind — только
-явно через `--listen 0.0.0.0:<port>` и осознанно (вместе с basic auth).
+API слушает **только loopback** (`127.0.0.1:18080`): бинарник отклоняет
+не-loopback `--listen` (plain HTTP + basic auth = CWE-319: credentials и
+данные видны сетевому наблюдателю). `adb forward` работает через loopback
+устройства; удалённый доступ — только через `adb forward` или
+операторский зашифрованный туннель. Порт можно менять через
+`--listen 127.0.0.1:<port>`.
 
 ## 4. Проверки чек-листа Фазы 3 (с ПК, `http://127.0.0.1:18080`)
 
