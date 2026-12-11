@@ -16,7 +16,11 @@ ajv против `@omp/event-contracts` на устройстве (S21); см. �
 
 1. `pnpm codegen` (корень) — генерирует типы контрактов (git-ignored файлы);
    обязателен перед Metro-бандлом и Gradle-сборкой.
-2. Monorepo: Metro резолвит pnpm-workspace через `metro.config.js`
+2. `pnpm --filter @omp/event-contracts build` — dist-сборка контракта (exports
+   пакета указывают только на `dist/`); скрипты `start`/`android`/`ios`/
+   `typecheck`/`build` пакета @omp/mobile вызывают её автоматически, но для
+   прямой Gradle-сборки (assembleRelease) её нужно выполнить вручную.
+3. Monorepo: Metro резолвит pnpm-workspace через `metro.config.js`
    (`nodeModulesPaths` + `watchFolders`); Gradle-сборка использует
    `@react-native/gradle-plugin` и `hermes-compiler` из `node_modules`
    пакета (прямые devDependencies: строгий layout pnpm не выносит
