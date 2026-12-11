@@ -16,6 +16,15 @@ Approved. Подтверждено владельцем spacesarmat 2026-12-11. 
 аудит `docs/architecture/react-native-migration-audit.md` (approved,
 2026-12-11).
 
+Amended 2026-12-11 (решение владельца spacesarmat; finding CodeRabbit
+на PR #26) — large-screen exception к решению 3: на targetSdk 37
+Android игнорирует ограничения ориентации на дисплеях с smallest
+width ≥ 600dp, и portrait на планшетах не enforced средствами
+платформы (setRequestedOrientation и API-36 opt-out не помогают).
+Контракт portrait-only применяется к телефонам (sw < 600dp);
+планшетам разрешена rotation. Манифест и runtime не меняются;
+продуктовый контракт для телефонов не изменён.
+
 ## Context
 
 Документированный мобильный стек до этого решения: «Native Host + shared
@@ -63,7 +72,9 @@ origin). Владелец 2026-12-11 принял решение: мобильн
    Android/iOS-каталоги внутри `apps/mobile/` (требование allowlist
    `tools/ci/architecture-checks.mjs`); пакет `@omp/mobile` в pnpm workspace.
 3. **Portrait-only** для мобильного клиента (решение владельца 2026-12-11;
-   контракт переносится из `test-app/app/src/main/AndroidManifest.xml`).
+   контракт переносится из `test-app/app/src/main/AndroidManifest.xml`;
+   large-screen exception — см. поправку в Status: телефоны — portrait,
+   планшеты — rotation разрешена на targetSdk 37+).
 4. **Кэш изображений** по контракту механики-ТЗ §3.4 (LRU 300 файлов,
    eviction по дате, 10 s timeout, network fallback) — реализация в RN
    (нативный модуль или готовая обёртка), контракт не меняется.
@@ -107,8 +118,9 @@ origin). Владелец 2026-12-11 принял решение: мобильн
 - Ключи/токены (TMDB v4, TorrServer Basic-креды) — только Keychain/Keystore
   (security-правила §12; ADR-015/016); keystores подписи — только CI
   secrets (§7, §11).
-- Portrait-only и лимиты кэша изображений — продуктовые контракты владельца,
-  переносятся без изменений.
+- Portrait-only (с large-screen exception — см. поправку в Status) и
+  лимиты кэша изображений — продуктовые контракты владельца; контракт
+  для телефонов переносится без изменений.
 - TorrServer-топология mobile не меняется: Android Phone — форма A только
   после engine-spike, iOS — сетевой до формы C (ADR-015).
 
