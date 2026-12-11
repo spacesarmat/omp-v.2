@@ -41,6 +41,9 @@ TLS-стек: rustls/ring (без OpenSSL). Фактические версии 
 ```powershell
 $adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
 & $adb -s <device> push core\rust\spikes\rqbit-android\target\aarch64-linux-android\release\rqbit-android-spike /data/local/tmp/rqbit-android-spike
+# Windows adb push переносит режим хост-файла; без расширения бинарник приезжает
+# как 0666 и запуск падает с Permission denied — выставляем execute-бит:
+& $adb -s <device> shell 'chmod 755 /data/local/tmp/rqbit-android-spike'
 & $adb -s <device> shell 'nohup /data/local/tmp/rqbit-android-spike serve --dir /data/local/tmp/rqbit-spike --downloads /data/local/tmp/rqbit-downloads > /data/local/tmp/rqbit-spike.log 2>&1 &'
 & $adb -s <device> forward tcp:18080 tcp:18080
 ```
