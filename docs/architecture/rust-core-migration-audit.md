@@ -149,7 +149,7 @@ Schema-first (ADR-011 D2): source of truth — JSON Schema draft 2020-12; TS-т�
    зарезервирован (ADR-008), в Phase 1 не проверяется. Lifecycle: 9 состояний,
    таблица переходов (`LIFECYCLE_TRANSITIONS`/`canTransition`).
 3. **Внутренние API пакетов**: `EventBus.subscribe/publish/handlerCount` (publish
-   валидирует envelope, никогда не throw; изоляция handler'ов); `ModuleManager.register/resolve/initialize/start/stop` (timeout 5000 ms/фаза, коды ошибок
+   валидирует envelope; изоляция handler'ов с зафиксированным исключением: если handler бросит неприводимый к примитиву объект (напр. `Object.create(null)`), `String(reason)` в `#recordHandlerError` (event-bus.ts:114) бросит TypeError — publish прервётся и пропустит остаток очереди); `ModuleManager.register/resolve/initialize/start/stop` (timeout 5000 ms/фаза, коды ошибок
    `MANIFEST_INVALID`/`PLATFORM_INCOMPATIBLE`/`API_INCOMPATIBLE`/`DUPLICATE_ID`/
    `CYCLE_DETECTED`/`TIMEOUT`/`INVALID_TRANSITION`/...); `Logger`/`OmpError`/
    `ErrorRecorder` (ring buffer 100).
@@ -158,7 +158,11 @@ Schema-first (ADR-011 D2): source of truth — JSON Schema draft 2020-12; TS-т�
 (ADR-011 context: «события пойдут через WebSocket — контракты должны быть
 переиспользуемы между языками»; Go-backend переиспользует те же схемы в Phase 4).
 JSON Schema → независимая валидация на любой стороне (ajv в TS, serde в Rust) —
-штатный сценарий, не изобретение.
+штатный сценарий, не изобретение. Оговорка: serde покрывает структуру типов, но не
+все constraints схемы (напр. `format: date-time`: plain-`String`-поле примет
+«yesterday», что ajv+ajv-formats отвергает) — R1/R2 требуют явной валидации
+формат-ограничений на Rust-стороне (crate-валидатор или эквивалентные ручные
+проверки; выбор — в ADR-проекте), дополнительно к parity-тестам.
 
 Ограничение ADR-011 D5 / SPEC-CORE-P1:119–120: рантайм-код `core/*` и `contracts/*` —
 чистый TS без `node:*`/DOM (ESLint-enforced, eslint.config.js:30–46). Rust-код в
@@ -177,7 +181,7 @@ architecture-checks (check 3 проверяет только top-level ката�
 | Компонент | Решение | Обоснование |
 |---|---|---|
 | `@omp/event-contracts` (схемы) | **REUSE** | JSON Schema — source of truth, language-agnostic (ADR-011 D2). Схемы не переносить и не копировать. |
-| `@omp/event-contracts` (ajv-валидатор, TS) | **KEEP** для TV/desktop; **ADAPT** для mobile-контура | На TV/desktop ajv остаётся как есть. В Rust-контуре валидация EventEnvelope нужна на стороне Rust (serde) из той же схемы; TS-валидатор остаётся для TV/desktop и кросс-языковых тестов. Риск `new Function` на Hermes (ajv) закрыт планом PR #19 (smoke + fallback precompile) и снимается с критического пути, если core-валидация уходит в Rust. |
+| `@omp/event-contracts` (ajv-валидатор, TS) | **KEEP** для TV/desktop; **ADAPT** для mobile-контура | На TV/desktop ajv остаётся как есть. В Rust-контуре валидация EventEnvelope нужна на стороне Rust (serde) из той же схемы; TS-валидатор остаётся для TV/desktop и кросс-языковых тестов. Риск `new Function` на Hermes (ajv) закрыт планом PR #19 (smoke + fallback precompile); Rust-валидация его НЕ снимает: TS EventBus импортирует `@omp/event-contracts` в runtime (event-bus.ts:1, `validateEventEnvelope`), AJV компилируется при загрузке модуля — smoke-тест и precompile-fallback остаются обязательными prerequisite'ами пути R3. |
 | `@omp/module-contracts` (схемы + lifecycle) | **REUSE** (схемы) + **ADAPT** (lifecycle-таблица в Rust) | Таблица переходов 9 состояний — чистая логика, переносима в Rust 1:1; нужна только кросс-языковая сверка (единый источник — schema + документированная таблица). |
 | `@omp/diagnostics` | **ADAPT** | Контракт `Logger`/`OmpError` остаётся TS (потребители — JS-сторона). Rust-стороне нужен мост: структурированные события (tracing/log) → TS Logger через TurboModule-колбэк. Сам TS-пакет не меняется. |
 | `@omp/event-bus` | **ADAPT** (открытый вопрос Q-1) | EventBus — sync in-process доставка на JS-стороне; её не «миграция в Rust», а граница: Rust-ядро **эмитит** envelopes через FFI-колбэк, JS-сторона доставляет через существующий EventBus. Гарантии доставки между языками (порядок, backpressure, async) — не определены; решение за владельцем (ADR-проект P-3). |
@@ -219,8 +223,11 @@ ADD (Rust-ядро) + ADAPT (мосты и кросс-язычные тесты)
 
 Факты, верифицированные 2026-12-11 (crates.io):
 
-- **UniFFI 0.33.0**, лицензия MPL-2.0. UDL или proc-macros; async — через feature
-  `tokio`. Платформенная поддержка: Kotlin (Android) и Swift (iOS) — полная, из коробки.
+- **UniFFI 0.33.0**, лицензия MPL-2.0. UDL или proc-macros; async — нативно через
+  foreign futures (внешний runtime драйвит future; Rust event loop не обязателен —
+  futures.md v0.33.0); feature `tokio` — опциональная надстройка для Tokio futures
+  с явным per-function opt-in (`#[uniffi::export(async_runtime = "tokio")]`).
+  Платформенная поддержка: Kotlin (Android) и Swift (iOS) — полная, из коробки.
 - Kotlin-сторона: требуются **JNA ≥ 5.12.0** и **kotlinx-coroutines ≥ 1.6.4**; для
   callback'ов из Rust-потоков в JNI нужен **AttachCurrentThread** (иначе crash).
 - Swift-сторона: статическая библиотека (staticlib) + build rule + bridging header.
@@ -258,13 +265,13 @@ iOS).
 | # | Риск | Severity | Митигация |
 |---|---|---|---|
 | R-1 | Сгенерированные UniFFI bindings ≠ TurboModules: hand-written обёртка — ручной код с JNI-ловушками (AttachCurrentThread, JNI-типы) | High | Отдельный Phase R1 «bindings spike» с device smoke на S21 до принятия решения; зафиксировать в ADR «Rust stack» |
-| R-2 | Async-сложность: UniFFI async тянет tokio-фичу; callback из Rust-потока в JNI без AttachCurrentThread = crash | High | Синхронный FFI-контракт в R1; async — только если появится реальный потребитель; документировать в ADR |
+| R-2 | Async-сложность: UniFFI async работает через foreign futures (Rust event loop не обязателен); Tokio-фича — опциональный per-function opt-in; callback из Rust-потока в JNI без AttachCurrentThread = crash | High | Синхронный FFI-контракт в R1; async — только если появится реальный потребитель; документировать в ADR |
 | R-3 | Двойная валидация контрактов (ajv TS + serde Rust) может разъехаться | Medium | Единый source of truth — JSON Schema; кросс-языковые contract-тесты на одном fixture-наборе (ADAPT tests-integration, §5); CI-джоб с cargo test + vitest |
 | R-4 | Toolchain/CI cost: Rust-джобы (cargo fmt/clippy/test) удлиняют CI; MSRV-фиксация (SQLx требует ≥1.94) | Medium | Отдельный job с кэшем target/ (SKIP_DIRS уже учитывает); MSRV зафиксировать в ADR; не блокировать main-прогон на спорных линтах |
 | R-5 | Scope creep: «перенести ядро в Rust» вместо «мобильная бизнес-логика» | High | Карта миграции §5: infrastructure-пакеты KEEP; каждая новая Rust-функция — только через ADR/этап с приёмкой |
 | R-6 | iOS-сборка: staticlib + build rule + bridging header — трение в Xcode-конвейере; на CI (ubuntu) iOS-сборка недоступна | Medium | R1 на Android-first (S21 уже есть); iOS-верификация — отдельный этап с Mac-раннером или локально владельцем |
 | R-7 | Производительность/размер: утверждения об ускорении не верифицированы в этом репозитории | Low | Не заявлять benefit до замеров; acceptance-критерий §9 не включает performance-claims |
-| R-8 | Hermes/ajv `new Function` (существующий риск RN-плана) | Low (уже митигирован) | Plan PR #19 Task 3: smoke на устройстве + fallback AJV standalone precompile; Rust-валидация (serde) снимает риск с core-пути |
+| R-8 | Hermes/ajv `new Function` (существующий риск RN-плана) | Low (уже митигирован) | Plan PR #19 Task 3: smoke на устройстве + fallback AJV standalone precompile; Rust-валидация (serde) не снимает риск с mobile-пути R3: TS EventBus импортирует ajv-валидатор в runtime (event-bus.ts:1) — smoke + precompile-fallback остаются prerequisite'ом R3 |
 | R-9 | Лицензии: GPL-трек (embedded TorrServer) не решён | Deferred | Вне области Phase 1 по решению владельца 2026-12-11; UniFFI MPL-2.0 / tokio MIT / SQLx MIT-or-Apache совместимы с проприетарной поставкой при использовании как библиотек — финальное заключение за юридическим треком |
 | R-10 | Устаревшая документация (README «scaffold only», Dashboard:46, omp.project.json) вводит исполнителей в заблуждение при миграции | Low | Follow-up F-2 (§10.4): обновить метаданные отдельным коммитом до старта Rust-этапов |
 
@@ -280,18 +287,24 @@ iOS).
   «Rust stack» (toolchain, edition, MSRV, лицензионная позиция).
 - **Phase R1 — UniFFI bindings spike (Android-first).** Минимальный FFI-контракт
   (напр. `validate_manifest(json) -> Result` поверх serde-валидации ModuleManifest из
-  существующей схемы); generated UniFFI bindings; **hand-written TurboModule-обёртка**
+  существующей схемы, с явной проверкой pattern/enum-ограничений (serde их не
+  гарантирует — см. R2)); generated UniFFI bindings; **hand-written TurboModule-обёртка**
   в `apps/mobile`; device smoke на S21 (тот же протокол, что RN-план Task 3: Metro +
-  adb reverse + logcat). Вход: R0 + ADR-проект P-2. Выход: зафиксированные грабли JNI
+  adb reverse + logcat). Вход: R0 + ADR-проект P-2 + scaffold `apps/mobile` (RN
+  Phase 2, Task 0–1 — без рабочего проекта TurboModule-обёртка и device smoke
+  невозможны). Выход: зафиксированные грабли JNI
   (AttachCurrentThread и пр.) в ADR; решение GO/NO-GO для R2.
 - **Phase R2 — Contracts в Rust.** `omp-contracts`: serde-модели EventEnvelope и
   ModuleManifest из тех же JSON Schema; кросс-языковые contract-тесты (fixture-набор →
-  ajv и serde дают одинаковый вердикт); import-guard на `core/rust/`. Вход: R1 GO + ADR-проекты P-1/P-2. Выход: R-3 закрыт
+  ajv и serde дают одинаковый вердикт); явная валидация формат-ограничений схемы на
+  Rust-стороне (serde не гарантирует format/pattern/enum — crate-валидатор либо
+  ручные проверки, выбор в ADR); import-guard на `core/rust/`. Вход: R1 GO + ADR-проекты P-1/P-2. Выход: R-3 закрыт
   тестами.
 - **Phase R3 — Мосты событий и диагностики.** Rust → TS: emission envelopes через
   FFI-колбэк в существующий `@omp/event-bus` (семантика TS-стороны не меняется);
   tracing → `@omp/diagnostics` Logger. Вход: ADR-проект P-3 (гарантии доставки
-  Q-1). Выход: интеграционный тест «Rust emit → TS EventBus delivers».
+  Q-1) + smoke-тест ajv на Hermes / precompile-fallback из PR #19 (Rust-валидация
+  не снимает runtime-import ajv-валидатора в TS EventBus — event-bus.ts:1). Выход: интеграционный тест «Rust emit → TS EventBus delivers».
 - **Phase R4+ — Первая бизнес-функция.** Конкретная функция выбирается владельцем
   (кандидаты, связанные с уже принятыми ADR: TorrServer-клиент за гейтами ADR-024 из
   hybrid-аудита; user-data sync по ADR-017; discovery mDNS по ADR-018 — каждый со своим
@@ -384,7 +397,9 @@ ADR-проекте этапа.
 
 Источники внешней верификации (2026-12-11): crates.io API (uniFFI, tokio, sqlx —
 версии, лицензии, MSRV), документация UniFFI (Kotlin JNA/coroutines/AttachCurrentThread,
-Swift staticlib), Cargo.toml uniffi_core 0.33.0 (feature `tokio` — async-поддержка).
+Swift staticlib), Cargo.toml uniffi_core 0.33.0 (feature `tokio` — опциональная per-function
+  надстройка), docs/manual/src/futures.md v0.33.0 (async через foreign futures,
+  Rust event loop не требуется).
 
 ---
 
