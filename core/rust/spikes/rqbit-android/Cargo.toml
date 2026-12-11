@@ -31,6 +31,10 @@ librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls
 # TcpListener type required by HttpApi::make_http_api_and_run; librqbit does not
 # re-export it, so it is a direct dependency (version matches librqbit 9.1.0 workspace pin).
 librqbit-dualstack-sockets = { version = "0.7", features = ["axum"] }
+# Random per-session HTTP API password (CodeRabbit PR #24, CWE-306: loopback does
+# not isolate apps on Android; the built-in API has no other access control).
+# rand 0.9.5 is already in the lock graph via librqbit — no new supply-chain surface.
+rand = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 anyhow = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

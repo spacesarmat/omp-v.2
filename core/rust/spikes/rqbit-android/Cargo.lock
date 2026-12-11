@@ -2374,6 +2374,7 @@ dependencies = [
  "anyhow",
  "librqbit",
  "librqbit-dualstack-sockets",
+ "rand 0.9.5",
  "tokio",
  "tracing-subscriber",
 ]

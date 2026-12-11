@@ -25,11 +25,13 @@ use librqbit::{
     http_api::{HttpApi, HttpApiOptions},
 };
 use librqbit_dualstack_sockets::TcpListener;
+use rand::{TryRngCore, rngs::OsRng};
 
-// Loopback-only by default: the built-in HTTP API has no authentication and
-// permits mutations (POST /torrents, /delete, /limits). Binding 0.0.0.0 would
-// expose it to the LAN (CWE-306). `adb forward tcp:18080 tcp:18080` targets
-// the device loopback, so the documented workflow is unaffected.
+// Loopback-only by default: `adb forward tcp:18080 tcp:18080` targets the
+// device loopback, so the documented workflow is unaffected. Loopback does
+// NOT isolate apps on Android (any app with INTERNET can reach this port),
+// hence basic auth with a random per-session token by default — see
+// `--api-auth` and CodeRabbit PR #24 (CWE-306).
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:18080";
 
 fn main() -> ExitCode {
@@ -96,13 +98,15 @@ fn usage() {
     eprintln!("  rqbit-android-spike info");
     eprintln!(
         "  rqbit-android-spike serve --dir <session_dir> --downloads <downloads_dir> \
-[--listen <ip:port>] [--disable-trackers] [--no-persistence]"
+[--listen <ip:port>] [--api-auth <user:pass>] [--disable-trackers] [--no-persistence]"
     );
     eprintln!();
     eprintln!("serve runs a librqbit session with the built-in HTTP API (plan Phase 3 checks):");
     eprintln!("  --dir              session state dir (persistence JSON lives here)");
     eprintln!("  --downloads        torrent download folder");
     eprintln!("  --listen           HTTP API listen address (default {DEFAULT_LISTEN_ADDR})");
+    eprintln!("  --api-auth         HTTP basic-auth credentials 'user:pass'; without it a random");
+    eprintln!("                     per-session password is generated and printed to stdout");
     eprintln!("  --disable-trackers session-wide tracker disable (DHT-only proof)");
     eprintln!("  --no-persistence   disable JSON session persistence");
 }
@@ -111,6 +115,7 @@ struct ServeArgs {
     dir: PathBuf,
     downloads: PathBuf,
     listen: SocketAddr,
+    api_auth: Option<(String, String)>,
     disable_trackers: bool,
     no_persistence: bool,
 }
@@ -121,6 +126,7 @@ fn parse_serve_args(args: &mut impl Iterator<Item = String>) -> Result<ServeArgs
     let mut listen: SocketAddr = DEFAULT_LISTEN_ADDR
         .parse()
         .context("invalid default listen address")?;
+    let mut api_auth: Option<(String, String)> = None;
     let mut disable_trackers = false;
     let mut no_persistence = false;
 
@@ -149,6 +155,16 @@ fn parse_serve_args(args: &mut impl Iterator<Item = String>) -> Result<ServeArgs
                 next_value(&mut val)?;
                 listen = val.parse().context("--listen: invalid address")?;
             }
+            "--api-auth" => {
+                next_value(&mut val)?;
+                let (user, pass) = val
+                    .split_once(':')
+                    .context("--api-auth: expected 'user:pass'")?;
+                if user.is_empty() || pass.is_empty() {
+                    bail!("--api-auth: user and pass must be non-empty");
+                }
+                api_auth = Some((user.to_string(), pass.to_string()));
+            }
             "--disable-trackers" => disable_trackers = true,
             "--no-persistence" => no_persistence = true,
             other => bail!("unknown argument: {other}"),
@@ -159,6 +175,7 @@ fn parse_serve_args(args: &mut impl Iterator<Item = String>) -> Result<ServeArgs
         dir: dir.context("--dir is required")?,
         downloads: downloads.context("--downloads is required")?,
         listen,
+        api_auth,
         disable_trackers,
         no_persistence,
     })
@@ -221,10 +238,38 @@ async fn serve(args: &mut impl Iterator<Item = String>) -> Result<()> {
         args.dir.display()
     );
 
+    // CodeRabbit PR #24 (CWE-306): loopback does NOT isolate apps on Android —
+    // any app with INTERNET permission can reach 127.0.0.1:18080, and the
+    // built-in HTTP API exposes mutating routes (/torrents, /delete, /limits).
+    // librqbit 9.1.0 supports HTTP basic auth (HttpApiOptions.basic_auth), so
+    // it is enabled by default with a random per-session token. The token is
+    // printed to stdout (the nohup log under /data/local/tmp is readable by
+    // the adb operator only). Operators may pin credentials via --api-auth.
+    let (api_user, api_pass) = match args.api_auth {
+        Some(creds) => creds,
+        None => {
+            let mut token = [0u8; 16];
+            // OsRng is the OS CSPRNG; rand 0.9 exposes it via TryRngCore
+            // (fallible), so errors are handled instead of ignored.
+            OsRng
+                .try_fill_bytes(&mut token)
+                .context("failed to read system randomness for the API token")?;
+            let token_hex: String = token.iter().map(|b| format!("{b:02x}")).collect();
+            ("spike".to_string(), token_hex)
+        }
+    };
+    println!("HTTP API basic auth: user={api_user} pass={api_pass}");
+
     // Third arg (line_broadcast) exists with feature "tracing-subscriber-utils",
     // which http-api requires on 9.1.0 (see Cargo.toml comment).
     let api = Api::new(session.clone(), None, None);
-    let http_api = HttpApi::new(api, Some(HttpApiOptions::default()));
+    let http_api = HttpApi::new(
+        api,
+        Some(HttpApiOptions {
+            basic_auth: Some((api_user, api_pass)),
+            ..Default::default()
+        }),
+    );
     let listener = TcpListener::bind_tcp(args.listen, Default::default())
         .with_context(|| format!("error binding HTTP API to {}", args.listen))?;
     println!("HTTP API listening on {}", listener.bind_addr());
