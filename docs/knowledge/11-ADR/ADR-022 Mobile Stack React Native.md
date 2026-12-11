@@ -17,13 +17,17 @@ Approved. Подтверждено владельцем spacesarmat 2026-12-11. 
 2026-12-11).
 
 Amended 2026-12-11 (решение владельца spacesarmat; finding CodeRabbit
-на PR #26) — large-screen exception к решению 3: на targetSdk 37
-Android игнорирует ограничения ориентации на дисплеях с smallest
-width ≥ 600dp, и portrait на планшетах не enforced средствами
-платформы (setRequestedOrientation и API-36 opt-out не помогают).
-Контракт portrait-only применяется к телефонам (sw < 600dp);
-планшетам разрешена rotation. Манифест и runtime не меняются;
-продуктовый контракт для телефонов не изменён.
+на PR #26; уточнение ОС устройства от 2026-12-12 — finding CodeRabbit
+PR #27) — large-screen exception к решению 3: начиная с Android 16
+(API 36), для приложений с targetSdk 36+ Android игнорирует
+ограничения ориентации на дисплеях с smallest width ≥ 600dp (у
+приложения targetSdk 37 обходные средства не работают:
+setRequestedOrientation и API-36 opt-out не помогают); на Android
+15 и ниже portrait enforced независимо от targetSdk. Контракт
+portrait-only применяется к телефонам (sw < 600dp); планшетам на
+Android 16+ разрешена rotation; ландшафтные раскладки планшетов не
+проектируются (адаптация — отдельная будущая фаза). Манифест и
+runtime не меняются; продуктовый контракт для телефонов не изменён.
 
 ## Context
 
@@ -74,7 +78,7 @@ origin). Владелец 2026-12-11 принял решение: мобильн
 3. **Portrait-only** для мобильного клиента (решение владельца 2026-12-11;
    контракт переносится из `test-app/app/src/main/AndroidManifest.xml`;
    large-screen exception — см. поправку в Status: телефоны — portrait,
-   планшеты — rotation разрешена на targetSdk 37+).
+   планшеты на Android 16+ — rotation разрешена при targetSdk 36+).
 4. **Кэш изображений** по контракту механики-ТЗ §3.4 (LRU 300 файлов,
    eviction по дате, 10 s timeout, network fallback) — реализация в RN
    (нативный модуль или готовая обёртка), контракт не меняется.
