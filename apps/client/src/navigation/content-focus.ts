@@ -111,13 +111,17 @@ export function scrollContentButtonIntoView(el: HTMLElement): void {
 }
 
 // Pure offset math for scrollNavIntoView (exported and unit-tested
-// without DOM, repo pattern). The nav must land below overlayBottom -
-// the bottom of the fixed catalog header/tabs when they are mounted:
-// the TV nav is position:static, so its z-index is inert and the fixed
-// overlays (z-index 25) paint over it (CodeRabbit finding, PR #18
-// fourth-round). Without overlays (other routes) overlayBottom is 0 and
-// the nav lands 8px below the viewport top, as in the third round.
-// Returns the window.scrollBy delta (negative = scroll up).
+// without DOM, repo pattern). Best effort: land the nav below
+// overlayBottom - the bottom of the fixed catalog header/tabs when they
+// are mounted (CodeRabbit finding, PR #18 fourth-round). The browser
+// clamps scrolling at the document top, so a static TV rail cannot
+// always reach this offset; the fifth-round finding showed the reserve
+// alone cannot guarantee clearance, and the TV layout now reserves the
+// collision space itself (tv.css: the tab strip sits below the nav
+// rail, catalog padding clears it). Without overlays (other routes)
+// overlayBottom is 0 and the nav lands 8px below the viewport top, as
+// in the third round. Returns the window.scrollBy delta (negative =
+// scroll up).
 export function navScrollOffset(
   navTop: number,
   navBottom: number,
@@ -140,8 +144,10 @@ export function navScrollOffset(
 // page far below it - after Up from the first element, Left/Right/Enter
 // would operate on an off-screen nav target. The fixed catalog header/tabs
 // are measured exactly like in scrollContentButtonIntoView and reserved
-// before the offset is computed, so the restored nav clears them instead
-// of hiding behind them (fourth-round follow-up). Fixed navs (mobile
+// before the offset is computed (fourth-round follow-up); on TV the
+// guaranteed clearance comes from the layout itself (fifth-round fix in
+// tv.css: the tab strip sits below the nav rail), because the browser
+// clamps scrolling at the document top. Fixed navs (mobile
 // bottom bar, desktop side bar) already sit inside the viewport, so the
 // measurement is a no-op there, and the catalog keeps its scroll position
 // otherwise (lower rails stay reachable). Chromium 53 baseline:

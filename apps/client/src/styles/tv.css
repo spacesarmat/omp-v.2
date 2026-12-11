@@ -137,6 +137,35 @@
   outline-offset: 2px;
 }
 
+/*
+ * Catalog fixed-menu clearance on TV (CodeRabbit finding, PR #18
+ * fifth-round): the catalog header/tab strip are position:fixed bands
+ * (z-index 25, opaque) anchored to the viewport top, while the TV nav
+ * rail is a static child of the 5% safe-zone shell and rests at
+ * y = 5vw .. 5vw+64. The base top:56px tab strip painted over the
+ * rail's labels, and scroll restoration could not fix it: the browser
+ * clamps at the document top, so the rail can never scroll above its
+ * resting position. Reserve the collision space instead - tab strip
+ * below the nav rail, catalog top padding extended by the same amount.
+ * Derived: top = safe zone 5vw (vw mirrors the --omp-tv-safe 5%
+ * horizontal inset; a fixed element's % top resolves against the
+ * viewport HEIGHT, hence vw) + 64px rail + 8px gap. Catalog content
+ * starts at 5vw - 16 (safe zone + .omp-main padding 0 + .omp-catalog
+ * margin -16), so padding-top 142px (= 72 + 46 + 16 + 8) puts the
+ * first rail 8px below the tab strip at ANY width. The header (0..56)
+ * stays above the rail for TV widths >= 1120px (5vw >= 56); narrower
+ * viewports would tuck the safe zone under the header - the TV
+ * baseline is >= 720p (the finding's 1280px reference). calc() and vw
+ * are Chromium 26+ features, inside the 53 baseline.
+ */
+[data-omp-platform="tv"] .omp-catalog__tabs {
+  top: calc(5vw + 72px);
+}
+
+[data-omp-platform="tv"] .omp-catalog {
+  padding-top: 142px;
+}
+
 [data-omp-platform="tv"] .omp-main {
   padding: 0;
 }
