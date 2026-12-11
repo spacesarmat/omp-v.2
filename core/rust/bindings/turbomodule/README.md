@@ -46,12 +46,13 @@ rationale and the pitfall list:
    grows).
 4. Decide the JS mapping for u64 fields (`ULong` -> string or capped number;
    precision trap > 2^53 — see the wrapper comments and the R1 doc).
-5. **Android minSdk decision**: the generated clone path uses
-   `Reference.reachabilityFence` (API 28+). Any target with minSdk < 28
-   (e.g. Android TV on API 26–27) fails with `NoSuchMethodError` on engine
-   operations. Set minSdk >= 28 or revisit the bindings at integration —
-   recorded as an open item (CodeRabbit PR #25, thread 2;
-   `../README.md` «Known platform constraint»).
+5. **No minSdk floor from the bindings**: the default uniffi clone path uses
+   `Reference.reachabilityFence` (API 28+), but these bindings are generated
+   with `java_8_compatible = true` (`../../crates/omp-ffi/uniffi.toml`),
+   which uses a @Volatile workaround instead — no API 28 floor (Android TV
+   on API 26–27 works). Keep `uniffi.toml` when regenerating
+   (`../README.md` «Platform constraint resolved»; CodeRabbit PR #25,
+   thread 2; resolved by owner decision 2026-12-11).
 6. Run the Phase 4 device smoke (gated on this skeleton; ADR-026 decision 6).
 
 ## Related

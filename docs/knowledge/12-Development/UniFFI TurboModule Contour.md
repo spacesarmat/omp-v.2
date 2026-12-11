@@ -102,15 +102,22 @@ callback-интерфейс UniFFI + обязательное правило н�
 
 Обе зависимости добавляются в `apps/mobile` (gradle), не в Rust-workspace.
 
-## Ловушка платформы: `reachabilityFence` (API 28+)
+## Платформенный минимум снят: `java_8_compatible` (без API 28)
 
-Generated clone-путь вызывает `Reference.reachabilityFence` — API доступен
-с **Android API 28**. Цель с minSdk < 28 (например, Android TV на API
-26–27) получит `NoSuchMethodError` на каждой engine-операции. Документированного
-Android minSdk в проекте ещё нет (`apps/mobile` не создан); решение —
-minSdk ≥ 28 либо интеграционная корректировка bindings — зафиксировано как
-открытый пункт в `core/rust/bindings/README.md` и
-`bindings/turbomodule/README.md` (CodeRabbit PR #25, thread 2).
+Стандартный uniffi clone-путь вызывает `Reference.reachabilityFence` —
+API доступен с **Android API 28**. Данные bindings сгенерированы с
+`java_8_compatible = true` из `core/rust/crates/omp-ffi/uniffi.toml`
+(секция `[bindings.kotlin]`; плоский ключ в корне файла генератором
+игнорируется): вместо reachabilityFence используется @Volatile-поле
+(upstream-шаблон: «achieves the same thing at the cost of some
+performance»), поэтому bindings не накладывают минимума API 28
+(Android TV на API 26–27 работает). Побочный эффект: очистка объектов
+идёт напрямую через JNA-cleaner вместо runtime-checked
+`java.lang.ref.Cleaner` (JNA и так обязательная зависимость). При
+регенерации `uniffi.toml` удалять нельзя — без него минимум API 28
+вернётся. История: CodeRabbit PR #25, thread 2 — изначально
+задокументировано как открытый minSdk-пункт; закрыто решением
+владельца 2026-12-11 (применить флаг).
 
 ## Ловушка u64 → ULong → JS number
 

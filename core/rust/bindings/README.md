@@ -46,6 +46,10 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed - not generating bindings" 
 uniffi-bindgen generate "target/$hostTriple/release/omp_ffi.dll" --language kotlin --out-dir bindings/kotlin
 ```
 
+Generation config lives in `core/rust/crates/omp-ffi/uniffi.toml`
+(`java_8_compatible = true`, discovered automatically by the generator) —
+keep it in the tree; see «Platform constraint resolved» below.
+
 **Why library mode, not `src:omp-ffi`:** uniffi-bindgen 0.33.0 intentionally
 skips the per-method checksum comparison in `src:` mode
 (`uniffi_bindgen/src/loader.rs`: `skip_checksum_checks = true` for source
@@ -84,16 +88,22 @@ generated file is functionally identical with or without it.
   (stale `.so` vs stale bindings cannot pass silently). This holds for the
   committed library-mode artifact (see Regeneration).
 
-## Known platform constraint: `reachabilityFence` (API 28+)
+## Platform constraint resolved: `java_8_compatible` (no API 28 floor)
 
-The generated clone path calls `Reference.reachabilityFence`
-(`java.lang.ref.Reference`), available from **Android API 28**. Any build
-with `minSdk < 28` (e.g. an Android TV target on API 26–27) would hit
-`NoSuchMethodError` on every engine operation. The project has no documented
-Android minSdk yet (`apps/mobile` does not exist); the decision — TV minSdk
->= 28 or an integration-time bindings adjustment — is recorded as an
-open item for `apps/mobile` (CodeRabbit PR #25, thread 2). Generated files
-must not be hand-edited, so no in-file patch is applied here.
+Default uniffi Kotlin output calls `Reference.reachabilityFence` in the
+clone path (Android API 28+). These bindings are instead generated with
+`java_8_compatible = true` from `core/rust/crates/omp-ffi/uniffi.toml`
+(the `[bindings.kotlin]` section — a flat top-level key is ignored by the
+Kotlin generator): the clone path toggles a `@Volatile` field instead
+(upstream template: «achieves the same thing at the cost of some
+performance»), so the bindings impose **no API 28 floor** (an Android TV
+target on API 26–27 works). Side effect: object finalization uses the JNA
+cleaner directly instead of the runtime-checked `java.lang.ref.Cleaner`
+path (JNA is already a required dependency). Do not delete `uniffi.toml`
+when regenerating — the API 28 floor returns without it. History: CodeRabbit
+PR #25, thread 2 — originally documented as an open minSdk item; resolved
+by owner decision 2026-12-11 (apply the flag). Generated files are still
+never hand-edited; the constraint is a generation config.
 
 ## Runtime dependencies (RN side, added in `apps/mobile`)
 

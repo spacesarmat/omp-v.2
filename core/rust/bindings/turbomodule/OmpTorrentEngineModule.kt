@@ -185,10 +185,11 @@ class OmpTorrentEngineModule {
  *    host library because uniffi 0.33.0 src-mode output skips the
  *    checksum comparison).
  *
- * 6. **`reachabilityFence` requires API 28+.** The generated clone path
- *    calls `Reference.reachabilityFence` (Android API 28). A target with
- *    minSdk < 28 (e.g. Android TV on API 26–27) hits `NoSuchMethodError`
- *    on every engine operation. No Android minSdk is documented yet; the
- *    decision (minSdk >= 28 or integration-time adjustment) is an open
- *    item for `apps/mobile` (CodeRabbit PR #25, thread 2).
+ * 6. **No minSdk floor from the bindings.** The default uniffi clone path
+ *    calls `Reference.reachabilityFence` (API 28+), but these bindings are
+ *    generated with `java_8_compatible = true`
+ *    (`core/rust/crates/omp-ffi/uniffi.toml`), which toggles a `@Volatile`
+ *    workaround instead — no API 28 floor (Android TV on API 26–27 works).
+ *    Keep `uniffi.toml` when regenerating (CodeRabbit PR #25, thread 2;
+ *    resolved by owner decision 2026-12-11).
  */
