@@ -63,6 +63,11 @@ tags: [module, core, rust, torrent-engine]
   omitted — ошибка, `null` — `None`), парсинг целых через `IntegralU64` /
   `IntegralU32` (принимают `1` и `1.0`, отвергают дробные/отрицательные/
   вне диапазона).
+- Строковые enum-ы схемы (`TorrentState`, `EngineErrorCode`, `EngineState`,
+  `EngineHealthStatus`, `EngineFallbackPolicy`, `EngineKind`) десериализуются
+  только из строки (макрос `string_enum!`): derive-реализация unit-enum-ов
+  также принимала форму `{"variant": null}` (внешне-тегированный вариант),
+  что расходилось бы с `type: string` в схеме (CodeRabbit PR #23, раунд 2).
 - `EngineEvent`: internally-tagged enum с `deny_unknown_fields` на уровне
   enum (охватывает struct-варианты — проверено на serde 1.0.230); вариант
   `EngineStopped` — zero-field struct variant (`{}`), т.к. unit-вариант
@@ -103,12 +108,21 @@ tags: [module, core, rust, torrent-engine]
 Не применимо: модуль не хранит состояние. Контракт версионируется в
 `contracts/torrent-engine` (schema-first); изменение схемы требует
 одновременного обновления схемы, TS-codegen, fixtures и Rust-моделей.
-Гарантия дрейфа — дисциплина, не автоматика: fixture-тесты (обе стороны)
-читают общий набор fixtures, а не схему напрямую, поэтому расхождение
-правил ловится только там, где для правила существует fixture. Новое
-значение enum-а или поле без fixture в CI не поймётся — правило: любое
-изменение схемы в том же PR добавляет fixtures, покрывающие изменённое
-правило, с обеих сторон (TS/ajv + Rust).
+Гарантия дрейфа — дисциплина, не полная автоматика; два независимых
+механизма:
+- Fixture-тесты (обе стороны) читают общий набор fixtures, а не схему
+  напрямую: расхождение правил ловится только там, где для правила
+  существует fixture. Ограничение Rust-стороны: новое значение enum-а
+  или поле без fixture в fixture-тестах не поймётся.
+- TS-сторона независимо проверяет inline-примеры против скомпилированных
+  Ajv-валидаторов каждой `$defs`-модели (`contracts/torrent-engine/src/validate.ts`;
+  inline-варианты — `validate.test.ts`, напр. `{ type: 'engine-stopped' }`).
+  Поэтому изменение схемы может уронить TS-тесты даже без нового fixture
+  (новое required-поле у варианта события, удалённый вариант), но новое
+  значение enum-а само по себе существующие TS-тесты не роняет.
+
+Правило: любое изменение схемы в том же PR добавляет fixtures, покрывающие
+изменённое правило, с обеих сторон (TS/ajv + Rust).
 
 ## Security
 
@@ -128,11 +142,11 @@ unknown/duplicate поля (зеркало `additionalProperties: false`), seq-�
   - `model_rules.rs` — граничные правила схемы (паттерны, границы progress,
     unknown fields, required-vs-null message, camelCase-сериализация).
   - `review_regressions.rs` — регрессии на findings CodeRabbit (PR #23,
-    раунд 1): omitted vs `null` vs valid `infoHash`; integral-float
+    раунды 1–2): omitted vs `null` vs valid `infoHash`; integral-float
     написание integer-полей (u64/u32, границы диапазонов); отклонение
     seq-входа для object-моделей; unknown fields в struct- и unit-ветках
-    `EngineEvent`.
-- Итого 22 теста (2 + 9 + 11), локально: clippy `-D warnings` и `cargo fmt`
+    `EngineEvent`; string-only десериализация строковых enum-ов.
+- Итого 24 теста (2 + 9 + 13), локально: clippy `-D warnings` и `cargo fmt`
   чистые. Критерий выхода Фазы 2 «кросс-языковые contract-тесты зелёные
   в CI (ajv + cargo test на общем fixture-наборе)» — ajv-сторона уже зелёная
   в CI (PR #22), cargo-сторона проверяется джобом `rust`.

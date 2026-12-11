@@ -7,10 +7,15 @@
 //! - F3: schema `type: object` models must reject sequence-shaped input.
 //! - F4: internally-tagged event variants must reject unknown fields,
 //!   including the unit variant `engine-stopped`.
+//!
+//! Round 2:
+//! - F7: schema string enums must accept only string input; the derived
+//!   unit-enum form `{"variant": null}` must be rejected.
 
 use omp_engine::models::{
-    EngineCapabilities, EngineError, EngineEvent, EngineHealth, EngineManagerConfig, EngineStatus,
-    TorrentStatus, Validate,
+    EngineCapabilities, EngineError, EngineErrorCode, EngineEvent, EngineFallbackPolicy,
+    EngineHealth, EngineHealthStatus, EngineKind, EngineManagerConfig, EngineState, EngineStatus,
+    TorrentState, TorrentStatus, Validate,
 };
 use serde_json::json;
 
@@ -222,4 +227,78 @@ fn f4_valid_events_still_accepted() {
         }))
         .is_ok()
     );
+}
+
+// --- F7: string enums accept only string form ------------------------------
+
+#[test]
+fn f7_string_enum_object_form_is_rejected() {
+    // Schema: enum fields are `type: string`; a single-key map with a null
+    // value (serde's externally-tagged unit-variant form) must be rejected.
+    let bad = json!({
+        "code": { "not_found": null },
+        "retryable": false,
+        "message": "x"
+    });
+    assert!(
+        serde_json::from_value::<EngineError>(bad).is_err(),
+        "object form of a string enum must be rejected"
+    );
+
+    let bad_status = json!({
+        "infoHash": "0123456789abcdef0123456789abcdef01234567",
+        "name": "x",
+        "progress": 0.0,
+        "state": { "downloading": null },
+        "downloadRateBps": 0,
+        "uploadRateBps": 0,
+        "totalSizeBytes": 0,
+        "progressBytes": 0,
+        "files": []
+    });
+    assert!(serde_json::from_value::<TorrentStatus>(bad_status).is_err());
+
+    let bad_engine_status = json!({ "state": { "ready": null }, "message": null });
+    assert!(serde_json::from_value::<EngineStatus>(bad_engine_status).is_err());
+
+    let bad_caps = json!({
+        "kind": { "rust-local": null },
+        "canAddTorrent": true,
+        "canRemove": true,
+        "canPauseResume": true,
+        "canStream": true,
+        "canSeed": true,
+        "requiresNetwork": false,
+        "maxConcurrentTorrents": 0
+    });
+    assert!(serde_json::from_value::<EngineCapabilities>(bad_caps).is_err());
+}
+
+#[test]
+fn f7_string_forms_still_accepted() {
+    let err: EngineError = serde_json::from_value(json!({
+        "code": "not_found",
+        "retryable": false,
+        "message": "x"
+    }))
+    .expect("string form accepted");
+    assert_eq!(err.code, EngineErrorCode::NotFound);
+
+    let state: TorrentState = serde_json::from_value(json!("downloading")).unwrap();
+    assert_eq!(state, TorrentState::Downloading);
+
+    let engine_state: EngineState = serde_json::from_value(json!("ready")).unwrap();
+    assert_eq!(engine_state, EngineState::Ready);
+
+    let health: EngineHealthStatus = serde_json::from_value(json!("degraded")).unwrap();
+    assert_eq!(health, EngineHealthStatus::Degraded);
+
+    let policy: EngineFallbackPolicy = serde_json::from_value(json!("network-only")).unwrap();
+    assert_eq!(policy, EngineFallbackPolicy::NetworkOnly);
+
+    let kind: EngineKind = serde_json::from_value(json!("rust-local")).unwrap();
+    assert_eq!(kind, EngineKind::RustLocal);
+
+    // Unknown strings are still rejected.
+    assert!(serde_json::from_value::<EngineState>(json!("nope")).is_err());
 }

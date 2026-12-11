@@ -245,6 +245,54 @@ macro_rules! contract_struct {
 }
 
 // ---------------------------------------------------------------------------
+// String enum deserialization (schema `type: string`)
+// ---------------------------------------------------------------------------
+
+/// Generates a string-only `Deserialize` for a schema string enum. The
+/// derived impls for unit-only enums also accept the externally-tagged
+/// object form `{"variant": null}` (verified on serde 1.0.230), which the
+/// schema's `type: string` forbids (CodeRabbit PR #23 round 2). The manual
+/// visitor implements only [`serde::de::Visitor::visit_str`], so every
+/// non-string input is rejected by the deserializer itself.
+macro_rules! string_enum {
+    ($name:ident { $($wire:literal => $variant:ident),+ $(,)? }) => {
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct StringEnumVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for StringEnumVisitor {
+                    type Value = $name;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter,
+                    ) -> std::fmt::Result {
+                        formatter.write_str(
+                            "a contract string enum (schema type: string)",
+                        )
+                    }
+
+                    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match v {
+                            $($wire => Ok($name::$variant),)+
+                            _ => Err(E::unknown_variant(v, &[$($wire),+])),
+                        }
+                    }
+                }
+
+                deserializer.deserialize_str(StringEnumVisitor)
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // AddTorrentRequest
 // ---------------------------------------------------------------------------
 
@@ -360,7 +408,7 @@ impl Validate for TorrentFile {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TorrentState {
     Queued,
@@ -372,6 +420,17 @@ pub enum TorrentState {
     Error,
     Removed,
 }
+
+string_enum!(TorrentState {
+    "queued" => Queued,
+    "metadata" => Metadata,
+    "downloading" => Downloading,
+    "seeding" => Seeding,
+    "paused" => Paused,
+    "checking" => Checking,
+    "error" => Error,
+    "removed" => Removed,
+});
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -428,7 +487,7 @@ impl Validate for TorrentStatus {
 // EngineError
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineErrorCode {
     NotFound,
@@ -438,6 +497,15 @@ pub enum EngineErrorCode {
     EngineStopped,
     Unknown,
 }
+
+string_enum!(EngineErrorCode {
+    "not_found" => NotFound,
+    "invalid_input" => InvalidInput,
+    "io_error" => IoError,
+    "network_error" => NetworkError,
+    "engine_stopped" => EngineStopped,
+    "unknown" => Unknown,
+});
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EngineError {
@@ -534,7 +602,7 @@ impl Validate for EngineEvent {
 // EngineStatus
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineState {
     Stopped,
@@ -542,6 +610,13 @@ pub enum EngineState {
     Ready,
     Error,
 }
+
+string_enum!(EngineState {
+    "stopped" => Stopped,
+    "initializing" => Initializing,
+    "ready" => Ready,
+    "error" => Error,
+});
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EngineStatus {
@@ -567,13 +642,18 @@ impl Validate for EngineStatus {
 // Engine Manager (TOR-005, plan Phase 1)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum EngineKind {
     #[serde(rename = "network-torrserver")]
     NetworkTorrserver,
     #[serde(rename = "rust-local")]
     RustLocal,
 }
+
+string_enum!(EngineKind {
+    "network-torrserver" => NetworkTorrserver,
+    "rust-local" => RustLocal,
+});
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -606,13 +686,19 @@ impl Validate for EngineCapabilities {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineHealthStatus {
     Healthy,
     Degraded,
     Unavailable,
 }
+
+string_enum!(EngineHealthStatus {
+    "healthy" => Healthy,
+    "degraded" => Degraded,
+    "unavailable" => Unavailable,
+});
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -639,7 +725,7 @@ impl Validate for EngineHealth {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineFallbackPolicy {
     PreferNetwork,
@@ -647,6 +733,13 @@ pub enum EngineFallbackPolicy {
     NetworkOnly,
     LocalOnly,
 }
+
+string_enum!(EngineFallbackPolicy {
+    "prefer-network" => PreferNetwork,
+    "prefer-local" => PreferLocal,
+    "network-only" => NetworkOnly,
+    "local-only" => LocalOnly,
+});
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
