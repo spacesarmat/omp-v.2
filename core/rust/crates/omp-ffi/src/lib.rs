@@ -12,6 +12,7 @@
 //! UniFFI types from it, keeping `omp-engine` free of the UniFFI dependency
 //! (license/dependency separation, ADR-025 decision 1).
 
+pub mod engine;
 pub mod error;
 pub mod types;
 
