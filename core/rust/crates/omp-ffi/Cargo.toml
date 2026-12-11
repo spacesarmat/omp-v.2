@@ -1,0 +1,11 @@
+[package]
+name = "omp-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FFI contour (UniFFI proc-macros): lands in plan Phase 4 per ADR-026"
+
+# ADR-026 decision 4: the UniFFI dependency (0.33.0) is added only when the FFI
+# contour lands (Phase 4), with justification in the PR. The crate exists now so
+# the workspace layout matches ADR-025 decision 1 from day one.
+[dependencies]

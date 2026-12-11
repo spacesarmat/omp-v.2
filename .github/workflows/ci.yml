@@ -58,3 +58,35 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # No third-party toolchain action: the repo's action policy allows only
+      # GitHub-owned / owner-owned / allowlisted actions. The runners ship
+      # rustup, and core/rust/rust-toolchain.toml pins 1.100.1 (ADR-025
+      # decision 2), so the pinned toolchain + components (rustfmt, clippy)
+      # auto-install on the first cargo invocation.
+
+      - name: Cache cargo target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: core/rust/target
+          key: >-
+            rust-target-${{ runner.os }}-${{ hashFiles('core/rust/Cargo.lock', 'core/rust/Cargo.toml', 'core/rust/rust-toolchain.toml') }}
+          restore-keys: rust-target-${{ runner.os }}-
+
+      - name: Format check
+        working-directory: core/rust
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: core/rust
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: core/rust
+        run: cargo test
