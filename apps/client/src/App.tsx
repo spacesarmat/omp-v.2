@@ -14,6 +14,7 @@ import {
   catalogContentButtons,
   createContentFocusModel,
   scrollContentButtonIntoView,
+  scrollNavIntoView,
 } from './navigation/content-focus';
 import type { Platform } from './platform/platform';
 import { getAdapter } from './platform/platform';
@@ -66,9 +67,15 @@ export function App(props: AppProps) {
   // movement/activation inside the catalog screen on TV. The element
   // query resolves the catalog buttons at key time (the list is dynamic);
   // the scroll hook keeps the ringed button visible between the fixed
-  // header/tabs and the bottom nav (second-round finding).
+  // header/tabs and the bottom nav (second-round finding), and the
+  // return-to-nav hook scrolls the nav back into view when the scope
+  // disengages (third-round finding).
   const [contentFocus] = useState(() =>
-    createContentFocusModel(catalogContentButtons, scrollContentButtonIntoView),
+    createContentFocusModel(
+      catalogContentButtons,
+      scrollContentButtonIntoView,
+      scrollNavIntoView,
+    ),
   );
   const [init] = useState(createAppInit);
 

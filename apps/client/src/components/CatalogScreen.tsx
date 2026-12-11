@@ -15,7 +15,7 @@
 // Chromium 53 baseline: no optional chaining, no nullish coalescing, no
 // flex/grid gap (margins), no inset shorthand, no async/await.
 
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { Translate } from '../i18n/i18n';
 import type { Language, SettingsStore } from '../settings/settings';
 import { createTmdbClient } from '../tmdb/client';
@@ -232,12 +232,17 @@ export function CatalogScreen(props: CatalogScreenProps) {
   }, [props.settings]);
 
   // Reconcile the TV content-focus ring after the rail list changes
-  // (CodeRabbit finding, PR #18 second-round): the effect runs after
+  // (CodeRabbit finding, PR #18 second-round): the hook runs after
   // Preact commits the DOM, so the model's query sees the new button
   // list - the ringed Retry button may be gone (retry -> loading) and
-  // the replacement Retry (error again) needs its ring back. Inert
-  // while the nav ring owns the d-pad (model.resync).
-  useEffect(() => {
+  // the replacement Retry (error again) needs its ring back.
+  // useLayoutEffect (third-round follow-up): it runs synchronously after
+  // the DOM commit and before the browser paints, so the ring is
+  // reconciled before any keydown (Enter included) can be processed - a
+  // useEffect runs after paint, leaving a window where Enter could
+  // activate the next button without a visible ring. Inert while the
+  // nav ring owns the d-pad (model.resync).
+  useLayoutEffect(() => {
     props.onFocusListChanged();
   }, [rails, props.onFocusListChanged]);
 

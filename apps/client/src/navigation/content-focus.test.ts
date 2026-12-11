@@ -284,3 +284,69 @@ describe('content-focus scroll hook', () => {
     expect(scrolled[scrolled.length - 1]).toBe(elements[0]);
   });
 });
+
+describe('content-focus return-to-nav hook (third-round finding)', () => {
+  it('restores the nav target when Up from the first element disengages', () => {
+    const elements = asElements(3);
+    let returns = 0;
+    const model = createContentFocusModel(() => elements, undefined, () => {
+      returns += 1;
+    });
+    model.handleKey('ArrowDown'); // engage at 0
+    expect(returns).toBe(0);
+    expect(model.handleKey('ArrowUp')).toBe(true); // disengage
+    expect(returns).toBe(1);
+    expect(model.engaged()).toBe(false);
+  });
+
+  it('stays silent while the content scope owns the d-pad', () => {
+    const elements = asElements(3);
+    let returns = 0;
+    const model = createContentFocusModel(() => elements, undefined, () => {
+      returns += 1;
+    });
+    model.handleKey('ArrowDown'); // engage
+    model.handleKey('ArrowDown'); // move
+    model.handleKey('ArrowRight'); // wrap
+    model.handleKey('Enter'); // activate
+    expect(returns).toBe(0);
+  });
+
+  it('restores the nav target when the content list empties mid-scope', () => {
+    let elements = asElements(2);
+    let returns = 0;
+    const model = createContentFocusModel(() => elements, undefined, () => {
+      returns += 1;
+    });
+    model.handleKey('ArrowDown'); // engage at 0
+    elements = [];
+    expect(model.handleKey('ArrowUp')).toBe(true); // empty list: disengage
+    expect(returns).toBe(1);
+    expect(model.engaged()).toBe(false);
+  });
+
+  it('restores the nav target when resync disengages', () => {
+    let elements = asElements(2);
+    let returns = 0;
+    const model = createContentFocusModel(() => elements, undefined, () => {
+      returns += 1;
+    });
+    model.handleKey('ArrowDown'); // engage at 0
+    elements = [];
+    model.resync();
+    expect(returns).toBe(1);
+    expect(model.engaged()).toBe(false);
+  });
+
+  it('keeps reset() silent (a route change re-focuses the nav itself)', () => {
+    const elements = asElements(2);
+    let returns = 0;
+    const model = createContentFocusModel(() => elements, undefined, () => {
+      returns += 1;
+    });
+    model.handleKey('ArrowDown'); // engage
+    model.reset(); // route change: the catalog unmounts, no scroll
+    expect(model.engaged()).toBe(false);
+    expect(returns).toBe(0);
+  });
+});

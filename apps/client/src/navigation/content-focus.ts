@@ -110,6 +110,35 @@ export function scrollContentButtonIntoView(el: HTMLElement): void {
   }
 }
 
+// Scroll the navigation target into view when the content scope
+// disengages (CodeRabbit finding, PR #18 third-round): the TV nav is a
+// static top rail (tv.css), so the content scroll hook can leave the
+// page far below it - after Up from the first element, Left/Right/Enter
+// would operate on an off-screen nav target. The ringed item sits inside
+// the nav row, so bringing the row into view is sufficient. Fixed navs
+// (mobile bottom bar, desktop side bar) already sit inside the viewport,
+// so the measurement below is a no-op there, and the catalog keeps its
+// scroll position otherwise (lower rails stay reachable). Chromium 53
+// baseline: querySelector, getBoundingClientRect, window.scrollBy.
+export function scrollNavIntoView(): void {
+  const nav = document.querySelector('.omp-nav');
+  if (nav === null) {
+    return;
+  }
+  const rect = nav.getBoundingClientRect();
+  let delta = 0;
+  if (rect.top < 0) {
+    // Rail above the viewport (TV after scrolling down to a low rail):
+    // scroll up until the whole row is visible with an 8px margin.
+    delta = rect.top - 8;
+  } else if (rect.bottom > window.innerHeight) {
+    delta = rect.bottom - window.innerHeight + 8;
+  }
+  if (delta !== 0) {
+    window.scrollBy(0, delta);
+  }
+}
+
 export function createContentFocusModel(
   query: () => HTMLElement[],
   // Optional scroll hook (App wires scrollContentButtonIntoView): called
@@ -118,6 +147,14 @@ export function createContentFocusModel(
   // happens on its own (CodeRabbit finding, PR #18 second-round). Tests
   // inject a recorder.
   scroll?: (el: HTMLElement) => void,
+  // Optional return-to-nav hook (App wires scrollNavIntoView): called
+  // when a key or resync disengages the scope while the catalog page
+  // stays mounted, so the d-pad returns to a visible nav target - the TV
+  // nav is a static top rail and the content scroll hook can leave the
+  // page far below it (CodeRabbit finding, PR #18 third-round). NOT
+  // called by reset(): a route change unmounts the catalog and NavBar
+  // re-focuses the active item itself. Tests inject a recorder.
+  onReturnToNav?: () => void,
 ): ContentFocusModel {
   let engaged = false;
   let index = 0;
@@ -138,6 +175,22 @@ export function createContentFocusModel(
     }
     engaged = next;
     notify();
+  }
+
+  // Disengage while the catalog page stays mounted: the d-pad returns to
+  // the nav ring, so clear the ring (when a list is at hand) and let the
+  // return-to-nav hook restore the nav's visibility (CodeRabbit finding,
+  // PR #18 third-round). reset() keeps its own body: a route change
+  // unmounts the catalog and must not scroll anything.
+  function disengage(items: HTMLElement[] | null): void {
+    setEngaged(false);
+    index = 0;
+    if (items !== null) {
+      clearRing(items);
+    }
+    if (onReturnToNav !== undefined) {
+      onReturnToNav();
+    }
   }
 
   // Ring bookkeeping: exactly one element carries data-tv-focus="true".
@@ -194,8 +247,7 @@ export function createContentFocusModel(
       if (items.length === 0) {
         // Content vanished: drop engagement, consume the key so the
         // nav-ring handler cannot route unexpectedly.
-        setEngaged(false);
-        index = 0;
+        disengage(null);
         return true;
       }
       // Same stale-index normalization as ArrowDown (CodeRabbit finding,
@@ -205,10 +257,9 @@ export function createContentFocusModel(
       }
       if (index === 0) {
         // Up from the first element leaves the scope: the nav ring owns
-        // Left/Right/Enter again.
-        setEngaged(false);
-        index = 0;
-        clearRing(items);
+        // Left/Right/Enter again, and the return-to-nav hook scrolls the
+        // nav target back into view (third-round finding).
+        disengage(items);
         return true;
       }
       index -= 1;
@@ -222,8 +273,7 @@ export function createContentFocusModel(
       }
       const items = query();
       if (items.length === 0) {
-        setEngaged(false);
-        index = 0;
+        disengage(null);
         return true;
       }
       const delta = key === 'ArrowRight' ? 1 : -1;
@@ -239,8 +289,7 @@ export function createContentFocusModel(
       }
       const items = query();
       if (items.length === 0) {
-        setEngaged(false);
-        index = 0;
+        disengage(null);
         return true;
       }
       // Clamp: the list can shrink between renders (a rail switching to
@@ -250,8 +299,7 @@ export function createContentFocusModel(
       }
       const target = items[index];
       if (target === undefined) {
-        setEngaged(false);
-        index = 0;
+        disengage(null);
         return true;
       }
       // Explicit activation. The caller preventDefaults the keydown
@@ -281,8 +329,10 @@ export function createContentFocusModel(
       }
       const items = query();
       if (items.length === 0) {
-        setEngaged(false);
-        index = 0;
+        // List emptied while engaged: the d-pad returns to the nav ring,
+        // which scrolls back into view like every other disengagement
+        // (third-round finding).
+        disengage(null);
         return;
       }
       // The ringed button may have unmounted (retry -> loading): clamp
