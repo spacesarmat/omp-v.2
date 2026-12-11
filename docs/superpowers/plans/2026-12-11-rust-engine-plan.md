@@ -84,24 +84,27 @@ RN. TV/desktop не затрагиваются. Engine Manager проектир�
       события (через существующий `contracts/events`, envelope-схема).
 - [ ] **Engine Manager на уровне контрактов** (иначе контракт придётся ломать, §6.3): выбор
       движка (network TorrServer / rust-local), capabilities-матрица, fallback-политика (TOR-005).
-- [ ] JSON Schema — единый source of truth; генерация TS-типов + serde-структур из схемы;
-      fixture-набор + кросс-языковые contract-тесты (ajv + cargo test) в CI.
+- [ ] JSON Schema — единый source of truth; генерация TS-типов из схемы;
+      fixture-набор + ajv contract-тесты в CI (TS-сторона, существующий CI-джоб).
 - [ ] Версионирование контракта, владелец, ошибки, гарантии синхронности (правила `contracts/README.md`).
 - [ ] Совместимость: additive-only для source-модели (`engine`-поле, ADR-019); sync/device-local
       границы состояния задач (ADR-017) — зафиксировать в контракте.
 
-**Критерии выхода:** контракт опубликован в `contracts/torrent-engine`, contract-тесты зелёные
-на обоих языках, CodeRabbit-гейты закрыты.
+**Критерии выхода:** контракт опубликован в `contracts/torrent-engine`; ajv contract-тесты
+зелёные в CI (TS-сторона); CodeRabbit-гейты закрыты. Rust-сторона contract-тестов (serde)
+подключается в CI в Фазе 2 (workspace + джоб `rust`) — см. критерии выхода Фазы 2.
 
 ## Фаза 2 — R0: toolchain & CI spike
 
 - [ ] `rust-toolchain.toml` (pin из P-1); `core/rust/` cargo workspace с hello-world крейтом.
 - [ ] CI-джоб `rust`: fmt/clippy/test + кэш `target/` (SKIP_DIRS уже учитывает); время джобы
       зафиксировано в отчёте (R-4).
-- [ ] `cargo test` подключён к прогону contract-тестов Фазы 1 (serde-часть).
+- [ ] Генерация serde-структур из схемы (модели Фазы 1); `cargo test` подключён к прогону
+      contract-тестов Фазы 1 (serde-часть).
 - [ ] Документ-итог R0 (toolchain, edition, MSRV, лицензионная позиция) — сверен с P-1.
 
-**Критерии выхода:** зелёный CI с Rust-джобом на PR; локальная сборка workspace reproducible.
+**Критерии выхода:** зелёный CI с Rust-джобом на PR; локальная сборка workspace reproducible;
+кросс-языковые contract-тесты зелёные в CI (ajv + cargo test на общем fixture-наборе).
 
 ## Фаза 3 — Spike librqbit на Android (S21) — ГЕЙТ ВЕТКИ
 
