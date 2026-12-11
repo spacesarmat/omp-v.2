@@ -114,7 +114,7 @@ RN. TV/desktop не затрагиваются. Engine Manager проектир�
       add magnet → DHT bootstrap работает (не только trackers) → sequential download →
       `/stream` с Range-заголовками (seek) → fastresume после рестарта (без rehash) →
       pause/resume/rate-limit → поведение в фоне (экран выключен 30 мин) → kill process → resume.
-      (Всё подтверждено на устройстве, включая 30-мин фоновый прогон с добиванием загрузки в Doze.
+      (Всё подтверждено на устройстве, включая 30-мин фоновый прогон с добиванием загрузки при выключенном экране.
       Отклонение: у librqbit 9.1.0 нет флага sequential-download — seek через stream-aware
       prioritization; зафиксировано в отчёте. Tracker-only HTTPS panics на чистом native — ENC-3B.)
 - [x] Замер: RAM, CPU, размер state; лимиты задач (security-модель ADR-024).

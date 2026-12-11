@@ -7,8 +7,10 @@
 //!
 //! Модель работы: бинарник запускается на устройстве через adb
 //! (`serve`), все проверки чек-листа Фазы 3 драйвятся с ПК по встроенному
-//! HTTP API librqbit через `adb forward` + curl — см. README.md и
-//! device-checks.ps1. Бинарник намеренно тонкий: session + HTTP API,
+//! HTTP API librqbit через `adb forward` + curl — каноническая процедура
+//! (build/deploy/start/forward/checks/shutdown):
+//! docs/knowledge/12-Development/Rqbit Android Spike Device Checks.md.
+//! Бинарник намеренно тонкий: session + HTTP API,
 //! без собственной логики проверок (проверки = внешние HTTP-запросы,
 //! результаты фиксируются в отчёте).
 
@@ -24,7 +26,11 @@ use librqbit::{
 };
 use librqbit_dualstack_sockets::TcpListener;
 
-const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:18080";
+// Loopback-only by default: the built-in HTTP API has no authentication and
+// permits mutations (POST /torrents, /delete, /limits). Binding 0.0.0.0 would
+// expose it to the LAN (CWE-306). `adb forward tcp:18080 tcp:18080` targets
+// the device loopback, so the documented workflow is unaffected.
+const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:18080";
 
 fn main() -> ExitCode {
     // RUST_LOG управляет уровнем логирования (по умолчанию info).
@@ -35,7 +41,10 @@ fn main() -> ExitCode {
         )
         .init();
 
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("error building tokio runtime: {e}");
@@ -85,8 +94,10 @@ fn info() {
 fn usage() {
     eprintln!("usage:");
     eprintln!("  rqbit-android-spike info");
-    eprintln!("  rqbit-android-spike serve --dir <session_dir> --downloads <downloads_dir> \
-[--listen <ip:port>] [--disable-trackers] [--no-persistence]");
+    eprintln!(
+        "  rqbit-android-spike serve --dir <session_dir> --downloads <downloads_dir> \
+[--listen <ip:port>] [--disable-trackers] [--no-persistence]"
+    );
     eprintln!();
     eprintln!("serve runs a librqbit session with the built-in HTTP API (plan Phase 3 checks):");
     eprintln!("  --dir              session state dir (persistence JSON lives here)");
@@ -107,8 +118,9 @@ struct ServeArgs {
 fn parse_serve_args(args: &mut impl Iterator<Item = String>) -> Result<ServeArgs> {
     let mut dir: Option<PathBuf> = None;
     let mut downloads: Option<PathBuf> = None;
-    let mut listen: SocketAddr =
-        DEFAULT_LISTEN_ADDR.parse().context("invalid default listen address")?;
+    let mut listen: SocketAddr = DEFAULT_LISTEN_ADDR
+        .parse()
+        .context("invalid default listen address")?;
     let mut disable_trackers = false;
     let mut no_persistence = false;
 
