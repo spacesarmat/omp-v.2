@@ -1,0 +1,5 @@
+{
+  "preferredEngine": "network-torrserver",
+  "fallbackEngine": "rust-local",
+  "fallbackPolicy": "prefer-whatever"
+}

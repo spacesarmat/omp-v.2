@@ -1,0 +1,5 @@
+{
+  "code": "something_went_wrong",
+  "retryable": false,
+  "message": "boom"
+}

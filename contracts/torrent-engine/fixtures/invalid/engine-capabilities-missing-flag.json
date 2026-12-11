@@ -1,0 +1,6 @@
+{
+  "kind": "network-torrserver",
+  "canAddTorrent": true,
+  "requiresNetwork": true,
+  "maxConcurrentTorrents": 5
+}
