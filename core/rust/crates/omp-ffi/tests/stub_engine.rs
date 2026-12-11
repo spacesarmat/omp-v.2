@@ -189,6 +189,34 @@ fn duplicate_info_hash_rejected() {
 }
 
 #[test]
+fn generated_hash_skips_occupied_identity() {
+    let engine = running_engine();
+    // Explicitly occupy the first generated identity (40 zeros).
+    let zero_hash = "0".repeat(40);
+    let mut req = request("explicit-zero");
+    req.info_hash = Some(zero_hash.clone());
+    engine.add_torrent(req).expect("explicit add");
+
+    // A generated add must NOT collide with it (CodeRabbit PR #25, thread
+    // 10): the counter advances past the occupied hash.
+    let generated = engine
+        .add_torrent(request("generated"))
+        .expect("generated add");
+    // 39 zeros + "1": the counter advanced past the occupied 40-zeros hash.
+    assert_eq!(generated, format!("{}1", "0".repeat(39)));
+    assert_eq!(generated.len(), 40);
+
+    // Explicit duplicates are still rejected.
+    let mut dup = request("dup");
+    dup.info_hash = Some(zero_hash);
+    assert!(matches!(
+        engine.add_torrent(dup),
+        Err(FfiError::InvalidInput(_))
+    ));
+    assert_eq!(engine.list_torrents().expect("list").len(), 2);
+}
+
+#[test]
 fn unknown_hash_not_found() {
     let engine = running_engine();
     let missing = "f".repeat(40);

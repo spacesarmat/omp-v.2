@@ -39,7 +39,9 @@ impl RustEngine {
         self.backend.initialize(config)
     }
 
-    /// Starts the engine (`Initializing`/`Stopped` -> `Ready`).
+    /// Starts the engine (`Initializing`/`Stopped` -> `Ready`). Requires a
+    /// prior `initialize`: a fresh engine reports `Stopped`, but `start`
+    /// fails with `InvalidInput` until the first `initialize`.
     pub fn start(&self) -> Result<(), FfiError> {
         self.backend.start()
     }
@@ -50,7 +52,8 @@ impl RustEngine {
     }
 
     /// Adds a torrent; returns its info-hash (the request's own hash when
-    /// given, a deterministic placeholder otherwise).
+    /// given; otherwise a deterministic placeholder that skips identities
+    /// already occupied by explicit adds).
     pub fn add_torrent(&self, request: AddTorrentRequest) -> Result<String, FfiError> {
         self.backend.add_torrent(request)
     }

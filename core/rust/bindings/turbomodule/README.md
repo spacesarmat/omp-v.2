@@ -27,16 +27,32 @@ rationale and the pitfall list:
 
 1. Move the wrapper into the RN Android project (or an AAR/module) and adapt
    the base class: TurboModule Codegen spec (`NativeOmpTorrentEngineModule`)
-   + TS spec file + `reactContext` constructor.
+   + TS spec file + `reactContext` constructor. **Also include the generated
+   bindings in the compilation unit**: add `core/rust/bindings/kotlin/` to
+   the Android source set (or depend on a module that compiles those
+   sources) — otherwise the wrapper's `uniffi.omp_ffi` imports do not
+   resolve (CodeRabbit PR #25, thread 6).
 2. Gradle dependencies (floors per ADR-026 decision 4):
-   - `net.java.dev.jna:jna:>= 5.12.0` (required by the generated bindings);
+   - `net.java.dev.jna:jna:<version>@aar` (>= 5.12.0) — the **AAR**, not the
+     plain JAR: the JAR lacks the ARM64 `libjnidispatch.so` that JNA needs
+     before `Native.register` can run; the AAR packages it for
+     `arm64-v8a` alongside other ABIs (CodeRabbit PR #25, thread 7). If an
+     equivalent manual packaging of `libjnidispatch.so` is ever preferred,
+     it must match the JNA version exactly;
    - `org.jetbrains.kotlinx:kotlinx-coroutines-core:>= 1.6.4` only when the
      async/event surface arrives (R-2; not needed by the sync-first contract).
-3. Package `libomp_ffi.so` (built by `core/rust/build-android-ffi.ps1`)
-   under `jniLibs/arm64-v8a/` (and per-abi as the matrix grows).
+3. Package `libomp_ffi.so` (built by `core/rust/build-android-ffi.ps1`,
+   Windows host) under `jniLibs/arm64-v8a/` (and per-abi as the matrix
+   grows).
 4. Decide the JS mapping for u64 fields (`ULong` -> string or capped number;
    precision trap > 2^53 — see the wrapper comments and the R1 doc).
-5. Run the Phase 4 device smoke (gated on this skeleton; ADR-026 decision 6).
+5. **Android minSdk decision**: the generated clone path uses
+   `Reference.reachabilityFence` (API 28+). Any target with minSdk < 28
+   (e.g. Android TV on API 26–27) fails with `NoSuchMethodError` on engine
+   operations. Set minSdk >= 28 or revisit the bindings at integration —
+   recorded as an open item (CodeRabbit PR #25, thread 2;
+   `../README.md` «Known platform constraint»).
+6. Run the Phase 4 device smoke (gated on this skeleton; ADR-026 decision 6).
 
 ## Related
 

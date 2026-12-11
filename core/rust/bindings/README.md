@@ -30,14 +30,26 @@ cargo install --locked uniffi --version 0.33.0 --features cli --bin uniffi-bindg
 
 ## Regeneration
 
-Run from `core/rust/`:
+Run from `core/rust/` (Windows host — the same requirement as the Android
+build script below):
 
 ```pwsh
-uniffi-bindgen generate src:omp-ffi --language kotlin --out-dir bindings/kotlin
+# 1. host cdylib (the generator reads metadata from the compiled library)
+cargo build -p omp-ffi --release
+# 2. generate from the library (NOT from `src:omp-ffi` — see note below)
+uniffi-bindgen generate target/release/omp_ffi.dll --language kotlin --out-dir bindings/kotlin
 ```
 
-`src:omp-ffi` parses the Rust proc-macro sources through cargo metadata —
-no compiled library is required.
+**Why library mode, not `src:omp-ffi`:** uniffi-bindgen 0.33.0 intentionally
+skips the per-method checksum comparison in `src:` mode
+(`uniffi_bindgen/src/loader.rs`: `skip_checksum_checks = true` for source
+parsing), so src-mode output declares the checksum externals but never calls
+them. Library-mode output includes `uniffiCheckApiChecksums(this)` in
+`IntegrityCheckingUniffiLib.init`, making the stale-library guarantee below
+real (CodeRabbit PR #25, thread 1). Checksums are signature-derived and
+identical for the host `.dll` and the Android `.so` built from the same
+code. Side effect: the crate-level doc header (`lib.rs` `//!` docs) appears
+only in src-mode output; the committed file is library-mode output.
 
 Optional formatting (what was applied to the committed file):
 
@@ -54,19 +66,36 @@ generated file is functionally identical with or without it.
 
 - The bindings load a library named `omp_ffi` via JNA direct mapping
   (`Native.register`); on Android that is `libomp_ffi.so`.
-- Build it with `core/rust/build-android-ffi.ps1` (aarch64-linux-android,
+- Build it with `core/rust/build-android-ffi.ps1` — **Windows host required**
+  (the script resolves the NDK's `windows-x86_64` prebuilt layout and
+  `clang.cmd`; CodeRabbit PR #25, thread 8). aarch64-linux-android,
   NDK 28.2.13676358; artifact:
-  `core/rust/target/aarch64-linux-android/release/libomp_ffi.so`).
+  `core/rust/target/aarch64-linux-android/release/libomp_ffi.so`.
 - Override the library name at runtime with the system property
   `uniffi.component.omp_ffi.libraryOverride=<name>` (useful for tests).
 - At initialization the bindings verify the contract API version and
   per-method checksums against the loaded library; a mismatch throws
-  (stale `.so` vs stale bindings cannot pass silently).
+  (stale `.so` vs stale bindings cannot pass silently). This holds for the
+  committed library-mode artifact (see Regeneration).
+
+## Known platform constraint: `reachabilityFence` (API 28+)
+
+The generated clone path calls `Reference.reachabilityFence`
+(`java.lang.ref.Reference`), available from **Android API 28**. Any build
+with `minSdk < 28` (e.g. an Android TV target on API 26–27) would hit
+`NoSuchMethodError` on every engine operation. The project has no documented
+Android minSdk yet (`apps/mobile` does not exist); the decision — TV minSdk
+>= 28 or an integration-time bindings adjustment — is recorded as an
+open item for `apps/mobile` (CodeRabbit PR #25, thread 2). Generated files
+must not be hand-edited, so no in-file patch is applied here.
 
 ## Runtime dependencies (RN side, added in `apps/mobile`)
 
 - **JNA >= 5.12.0** — required by the generated bindings (ADR-026
-  decision 4). The bindings import only `com.sun.jna.*` + JDK.
+  decision 4). The bindings import only `com.sun.jna.*` + JDK. On Android
+  use the **AAR** coordinate (`net.java.dev.jna:jna:<version>@aar`): the
+  plain JAR lacks the ARM64 `libjnidispatch.so` that `Native.register`
+  needs (CodeRabbit PR #25, thread 7; see `turbomodule/README.md`).
 - **kotlinx-coroutines >= 1.6.4** — NOT needed by the current sync-first
   surface; becomes relevant only when async/event APIs appear (R-2,
   plan Phase 5+). Listed here so the version floor is not lost.
@@ -76,5 +105,8 @@ generated file is functionally identical with or without it.
 - Rust `u64` fields (`downloadRateBps`, `totalSizeBytes`, ...) map to
   `kotlin.ULong`. The React Native JS bridge loses precision above 2^53 —
   see the R1 doc (plan Task 7) for the agreed handling.
-- Enum variants keep PascalCase on the Kotlin side; mapping to the
-  contract's lowercase wire strings is the RN-side concern.
+- Enum variants are **UPPER_SNAKE_CASE** on the Kotlin side (e.g.
+  `EngineState.READY`, `TorrentState.QUEUED` — generated names, verified in
+  the committed file); the contract's wire values are lowercase strings, so
+  the RN-side mapping must bridge `READY` <-> `"ready"` (CodeRabbit PR #25,
+  thread 3).

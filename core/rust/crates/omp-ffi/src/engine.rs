@@ -18,8 +18,9 @@
 //! - torrent operations outside `Ready` -> `EngineStopped`;
 //! - `add_torrent`: contract validation (`to_contract`) -> `InvalidInput`;
 //!   duplicate info-hash -> `InvalidInput`; omitted hash -> deterministic
-//!   `format!("{:040x}", counter)` placeholder; new torrents start `Queued`
-//!   with zero progress/rates/sizes and no files.
+//!   `format!("{:040x}", counter)` placeholder, skipping identities already
+//!   occupied by explicit adds; new torrents start `Queued` with zero
+//!   progress/rates/sizes and no files.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -39,14 +40,18 @@ pub trait EngineBackend: Send + Sync {
     /// `Initializing`.
     fn initialize(&self, config: EngineConfig) -> Result<(), FfiError>;
 
-    /// Starts the engine (`Initializing`/`Stopped` -> `Ready`).
+    /// Starts the engine (`Initializing`/`Stopped` -> `Ready`). The engine
+    /// must have been [`initialize`](EngineBackend::initialize)d at least
+    /// once: a freshly created engine reports `Stopped`, but `start` fails
+    /// with `InvalidInput` until the first `initialize`.
     fn start(&self) -> Result<(), FfiError>;
 
     /// Stops the engine (`Ready` -> `Stopped`); the configuration is kept.
     fn stop(&self) -> Result<(), FfiError>;
 
     /// Adds a torrent; returns its info-hash (the request's own hash when
-    /// given, a deterministic placeholder otherwise).
+    /// given; otherwise a deterministic placeholder that skips identities
+    /// already occupied by explicit adds).
     fn add_torrent(&self, request: AddTorrentRequest) -> Result<String, FfiError>;
 
     /// Lists all torrents (empty when none added).
@@ -157,9 +162,18 @@ impl EngineBackend for StubEngine {
         let info_hash = match request.info_hash {
             Some(hash) => hash,
             None => {
-                let hash = format!("{:040x}", state.counter);
-                state.counter += 1;
-                hash
+                // Deterministic placeholder, skipping identities already
+                // occupied by explicit adds: otherwise an explicit add of
+                // the first generated hash would make every subsequent
+                // generated add fail as a "duplicate" the caller never
+                // caused (CodeRabbit PR #25, thread 10).
+                loop {
+                    let hash = format!("{:040x}", state.counter);
+                    state.counter += 1;
+                    if !state.torrents.iter().any(|t| t.info_hash == hash) {
+                        break hash;
+                    }
+                }
             }
         };
 

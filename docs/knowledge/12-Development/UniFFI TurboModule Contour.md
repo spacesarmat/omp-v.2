@@ -20,13 +20,15 @@ tags: [rust, ffi, uniffi, android, turbomodule, torrent-engine]
   (trait `EngineBackend` + in-memory `StubEngine`), `api.rs`
   (UniFFI-объект `RustEngine`: initialize/start/stop/add_torrent/
   list_torrents/get_torrent_status/get_engine_status).
-- 20 Rust-тестов (юнит + интеграционные: конверсии контракта, правила
+- 21 Rust-тестов (юнит + интеграционные: конверсии контракта, правила
   StubEngine, поверхность `RustEngine`); workspace `cargo test`,
   `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` — зелёные.
 - Сгенерированные Kotlin bindings: `core/rust/bindings/kotlin/`
   (пакет `uniffi.omp_ffi`, JNA direct mapping), скоммичены как
-  generated-артефакт; команды регенерации — ниже и в
-  `core/rust/bindings/README.md`.
+  generated-артефакт; сгенерированы из скомпилированной host-библиотеки
+  (library-режим): init-блок выполняет проверку contract API version и
+  per-method checksums против загруженной библиотеки. Команды регенерации —
+  ниже и в `core/rust/bindings/README.md`.
 - Hand-written TurboModule-обёртка (staging):
   `core/rust/bindings/turbomodule/OmpTorrentEngineModule.kt` — загрузка
   native-библиотеки + 7 методов 1:1; RN-классы не импортируются.
@@ -51,8 +53,12 @@ enum'ы + `FfiException`. У него нет:
 где RN-специфика (спека, маппинг типов, загрузка .so) изолирована от
 машинно-генерированного кода, который перегенерируется целиком и не
 редактируется руками. Обёртка лежит в staging (`bindings/turbomodule/`) до
-появления `apps/mobile` (ADR-026 решение 6); перенос — смена базового
-класса, не переписывание.
+появления `apps/mobile` (ADR-026 решение 6). Перенос — не только смена
+базового класса: обёртка принимает и возвращает UniFFI-типы (включая
+records с `ULong`-полями), поэтому интеграция требует также Codegen-спеки
+(TS-типы, мостовые конверсии) и подключения generated bindings к source set
+приложения — полные шаги: `core/rust/bindings/turbomodule/README.md`
+(CodeRabbit PR #25, thread 11).
 
 ## R-2: Sync-first FFI
 
@@ -86,12 +92,25 @@ callback-интерфейс UniFFI + обязательное правило н�
 ## Зависимости RN-стороны (полы, ADR-026 решение 4)
 
 - **JNA ≥ 5.12.0** — требуется сгенерированными bindings (импорты только
-  `com.sun.jna.*` + JDK; подтверждено анализом сгенерированного файла).
+  `com.sun.jna.*` + JDK; подтверждено анализом сгенерированного файла). На
+  Android — **AAR-координата** (`net.java.dev.jna:jna:<version>@aar`):
+  обычный JAR не содержит ARM64 `libjnidispatch.so`, без которого
+  `Native.register` не работает (CodeRabbit PR #25, thread 7).
 - **kotlinx-coroutines ≥ 1.6.4** — НЕ нужны sync-first поверхности;
   становятся актуальными только с async/событиями (R-2). Полы зафиксированы
   здесь, чтобы не потерялись при создании `apps/mobile`.
 
 Обе зависимости добавляются в `apps/mobile` (gradle), не в Rust-workspace.
+
+## Ловушка платформы: `reachabilityFence` (API 28+)
+
+Generated clone-путь вызывает `Reference.reachabilityFence` — API доступен
+с **Android API 28**. Цель с minSdk < 28 (например, Android TV на API
+26–27) получит `NoSuchMethodError` на каждой engine-операции. Документированного
+Android minSdk в проекте ещё нет (`apps/mobile` не создан); решение —
+minSdk ≥ 28 либо интеграционная корректировка bindings — зафиксировано как
+открытый пункт в `core/rust/bindings/README.md` и
+`bindings/turbomodule/README.md` (CodeRabbit PR #25, thread 2).
 
 ## Ловушка u64 → ULong → JS number
 
@@ -105,36 +124,48 @@ TurboModule-спеке маппить u64 в string (или число с док
 
 ## Лицензия: MPL-2.0 (ADR-025 решение 5)
 
-UniFFI 0.33.0 — MPL-2.0, file-level copyleft: затронутые файлы должны
-оставаться доступными в исходниках при распространении скомпилированного
-кода. Позиция OMP: исходники репозитория публичны/доступны владельцу,
-source offer выполняется распространением репозитория; смена версии UniFFI —
-отдельное решение владельца (пин 0.33.0, ADR-025 решение 3).
+UniFFI 0.33.0 — MPL-2.0, file-level copyleft. Факты: библиотека
+подключается через `core/rust/Cargo.lock` (crates.io, crate `uniffi`
+0.33.0); исходники покрытых файлов — mozilla/uniffi-rs (тот же тег 0.33.0
+на crates.io и GitHub). Получатели могут получить покрытые исходники из
+crates.io / github.com/mozilla/uniffi-rs. Юридический вывод о том,
+выполняется ли source offer распространением артефактов OMP, — за legal
+треком; этот документ фиксирует только источники и путь их получения
+(CodeRabbit PR #25, thread 12). Смена версии UniFFI — отдельное решение
+владельца (пин 0.33.0, ADR-025 решение 3).
 
 ## Статус device-смoke (честно)
 
 Device-смoke Фазы 4 **отложен решением владельца 2026-12-11**: hard
 prerequisite — скелет `apps/mobile` (ADR-026 решение 6), который создаётся
 по отдельному плану `docs/superpowers/plans/2026-12-11-mobile-rn-phase2.md`.
-Верифицировано в этом PR: Rust-тесты (20), clippy/fmt, факт генерации
+Верифицировано в этом PR: Rust-тесты (21), clippy/fmt, факт генерации
 bindings, cross-сборка .so + анализ ELF/символов. НЕ верифицировано:
 компиляция Kotlin, загрузка .so на устройстве, JNI-вызовы — всё это
 смoke-задачи после `apps/mobile`.
 
 ## Команды (воспроизводимость)
 
-Регенерация Kotlin bindings (из `core/rust/`):
+Регенерация Kotlin bindings (рабочий каталог `core/rust/`, Windows host):
 
 ```pwsh
 cargo install --locked uniffi --version 0.33.0 --features cli --bin uniffi-bindgen
-uniffi-bindgen generate src:omp-ffi --language kotlin --out-dir bindings/kotlin
+cargo build -p omp-ffi --release   # host cdylib: target/release/omp_ffi.dll
+uniffi-bindgen generate target/release/omp_ffi.dll --language kotlin --out-dir bindings/kotlin
 # опционально: java -jar ktlint.jar -F bindings/kotlin/uniffi/omp_ffi/omp_ffi.kt
 ```
 
-Android-сборка cdylib:
+Library-режим (генерация из скомпилированной библиотеки), а не `src:omp-ffi`:
+uniffi-bindgen 0.33.0 в src-режиме намеренно пропускает сравнение
+per-method checksums (`skip_checksum_checks = true` в loader.rs), поэтому
+только library-режим даёт реальную checksum-защиту. Подробности —
+`core/rust/bindings/README.md`.
+
+Android-сборка cdylib (рабочий каталог — корень репозитория; скрипт сам
+переходит в `core/rust/`):
 
 ```pwsh
-pwsh -File core/rust/build-android-ffi.ps1   # -> target/aarch64-linux-android/release/libomp_ffi.so
+pwsh -File core/rust/build-android-ffi.ps1   # -> core/rust/target/aarch64-linux-android/release/libomp_ffi.so
 ```
 
 ## Ссылки

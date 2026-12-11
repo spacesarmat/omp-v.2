@@ -181,10 +181,11 @@ unknown/duplicate поля (зеркало `additionalProperties: false`), seq-�
   чистые. Критерий выхода Фазы 2 «кросс-языковые contract-тесты зелёные
   в CI (ajv + cargo test на общем fixture-наборе)» — ajv-сторона уже зелёная
   в CI (PR #22), cargo-сторона проверяется джобом `rust`.
-- `omp-ffi` (Фаза 4 ч.1): 20 тестов — `types_conversions.rs` (FFI-конверсии
-  контракта, 4), `stub_engine.rs` (правила lifecycle/dedup/NotFound, 11),
-  `ffi_api.rs` (поверхность `RustEngine`, 3) + 2 юнит-теста `FfiError` в
-  `error.rs`; workspace `cargo test`, `clippy --all-targets -- -D warnings`,
+- `omp-ffi` (Фаза 4 ч.1): 21 тест — `types_conversions.rs` (FFI-конверсии
+  контракта, 4), `stub_engine.rs` (правила lifecycle/dedup/NotFound +
+  регрессия hash-collision CodeRabbit PR #25, 12), `ffi_api.rs`
+  (поверхность `RustEngine`, 3) + 2 юнит-теста `FfiError` в `error.rs`;
+  workspace `cargo test`, `clippy --all-targets -- -D warnings`,
   `fmt --check` — зелёные (локально, 2026-12-11).
 
 ## Compatibility and Versioning

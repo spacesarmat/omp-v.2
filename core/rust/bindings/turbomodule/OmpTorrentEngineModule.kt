@@ -60,7 +60,13 @@ class OmpTorrentEngineModule {
         engine.initialize(config)
     }
 
-    /** Starts the engine (`Initializing`/`Stopped` -> `Ready`). */
+    /**
+     * Starts the engine (`Initializing`/`Stopped` -> `Ready`). Requires a
+     * prior `initialize`: a freshly created engine reports `Stopped`, but
+     * `start` fails with `FfiException.InvalidInput` until the first
+     * `initialize` (the backend keeps the config across `stop`, so later
+     * restarts work without re-initializing).
+     */
     fun start() {
         engine.start()
     }
@@ -95,6 +101,9 @@ class OmpTorrentEngineModule {
         /** Native library base name (`libomp_ffi.so` on Android). */
         private const val NATIVE_LIBRARY_NAME = "omp_ffi"
 
+        /** JNA library-name override property read by the generated bindings. */
+        private const val LIBRARY_OVERRIDE_PROPERTY = "uniffi.component.omp_ffi.libraryOverride"
+
         @Volatile private var nativeLibraryLoaded = false
 
         /**
@@ -104,12 +113,22 @@ class OmpTorrentEngineModule {
          * The bindings use JNA direct mapping (`Native.register`) and resolve
          * the library by name. On Android the `.so` must be registered with
          * the classloader first — `System.loadLibrary` does that (the library
-         * is packaged under `jniLibs/<abi>/` in `apps/mobile`). Alternative
-         * for tests/desktop: `-Duniffi.component.omp_ffi.libraryOverride=<name-or-path>`.
+         * is packaged under `jniLibs/<abi>/` in `apps/mobile`).
+         *
+         * When the override property `uniffi.component.omp_ffi.libraryOverride`
+         * is set (tests/desktop), JNA resolves the override itself;
+         * preloading the default library there would throw on hosts where
+         * `libomp_ffi` is not on the loader path, so the preload is skipped
+         * and the bindings resolve the override (CodeRabbit PR #25, thread 5).
          */
         @JvmStatic
         fun ensureNativeLibraryLoaded() {
             if (nativeLibraryLoaded) return
+            if (System.getProperty(LIBRARY_OVERRIDE_PROPERTY) != null) {
+                // JNA resolves the override library; nothing to preload.
+                nativeLibraryLoaded = true
+                return
+            }
             synchronized(this) {
                 if (!nativeLibraryLoaded) {
                     System.loadLibrary(NATIVE_LIBRARY_NAME)
@@ -162,5 +181,14 @@ class OmpTorrentEngineModule {
  *    library at initialization; a mismatch between `libomp_ffi.so` and the
  *    committed bindings throws instead of misbehaving silently. Rebuild the
  *    `.so` and regenerate the bindings together (see
- *    `core/rust/bindings/README.md`).
+ *    `core/rust/bindings/README.md`; regeneration runs from the compiled
+ *    host library because uniffi 0.33.0 src-mode output skips the
+ *    checksum comparison).
+ *
+ * 6. **`reachabilityFence` requires API 28+.** The generated clone path
+ *    calls `Reference.reachabilityFence` (Android API 28). A target with
+ *    minSdk < 28 (e.g. Android TV on API 26–27) hits `NoSuchMethodError`
+ *    on every engine operation. No Android minSdk is documented yet; the
+ *    decision (minSdk >= 28 or integration-time adjustment) is an open
+ *    item for `apps/mobile` (CodeRabbit PR #25, thread 2).
  */

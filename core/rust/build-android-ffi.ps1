@@ -1,13 +1,19 @@
 #Requires -Version 7
 # Cross-build the omp-ffi cdylib for aarch64-linux-android (plan Phase 4,
-# Task 4). Machine-agnostic: NDK resolved from ANDROID_NDK_HOME or
-# ANDROID_HOME/<sdk>/ndk/<NdkVersion> (same convention as the Phase 3 spike
-# script spikes/rqbit-android/build-android.ps1).
+# Task 4). WINDOWS HOST REQUIRED: the script resolves the NDK's
+# windows-x86_64 prebuilt toolchain layout and clang.cmd; on Linux/macOS the
+# NDK layout differs and this script does not apply (CodeRabbit PR #25,
+# thread 8). NDK is resolved from ANDROID_NDK_HOME or ANDROID_HOME/<sdk>/ndk/
+# <NdkVersion> (same convention as the Phase 3 spike script
+# spikes/rqbit-android/build-android.ps1).
 #
 # Usage:
 #   pwsh -File build-android-ffi.ps1 [-NdkVersion 28.2.13676358] [-ApiLevel 24] [-DebugBuild]
 #
 # Artifact (release): target/aarch64-linux-android/release/libomp_ffi.so
+# The target dir is pinned via --target-dir so the reported artifact path
+# always matches Cargo's actual output, even when CARGO_TARGET_DIR is set
+# (CodeRabbit PR #25, thread 9).
 # This script is the reproducible build command referenced by
 # core/rust/bindings/README.md and the R1 doc (plan Task 7).
 [CmdletBinding()]
@@ -51,9 +57,17 @@ $env:CC_AARCH64_LINUX_ANDROID = $clang
 $env:AR_AARCH64_LINUX_ANDROID = $llvmAr
 
 # --- Build -------------------------------------------------------------------
+# Pin the target dir so the artifact check below always inspects the
+# directory Cargo actually builds into (CARGO_TARGET_DIR is overridden
+# deliberately: the documented artifact path is part of the contract).
+$targetRoot = Join-Path $PSScriptRoot "target"
 $profileDir = if ($DebugBuild) { "debug" } else { "release" }
-$targetDir = Join-Path "target\aarch64-linux-android" $profileDir
-$cargoArgs = @("build", "-p", "omp-ffi", "--target", "aarch64-linux-android")
+$targetDir = Join-Path $targetRoot "aarch64-linux-android" $profileDir
+$cargoArgs = @(
+    "build", "-p", "omp-ffi",
+    "--target", "aarch64-linux-android",
+    "--target-dir", $targetRoot
+)
 if (-not $DebugBuild) { $cargoArgs += "--release" }
 
 Write-Host "cargo $($cargoArgs -join ' ') (clang: $clang)"
