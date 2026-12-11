@@ -1,0 +1,16 @@
+[package]
+name = "omp-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "TorrentEngine contract models: serde mirror of contracts/torrent-engine (Schema-first, ADR-011 D2)"
+
+# License position (ADR-025 decision 5): serde/serde_json are MIT/Apache-2.0,
+# no copyleft obligations for OMP code. No further dependencies without a
+# documented justification (repository rule).
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+# Used by the contract tests (shared fixtures), not by the lib itself.
+[dev-dependencies]
+serde_json = "1"

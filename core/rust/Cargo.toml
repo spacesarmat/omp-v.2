@@ -1,0 +1,12 @@
+# Cargo workspace for the OMP Rust core (ADR-025 decision 1, plan Phase 2 / R0).
+# Placement `core/rust/` is inside the existing `core/` top-level dir, which is
+# already covered by ALLOWED_TOP_DIRS in tools/ci/architecture-checks.mjs.
+[workspace]
+resolver = "3"
+members = ["crates/omp-engine", "crates/omp-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# MSRV: ADR-025 decision 2 / plan Q-3 — pin stable 1.100.1, MSRV workspace 1.100.1.
+rust-version = "1.100.1"
