@@ -129,14 +129,24 @@ RN. TV/desktop не затрагиваются. Engine Manager проектир�
 
 ## Фаза 4 — R1: UniFFI bindings + TurboModule-обёртка (Android-first)
 
-- [ ] Минимальный FFI-контракт (sync-first): init/start/stop, add/list/status по модели Фазы 1.
-- [ ] Generated UniFFI bindings; **hand-written TurboModule-обёртка** (Kotlin/JNA):
+- [x] Минимальный FFI-контракт (sync-first): init/start/stop, add/list/status по модели Фазы 1.
+      (2026-12-11: `crates/omp-ffi` — UniFFI 0.33.0 proc-macros, `RustEngine` + `StubEngine`,
+      rich-error `FfiError`; 20 тестов; план `2026-12-11-rust-ffi-phase4.md`.)
+- [x] Generated UniFFI bindings; **hand-written TurboModule-обёртка** (Kotlin/JNA):
       JNI-ловушки документированы (AttachCurrentThread до callback из Rust-потока).
+      (2026-12-11: bindings `bindings/kotlin/` (uniffi-bindgen 0.33.0), обёртка
+      `bindings/turbomodule/` (staging), R1-док `12-Development/UniFFI TurboModule Contour.md`;
+      cross-сборка `libomp_ffi.so` 0.67 MB проверена. Компиляция Kotlin и JNI-вызовы
+      НЕ верифицированы — гейт `apps/mobile`.)
 - [ ] Device smoke на S21: RN-приложение (после появления RN Phase 2 skeleton — hard prerequisite,
       как в companion-плане) дёргает FFI-контракт; crash-free прогон.
+      (Отложен решением владельца 2026-12-11: hard prerequisite — скелет `apps/mobile`
+      `2026-12-11-mobile-rn-phase2.md`; см. R1-док, раздел «Статус device-смoke».)
 - [ ] Async — только если появится реальный потребитель (R-2); решение фиксируется в P-2.
+      (Потребителя нет; sync-first сохранён, корутины на RN-стороне не добавлены.)
 
 **Критерии выхода:** smoke на устройстве зелёный; дока «UniFFI≠TurboModules, ловушки» написана.
+(Дока написана 2026-12-11; device-смoke — гейт по `apps/mobile`, статус выше.)
 
 ## Фаза 5 — Адаптер `rust-local` за `TorrentEngine`
 
