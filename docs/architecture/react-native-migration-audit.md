@@ -265,6 +265,8 @@ omp-v2/
 - ESLint-блок для `apps/mobile/**/*.{js,cjs}`; CI: Android job (ubuntu+JDK17+gradlew, SHA-pinned официальные actions); iOS job откладывается до появления macOS-раннера (зафиксировать как known limitation).
 - Критерии выхода: debug APK ставится и запускается на S21; typecheck/lint/тесты зелёные; architecture-checks проходят; TV-сборка не тронута.
 
+**Фаза 2 выполнена 2026-12-11** (ветка `feat/apps-mobile-skeleton`; план `docs/superpowers/plans/2026-12-11-mobile-rn-phase2.md`): создан `@omp/mobile` (RN 0.89.0 bare, Hermes, New Architecture); debug APK (compileSdk 37, AGP 9.2.1, JDK 21) ставится и запускается на S21 (SM-G998B, Android 15); ajv smoke на Hermes — ok (`new Function` работает), fallback AJV standalone precompile не потребовался (§9.2 закрыт); storage по ADR-023 — MMKV (зависимость вводится в Фазе 3); `pnpm codegen` — prebuild-шаг; ESLint-блок для `apps/mobile/**/*.{js,cjs}`; CI-джоб `mobile-android` (ubuntu, JDK 21, `assembleDebug`, SHA-pinned actions); iOS-джоб отложен (нет macOS-раннера, §9.3). Критерии выхода выполнены: typecheck/lint/тесты/architecture-checks зелёные; TV-сборка не тронута.
+
 **Фаза 3 — Shared Core интеграция:**
 - Подключение `@omp/diagnostics`, `@omp/event-bus`, `@omp/module-manager`, контрактов в `apps/mobile/src/app` (composition root); `StorageLike`-адаптер; миграция настроек/кэша one-shot.
 - Port чистых модулей клиента: `tmdb/catalog.ts`, `tmdb/client.ts` (fetch-транспорт), `i18n/*`, `settings` core, `splash/phase.ts` (AccessibilityInfo), `version.ts`. Решение по promote в `core/tmdb` (вариант A/B, §7.1).
