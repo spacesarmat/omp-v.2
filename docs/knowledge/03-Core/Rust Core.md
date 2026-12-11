@@ -123,10 +123,14 @@ fixture-тесты падают при расхождении.
 - [x] Serde-модели Фазы 1 (зеркало схемы, включая Engine Manager/TOR-005).
 - [x] `cargo test` прогоняет общие fixtures Фазы 1.
 - [x] CI-джоб `rust` (fmt/clippy/test + кэш `target/`).
-- [ ] Время джобы зафиксировано в отчёте (R-4) — заполняется после первого
-  прогона CI на PR (см. «Open Questions»).
-- [ ] Документ-итог R0 сверен с P-1 — этот документ, сверка с
-  `docs/architecture/rust-core-migration-audit.md` §P-1.
+- [x] Время джобы зафиксировано в отчёте (R-4): первый прогон CI на PR #23
+  (commit `e4a9a54`, ubuntu-latest, 2026-12-11) — джоб `rust` completed
+  success за **23 сек** (07:17:32 → 07:17:55 UTC; job 149813516208).
+- [x] Документ-итог R0 сверен с P-1: toolchain (pin 1.100.1), edition 2024,
+  MSRV 1.100.1, workspace layout `core/rust/crates/*`, CI-джоб `rust`,
+  лицензионная позиция (serde MIT/Apache-2.0; UniFFI MPL-2.0 — Фаза 4,
+  ADR-026) — решения приняты в ADR-025/026 (approved), этот документ —
+  фактическое состояние.
 
 ## Related ADRs
 
@@ -136,6 +140,4 @@ fixture-тесты падают при расхождении.
 
 ## Open Questions
 
-- Время первого CI-прогона джобы `rust` (R-4) — вносится в этот документ
-  после запуска CI на PR (фиксация факта, не оценка).
 - Фаза 3 требует решения владельца: приоритет companion vs rust-local.
