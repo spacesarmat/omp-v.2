@@ -45,4 +45,13 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    // RN native tooling (metro/babel configs are CJS .js): Node globals allowed.
+    files: ['apps/mobile/**/*.{js,cjs}'],
+    languageOptions: { globals: globals.node },
+    rules: {
+      // metro/babel configs are CJS by design: Metro and Babel load them with require().
+      '@typescript-eslint/no-require-imports': 'off',
+    },
+  },
 );
