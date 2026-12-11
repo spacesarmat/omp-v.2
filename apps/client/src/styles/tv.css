@@ -97,6 +97,24 @@
 }
 
 /*
+ * Icon nav is mobile-only (owner decision 2026-12-11): the TV top rail
+ * keeps text labels (TV TZ) - hide the icons/logo, restore the label
+ * span. justify-content: flex-start undoes the mobile icon centering.
+ */
+[data-omp-platform="tv"] .omp-nav__item {
+  justify-content: flex-start;
+}
+
+[data-omp-platform="tv"] .omp-nav__icon,
+[data-omp-platform="tv"] .omp-nav__logo-icon {
+  display: none;
+}
+
+[data-omp-platform="tv"] .omp-nav__label {
+  display: inline;
+}
+
+/*
  * Focus ring (TV TZ 5.2): 3px --omp-color-active on the item the focus
  * model marks (NavBar data-focused). DOM :focus is not styled here: the
  * remote has no focus-visible semantics and the ring must be visible on
@@ -106,6 +124,46 @@
 [data-omp-platform="tv"] .omp-nav__item[data-focused="true"] {
   outline: 3px solid var(--omp-color-active);
   outline-offset: 2px;
+}
+
+/*
+ * Catalog content focus ring (CodeRabbit finding, PR #18): the d-pad
+ * content scope (navigation/content-focus.ts) marks the focused catalog
+ * button with data-tv-focus. Visual ring only, same pattern and 3px
+ * active outline as the nav ring above - DOM :focus stays unstyled on TV.
+ */
+[data-omp-platform="tv"] .omp-catalog [data-tv-focus="true"] {
+  outline: 3px solid var(--omp-color-active);
+  outline-offset: 2px;
+}
+
+/*
+ * Catalog fixed-menu clearance on TV (CodeRabbit finding, PR #18
+ * fifth-round): the catalog header/tab strip are position:fixed bands
+ * (z-index 25, opaque) anchored to the viewport top, while the TV nav
+ * rail is a static child of the 5% safe-zone shell and rests at
+ * y = 5vw .. 5vw+64. The base top:56px tab strip painted over the
+ * rail's labels, and scroll restoration could not fix it: the browser
+ * clamps at the document top, so the rail can never scroll above its
+ * resting position. Reserve the collision space instead - tab strip
+ * below the nav rail, catalog top padding extended by the same amount.
+ * Derived: top = safe zone 5vw (vw mirrors the --omp-tv-safe 5%
+ * horizontal inset; a fixed element's % top resolves against the
+ * viewport HEIGHT, hence vw) + 64px rail + 8px gap. Catalog content
+ * starts at 5vw - 16 (safe zone + .omp-main padding 0 + .omp-catalog
+ * margin -16), so padding-top 142px (= 72 + 46 + 16 + 8) puts the
+ * first rail 8px below the tab strip at ANY width. The header (0..56)
+ * stays above the rail for TV widths >= 1120px (5vw >= 56); narrower
+ * viewports would tuck the safe zone under the header - the TV
+ * baseline is >= 720p (the finding's 1280px reference). calc() and vw
+ * are Chromium 26+ features, inside the 53 baseline.
+ */
+[data-omp-platform="tv"] .omp-catalog__tabs {
+  top: calc(5vw + 72px);
+}
+
+[data-omp-platform="tv"] .omp-catalog {
+  padding-top: 142px;
 }
 
 [data-omp-platform="tv"] .omp-main {

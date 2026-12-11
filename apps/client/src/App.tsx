@@ -10,6 +10,12 @@ import { Splash } from './components/Splash';
 import { Shell } from './components/Shell';
 import { createRouter, ROUTE_IDS } from './navigation/router';
 import { createFocusModel } from './navigation/focus';
+import {
+  catalogContentButtons,
+  createContentFocusModel,
+  scrollContentButtonIntoView,
+  scrollNavIntoView,
+} from './navigation/content-focus';
 import type { Platform } from './platform/platform';
 import { getAdapter } from './platform/platform';
 import type { Language, SettingsStore } from './settings/settings';
@@ -57,6 +63,20 @@ export function App(props: AppProps) {
   const [focus] = useState(() =>
     createFocusModel(ROUTE_IDS.length, { wrap: true }),
   );
+  // Catalog content-focus scope (CodeRabbit finding, PR #18): d-pad
+  // movement/activation inside the catalog screen on TV. The element
+  // query resolves the catalog buttons at key time (the list is dynamic);
+  // the scroll hook keeps the ringed button visible between the fixed
+  // header/tabs and the bottom nav (second-round finding), and the
+  // return-to-nav hook scrolls the nav back into view when the scope
+  // disengages (third-round finding).
+  const [contentFocus] = useState(() =>
+    createContentFocusModel(
+      catalogContentButtons,
+      scrollContentButtonIntoView,
+      scrollNavIntoView,
+    ),
+  );
   const [init] = useState(createAppInit);
 
   // Language changes re-create the translator below, so every label
@@ -83,6 +103,7 @@ export function App(props: AppProps) {
         adapter={adapter}
         router={router}
         focus={focus}
+        contentFocus={contentFocus}
         settings={settings}
         translate={translate}
       />

@@ -8,7 +8,9 @@
 // without breaking the UI (settings.test.ts).
 
 import type { Language, SettingsStore } from '../settings/settings';
+import { SETTINGS_MODULES } from '../settings/modules';
 import type { Translate } from '../i18n/i18n';
+import { TmdbSettingsSection } from './TmdbSettings';
 
 // Language options (ru/en). Exported: Shell's d-pad key handling cycles
 // these on the Settings screen (CodeRabbit finding, PR #14), so the list
@@ -57,6 +59,22 @@ export function SettingsScreen(props: SettingsScreenProps) {
             );
           })}
         </div>
+        {/* Module sections (mechanics TZ 2.2, owner 2026-12-10): one place
+            per connectable module that has settings. The registry drives
+            the list; the body component is chosen by module id. */}
+        {SETTINGS_MODULES.map((module) => (
+          <div class="omp-settings__section" key={module.id}>
+            <h2 class="omp-settings__label">
+              {props.translate(module.titleKey)}
+            </h2>
+            {module.id === 'tmdb' ? (
+              <TmdbSettingsSection
+                settings={props.settings}
+                translate={props.translate}
+              />
+            ) : null}
+          </div>
+        ))}
       </div>
     </section>
   );

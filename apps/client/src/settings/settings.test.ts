@@ -26,7 +26,7 @@ function fakeStorage(initial?: Record<string, string>) {
 describe('createSettingsStore', () => {
   it('defaults to Russian when nothing is persisted', () => {
     const store = createSettingsStore();
-    expect(store.get()).toEqual({ language: 'ru' });
+    expect(store.get()).toEqual({ language: 'ru', tmdbApiKey: '' });
   });
 
   it('set updates state and notifies subscribers', () => {
@@ -68,7 +68,7 @@ describe('createSettingsStore', () => {
   it('corrupt JSON in storage falls back to defaults without throwing', () => {
     const storage = fakeStorage({ 'omp.settings.v1': '{not json' });
     const store = createSettingsStore({ storage });
-    expect(store.get()).toEqual({ language: 'ru' });
+    expect(store.get()).toEqual({ language: 'ru', tmdbApiKey: '' });
   });
 
   it('invalid persisted language falls back to the default', () => {
@@ -80,7 +80,9 @@ describe('createSettingsStore', () => {
   it('persists changes and reads them back on creation', () => {
     const storage = fakeStorage();
     createSettingsStore({ storage }).set({ language: 'en' });
-    expect(storage.data['omp.settings.v1']).toBe('{"language":"en"}');
+    expect(storage.data['omp.settings.v1']).toBe(
+      '{"language":"en","tmdbApiKey":""}',
+    );
     expect(createSettingsStore({ storage }).get().language).toBe('en');
   });
 
@@ -116,7 +118,7 @@ describe('createSettingsStore', () => {
       },
     };
     const store = createSettingsStore({ storage: throwing });
-    expect(store.get()).toEqual({ language: 'ru' });
+    expect(store.get()).toEqual({ language: 'ru', tmdbApiKey: '' });
     store.set({ language: 'en' });
     expect(store.get().language).toBe('en');
   });
@@ -188,6 +190,58 @@ describe('createBrowserSettingsStore', () => {
     }
     store.set({ language: 'en' });
     expect(store.get().language).toBe('en');
-    expect(storage.data['omp.settings.v1']).toBe('{"language":"en"}');
+    expect(storage.data['omp.settings.v1']).toBe(
+      '{"language":"en","tmdbApiKey":""}',
+    );
+  });
+});
+
+// tmdbApiKey (mechanics TZ 2.1): additive field - old records without the
+// key keep working, wrong types and oversized values fall back to empty.
+describe('tmdbApiKey', () => {
+  it('defaults to empty, persists and reads back', () => {
+    const storage = fakeStorage();
+    const store = createSettingsStore({ storage });
+    expect(store.get().tmdbApiKey).toBe('');
+    store.set({ tmdbApiKey: 'abc' });
+    expect(storage.data['omp.settings.v1']).toBe(
+      '{"language":"ru","tmdbApiKey":"abc"}',
+    );
+    expect(createSettingsStore({ storage }).get().tmdbApiKey).toBe('abc');
+  });
+
+  it('notifies subscribers only on an actual key change', () => {
+    const store = createSettingsStore();
+    const fn = vi.fn();
+    store.subscribe(fn);
+    store.set({ tmdbApiKey: 'x' });
+    expect(fn).toHaveBeenCalledTimes(1);
+    store.set({ tmdbApiKey: 'x' });
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to empty for a non-string persisted key', () => {
+    const bad = fakeStorage({
+      'omp.settings.v1': '{"language":"ru","tmdbApiKey":42}',
+    });
+    expect(createSettingsStore({ storage: bad }).get().tmdbApiKey).toBe('');
+  });
+
+  it('caps an oversized persisted key at 1024 chars', () => {
+    const long = fakeStorage({
+      'omp.settings.v1': JSON.stringify({
+        language: 'ru',
+        tmdbApiKey: 'k'.repeat(2000),
+      }),
+    });
+    expect(createSettingsStore({ storage: long }).get().tmdbApiKey).toBe(
+      'k'.repeat(1024),
+    );
+  });
+
+  it('reads old records without the key (additive field)', () => {
+    const old = fakeStorage({ 'omp.settings.v1': '{"language":"en"}' });
+    const store = createSettingsStore({ storage: old });
+    expect(store.get()).toEqual({ language: 'en', tmdbApiKey: '' });
   });
 });

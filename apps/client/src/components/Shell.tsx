@@ -22,6 +22,7 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import type { FocusModel } from '../navigation/focus';
+import type { ContentFocusModel } from '../navigation/content-focus';
 import type { RouteId, Router } from '../navigation/router';
 import { ROUTE_IDS } from '../navigation/router';
 import type { Platform, PlatformAdapter } from '../platform/platform';
@@ -29,6 +30,7 @@ import type { Language, SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
 import { NavBar } from './NavBar';
 import { StubScreen } from './StubScreen';
+import { CatalogScreen } from './CatalogScreen';
 import { SettingsScreen, LANGUAGES } from './SettingsScreen';
 
 // Structural subset of KeyboardEvent: avoids coupling to Preact's JSX
@@ -43,6 +45,10 @@ export interface ShellProps {
   adapter: PlatformAdapter;
   router: Router;
   focus: FocusModel;
+  // Catalog content-focus scope (CodeRabbit finding, PR #18): d-pad
+  // movement/activation inside the catalog screen, engaged on top of the
+  // nav ring. Created once in App (stable identity, like the stores).
+  contentFocus: ContentFocusModel;
   settings: SettingsStore;
   translate: Translate;
 }
@@ -60,6 +66,20 @@ function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
     return;
   }
   if (props.adapter.input === 'd-pad') {
+    // Catalog content-focus scope (CodeRabbit finding, PR #18): before
+    // the navigation-only handler below, the catalog screen gives the d-pad
+    // a content scope - Down engages it, arrows move focus through the
+    // screen's buttons (tabs, retry, ...) and Enter activates them, so a
+    // remote user can select Films/Series and retry a failed rail. Up from
+    // the first element leaves the scope; while it is not engaged,
+    // Left/Right and Enter keep their nav-ring behavior below.
+    if (
+      props.router.current() === 'catalog' &&
+      props.contentFocus.handleKey(event.key)
+    ) {
+      event.preventDefault();
+      return;
+    }
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       event.preventDefault();
       props.focus.move(event.key === 'ArrowRight' ? 1 : -1);
@@ -111,6 +131,10 @@ function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
 export function Shell(props: ShellProps) {
   const [route, setRoute] = useState<RouteId>(props.router.current());
   const [focusIndex, setFocusIndex] = useState<number>(props.focus.current());
+  // True while the catalog content-focus scope owns the d-pad: the nav
+  // ring must not show an identical ring on a button Enter no longer
+  // activates (CodeRabbit finding, PR #18 second-round).
+  const [contentEngaged, setContentEngaged] = useState(false);
 
   useEffect(() => {
     const unsubscribeRoute = props.router.subscribe(setRoute);
@@ -120,6 +144,22 @@ export function Shell(props: ShellProps) {
       unsubscribeFocus();
     };
   }, [props.router, props.focus]);
+
+  // Leaving the catalog drops any content-scope engagement: the scope's
+  // element list belongs to the catalog screen (CodeRabbit finding,
+  // PR #18). The ring itself unmounts with the screen.
+  useEffect(() => {
+    if (route !== 'catalog') {
+      props.contentFocus.reset();
+    }
+  }, [route, props.contentFocus]);
+
+  // Track engagement so the nav ring hides while the content scope owns
+  // the d-pad and returns when it disengages or resets (CodeRabbit
+  // finding, PR #18 second-round).
+  useEffect(() => {
+    return props.contentFocus.onEngagementChange(setContentEngaged);
+  }, [props.contentFocus]);
 
   // Key handling lives on window, not on the shell container: at start
   // (and on TV after load) DOM focus sits on <body>, and keydown events
@@ -137,9 +177,13 @@ export function Shell(props: ShellProps) {
     return () => {
       window.removeEventListener('keydown', onWindowKeyDown);
     };
-  }, [props.adapter, props.router, props.focus]);
+  }, [props.adapter, props.router, props.focus, props.contentFocus]);
 
-  const showFocus = props.adapter.input === 'd-pad';
+  // The nav ring shows only while navigation is the active scope: while
+  // the catalog content scope is engaged, Enter activates the content
+  // button, so an identical ring on the nav would lie (CodeRabbit
+  // finding, PR #18 second-round).
+  const showFocus = props.adapter.input === 'd-pad' && !contentEngaged;
   const language: Language = props.settings.get().language;
 
   return (
@@ -153,7 +197,7 @@ export function Shell(props: ShellProps) {
           props.router.go(id);
         }}
       />
-      {props.platform === 'mobile' && (
+      {props.platform === 'mobile' && route !== 'catalog' && (
         <button
           type="button"
           class="omp-fab"
@@ -165,7 +209,16 @@ export function Shell(props: ShellProps) {
         </button>
       )}
       <main class="omp-main">
-        {route === 'settings' ? (
+        {route === 'catalog' ? (
+          <CatalogScreen
+            translate={props.translate}
+            settings={props.settings}
+            onOpenSettings={() => {
+              props.router.go('settings');
+            }}
+            onFocusListChanged={props.contentFocus.resync}
+          />
+        ) : route === 'settings' ? (
           <SettingsScreen
             settings={props.settings}
             language={language}

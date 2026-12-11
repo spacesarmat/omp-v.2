@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.omp.testapp">
+
+    <!-- Synthetic https origin for asset interception (WebViewAssetLoader
+         pattern); no real network traffic is made. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:label="OMP Test"
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:hardwareAccelerated="true"
+        android:allowBackup="false">
+        <!-- Owner decision 2026-12-11: the mobile version is
+             portrait-only, no landscape mode. The production mobile host
+             carries the same rule in its contract. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

@@ -2,6 +2,12 @@
 // buttons; layout (bottom bar / side bar / top rail) is owned by CSS via
 // [data-omp-platform] selectors, so this component is platform-agnostic.
 //
+// Icon nav (owner decision 2026-12-11): the mobile bottom bar shows
+// inline-SVG icons (nav-icons.tsx) instead of text; the "Моё" item shows
+// the app logo and keeps routing to 'mine'. Every button renders both the
+// icon and the label span: mobile CSS hides the label (the button
+// aria-label carries the name), desktop/tv overrides restore the text.
+//
 // Accessibility: aria-current="page" on the active item; the TV focus ring
 // is applied through data-focused (styles.css/tv.css), never through
 // hover (TV TZ: no hover). Labels come from the i18n catalog
@@ -11,6 +17,13 @@ import { useEffect, useRef } from 'preact/hooks';
 import type { RouteId } from '../navigation/router';
 import { ROUTE_IDS } from '../navigation/router';
 import type { Translate } from '../i18n/i18n';
+import {
+  AppLogoNavIcon,
+  CatalogNavIcon,
+  NewReleasesNavIcon,
+  RemoteNavIcon,
+  SettingsNavIcon,
+} from './nav-icons';
 
 export interface NavBarProps {
   route: RouteId;
@@ -20,6 +33,25 @@ export interface NavBarProps {
   showFocus: boolean;
   translate: Translate;
   onSelect(route: RouteId): void;
+}
+
+// Icon per route (owner decision 2026-12-11). The "Моё" item shows the
+// app logo; the route id stays 'mine' (the logo is its nav representation,
+// not a separate destination).
+function navIcon(id: RouteId) {
+  if (id === 'catalog') {
+    return <CatalogNavIcon />;
+  }
+  if (id === 'new') {
+    return <NewReleasesNavIcon />;
+  }
+  if (id === 'mine') {
+    return <AppLogoNavIcon />;
+  }
+  if (id === 'remote') {
+    return <RemoteNavIcon />;
+  }
+  return <SettingsNavIcon />;
 }
 
 export function NavBar(props: NavBarProps) {
@@ -59,12 +91,17 @@ export function NavBar(props: NavBarProps) {
                 : 'omp-nav__item'
             }
             aria-current={isActive ? 'page' : undefined}
+            // The visible label is hidden on mobile (icon nav), and
+            // display:none text is invisible to assistive tech too, so
+            // the button carries the name explicitly.
+            aria-label={props.translate('nav.' + id)}
             data-focused={isFocused ? 'true' : undefined}
             onClick={() => {
               props.onSelect(id);
             }}
           >
-            {props.translate('nav.' + id)}
+            {navIcon(id)}
+            <span class="omp-nav__label">{props.translate('nav.' + id)}</span>
           </button>
         );
       })}

@@ -13,6 +13,10 @@ export type Language = 'ru' | 'en';
 
 export interface SettingsState {
   language: Language;
+  // TMDB API key / read access token (mechanics TZ 2.1-2.3). Device-local
+  // secret: persisted in localStorage next to the other settings; the
+  // production contract moves it behind the backend proxy (Phase 3.5).
+  tmdbApiKey: string;
 }
 
 export interface StorageLike {
@@ -28,7 +32,11 @@ export interface SettingsStore {
 
 export const SETTINGS_STORAGE_KEY = 'omp.settings.v1';
 
-const DEFAULT_STATE: SettingsState = { language: 'ru' };
+// Persisted keys are capped: a v4 read access token is a JWT (~200-400
+// chars), 1024 leaves headroom while rejecting garbage blobs.
+const TMDB_KEY_MAX_LEN = 1024;
+
+const DEFAULT_STATE: SettingsState = { language: 'ru', tmdbApiKey: '' };
 
 function isLanguage(value: unknown): value is Language {
   return value === 'ru' || value === 'en';
@@ -56,11 +64,17 @@ function readPersisted(
     if (typeof parsed !== 'object' || parsed === null) {
       return {};
     }
-    const language = (parsed as { language?: unknown }).language;
-    if (isLanguage(language)) {
-      return { language };
+    const parsedObject = parsed as { language?: unknown; tmdbApiKey?: unknown };
+    const out: Partial<SettingsState> = {};
+    if (isLanguage(parsedObject.language)) {
+      out.language = parsedObject.language;
     }
-    return {};
+    // Additive field (mechanics TZ 2.1): records written before it existed
+    // simply lack the key and keep the default; wrong types fall back too.
+    if (typeof parsedObject.tmdbApiKey === 'string') {
+      out.tmdbApiKey = parsedObject.tmdbApiKey.slice(0, TMDB_KEY_MAX_LEN);
+    }
+    return out;
   } catch (error) {
     void error;
     return {};
@@ -100,14 +114,22 @@ export function createSettingsStore(
       if (!isLanguage(next.language)) {
         next.language = DEFAULT_STATE.language;
       }
-      const changed = next.language !== state.language;
+      const changed =
+        next.language !== state.language ||
+        next.tmdbApiKey !== state.tmdbApiKey;
       state = next;
       if (changed) {
         // Review finding (app shell): persist only on an actual change -
         // a no-op set must not rewrite storage.
         if (storage) {
           try {
-            storage.setItem(key, JSON.stringify({ language: state.language }));
+            storage.setItem(
+              key,
+              JSON.stringify({
+                language: state.language,
+                tmdbApiKey: state.tmdbApiKey,
+              }),
+            );
           } catch (error) {
             // Private mode / full storage: state stays in memory only.
             void error;

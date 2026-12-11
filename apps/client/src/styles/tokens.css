@@ -55,14 +55,26 @@
 
   /* Font size (7) - mobile TZ 5.4 table: 9/10/11/12/14/16/20 px.
      Splash usage: xs = version, md = tagline (11 px per splash TZ 5.1),
-     base = retry button, 2xl = title (largest, splash title). */
-  --omp-font-xs: 9px;
-  --omp-font-sm: 10px;
-  --omp-font-md: 11px;
-  --omp-font-base: 12px;
-  --omp-font-lg: 14px;
-  --omp-font-xl: 16px;
-  --omp-font-2xl: 20px;
+     base = retry button, 2xl = title (largest, splash title).
+
+     Scaling mechanism (owner request 2026-12-10, device test S21):
+     type tokens are rem, and styles.css sets the root font-size from the
+     viewport width against the 360px design base times the
+     --omp-ui-scale knob - mobile layouts only (desktop/tv pin a 16px
+     root: their fixed px geometry cannot absorb a scaled type scale,
+     CodeRabbit finding PR #18). At the 360px design width with scale 1
+     every rem equals the px value above (16px root), so the 1:1 token
+     table is preserved; on wider mobile devices the whole type scale
+     grows proportionally instead of staying absolute px. Geometry tokens
+     (spacing/radius) stay px: the TZ layout geometry is absolute dp. */
+  --omp-ui-scale: 1.2;
+  --omp-font-xs: 0.5625rem;
+  --omp-font-sm: 0.625rem;
+  --omp-font-md: 0.6875rem;
+  --omp-font-base: 0.75rem;
+  --omp-font-lg: 0.875rem;
+  --omp-font-xl: 1rem;
+  --omp-font-2xl: 1.25rem;
 
   /* Font weight (2) - mobile TZ 5.4 table: 400/600.
      Owner decision 2026-12-10 (splash plan decision 25): the splash title
