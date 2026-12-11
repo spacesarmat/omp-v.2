@@ -50,20 +50,35 @@ tags: [module, core, rust, torrent-engine]
 
 - Единственный публичный контракт модуля — `contracts/torrent-engine`
   (schema-first, ADR-011 D2). Rust-модели в `omp_engine::models` — зеркало:
-  camelCase JSON (`rename_all = "camelCase"`), `deny_unknown_fields` при
-  `additionalProperties: false`, enums для строковых enum-ов схемы.
-- Required+nullable поля (`EngineStatus.message`, `EngineHealth.message`)
-  реализованы через `required_nullable_string` (deserialize_any + visitor):
-  отсутствующее поле — ошибка serde, явный `null` — `None`. Plain `Option<T>`
-  не годится: serde не различает missing и null (оба дают `None`), что
-  расходилось бы с TS/ajv-стороной.
+  camelCase JSON (`rename_all = "camelCase"`), enums для строковых enum-ов
+  схемы.
+- Десериализация object-моделей — рукописная (map-only) через макрос
+  `contract_struct!`, а не derive: derive-реализации отклоняются от схемы
+  тремя способами (CodeRabbit PR #23, раунд 1): принимают seq-вход
+  (схема — `type: object`), не различают missing и `null` у опциональных
+  полей, отвергают integral-float написание (`1.0`) для `type: integer`.
+  Макрос даёт: только map-вход, точный набор свойств (unknown/duplicate —
+  ошибка), различение missing vs `null` (опциональный `infoHash`: omitted —
+  `None`, `null` — ошибка, строка — `Some`; required+nullable `message`:
+  omitted — ошибка, `null` — `None`), парсинг целых через `IntegralU64` /
+  `IntegralU32` (принимают `1` и `1.0`, отвергают дробные/отрицательные/
+  вне диапазона).
+- `EngineEvent`: internally-tagged enum с `deny_unknown_fields` на уровне
+  enum (охватывает struct-варианты — проверено на serde 1.0.230); вариант
+  `EngineStopped` — zero-field struct variant (`{}`), т.к. unit-вариант
+  молча отбрасывает лишние поля; wire-формат не изменился
+  (`{"type": "engine-stopped"}`).
 
 ## Dependencies
 
 - `serde` (MIT/Apache-2.0, derive) — runtime-зависимость `omp-engine`.
 - `serde_json` (MIT/Apache-2.0) — dev-зависимость (contract-тесты).
-- Лицензионная позиция (ADR-025 решение 5): только MIT/Apache-2.0, copyleft
-  (GPL/LGPL) исключён; новые зависимости — только с обоснованием в PR.
+- Лицензионная позиция (ADR-025 решение 5): librqbit — Apache-2.0; UniFFI
+  (Фаза 4) — MPL-2.0, file-level copyleft: при дистрибуции object-кода из
+  покрытых файлов source offer обязателен для них, проприетарные файлы не
+  раскрываются (разграничение зафиксировано для юридического ревью).
+  GPL/LGPL-трек (embedded TorrServer) не затрагивается; новые зависимости —
+  только с обоснованием в PR.
 - MSRV workspace: 1.100.1 (ADR-025 решение 2 / план Q-3); edition 2024.
 
 ## Events
@@ -87,14 +102,21 @@ tags: [module, core, rust, torrent-engine]
 
 Не применимо: модуль не хранит состояние. Контракт версионируется в
 `contracts/torrent-engine` (schema-first); изменение схемы требует
-одновременного обновления схемы, TS-codegen, fixtures и Rust-моделей —
-fixture-тесты падают при расхождении.
+одновременного обновления схемы, TS-codegen, fixtures и Rust-моделей.
+Гарантия дрейфа — дисциплина, не автоматика: fixture-тесты (обе стороны)
+читают общий набор fixtures, а не схему напрямую, поэтому расхождение
+правил ловится только там, где для правила существует fixture. Новое
+значение enum-а или поле без fixture в CI не поймётся — правило: любое
+изменение схемы в том же PR добавляет fixtures, покрывающие изменённое
+правило, с обеих сторон (TS/ajv + Rust).
 
 ## Security
 
 Зависимости минимальны и лицензионно чисты. Паттерны безопасности
-(`infoHash`, `EngineId`, границы progress 0..=1, deny_unknown_fields)
-зеркалируют схему и проверяются тестами.
+(`infoHash`, `EngineId`, границы progress 0..=1) зеркалируют схему и
+проверяются тестами; рукописные map-only десериализаторы отвергают
+unknown/duplicate поля (зеркало `additionalProperties: false`), seq-вход
+и integral-float-расхождения.
 
 ## Testing
 
@@ -105,7 +127,12 @@ fixture-тесты падают при расхождении.
     ВСЕМИ парсерами;
   - `model_rules.rs` — граничные правила схемы (паттерны, границы progress,
     unknown fields, required-vs-null message, camelCase-сериализация).
-- Итого 11 тестов (2 + 9), локально: clippy `-D warnings` и `cargo fmt`
+  - `review_regressions.rs` — регрессии на findings CodeRabbit (PR #23,
+    раунд 1): omitted vs `null` vs valid `infoHash`; integral-float
+    написание integer-полей (u64/u32, границы диапазонов); отклонение
+    seq-входа для object-моделей; unknown fields в struct- и unit-ветках
+    `EngineEvent`.
+- Итого 22 теста (2 + 9 + 11), локально: clippy `-D warnings` и `cargo fmt`
   чистые. Критерий выхода Фазы 2 «кросс-языковые contract-тесты зелёные
   в CI (ajv + cargo test на общем fixture-наборе)» — ajv-сторона уже зелёная
   в CI (PR #22), cargo-сторона проверяется джобом `rust`.

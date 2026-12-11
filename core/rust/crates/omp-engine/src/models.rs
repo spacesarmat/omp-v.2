@@ -3,10 +3,24 @@
 //! Rules mirrored from the schema:
 //! - `rename_all = "camelCase"` for object fields (TS-side format; the serde
 //!   snake_case <-> camelCase mapping is the Phase 2 decision of the plan);
-//! - `deny_unknown_fields` for `additionalProperties: false`;
+//! - the exact property set of every model (`additionalProperties: false` +
+//!   `required` lists) enforced at deserialization;
 //! - Rust enums for the schema string enums;
 //! - patterns serde cannot express (`infoHash`, `EngineId`) are checked by the
 //!   hand-written [`Validate::validate`] implementations below.
+//!
+//! Deserialization is hand-written (map-only) instead of derived, because the
+//! derived struct impls deviate from the schema in three ways (CodeRabbit PR
+//! #23 round 1):
+//! 1. they also accept sequence-shaped input (positional fields), while every
+//!    schema model is `type: object`;
+//! 2. a plain `Option<T>` field cannot distinguish an omitted field from an
+//!    explicit `null` (the schema distinguishes them: optional fields may be
+//!    omitted, and when present `infoHash` must be a string);
+//! 3. u64/u32 fields reject the integral-float spelling (`1.0`) of JSON
+//!    Schema `type: integer`, while the TS/ajv side accepts it.
+//!
+//! The [`contract_struct`] macro generates the map-only impls uniformly.
 
 use serde::{Deserialize, Serialize};
 
@@ -46,61 +60,207 @@ fn join_errors(errors: Vec<ValidationError>) -> ValidationError {
     errors.join("; ")
 }
 
-/// Deserializes a value that must be PRESENT but may be `null`.
+// ---------------------------------------------------------------------------
+// Integer parse types (JSON Schema `type: integer`)
+// ---------------------------------------------------------------------------
+
+/// Accepts both integer (`1`) and integral-float (`1.0`) spellings — the
+/// schema treats both as integers and the TS/ajv side accepts both — while
+/// rejecting fractional, negative and out-of-range values.
+struct IntegralU64(u64);
+
+/// Like [`IntegralU64`], bounded by `u32::MAX` (schema `maximum` where the
+/// contract declares u32 fields, e.g. `maxConcurrentTorrents`, `index`).
+struct IntegralU32(u32);
+
+macro_rules! integral_deserialize {
+    ($newtype:ident, $int:ty, $expecting:literal) => {
+        impl<'de> Deserialize<'de> for $newtype {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct IntegralVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for IntegralVisitor {
+                    type Value = $newtype;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        formatter.write_str($expecting)
+                    }
+
+                    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        <$int>::try_from(v)
+                            .map($newtype)
+                            .map_err(|_| E::custom("integer out of range"))
+                    }
+
+                    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        <$int>::try_from(v)
+                            .map($newtype)
+                            .map_err(|_| E::custom("integer must not be negative or out of range"))
+                    }
+
+                    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        if !v.is_finite() || v.fract() != 0.0 {
+                            return Err(E::custom(
+                                "expected an integer (fractional numbers rejected)",
+                            ));
+                        }
+                        // v is a finite integral f64; convert through i128 to
+                        // keep the range check exact on both platforms.
+                        let as_i128 = v as i128;
+                        if (as_i128 as f64) != v {
+                            return Err(E::custom("integer out of range"));
+                        }
+                        <$int>::try_from(as_i128)
+                            .map($newtype)
+                            .map_err(|_| E::custom("integer out of range"))
+                    }
+                }
+
+                deserializer.deserialize_any(IntegralVisitor)
+            }
+        }
+    };
+}
+
+integral_deserialize!(IntegralU64, u64, "an integer within the u64 range");
+integral_deserialize!(IntegralU32, u32, "an integer within the u32 range");
+
+// ---------------------------------------------------------------------------
+// Contract-object deserialization (map-only, exact property set)
+// ---------------------------------------------------------------------------
+
+/// Emits the struct-field value for one parsed field, per the declared shape:
+/// - `required`: the field must be present (missing -> error);
+/// - `optional`: the field may be omitted (`Option<$parse>` passes through);
+///   when present it must deserialize as `$parse` (an explicit `null` is
+///   rejected, matching the schema's string-typed optional `infoHash`);
+/// - `int64`/`int32`: like `required`, parsed through [`IntegralU64`] /
+///   [`IntegralU32`] and projected to the plain integer.
+macro_rules! contract_field_out {
+    ($opt:expr, $wire:literal, required) => {
+        $opt.ok_or_else(|| serde::de::Error::missing_field($wire))?
+    };
+    ($opt:expr, $wire:literal, optional) => {
+        $opt
+    };
+    ($opt:expr, $wire:literal, int64) => {
+        $opt.ok_or_else(|| serde::de::Error::missing_field($wire))?
+            .0
+    };
+    ($opt:expr, $wire:literal, int32) => {
+        $opt.ok_or_else(|| serde::de::Error::missing_field($wire))?
+            .0
+    };
+}
+
+/// Generates a schema-faithful `Deserialize` for a `type: object` model:
+/// - map-shaped input only (sequence-shaped input is rejected);
+/// - the exact property set: unknown fields rejected (mirrors
+///   `additionalProperties: false`), duplicates rejected, `required` fields
+///   missing-rejected;
+/// - per-field parse type and shape declared in the invocation.
 ///
-/// A plain `Option<T>` maps both *missing* and *null* to `None` (serde fills a
-/// missing `Option` field via `MissingFieldDeserializer`, which yields `None`
-/// exactly like an explicit `null`), deviating from the schema: required +
-/// nullable fields (e.g. `EngineStatus.message`) must reject a MISSING field
-/// while accepting `null` — the TS/ajv side does exactly that.
-///
-/// This helper uses `deserialize_any` with a custom visitor:
-/// - missing field -> serde errors (`MissingFieldDeserializer` rejects
-///   `deserialize_any`);
-/// - explicit `null` -> [`serde::de::Visitor::visit_unit`] -> `None`;
-/// - a string -> `Some(value)`.
-fn required_nullable_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::{Error, Visitor};
-
-    struct NullOrString;
-
-    impl<'de> Visitor<'de> for NullOrString {
-        type Value = Option<String>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a string or null")
+/// Field spec: `$field: $parse => $wire : $shape`, where `$parse` is the type
+/// the wire value deserializes through (for required-nullable fields such as
+/// `message`, write `Option<String>` and shape `required`: an explicit `null`
+/// then parses to `None` while an omitted field still errors).
+macro_rules! contract_struct {
+    (
+        $name:ident {
+            $($field:ident : $parse:ty => $wire:literal : $shape:ident),+ $(,)?
         }
+    ) => {
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct ContractObject;
 
-        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
+                impl<'de> serde::de::Visitor<'de> for ContractObject {
+                    type Value = $name;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter,
+                    ) -> std::fmt::Result {
+                        formatter.write_str(
+                            "an object with the contract's property set (schema type: object)",
+                        )
+                    }
+
+                    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+                    where
+                        M: serde::de::MapAccess<'de>,
+                    {
+                        use serde::de::{Error, MapAccess};
+
+                        $(
+                            let mut $field: Option<$parse> = None;
+                        )+
+
+                        while let Some(key) = map.next_key::<String>()? {
+                            match key.as_str() {
+                                $(
+                                    $wire => {
+                                        if $field.is_some() {
+                                            return Err(Error::duplicate_field($wire));
+                                        }
+                                        $field = Some(MapAccess::next_value(&mut map)?);
+                                    }
+                                )+
+                                _ => {
+                                    return Err(Error::unknown_field(
+                                        &key,
+                                        &[$($wire),+],
+                                    ));
+                                }
+                            }
+                        }
+
+                        Ok($name {
+                            $(
+                                $field: contract_field_out!($field, $wire, $shape)
+                            ),+
+                        })
+                    }
+                }
+
+                deserializer.deserialize_map(ContractObject)
+            }
         }
-
-        fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(Some(v.to_owned()))
-        }
-
-        fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
-            Ok(Some(v))
-        }
-    }
-
-    deserializer.deserialize_any(NullOrString)
+    };
 }
 
 // ---------------------------------------------------------------------------
 // AddTorrentRequest
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AddTorrentOptions {
     pub seed_ratio: f64,
     pub sequential: bool,
     pub initial_seeding: bool,
 }
+
+contract_struct!(AddTorrentOptions {
+    seed_ratio: f64 => "seedRatio": required,
+    sequential: bool => "sequential": required,
+    initial_seeding: bool => "initialSeeding": required,
+});
 
 impl Validate for AddTorrentOptions {
     fn validate(&self) -> Result<(), ValidationError> {
@@ -116,16 +276,24 @@ impl Validate for AddTorrentOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AddTorrentRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub info_hash: Option<String>,
     pub uri: String,
     pub name: String,
     pub save_path: String,
     pub options: AddTorrentOptions,
 }
+
+contract_struct!(AddTorrentRequest {
+    info_hash: String => "infoHash": optional,
+    uri: String => "uri": required,
+    name: String => "name": required,
+    save_path: String => "savePath": required,
+    options: AddTorrentOptions => "options": required,
+});
 
 impl Validate for AddTorrentRequest {
     fn validate(&self) -> Result<(), ValidationError> {
@@ -159,14 +327,21 @@ impl Validate for AddTorrentRequest {
 // TorrentStatus
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TorrentFile {
     pub index: u32,
     pub path: String,
     pub size_bytes: u64,
     pub progress: f64,
 }
+
+contract_struct!(TorrentFile {
+    index: IntegralU32 => "index": int32,
+    path: String => "path": required,
+    size_bytes: IntegralU64 => "sizeBytes": int64,
+    progress: f64 => "progress": required,
+});
 
 impl Validate for TorrentFile {
     fn validate(&self) -> Result<(), ValidationError> {
@@ -198,8 +373,8 @@ pub enum TorrentState {
     Removed,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TorrentStatus {
     pub info_hash: String,
     pub name: String,
@@ -211,6 +386,18 @@ pub struct TorrentStatus {
     pub progress_bytes: u64,
     pub files: Vec<TorrentFile>,
 }
+
+contract_struct!(TorrentStatus {
+    info_hash: String => "infoHash": required,
+    name: String => "name": required,
+    progress: f64 => "progress": required,
+    state: TorrentState => "state": required,
+    download_rate_bps: IntegralU64 => "downloadRateBps": int64,
+    upload_rate_bps: IntegralU64 => "uploadRateBps": int64,
+    total_size_bytes: IntegralU64 => "totalSizeBytes": int64,
+    progress_bytes: IntegralU64 => "progressBytes": int64,
+    files: Vec<TorrentFile> => "files": required,
+});
 
 impl Validate for TorrentStatus {
     fn validate(&self) -> Result<(), ValidationError> {
@@ -252,13 +439,18 @@ pub enum EngineErrorCode {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EngineError {
     pub code: EngineErrorCode,
     pub retryable: bool,
     pub message: String,
 }
+
+contract_struct!(EngineError {
+    code: EngineErrorCode => "code": required,
+    retryable: bool => "retryable": required,
+    message: String => "message": required,
+});
 
 impl Validate for EngineError {
     fn validate(&self) -> Result<(), ValidationError> {
@@ -270,12 +462,14 @@ impl Validate for EngineError {
 // EngineEvent (discriminated union on "type")
 // ---------------------------------------------------------------------------
 
-/// Note: `deny_unknown_fields` does not apply to internally tagged enums; the
-/// schema's per-branch `additionalProperties: false` is therefore enforced only
-/// for the discriminated variants' required fields here. Fixture tests cover
-/// the unknown-discriminator case.
+/// Internally tagged union. `deny_unknown_fields` at the enum level reaches
+/// the struct variants (verified against the locked serde 1.0.230); the
+/// previously unit-shaped `EngineStopped` is a zero-field struct variant for
+/// the same reason (a unit variant would silently discard extra fields,
+/// violating the schema branch's `additionalProperties: false`). The wire
+/// format is unchanged: `{"type": "engine-stopped"}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum EngineEvent {
     #[serde(rename_all = "camelCase")]
     TorrentAdded {
@@ -293,7 +487,7 @@ pub enum EngineEvent {
         progress: f64,
         download_rate_bps: u64,
     },
-    EngineStopped,
+    EngineStopped {},
 }
 
 impl Validate for EngineEvent {
@@ -331,7 +525,7 @@ impl Validate for EngineEvent {
                     Err(join_errors(errors))
                 }
             }
-            Self::EngineStopped => Ok(()),
+            Self::EngineStopped {} => Ok(()),
         }
     }
 }
@@ -352,31 +546,16 @@ pub enum EngineState {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EngineStatus {
     pub state: EngineState,
-    /// Schema requires the field; `null` is a valid value.
+    /// Schema requires the field; `null` is a valid value. The `required`
+    /// shape with parse type `Option<String>` keeps that distinction: an
+    /// explicit `null` parses to `None`, an omitted field errors.
     pub message: Option<String>,
 }
 
-/// Manual `Deserialize`: the schema REQUIRES `message` to be present
-/// (nullable). See [`required_nullable_string`] for the missing-vs-null handling.
-impl<'de> Deserialize<'de> for EngineStatus {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            state: EngineState,
-            #[serde(deserialize_with = "required_nullable_string")]
-            message: Option<String>,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        Ok(Self {
-            state: wire.state,
-            message: wire.message,
-        })
-    }
-}
+contract_struct!(EngineStatus {
+    state: EngineState => "state": required,
+    message: Option<String> => "message": required,
+});
 
 impl Validate for EngineStatus {
     fn validate(&self) -> Result<(), ValidationError> {
@@ -396,8 +575,8 @@ pub enum EngineKind {
     RustLocal,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineCapabilities {
     pub kind: EngineKind,
     pub can_add_torrent: bool,
@@ -409,6 +588,17 @@ pub struct EngineCapabilities {
     /// 0 means unlimited (schema minimum 0; u32 covers it).
     pub max_concurrent_torrents: u32,
 }
+
+contract_struct!(EngineCapabilities {
+    kind: EngineKind => "kind": required,
+    can_add_torrent: bool => "canAddTorrent": required,
+    can_remove: bool => "canRemove": required,
+    can_pause_resume: bool => "canPauseResume": required,
+    can_stream: bool => "canStream": required,
+    can_seed: bool => "canSeed": required,
+    requires_network: bool => "requiresNetwork": required,
+    max_concurrent_torrents: IntegralU32 => "maxConcurrentTorrents": int32,
+});
 
 impl Validate for EngineCapabilities {
     fn validate(&self) -> Result<(), ValidationError> {
@@ -429,32 +619,15 @@ pub enum EngineHealthStatus {
 pub struct EngineHealth {
     pub engine_id: String,
     pub status: EngineHealthStatus,
-    /// Schema requires the field; `null` is a valid value. See the
-    /// `EngineStatus` manual `Deserialize` for the missing-vs-null handling.
+    /// Schema requires the field; `null` is a valid value (see [`EngineStatus`]).
     pub message: Option<String>,
 }
 
-impl<'de> Deserialize<'de> for EngineHealth {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields, rename_all = "camelCase")]
-        struct Wire {
-            engine_id: String,
-            status: EngineHealthStatus,
-            #[serde(deserialize_with = "required_nullable_string")]
-            message: Option<String>,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        Ok(Self {
-            engine_id: wire.engine_id,
-            status: wire.status,
-            message: wire.message,
-        })
-    }
-}
+contract_struct!(EngineHealth {
+    engine_id: String => "engineId": required,
+    status: EngineHealthStatus => "status": required,
+    message: Option<String> => "message": required,
+});
 
 impl Validate for EngineHealth {
     fn validate(&self) -> Result<(), ValidationError> {
@@ -475,13 +648,19 @@ pub enum EngineFallbackPolicy {
     LocalOnly,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineManagerConfig {
     pub preferred_engine: String,
     pub fallback_engine: String,
     pub fallback_policy: EngineFallbackPolicy,
 }
+
+contract_struct!(EngineManagerConfig {
+    preferred_engine: String => "preferredEngine": required,
+    fallback_engine: String => "fallbackEngine": required,
+    fallback_policy: EngineFallbackPolicy => "fallbackPolicy": required,
+});
 
 impl Validate for EngineManagerConfig {
     fn validate(&self) -> Result<(), ValidationError> {
