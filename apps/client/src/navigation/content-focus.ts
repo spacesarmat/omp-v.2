@@ -36,6 +36,15 @@ export interface ContentFocusModel {
   handleKey(key: string): boolean;
   // Drop engagement and index (route left the catalog).
   reset(): void;
+  // Reconcile the ring after the button list changed outside key
+  // handling (a rail switched to loading and unmounted the ringed
+  // button): clamp the index against the current list and re-apply the
+  // ring; disengage when the list emptied (CodeRabbit finding, PR #18
+  // second-round review).
+  resync(): void;
+  // Subscribe to engagement transitions (Shell hides the nav ring while
+  // the content scope owns the d-pad). Returns the unsubscribe function.
+  onEngagementChange(callback: (engaged: boolean) => void): () => void;
 }
 
 // The catalog's focusable content buttons in DOM order. Exported for the
@@ -56,11 +65,80 @@ export function catalogContentButtons(): HTMLElement[] {
   return out;
 }
 
+// Scroll a focused button into the visible content region (CodeRabbit
+// finding, PR #18 second-round): the shell preventDefaults the arrow
+// keys, so native arrow scrolling never happens and a ring applied
+// off-screen would be invisible. The fixed zones (catalog header/tabs)
+// and the mobile bottom nav are measured from the live DOM, so no layout
+// constants are duplicated here; on desktop/tv the nav is not a bottom
+// bar (desktop: side bar, tv: static), so only a small margin applies.
+// Chromium 53 baseline: querySelectorAll, getBoundingClientRect and
+// window.scrollBy all exist there.
+export function scrollContentButtonIntoView(el: HTMLElement): void {
+  let top = 0;
+  const zones = document.querySelectorAll(
+    '.omp-catalog__header, .omp-catalog__tabs',
+  );
+  for (let i = 0; i < zones.length; i += 1) {
+    const zone = zones[i];
+    if (zone !== undefined) {
+      const zoneBottom = zone.getBoundingClientRect().bottom;
+      if (zoneBottom > top) {
+        top = zoneBottom;
+      }
+    }
+  }
+  top += 8;
+  let bottom = 8;
+  if (
+    document.documentElement.getAttribute('data-omp-platform') === 'mobile'
+  ) {
+    const nav = document.querySelector('.omp-nav');
+    if (nav !== null) {
+      bottom = nav.getBoundingClientRect().height + 8;
+    }
+  }
+  const rect = el.getBoundingClientRect();
+  let delta = 0;
+  if (rect.top < top) {
+    delta = rect.top - top;
+  } else if (rect.bottom > window.innerHeight - bottom) {
+    delta = rect.bottom - (window.innerHeight - bottom);
+  }
+  if (delta !== 0) {
+    window.scrollBy(0, delta);
+  }
+}
+
 export function createContentFocusModel(
   query: () => HTMLElement[],
+  // Optional scroll hook (App wires scrollContentButtonIntoView): called
+  // with every newly ringed button so d-pad selection stays visible -
+  // the shell preventDefaults the arrow keys, so native scrolling never
+  // happens on its own (CodeRabbit finding, PR #18 second-round). Tests
+  // inject a recorder.
+  scroll?: (el: HTMLElement) => void,
 ): ContentFocusModel {
   let engaged = false;
   let index = 0;
+  const listeners: Array<(engaged: boolean) => void> = [];
+
+  function notify(): void {
+    for (let i = 0; i < listeners.length; i += 1) {
+      const cb = listeners[i];
+      if (cb !== undefined) {
+        cb(engaged);
+      }
+    }
+  }
+
+  function setEngaged(next: boolean): void {
+    if (next === engaged) {
+      return;
+    }
+    engaged = next;
+    notify();
+  }
 
   // Ring bookkeeping: exactly one element carries data-tv-focus="true".
   function clearRing(items: HTMLElement[]): void {
@@ -77,6 +155,9 @@ export function createContentFocusModel(
     const target = items[at];
     if (target !== undefined) {
       target.setAttribute('data-tv-focus', 'true');
+      if (scroll !== undefined) {
+        scroll(target);
+      }
     }
   }
 
@@ -87,8 +168,16 @@ export function createContentFocusModel(
         // Nothing focusable (catalog unmounted): stay with the ring.
         return false;
       }
+      // Normalize a stale index before moving: a rail switching to
+      // loading unmounts preceding buttons, so the stored index can
+      // exceed the new last index. Without the clamp the ring would
+      // clear without a target and further Down presses would not
+      // recover it (CodeRabbit finding, PR #18 second-round).
+      if (index > items.length - 1) {
+        index = items.length - 1;
+      }
       if (!engaged) {
-        engaged = true;
+        setEngaged(true);
         index = 0;
       } else if (index < items.length - 1) {
         // Clamp at the last element (vertical list semantics, focus.ts).
@@ -105,14 +194,19 @@ export function createContentFocusModel(
       if (items.length === 0) {
         // Content vanished: drop engagement, consume the key so the
         // nav-ring handler cannot route unexpectedly.
-        engaged = false;
+        setEngaged(false);
         index = 0;
         return true;
+      }
+      // Same stale-index normalization as ArrowDown (CodeRabbit finding,
+      // PR #18 second-round).
+      if (index > items.length - 1) {
+        index = items.length - 1;
       }
       if (index === 0) {
         // Up from the first element leaves the scope: the nav ring owns
         // Left/Right/Enter again.
-        engaged = false;
+        setEngaged(false);
         index = 0;
         clearRing(items);
         return true;
@@ -128,7 +222,7 @@ export function createContentFocusModel(
       }
       const items = query();
       if (items.length === 0) {
-        engaged = false;
+        setEngaged(false);
         index = 0;
         return true;
       }
@@ -145,7 +239,7 @@ export function createContentFocusModel(
       }
       const items = query();
       if (items.length === 0) {
-        engaged = false;
+        setEngaged(false);
         index = 0;
         return true;
       }
@@ -156,7 +250,7 @@ export function createContentFocusModel(
       }
       const target = items[index];
       if (target === undefined) {
-        engaged = false;
+        setEngaged(false);
         index = 0;
         return true;
       }
@@ -178,8 +272,35 @@ export function createContentFocusModel(
     },
     handleKey,
     reset() {
-      engaged = false;
+      setEngaged(false);
       index = 0;
+    },
+    resync() {
+      if (!engaged) {
+        return;
+      }
+      const items = query();
+      if (items.length === 0) {
+        setEngaged(false);
+        index = 0;
+        return;
+      }
+      // The ringed button may have unmounted (retry -> loading): clamp
+      // and re-ring so the visible ring always matches the stored index
+      // (CodeRabbit finding, PR #18 second-round).
+      if (index > items.length - 1) {
+        index = items.length - 1;
+      }
+      applyRing(items, index);
+    },
+    onEngagementChange(callback: (engaged: boolean) => void): () => void {
+      listeners.push(callback);
+      return () => {
+        const at = listeners.indexOf(callback);
+        if (at > -1) {
+          listeners.splice(at, 1);
+        }
+      };
     },
   };
 }

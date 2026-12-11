@@ -179,3 +179,108 @@ describe('content-focus activation', () => {
     expect(model.handleKey('Tab')).toBe(false);
   });
 });
+
+describe('content-focus reconciliation (second-round findings)', () => {
+  it('Down clamps a stale index after the list shrank and re-rings', () => {
+    let elements = asElements(3);
+    const model = createContentFocusModel(() => elements);
+    model.handleKey('ArrowDown'); // engage at 0
+    model.handleKey('ArrowDown'); // 1
+    model.handleKey('ArrowDown'); // 2
+    // A rail above switched to loading: its buttons unmounted.
+    elements = asElements(1);
+    expect(model.handleKey('ArrowDown')).toBe(true);
+    expect(model.index()).toBe(0);
+    expect(ringed(elements)).toEqual([0]);
+  });
+
+  it('Up clamps the stale index before moving (shrink below index)', () => {
+    let elements = asElements(3);
+    const model = createContentFocusModel(() => elements);
+    model.handleKey('ArrowDown'); // engage at 0
+    model.handleKey('ArrowDown'); // 1
+    model.handleKey('ArrowDown'); // 2
+    elements = asElements(2); // shrunk below the stored index
+    expect(model.handleKey('ArrowUp')).toBe(true);
+    // Clamp 2 -> 1, then Up -> 0 (still engaged; Up from 0 disengages).
+    expect(model.index()).toBe(0);
+    expect(ringed(elements)).toEqual([0]);
+    expect(model.handleKey('ArrowUp')).toBe(true);
+    expect(model.engaged()).toBe(false);
+  });
+
+  it('resync clamps the index and re-rings after the ringed button unmounted', () => {
+    let elements = asElements(3);
+    const model = createContentFocusModel(() => elements);
+    model.handleKey('ArrowDown'); // engage at 0
+    model.handleKey('ArrowRight'); // 1
+    model.handleKey('ArrowRight'); // 2 (the Retry button)
+    elements = asElements(2); // retry -> loading: ringed button gone
+    model.resync();
+    expect(model.engaged()).toBe(true);
+    expect(model.index()).toBe(1);
+    expect(ringed(elements)).toEqual([1]);
+  });
+
+  it('resync disengages when the content list emptied', () => {
+    let elements = asElements(2);
+    const model = createContentFocusModel(() => elements);
+    model.handleKey('ArrowDown');
+    elements = [];
+    model.resync();
+    expect(model.engaged()).toBe(false);
+    expect(model.index()).toBe(0);
+  });
+
+  it('resync is inert while the nav ring owns the d-pad', () => {
+    const elements = asElements(2);
+    const model = createContentFocusModel(() => elements);
+    model.resync();
+    expect(ringed(elements)).toEqual([]);
+    expect(model.engaged()).toBe(false);
+  });
+});
+
+describe('content-focus engagement notifications', () => {
+  it('notifies on engage and disengage; unsubscribe stops updates', () => {
+    const elements = asElements(2);
+    const model = createContentFocusModel(() => elements);
+    const seen: boolean[] = [];
+    const unsubscribe = model.onEngagementChange((engaged) => {
+      seen.push(engaged);
+    });
+    model.handleKey('ArrowDown'); // engage
+    model.handleKey('ArrowUp'); // disengage (Up from the first element)
+    model.handleKey('ArrowDown'); // engage again
+    model.reset(); // disengage
+    expect(seen).toEqual([true, false, true, false]);
+    unsubscribe();
+    model.handleKey('ArrowDown');
+    expect(seen.length).toBe(4);
+  });
+});
+
+describe('content-focus scroll hook', () => {
+  it('passes every newly ringed element to the scroll hook', () => {
+    const elements = asElements(3);
+    const scrolled: Array<HTMLElement | undefined> = [];
+    const model = createContentFocusModel(() => elements, (el) => {
+      scrolled.push(el);
+    });
+    model.handleKey('ArrowDown'); // ring 0
+    model.handleKey('ArrowRight'); // ring 1
+    expect(scrolled).toEqual([elements[0], elements[1]]);
+  });
+
+  it('scrolls the re-ringed element after resync', () => {
+    let elements = asElements(2);
+    const scrolled: Array<HTMLElement | undefined> = [];
+    const model = createContentFocusModel(() => elements, (el) => {
+      scrolled.push(el);
+    });
+    model.handleKey('ArrowDown'); // ring 0
+    elements = asElements(1);
+    model.resync();
+    expect(scrolled[scrolled.length - 1]).toBe(elements[0]);
+  });
+});

@@ -131,6 +131,10 @@ function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
 export function Shell(props: ShellProps) {
   const [route, setRoute] = useState<RouteId>(props.router.current());
   const [focusIndex, setFocusIndex] = useState<number>(props.focus.current());
+  // True while the catalog content-focus scope owns the d-pad: the nav
+  // ring must not show an identical ring on a button Enter no longer
+  // activates (CodeRabbit finding, PR #18 second-round).
+  const [contentEngaged, setContentEngaged] = useState(false);
 
   useEffect(() => {
     const unsubscribeRoute = props.router.subscribe(setRoute);
@@ -150,6 +154,13 @@ export function Shell(props: ShellProps) {
     }
   }, [route, props.contentFocus]);
 
+  // Track engagement so the nav ring hides while the content scope owns
+  // the d-pad and returns when it disengages or resets (CodeRabbit
+  // finding, PR #18 second-round).
+  useEffect(() => {
+    return props.contentFocus.onEngagementChange(setContentEngaged);
+  }, [props.contentFocus]);
+
   // Key handling lives on window, not on the shell container: at start
   // (and on TV after load) DOM focus sits on <body>, and keydown events
   // there never bubble through .omp-shell - the manual TV matrix caught
@@ -168,7 +179,11 @@ export function Shell(props: ShellProps) {
     };
   }, [props.adapter, props.router, props.focus, props.contentFocus]);
 
-  const showFocus = props.adapter.input === 'd-pad';
+  // The nav ring shows only while navigation is the active scope: while
+  // the catalog content scope is engaged, Enter activates the content
+  // button, so an identical ring on the nav would lie (CodeRabbit
+  // finding, PR #18 second-round).
+  const showFocus = props.adapter.input === 'd-pad' && !contentEngaged;
   const language: Language = props.settings.get().language;
 
   return (
@@ -201,6 +216,7 @@ export function Shell(props: ShellProps) {
             onOpenSettings={() => {
               props.router.go('settings');
             }}
+            onFocusListChanged={props.contentFocus.resync}
           />
         ) : route === 'settings' ? (
           <SettingsScreen

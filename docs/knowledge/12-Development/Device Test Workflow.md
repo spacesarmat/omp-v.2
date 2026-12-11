@@ -45,9 +45,12 @@ platform-tools в PATH).
   KeyStore регистронезависим (проверено keytool на keystore владельца),
   поэтому оба написания работают.
 
-Если keystore отсутствует, создать стандартный debug-keystore:
+Если keystore отсутствует, создать стандартный debug-keystore (каталог
+`.android` создаётся явно: OpenJDK 21 не создаёт родительский каталог
+для `debug.keystore` сам):
 
 ```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.android" | Out-Null
 keytool -genkeypair -keystore "$env:USERPROFILE\.android\debug.keystore" `
   -storetype PKCS12 -storepass android -keypass android `
   -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 `
@@ -117,8 +120,8 @@ WebView; порт 9222 зашит в cdp-probe.mjs):
 
 ```powershell
 $adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
-$pid = (& $adb shell pidof com.omp.testapp).Trim()
-& $adb forward tcp:9222 "localabstract:webview_devtools_remote_$pid"
+$webViewPid = (& $adb shell pidof com.omp.testapp).Trim()
+& $adb forward tcp:9222 "localabstract:webview_devtools_remote_$webViewPid"
 ```
 
 Запуск пробы (из корня репозитория; приложение должно быть запущено и
@@ -135,9 +138,10 @@ node test-app\cdp-probe.mjs "1+1"
 
 Проба полезна для проверки состояния на устройстве без ручного
 взаимодействия: содержимое localStorage (настройки, TMDB-каталог-кэш),
-DOM-состояние экранов, замеры. Пример: проверка записи TMDB-ключа в
-настройках — `node test-app\cdp-probe.mjs "localStorage.getItem('omp.settings.v1')"`
-(ключ TMDB при этом не печатать целиком — см. ниже).
+DOM-состояние экранов, замеры. Пример: проверка наличия TMDB-ключа в
+настройках — `node test-app\cdp-probe.mjs "Boolean(JSON.parse(localStorage.getItem('omp.settings.v1') || '{}').tmdbApiKey)"`
+(печатается только `true`/`false`; значение ключа в вывод пробы не
+попадает — см. ниже).
 
 ## 6. On-device image cache
 

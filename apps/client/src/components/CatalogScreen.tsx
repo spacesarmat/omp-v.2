@@ -30,6 +30,14 @@ export interface CatalogScreenProps {
   // Hint block (no TMDB key): the button routes to Settings (Shell owns
   // the router; mechanics TZ 6, owner decision 2026-12-11).
   onOpenSettings: () => void;
+  // Content-focus reconciliation (CodeRabbit finding, PR #18
+  // second-round): called after every rail-list render, so the
+  // content-focus model can clamp its index and re-apply the ring when
+  // a rail's buttons mount/unmount outside key handling (retry ->
+  // loading unmounts the ringed Retry button; error -> loading swaps it
+  // for a fresh one). Wired in Shell to contentFocus.resync; the model
+  // is inert while the nav ring owns the d-pad.
+  onFocusListChanged: () => void;
 }
 
 // Pill state includes «Фильтры» (sheet trigger, TZ 8); the data tab is
@@ -222,6 +230,16 @@ export function CatalogScreen(props: CatalogScreenProps) {
     });
     return unsubscribe;
   }, [props.settings]);
+
+  // Reconcile the TV content-focus ring after the rail list changes
+  // (CodeRabbit finding, PR #18 second-round): the effect runs after
+  // Preact commits the DOM, so the model's query sees the new button
+  // list - the ringed Retry button may be gone (retry -> loading) and
+  // the replacement Retry (error again) needs its ring back. Inert
+  // while the nav ring owns the d-pad (model.resync).
+  useEffect(() => {
+    props.onFocusListChanged();
+  }, [rails, props.onFocusListChanged]);
 
   const apiKey = props.settings.get().tmdbApiKey;
   const language = props.settings.get().language;

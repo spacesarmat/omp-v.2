@@ -13,6 +13,7 @@ import { createFocusModel } from './navigation/focus';
 import {
   catalogContentButtons,
   createContentFocusModel,
+  scrollContentButtonIntoView,
 } from './navigation/content-focus';
 import type { Platform } from './platform/platform';
 import { getAdapter } from './platform/platform';
@@ -63,9 +64,11 @@ export function App(props: AppProps) {
   );
   // Catalog content-focus scope (CodeRabbit finding, PR #18): d-pad
   // movement/activation inside the catalog screen on TV. The element
-  // query resolves the catalog buttons at key time (the list is dynamic).
+  // query resolves the catalog buttons at key time (the list is dynamic);
+  // the scroll hook keeps the ringed button visible between the fixed
+  // header/tabs and the bottom nav (second-round finding).
   const [contentFocus] = useState(() =>
-    createContentFocusModel(catalogContentButtons),
+    createContentFocusModel(catalogContentButtons, scrollContentButtonIntoView),
   );
   const [init] = useState(createAppInit);
 
