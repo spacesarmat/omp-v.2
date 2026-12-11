@@ -60,10 +60,12 @@
      Scaling mechanism (owner request 2026-12-10, device test S21):
      type tokens are rem, and styles.css sets the root font-size from the
      viewport width against the 360px design base times the
-     --omp-ui-scale knob. At the 360px design width with scale 1 every
-     rem equals the px value above (16px root), so the 1:1 token table is
-     preserved; on wider/high-density devices the whole type scale grows
-     proportionally instead of staying absolute px. Geometry tokens
+     --omp-ui-scale knob - mobile layouts only (desktop/tv pin a 16px
+     root: their fixed px geometry cannot absorb a scaled type scale,
+     CodeRabbit finding PR #18). At the 360px design width with scale 1
+     every rem equals the px value above (16px root), so the 1:1 token
+     table is preserved; on wider mobile devices the whole type scale
+     grows proportionally instead of staying absolute px. Geometry tokens
      (spacing/radius) stay px: the TZ layout geometry is absolute dp. */
   --omp-ui-scale: 1.2;
   --omp-font-xs: 0.5625rem;

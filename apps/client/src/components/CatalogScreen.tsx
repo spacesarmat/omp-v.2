@@ -132,9 +132,15 @@ function metaText(
   return chip.year;
 }
 
-// One rail fetch; stale responses (tab/key/language changed meanwhile) are
-// dropped via the token guard. Errors land in the rail's own error state
-// with a retry button (mechanics TZ 6).
+// One rail fetch; stale responses are dropped by a two-part guard:
+// - token: the load generation (tab switch / settings change bumps
+//   tokenRef), so an older tab's response never lands on the new one;
+// - attempt: the per-rail request counter (bumped by every load and
+//   retry), so an obsolete retry can never apply after a newer attempt -
+//   e.g. an older failed retry restoring the error state after a newer
+//   retry succeeded (CodeRabbit finding, PR #18).
+// Errors land in the rail's own error state with a retry button
+// (mechanics TZ 6).
 function loadRail(
   client: TmdbClient,
   tab: TabId,
@@ -142,11 +148,16 @@ function loadRail(
   language: Language,
   token: number,
   currentToken: () => number,
+  attempt: number,
+  currentAttempt: () => number,
   setRails: (update: (rails: RailState[]) => RailState[]) => void,
 ): void {
+  function obsolete(): boolean {
+    return currentToken() !== token || currentAttempt() !== attempt;
+  }
   fetchRailChips(client, tab, id, language).then(
     (chips) => {
-      if (currentToken() !== token) {
+      if (obsolete()) {
         return;
       }
       setRails((rails) =>
@@ -158,7 +169,7 @@ function loadRail(
       );
     },
     () => {
-      if (currentToken() !== token) {
+      if (obsolete()) {
         return;
       }
       setRails((rails) =>
@@ -176,6 +187,23 @@ export function CatalogScreen(props: CatalogScreenProps) {
   const [settingsTick, setSettingsTick] = useState(0);
   const [rails, setRails] = useState<RailState[]>([]);
   const tokenRef = useRef(0);
+  // Per-rail request counter (CodeRabbit finding, PR #18): every load
+  // (initial, tab switch, retry) claims a new attempt id for the rail,
+  // and a response only applies while it is still that rail's latest
+  // attempt - so overlapping or obsolete retries can never clobber a
+  // newer result.
+  const attemptRef = useRef<Record<string, number>>({});
+
+  function attemptOf(id: RailId): number {
+    const value = attemptRef.current[id];
+    return value === undefined ? 0 : value;
+  }
+
+  function nextAttempt(id: RailId): number {
+    const next = attemptOf(id) + 1;
+    attemptRef.current[id] = next;
+    return next;
+  }
 
   const clientRef = useRef<TmdbClient | null>(null);
   if (clientRef.current === null) {
@@ -216,6 +244,9 @@ export function CatalogScreen(props: CatalogScreenProps) {
       if (id === undefined) {
         continue;
       }
+      // Claim a fresh attempt per rail so any in-flight request from an
+      // earlier generation is dropped by loadRail's guard.
+      const attempt = nextAttempt(id);
       loadRail(
         client,
         contentTab,
@@ -223,6 +254,8 @@ export function CatalogScreen(props: CatalogScreenProps) {
         language,
         token,
         () => tokenRef.current,
+        attempt,
+        () => attemptOf(id),
         setRails,
       );
     }
@@ -330,6 +363,19 @@ export function CatalogScreen(props: CatalogScreenProps) {
                     type="button"
                     class="omp-catalog__retry"
                     onClick={() => {
+                      // Enter loading BEFORE refetching: the retry button
+                      // unmounts with the error state, so a second click
+                      // cannot start an overlapping request, and the fresh
+                      // per-rail attempt id drops any obsolete response
+                      // (CodeRabbit finding, PR #18).
+                      setRails((rs) =>
+                        replaceRail(rs, rail.id, {
+                          id: rail.id,
+                          status: 'loading',
+                          chips: [],
+                        }),
+                      );
+                      const attempt = nextAttempt(rail.id);
                       loadRail(
                         client,
                         contentTab,
@@ -337,6 +383,8 @@ export function CatalogScreen(props: CatalogScreenProps) {
                         language,
                         tokenRef.current,
                         () => tokenRef.current,
+                        attempt,
+                        () => attemptOf(rail.id),
                         setRails,
                       );
                     }}

@@ -17,6 +17,20 @@ ws.addEventListener('open', () => {
 ws.addEventListener('message', (ev) => {
   const msg = JSON.parse(ev.data);
   if (msg.id === 1) {
+    // Runtime.evaluate reports a thrown expression as exceptionDetails
+    // (and carries no .result.result). Surface the exception and exit
+    // nonzero so shell callers can tell a failed evaluation apart from a
+    // successful one (CodeRabbit finding, PR #18).
+    const exception = msg.result && msg.result.exceptionDetails;
+    if (exception) {
+      const detail =
+        (exception.exception && exception.exception.description) ||
+        exception.text ||
+        'unknown exception';
+      console.log('EXCEPTION ' + detail);
+      ws.close();
+      process.exit(1);
+    }
     const r = msg.result && msg.result.result;
     console.log('VALUE ' + (r ? (r.value !== undefined ? JSON.stringify(r.value) : JSON.stringify(r)) : JSON.stringify(msg)));
     ws.close();

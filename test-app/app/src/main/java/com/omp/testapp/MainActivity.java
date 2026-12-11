@@ -148,15 +148,25 @@ public class MainActivity extends Activity {
                 return null;
             }
             File tmp = new File(imgCacheDir, name + ".part");
-            InputStream in = conn.getInputStream();
-            FileOutputStream out = new FileOutputStream(tmp);
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
+            // try-with-resources (CodeRabbit finding, PR #18): a read or
+            // write failure (e.g. the 10 s read timeout) closes BOTH
+            // streams instead of skipping the closures and leaking the
+            // FileOutputStream descriptor until runtime cleanup; the
+            // unpublished .part file is removed so no temp files remain.
+            // The rename below runs only after both streams closed
+            // successfully.
+            try (InputStream in = conn.getInputStream();
+                    FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+            } catch (Exception downloadError) {
+                tmp.delete();
+                Log.w("OMP-WEB", "img-cache download failed: " + downloadError);
+                return null;
             }
-            out.close();
-            in.close();
             if (!tmp.renameTo(file)) {
                 tmp.delete();
                 Log.w("OMP-WEB", "img-cache rename failed " + name);

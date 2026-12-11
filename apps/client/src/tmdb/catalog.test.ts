@@ -273,4 +273,31 @@ describe('fetchRailChips', () => {
       expect(chips.map((chip) => chip.key)).toEqual(['movie:11', 'tv:11']);
     });
   });
+
+  it('skips an explicit media_type outside movie/tv before the fallback', () => {
+    // /trending/all/week returns people alongside movies and tv. A person
+    // must not become a movie chip, and - sharing a numeric id with a real
+    // movie here - must not be deduped against it (CodeRabbit finding,
+    // PR #18).
+    const trending: TmdbResult = {
+      page: 1,
+      results: [
+        { id: 11, media_type: 'person', name: 'Someone' },
+        { id: 11, media_type: 'movie', title: 'M', popularity: 1 },
+        { id: 12, media_type: 'tv', name: 'T', popularity: 1 },
+      ],
+    };
+    const client = fakeClient({ '/trending/all/week': trending });
+    return fetchRailChips(client, 'all', 'trending', 'ru').then((chips) => {
+      expect(chips.map((chip) => chip.key)).toEqual(['movie:11', 'tv:12']);
+    });
+  });
+
+  it('keeps the spec.kind fallback for list results that omit media_type', () => {
+    // movie/popular has no media_type on its items: the spec kind applies.
+    const client = fakeClient({ '/movie/popular': result([7]) });
+    return fetchRailChips(client, 'films', 'popular', 'ru').then((chips) => {
+      expect(chips.map((chip) => chip.key)).toEqual(['movie:7']);
+    });
+  });
 });

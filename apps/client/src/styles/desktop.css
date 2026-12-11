@@ -69,3 +69,18 @@
 [data-omp-platform="desktop"] .omp-settings__option:focus {
   outline: 2px solid var(--omp-color-active);
 }
+
+/*
+ * Fixed catalog zones on desktop (CodeRabbit finding, PR #18): the side
+ * bar is the fixed .omp-nav (base rule styles.css: z-index 30) occupying
+ * the first 220px, while the catalog's fixed header/tabs (z-index 25)
+ * are positioned from the viewport's left edge - the shell's content
+ * padding (236px) cannot move fixed elements, so the sidebar covered the
+ * catalog title and the left-hand tabs. Offset both strips to the side
+ * bar's right edge; their internal 16px padding then aligns with the
+ * shell content padding (236px = 220 + 16).
+ */
+[data-omp-platform="desktop"] .omp-catalog__header,
+[data-omp-platform="desktop"] .omp-catalog__tabs {
+  left: 220px;
+}

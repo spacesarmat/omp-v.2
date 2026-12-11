@@ -2,7 +2,10 @@
 # Toolchain: Android SDK build-tools 36.0.0 (aapt2, d8, zipalign, apksigner)
 # + platform android-34. No Gradle (test-only artifact).
 $ErrorActionPreference = 'Stop'
-$root = 'C:\Users\ANDYBUM\Projects\omp-v.2-testapp'
+# Repository root derived from this script's own location (test-app/..), so
+# the build works from any checkout instead of the author's absolute path
+# (CodeRabbit finding, PR #18).
+$root = Split-Path -Parent $PSScriptRoot
 $ta = Join-Path $root 'test-app'
 $build = Join-Path $ta 'build'
 $sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk'

@@ -136,6 +136,48 @@ export function createTmdbClient(opts: TmdbClientOptions): TmdbClient {
   // localStorage layer survives restarts.
   const memory: Record<string, CacheEntry> = {};
 
+  // Validate a decoded cache record entry-by-entry. JSON.parse succeeding
+  // does not establish the shape: a corrupted or hand-edited persisted
+  // record can hold null/garbage values, and fresh() would then
+  // dereference them - get() throwing synchronously before the catalog can
+  // attach a rejection handler, which stops the rail-loading loop and makes
+  // every reload read the same invalid entry. Malformed entries are
+  // discarded as cache misses; valid neighbors are preserved (CodeRabbit
+  // finding, PR #18).
+  function validEntry(value: unknown): value is CacheEntry {
+    if (typeof value !== 'object' || value === null) {
+      return false;
+    }
+    const entry = value as { t?: unknown; d?: unknown };
+    if (typeof entry.t !== 'number' || !Number.isFinite(entry.t)) {
+      return false;
+    }
+    const data = entry.d as { results?: unknown } | null;
+    return (
+      typeof data === 'object' && data !== null && Array.isArray(data.results)
+    );
+  }
+
+  function sanitizeEntries(parsed: unknown): Record<string, CacheEntry> {
+    const out: Record<string, CacheEntry> = {};
+    if (typeof parsed !== 'object' || parsed === null) {
+      return out;
+    }
+    const record = parsed as Record<string, unknown>;
+    const keys = Object.keys(record);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (key === undefined) {
+        continue;
+      }
+      const value = record[key];
+      if (validEntry(value)) {
+        out[key] = value;
+      }
+    }
+    return out;
+  }
+
   function readStorage(): Record<string, CacheEntry> {
     if (!storage) {
       return {};
@@ -152,10 +194,7 @@ export function createTmdbClient(opts: TmdbClientOptions): TmdbClient {
     }
     try {
       const parsed: unknown = JSON.parse(raw);
-      if (typeof parsed !== 'object' || parsed === null) {
-        return {};
-      }
-      return parsed as Record<string, CacheEntry>;
+      return sanitizeEntries(parsed);
     } catch (error) {
       void error;
       return {};
@@ -300,12 +339,31 @@ export function createTmdbClient(opts: TmdbClientOptions): TmdbClient {
   }
 
   // Lightweight authenticated probe: /configuration answers 200 for a valid
-  // key and 401/403 for a bad one (mechanics TZ 2.3).
+  // key and 401/403 for a bad one (mechanics TZ 2.3). Bypasses BOTH cache
+  // layers: the cache key is key-independent (path+params+language), so a
+  // /configuration cached for a previous key would make checkKey report a
+  // stale verdict for the new key without ever contacting TMDB (CodeRabbit
+  // finding, PR #18). Catalog responses stay cached; credentials never
+  // enter cache keys.
   function checkKey(): Promise<boolean> {
-    return get('/configuration').then(
-      () => true,
-      () => false,
-    );
+    const key = opts.getApiKey().trim();
+    if (key === '') {
+      return Promise.resolve(false);
+    }
+    const isV4 = key.indexOf('eyJ') === 0;
+    let query = '?language=' + languageTag(opts.language());
+    if (!isV4) {
+      query += '&api_key=' + encodeURIComponent(key);
+    }
+    const headers: Record<string, string> = isV4
+      ? { Authorization: 'Bearer ' + key }
+      : {};
+    return transport
+      .get(TMDB_BASE + '/configuration' + query, headers)
+      .then(
+        (res) => res.status === 200,
+        () => false,
+      );
   }
 
   return { get, checkKey };

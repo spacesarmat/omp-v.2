@@ -22,6 +22,7 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import type { FocusModel } from '../navigation/focus';
+import type { ContentFocusModel } from '../navigation/content-focus';
 import type { RouteId, Router } from '../navigation/router';
 import { ROUTE_IDS } from '../navigation/router';
 import type { Platform, PlatformAdapter } from '../platform/platform';
@@ -44,6 +45,10 @@ export interface ShellProps {
   adapter: PlatformAdapter;
   router: Router;
   focus: FocusModel;
+  // Catalog content-focus scope (CodeRabbit finding, PR #18): d-pad
+  // movement/activation inside the catalog screen, engaged on top of the
+  // nav ring. Created once in App (stable identity, like the stores).
+  contentFocus: ContentFocusModel;
   settings: SettingsStore;
   translate: Translate;
 }
@@ -61,6 +66,20 @@ function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
     return;
   }
   if (props.adapter.input === 'd-pad') {
+    // Catalog content-focus scope (CodeRabbit finding, PR #18): before
+    // the navigation-only handler below, the catalog screen gives the d-pad
+    // a content scope - Down engages it, arrows move focus through the
+    // screen's buttons (tabs, retry, ...) and Enter activates them, so a
+    // remote user can select Films/Series and retry a failed rail. Up from
+    // the first element leaves the scope; while it is not engaged,
+    // Left/Right and Enter keep their nav-ring behavior below.
+    if (
+      props.router.current() === 'catalog' &&
+      props.contentFocus.handleKey(event.key)
+    ) {
+      event.preventDefault();
+      return;
+    }
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       event.preventDefault();
       props.focus.move(event.key === 'ArrowRight' ? 1 : -1);
@@ -122,6 +141,15 @@ export function Shell(props: ShellProps) {
     };
   }, [props.router, props.focus]);
 
+  // Leaving the catalog drops any content-scope engagement: the scope's
+  // element list belongs to the catalog screen (CodeRabbit finding,
+  // PR #18). The ring itself unmounts with the screen.
+  useEffect(() => {
+    if (route !== 'catalog') {
+      props.contentFocus.reset();
+    }
+  }, [route, props.contentFocus]);
+
   // Key handling lives on window, not on the shell container: at start
   // (and on TV after load) DOM focus sits on <body>, and keydown events
   // there never bubble through .omp-shell - the manual TV matrix caught
@@ -138,7 +166,7 @@ export function Shell(props: ShellProps) {
     return () => {
       window.removeEventListener('keydown', onWindowKeyDown);
     };
-  }, [props.adapter, props.router, props.focus]);
+  }, [props.adapter, props.router, props.focus, props.contentFocus]);
 
   const showFocus = props.adapter.input === 'd-pad';
   const language: Language = props.settings.get().language;

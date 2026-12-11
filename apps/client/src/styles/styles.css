@@ -2,15 +2,30 @@
 
 /*
  * Scaling mechanism (owner request 2026-12-10, device test S21):
- * root font-size = viewport width / 360px design base, times the
+ * mobile root font-size = viewport width / 360px design base, times the
  * --omp-ui-scale knob (tokens.css). Type tokens are rem, so the whole
- * type scale grows proportionally on wider devices; at the 360px design
- * width with scale 1 the root is 16px and every rem equals its px value.
- * Geometry stays px (TZ layout is absolute dp). Chromium 53 baseline:
- * vw, calc, rem and var() are all supported.
+ * type scale grows proportionally on wider mobile devices; at the 360px
+ * design width with scale 1 the root is 16px and every rem equals its px
+ * value. Geometry stays px (TZ layout is absolute dp). Chromium 53
+ * baseline: vw, calc, rem and var() are all supported.
+ *
+ * Mobile-only scope (CodeRabbit finding, PR #18): the desktop/tv layouts
+ * use fixed px geometry (220px side bar, clipped chip blocks, TV safe
+ * zones) designed around a 16px root - a 1280px/1920px viewport scaled
+ * the rem type scale up until text clipped or overflowed its controls.
+ * desktop/tv keep the pre-scaling 16px root; TV 10-foot typography is
+ * the separate --omp-tv-font-scale factor in tv.css. The platform gate
+ * attribute is set by main.tsx before first render (plan decision 4).
  */
-html {
+html[data-omp-platform="mobile"] {
   font-size: calc(100vw / 360 * 16 * var(--omp-ui-scale, 1));
+}
+
+html[data-omp-platform="desktop"],
+html[data-omp-platform="tv"] {
+  /* Pinned design-base root: the rem tokens stay a 1:1 px table and a
+     browser font-size setting cannot skew the fixed-px geometry. */
+  font-size: 16px;
 }
 
 /*

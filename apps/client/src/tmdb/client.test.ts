@@ -247,6 +247,61 @@ describe('createTmdbClient cache', () => {
         expect(calls).toHaveLength(1);
       });
   });
+
+  it('discards malformed persisted entries and keeps valid neighbors', () => {
+    // CodeRabbit finding, PR #18: a corrupted persisted record used to
+    // poison readCache - a null entry threw synchronously inside get()
+    // (breaking the caller's rail loop) and shapeless entries could be
+    // served as results. Valid neighbors must still be served.
+    const at = 1000;
+    const data: Record<string, string> = {};
+    const storage = {
+      getItem(key: string) {
+        const value = data[key];
+        return value === undefined ? null : value;
+      },
+      setItem(key: string, value: string) {
+        data[key] = value;
+      },
+    };
+    data['omp.tmdb.cache.v1'] = JSON.stringify({
+      // Valid and fresh: served from cache.
+      '/movie/popular?language=ru-RU': { t: at, d: { page: 1, results: [] } },
+      // Malformed: null entry (the old readCache threw on this).
+      '/tv/popular?language=ru-RU': null,
+      // Malformed: non-numeric timestamp.
+      '/movie/top_rated?language=ru-RU': { t: 'x', d: { results: [] } },
+      // Malformed: data without a results array.
+      '/movie/upcoming?language=ru-RU': { t: at, d: { page: 1 } },
+    });
+    const { transport, calls } = fakeTransport(() => OK_RESULT);
+    const client = createTmdbClient({
+      getApiKey: () => 'k',
+      language: () => 'ru',
+      transport,
+      storage,
+      now: () => at,
+      ttlMs: 500,
+    });
+    return client
+      .get('/movie/popular')
+      .then(() => client.get('/tv/popular'))
+      .then(() => client.get('/movie/top_rated'))
+      .then(() => client.get('/movie/upcoming'))
+      .then(() => client.get('/movie/popular'))
+      .then(() => {
+        // The valid entry never hit the transport; the three malformed
+        // entries were cache misses; the final repeat stayed cached.
+        expect(calls).toHaveLength(3);
+        for (let i = 0; i < calls.length; i += 1) {
+          const call = calls[i];
+          if (call === undefined) {
+            continue;
+          }
+          expect(call.url.indexOf('/movie/popular')).toBe(-1);
+        }
+      });
+  });
 });
 
 describe('createTmdbClient checkKey', () => {
@@ -289,5 +344,48 @@ describe('createTmdbClient checkKey', () => {
     return client.checkKey().then((ok) => {
       expect(ok).toBe(false);
     });
+  });
+
+  it('bypasses the cache: every check contacts the transport', () => {
+    // CodeRabbit finding, PR #18: the cache key is key-independent, so a
+    // cached /configuration answer would serve a stale verdict. checkKey
+    // must never read or write the cache.
+    const { transport, calls } = fakeTransport(() => OK_RESULT);
+    const client = createTmdbClient({
+      getApiKey: () => 'k',
+      language: () => 'ru',
+      transport,
+    });
+    return client
+      .checkKey()
+      .then(() => client.checkKey())
+      .then(() => {
+        expect(calls).toHaveLength(2);
+      });
+  });
+
+  it('reports the verdict for the current key after a key change', () => {
+    // The stale-verdict scenario from the finding: key A checked OK (the
+    // old cache-based probe would remember it), then the user swaps in a
+    // bad key - the verdict must follow the new key, not the cache.
+    let key = 'good';
+    const { transport } = fakeTransport((url) =>
+      url.indexOf('api_key=bad') > -1 ? { status: 401, body: '{}' } : OK_RESULT,
+    );
+    const client = createTmdbClient({
+      getApiKey: () => key,
+      language: () => 'ru',
+      transport,
+    });
+    return client
+      .checkKey()
+      .then((first) => {
+        expect(first).toBe(true);
+        key = 'bad';
+        return client.checkKey();
+      })
+      .then((second) => {
+        expect(second).toBe(false);
+      });
   });
 });

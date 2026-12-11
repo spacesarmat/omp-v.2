@@ -8,7 +8,7 @@
 // per render for the language; the key state lives here so typing does
 // not depend on store notifications.
 
-import { useState } from 'preact/hooks';
+import { useRef, useState } from 'preact/hooks';
 import type { SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
 import { createTmdbClient } from '../tmdb/client';
@@ -23,14 +23,24 @@ type CheckStatus = 'idle' | 'checking' | 'ok' | 'fail';
 export function TmdbSettingsSection(props: TmdbSettingsProps) {
   const [key, setKey] = useState(() => props.settings.get().tmdbApiKey);
   const [status, setStatus] = useState<CheckStatus>('idle');
+  // Monotonic request counter. Every check claims the current value, and
+  // every input change or new check invalidates it, so a slow response for
+  // an older key can never overwrite a newer verdict (CodeRabbit finding,
+  // PR #18).
+  const requestSeq = useRef(0);
 
   function onCheck() {
+    requestSeq.current += 1;
+    const seq = requestSeq.current;
     setStatus('checking');
     const client = createTmdbClient({
       getApiKey: () => key,
       language: () => props.settings.get().language,
     });
     client.checkKey().then((ok) => {
+      if (seq !== requestSeq.current) {
+        return;
+      }
       setStatus(ok ? 'ok' : 'fail');
     });
   }
@@ -73,6 +83,10 @@ export function TmdbSettingsSection(props: TmdbSettingsProps) {
             const next = (event.target as HTMLInputElement).value;
             setKey(next);
             props.settings.set({ tmdbApiKey: next });
+            // Any in-flight check now describes a key the user has
+            // replaced; invalidate its verdict (CodeRabbit finding,
+            // PR #18).
+            requestSeq.current += 1;
             setStatus('idle');
           }}
         />

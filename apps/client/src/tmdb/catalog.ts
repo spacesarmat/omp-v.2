@@ -239,8 +239,19 @@ export function fetchRailChips(
         if (item === undefined) {
           continue;
         }
-        // Trending carries media_type; list endpoints do not - the spec
-        // kind is the fallback.
+        // Trending carries media_type; list endpoints do not. An explicit
+        // media_type outside movie/tv (e.g. person from /trending/all/week)
+        // is not a catalog item - skip it BEFORE the kind fallback, so a
+        // person never becomes a movie chip and its numeric id cannot be
+        // deduped against (and suppress) a real movie (CodeRabbit finding,
+        // PR #18). Results that omit media_type keep the spec.kind fallback.
+        if (
+          item.media_type !== undefined &&
+          item.media_type !== 'movie' &&
+          item.media_type !== 'tv'
+        ) {
+          continue;
+        }
         const itemKind: MediaKind =
           item.media_type === 'movie' || item.media_type === 'tv'
             ? item.media_type

@@ -35,7 +35,20 @@ export function LazyImage(props: LazyImageProps) {
       (entries) => {
         for (let i = 0; i < entries.length; i += 1) {
           const entry = entries[i];
-          if (entry !== undefined && entry.isIntersecting) {
+          if (entry === undefined) {
+            continue;
+          }
+          // Chromium 53's IntersectionObserverEntry has no isIntersecting
+          // (the property landed in a later Chromium), so on the declared
+          // baseline the old `entry.isIntersecting` check was always false
+          // and posters never loaded. Prefer isIntersecting when present,
+          // otherwise fall back to intersectionRatio, which the 53 baseline
+          // does expose (CodeRabbit finding, PR #18).
+          const intersecting =
+            typeof entry.isIntersecting === 'boolean'
+              ? entry.isIntersecting
+              : entry.intersectionRatio > 0;
+          if (intersecting) {
             setNear(true);
             io.disconnect();
           }

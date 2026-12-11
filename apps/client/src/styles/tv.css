@@ -126,6 +126,17 @@
   outline-offset: 2px;
 }
 
+/*
+ * Catalog content focus ring (CodeRabbit finding, PR #18): the d-pad
+ * content scope (navigation/content-focus.ts) marks the focused catalog
+ * button with data-tv-focus. Visual ring only, same pattern and 3px
+ * active outline as the nav ring above - DOM :focus stays unstyled on TV.
+ */
+[data-omp-platform="tv"] .omp-catalog [data-tv-focus="true"] {
+  outline: 3px solid var(--omp-color-active);
+  outline-offset: 2px;
+}
+
 [data-omp-platform="tv"] .omp-main {
   padding: 0;
 }
