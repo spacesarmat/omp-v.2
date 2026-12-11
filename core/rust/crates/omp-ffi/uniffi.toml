@@ -1,0 +1,16 @@
+# uniffi.toml — Kotlin bindings generation config for omp-ffi (uniffi 0.33.0).
+#
+# [bindings.kotlin] java_8_compatible = true:
+# - the generated clone path toggles a @Volatile field instead of calling
+#   java.lang.ref.Reference.reachabilityFence (Android API 28+), so the
+#   bindings do not impose an API 28 floor on the app (e.g. Android TV
+#   targets on API 26-27); the volatile write keeps the object reachable
+#   while the native handle is in flight (upstream template comment:
+#   "achieves the same thing at the cost of some performance");
+# - object finalization uses the JNA cleaner directly (available on both
+#   Android and JVM) instead of the runtime-checked java.lang.ref.Cleaner.
+#
+# Rationale: CodeRabbit PR #25 round 1, thread 2 (reachabilityFence API 28+).
+# Regeneration note: bindings/README.md («Regeneration», library mode).
+[bindings.kotlin]
+java_8_compatible = true

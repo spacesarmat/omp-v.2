@@ -3,9 +3,23 @@ name = "omp-ffi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FFI contour (UniFFI proc-macros): lands in plan Phase 4 per ADR-026"
+description = "FFI contour (UniFFI proc-macros, sync-first): plan Phase 4 per ADR-026"
 
-# ADR-026 decision 4: the UniFFI dependency (0.33.0) is added only when the FFI
-# contour lands (Phase 4), with justification in the PR. The crate exists now so
-# the workspace layout matches ADR-025 decision 1 from day one.
+# License position (ADR-025 decision 5): serde/serde_json are MIT/Apache-2.0,
+# no copyleft obligations for OMP code. No further dependencies without a
+# documented justification (repository rule).
+#
+# UniFFI 0.33.0 (MPL-2.0) — ADR-026 decision 4: the FFI contour lands in plan
+# Phase 4; this is the justification the ADR requires in the PR. MPL-2.0 is
+# file-level copyleft: covered files must remain source-available when the
+# compiled code is distributed (ADR-025 decision 5, source offer). Pinned to
+# 0.33.0 (ADR-025 decision 3); updates are a separate decision.
 [dependencies]
+uniffi = "0.33.0"
+omp-engine = { path = "../omp-engine" }
+
+[lib]
+# cdylib: Android/iOS native library (libomp_ffi.so / .dylib / .dll);
+# lib: host-side cargo test consumption. staticlib (iOS, plan Phase 6) is
+# intentionally not enabled yet.
+crate-type = ["cdylib", "lib"]
