@@ -1,0 +1,10 @@
+{
+  "kind": "rust-local",
+  "canAddTorrent": true,
+  "canRemove": true,
+  "canPauseResume": true,
+  "canStream": true,
+  "canSeed": true,
+  "requiresNetwork": false,
+  "maxConcurrentTorrents": 0
+}

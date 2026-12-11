@@ -5,6 +5,9 @@ export {
   validateEngineError,
   validateEngineEvent,
   validateEngineStatus,
+  validateEngineManagerConfig,
+  validateEngineCapabilities,
+  validateEngineHealth,
 } from './validate.js';
 export type { ValidationResult } from './validate.js';
 export type * from './generated/torrent-engine.js';

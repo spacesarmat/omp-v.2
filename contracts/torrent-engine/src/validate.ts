@@ -3,8 +3,11 @@ import addFormats from 'ajv-formats';
 import type { ValidateFunction } from 'ajv';
 import type {
   AddTorrentRequest,
+  EngineCapabilities,
   EngineError,
   EngineEvent,
+  EngineHealth,
+  EngineManagerConfig,
   EngineStatus,
   TorrentStatus,
 } from './generated/torrent-engine.js';
@@ -35,6 +38,9 @@ const checkTorrentStatus = compileModel<TorrentStatus>('TorrentStatus');
 const checkEngineError = compileModel<EngineError>('EngineError');
 const checkEngineEvent = compileModel<EngineEvent>('EngineEvent');
 const checkEngineStatus = compileModel<EngineStatus>('EngineStatus');
+const checkEngineManagerConfig = compileModel<EngineManagerConfig>('EngineManagerConfig');
+const checkEngineCapabilities = compileModel<EngineCapabilities>('EngineCapabilities');
+const checkEngineHealth = compileModel<EngineHealth>('EngineHealth');
 
 /**
  * Boundary guard: ajv's `type: object` also accepts class instances and
@@ -90,4 +96,22 @@ export function validateEngineStatus(
   data: unknown,
 ): ValidationResult<EngineStatus> {
   return wrap(checkEngineStatus, data);
+}
+
+export function validateEngineManagerConfig(
+  data: unknown,
+): ValidationResult<EngineManagerConfig> {
+  return wrap(checkEngineManagerConfig, data);
+}
+
+export function validateEngineCapabilities(
+  data: unknown,
+): ValidationResult<EngineCapabilities> {
+  return wrap(checkEngineCapabilities, data);
+}
+
+export function validateEngineHealth(
+  data: unknown,
+): ValidationResult<EngineHealth> {
+  return wrap(checkEngineHealth, data);
 }

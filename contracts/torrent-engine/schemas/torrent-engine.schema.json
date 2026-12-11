@@ -9,14 +9,20 @@
     "torrentStatus",
     "engineError",
     "engineEvent",
-    "engineStatus"
+    "engineStatus",
+    "engineManagerConfig",
+    "engineCapabilities",
+    "engineHealth"
   ],
   "properties": {
     "addTorrentRequest": { "$ref": "#/$defs/AddTorrentRequest" },
     "torrentStatus": { "$ref": "#/$defs/TorrentStatus" },
     "engineError": { "$ref": "#/$defs/EngineError" },
     "engineEvent": { "$ref": "#/$defs/EngineEvent" },
-    "engineStatus": { "$ref": "#/$defs/EngineStatus" }
+    "engineStatus": { "$ref": "#/$defs/EngineStatus" },
+    "engineManagerConfig": { "$ref": "#/$defs/EngineManagerConfig" },
+    "engineCapabilities": { "$ref": "#/$defs/EngineCapabilities" },
+    "engineHealth": { "$ref": "#/$defs/EngineHealth" }
   },
   "$defs": {
     "AddTorrentOptions": {
@@ -181,6 +187,73 @@
       "properties": {
         "state": { "$ref": "#/$defs/EngineState" },
         "message": { "type": ["string", "null"] }
+      }
+    },
+    "EngineId": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "description": "Stable engine identifier (e.g. 'network-torrserver', 'rust-local')."
+    },
+    "EngineKind": {
+      "type": "string",
+      "enum": ["network-torrserver", "rust-local"],
+      "description": "Engine classification (hybrid-torrent-engine-audit D-A/D-B)."
+    },
+    "EngineCapabilities": {
+      "type": "object",
+      "required": [
+        "kind",
+        "canAddTorrent",
+        "canRemove",
+        "canPauseResume",
+        "canStream",
+        "canSeed",
+        "requiresNetwork",
+        "maxConcurrentTorrents"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "$ref": "#/$defs/EngineKind" },
+        "canAddTorrent": { "type": "boolean" },
+        "canRemove": { "type": "boolean" },
+        "canPauseResume": { "type": "boolean" },
+        "canStream": { "type": "boolean" },
+        "canSeed": { "type": "boolean" },
+        "requiresNetwork": { "type": "boolean" },
+        "maxConcurrentTorrents": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0 means unlimited."
+        }
+      }
+    },
+    "EngineHealthStatus": {
+      "type": "string",
+      "enum": ["healthy", "degraded", "unavailable"]
+    },
+    "EngineHealth": {
+      "type": "object",
+      "required": ["engineId", "status", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "engineId": { "$ref": "#/$defs/EngineId" },
+        "status": { "$ref": "#/$defs/EngineHealthStatus" },
+        "message": { "type": ["string", "null"] }
+      }
+    },
+    "EngineFallbackPolicy": {
+      "type": "string",
+      "enum": ["prefer-network", "prefer-local", "network-only", "local-only"],
+      "description": "TOR-005: fallback to the local engine when the primary engine is unavailable."
+    },
+    "EngineManagerConfig": {
+      "type": "object",
+      "required": ["preferredEngine", "fallbackEngine", "fallbackPolicy"],
+      "additionalProperties": false,
+      "properties": {
+        "preferredEngine": { "$ref": "#/$defs/EngineId" },
+        "fallbackEngine": { "$ref": "#/$defs/EngineId" },
+        "fallbackPolicy": { "$ref": "#/$defs/EngineFallbackPolicy" }
       }
     }
   }
