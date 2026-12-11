@@ -225,6 +225,9 @@ importers:
 
   apps/mobile:
     dependencies:
+      '@omp/event-contracts':
+        specifier: workspace:*
+        version: link:../../contracts/events
       react:
         specifier: 19.3.0
         version: 19.3.0
@@ -250,6 +253,9 @@ importers:
       '@react-native/community-cli-plugin':
         specifier: 0.89.0
         version: 0.89.0(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(supports-color@7.2.0)
+      '@react-native/gradle-plugin':
+        specifier: 0.89.0
+        version: 0.89.0
       '@react-native/metro-config':
         specifier: 0.89.0
         version: 0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0)
