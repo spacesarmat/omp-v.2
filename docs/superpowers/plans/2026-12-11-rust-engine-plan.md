@@ -108,15 +108,21 @@ RN. TV/desktop не затрагиваются. Engine Manager проектир�
 
 ## Фаза 3 — Spike librqbit на Android (S21) — ГЕЙТ ВЕТКИ
 
-- [ ] Кросс-сборка: `aarch64-linux-android`, `rust-tls` + `sha1-ring` (без OpenSSL);
-      фиксируем фактические версии зависимостей.
-- [ ] Проверки на устройстве (S21, adb `R5CR102C5AA` / `192.168.1.106:5555`):
+- [x] Кросс-сборка: `aarch64-linux-android`, `rust-tls` + `sha1-ring` (без OpenSSL);
+      фиксируем фактические версии зависимостей. (rustls 0.23.48/ring 0.17.14, 19.35 MB aarch64 PIE.)
+- [x] Проверки на устройстве (S21, adb `R5CR102C5AA` / `192.168.1.106:5555`):
       add magnet → DHT bootstrap работает (не только trackers) → sequential download →
       `/stream` с Range-заголовками (seek) → fastresume после рестарта (без rehash) →
       pause/resume/rate-limit → поведение в фоне (экран выключен 30 мин) → kill process → resume.
-- [ ] Замер: RAM, CPU, размер state; лимиты задач (security-модель ADR-024).
-- [ ] **Gate:** всё выше работает на реальном устройстве. Провал → ветка останавливается,
+      (Всё подтверждено на устройстве, включая 30-мин фоновый прогон с добиванием загрузки в Doze.
+      Отклонение: у librqbit 9.1.0 нет флага sequential-download — seek через stream-aware
+      prioritization; зафиксировано в отчёте. Tracker-only HTTPS panics на чистом native — ENC-3B.)
+- [x] Замер: RAM, CPU, размер state; лимиты задач (security-модель ADR-024).
+      (RAM пик ~38 MB → сброс ~25.5 MB после завершения; CPU ~90–98% ядра; state 855 KB;
+      rate-limit проверен. Отчёт: docs/superpowers/reports/2026-12-11-rust-engine-phase3-spike.md.)
+- [x] **Gate:** всё выше работает на реальном устройстве. Провал → ветка останавливается,
       отчёт владельцу, возврат к network-режиму; libtorrent не рассматривается (§5.3).
+      (GO. Блокеров нет. Решение владельца о переходе к Фазе 4 — см. отчёт, раздел 1.)
 
 **Критерии выхода:** spike-отчёт с фактическими результатами (без выдуманных метрик);
 решение владельца о продолжении.
