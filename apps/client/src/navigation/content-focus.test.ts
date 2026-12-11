@@ -4,7 +4,7 @@
 // decision); fake elements record attribute and click calls.
 
 import { describe, expect, it } from 'vitest';
-import { createContentFocusModel } from './content-focus';
+import { createContentFocusModel, navScrollOffset } from './content-focus';
 
 interface FakeElement {
   attrs: Record<string, string>;
@@ -348,5 +348,29 @@ describe('content-focus return-to-nav hook (third-round finding)', () => {
     model.reset(); // route change: the catalog unmounts, no scroll
     expect(model.engaged()).toBe(false);
     expect(returns).toBe(0);
+  });
+});
+
+describe('navScrollOffset (fourth-round finding)', () => {
+  it('lands the nav below the fixed overlays when it is above the viewport', () => {
+    // Nav at -300..-236 with overlays covering 0..102: scroll up until
+    // the nav top sits at overlayBottom + 8 (110), not at the viewport
+    // top where the fixed header/tabs would hide it.
+    expect(navScrollOffset(-300, -236, 102, 720)).toBe(-410);
+  });
+
+  it('keeps the viewport-top behavior without overlays', () => {
+    // overlayBottom 0 (no catalog overlays): the nav lands 8px below the
+    // viewport top, exactly like the third-round behavior.
+    expect(navScrollOffset(-50, 14, 0, 720)).toBe(-58);
+  });
+
+  it('does nothing when the nav is already visible below the overlays', () => {
+    expect(navScrollOffset(110, 174, 102, 720)).toBe(0);
+    expect(navScrollOffset(118, 182, 102, 720)).toBe(0);
+  });
+
+  it('scrolls down when the nav sits below the viewport', () => {
+    expect(navScrollOffset(700, 764, 0, 720)).toBe(52);
   });
 });

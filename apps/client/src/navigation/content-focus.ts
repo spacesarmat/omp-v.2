@@ -110,30 +110,67 @@ export function scrollContentButtonIntoView(el: HTMLElement): void {
   }
 }
 
+// Pure offset math for scrollNavIntoView (exported and unit-tested
+// without DOM, repo pattern). The nav must land below overlayBottom -
+// the bottom of the fixed catalog header/tabs when they are mounted:
+// the TV nav is position:static, so its z-index is inert and the fixed
+// overlays (z-index 25) paint over it (CodeRabbit finding, PR #18
+// fourth-round). Without overlays (other routes) overlayBottom is 0 and
+// the nav lands 8px below the viewport top, as in the third round.
+// Returns the window.scrollBy delta (negative = scroll up).
+export function navScrollOffset(
+  navTop: number,
+  navBottom: number,
+  overlayBottom: number,
+  viewportHeight: number,
+): number {
+  const top = overlayBottom + 8;
+  if (navTop < top) {
+    return navTop - top;
+  }
+  if (navBottom > viewportHeight) {
+    return navBottom - viewportHeight + 8;
+  }
+  return 0;
+}
+
 // Scroll the navigation target into view when the content scope
 // disengages (CodeRabbit finding, PR #18 third-round): the TV nav is a
 // static top rail (tv.css), so the content scroll hook can leave the
 // page far below it - after Up from the first element, Left/Right/Enter
-// would operate on an off-screen nav target. The ringed item sits inside
-// the nav row, so bringing the row into view is sufficient. Fixed navs
-// (mobile bottom bar, desktop side bar) already sit inside the viewport,
-// so the measurement below is a no-op there, and the catalog keeps its
-// scroll position otherwise (lower rails stay reachable). Chromium 53
-// baseline: querySelector, getBoundingClientRect, window.scrollBy.
+// would operate on an off-screen nav target. The fixed catalog header/tabs
+// are measured exactly like in scrollContentButtonIntoView and reserved
+// before the offset is computed, so the restored nav clears them instead
+// of hiding behind them (fourth-round follow-up). Fixed navs (mobile
+// bottom bar, desktop side bar) already sit inside the viewport, so the
+// measurement is a no-op there, and the catalog keeps its scroll position
+// otherwise (lower rails stay reachable). Chromium 53 baseline:
+// querySelectorAll, getBoundingClientRect, window.scrollBy.
 export function scrollNavIntoView(): void {
   const nav = document.querySelector('.omp-nav');
   if (nav === null) {
     return;
   }
-  const rect = nav.getBoundingClientRect();
-  let delta = 0;
-  if (rect.top < 0) {
-    // Rail above the viewport (TV after scrolling down to a low rail):
-    // scroll up until the whole row is visible with an 8px margin.
-    delta = rect.top - 8;
-  } else if (rect.bottom > window.innerHeight) {
-    delta = rect.bottom - window.innerHeight + 8;
+  let overlayBottom = 0;
+  const zones = document.querySelectorAll(
+    '.omp-catalog__header, .omp-catalog__tabs',
+  );
+  for (let i = 0; i < zones.length; i += 1) {
+    const zone = zones[i];
+    if (zone !== undefined) {
+      const bottom = zone.getBoundingClientRect().bottom;
+      if (bottom > overlayBottom) {
+        overlayBottom = bottom;
+      }
+    }
   }
+  const rect = nav.getBoundingClientRect();
+  const delta = navScrollOffset(
+    rect.top,
+    rect.bottom,
+    overlayBottom,
+    window.innerHeight,
+  );
   if (delta !== 0) {
     window.scrollBy(0, delta);
   }
