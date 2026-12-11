@@ -150,7 +150,7 @@ bindings, cross-сборка .so + анализ ELF/символов. НЕ ве�
 
 ```pwsh
 cargo install --locked uniffi --version 0.33.0 --features cli --bin uniffi-bindgen
-cargo build -p omp-ffi --release   # host cdylib: target/release/omp_ffi.dll
+cargo build -p omp-ffi --release --target-dir target   # host cdylib: target/release/omp_ffi.dll; --target-dir пинит вывод, даже если задан CARGO_TARGET_DIR
 uniffi-bindgen generate target/release/omp_ffi.dll --language kotlin --out-dir bindings/kotlin
 # опционально: java -jar ktlint.jar -F bindings/kotlin/uniffi/omp_ffi/omp_ffi.kt
 ```

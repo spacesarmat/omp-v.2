@@ -34,8 +34,9 @@ Run from `core/rust/` (Windows host — the same requirement as the Android
 build script below):
 
 ```pwsh
-# 1. host cdylib (the generator reads metadata from the compiled library)
-cargo build -p omp-ffi --release
+# 1. host cdylib (the generator reads metadata from the compiled library);
+#    --target-dir pins the output so CARGO_TARGET_DIR cannot redirect it
+cargo build -p omp-ffi --release --target-dir target
 # 2. generate from the library (NOT from `src:omp-ffi` — see note below)
 uniffi-bindgen generate target/release/omp_ffi.dll --language kotlin --out-dir bindings/kotlin
 ```
