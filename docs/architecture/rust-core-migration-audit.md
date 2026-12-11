@@ -303,8 +303,11 @@ iOS).
 - **Phase R3 — Мосты событий и диагностики.** Rust → TS: emission envelopes через
   FFI-колбэк в существующий `@omp/event-bus` (семантика TS-стороны не меняется);
   tracing → `@omp/diagnostics` Logger. Вход: ADR-проект P-3 (гарантии доставки
-  Q-1) + smoke-тест ajv на Hermes / precompile-fallback из PR #19 (Rust-валидация
-  не снимает runtime-import ajv-валидатора в TS EventBus — event-bus.ts:1). Выход: интеграционный тест «Rust emit → TS EventBus delivers».
+  Q-1) + пройденный smoke-тест ajv на Hermes из PR #19 — явное условие входа R3
+  (precompile-fallback принимается, только если повторный тест прошёл); если оба
+  не прошли, R3 не стартует: TS EventBus не загрузится на Hermes (runtime-import
+  ajv-валидатора, event-bus.ts:1 — Rust-валидация его не снимает). Выход:
+  интеграционный тест «Rust emit → TS EventBus delivers».
 - **Phase R4+ — Первая бизнес-функция.** Конкретная функция выбирается владельцем
   (кандидаты, связанные с уже принятыми ADR: TorrServer-клиент за гейтами ADR-024 из
   hybrid-аудита; user-data sync по ADR-017; discovery mDNS по ADR-018 — каждый со своим
