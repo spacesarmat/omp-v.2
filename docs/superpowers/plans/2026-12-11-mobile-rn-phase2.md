@@ -139,7 +139,7 @@ git commit -m "feat(mobile): scaffold @omp/mobile RN 0.89 skeleton (PR-track fea
 
 - [ ] **Step 1: Перенести App в целевую структуру**
 
-- `apps/mobile/src/app/App.tsx`: именованный export `App` — минимальный экран: `View` (фон из токенов пока константа `#101418`, полный theme-объект — Фаза 4) + `Text` «OMP Mobile» + строка диагностики `OS ${Platform.Version}` (Android — API level, iOS — версия системы; `Platform.Version` не является версией RN) и признак Hermes (`typeof (global as any).hermesVersion !== 'undefined'`).
+- `apps/mobile/src/app/App.tsx`: именованный export `App` — минимальный экран: `View` (фон из токенов пока константа `#101418`, полный theme-объект — Фаза 4) + `Text` «OMP Mobile» + строка диагностики `OS ${Platform.Version}` (Android — API level, iOS — версия системы; `Platform.Version` не является версией RN) и признак Hermes (`!!(global as any).HermesInternal` — документированный признак Hermes в RN; `global.hermesVersion` RN не определяет).
 - `apps/mobile/index.js`: импорт `{ App }` из `./src/app/App`, регистрация как в шаблоне.
 
 - [ ] **Step 2: Проверки**
@@ -199,7 +199,7 @@ Run (из `apps/mobile/android`): `./gradlew assembleDebug`
 - Альтернатива без Metro — APK со встроенным бандлом (release-сборка); основной путь smoke-теста: Metro + `adb reverse`.
 - `adb logcat -d` → filtr по `omp-smoke`/`ReactNative`: зафиксировать результат ajv smoke, признак Hermes, отсутствие crash.
 - Скриншот: `adb exec-out screencap -p > <temp>\s21-phase2.png`; проверить portrait-only (ориентация).
-- **Decision point:** если `new Function` упал на Hermes → ветка fallback (Task 3b): AJV standalone precompile для `contracts/events` и `core/contracts` (митигция аудита §9.2), повтор Step 3–5. Итог зафиксировать в отчёте любым исходом. Правки precompile (contracts/, core/) фиксируются отдельным коммитом в Step 6 — основной commit их не stage'ит.
+- **Decision point:** если `new Function` упал на Hermes → ветка fallback (Task 3b): AJV standalone precompile для `contracts/events` и `core/contracts` (митигция аудита §9.2), повтор Step 3–5. Перед повтором обязательно пересобрать контракты — `pnpm --filter @omp/event-contracts --filter @omp/module-contracts build` (пакеты экспортируют `dist/`; без rebuild повторный тест загрузит старый валидатор и повторит исходный сбой). Итог зафиксировать в отчёте любым исходом. Правки precompile (contracts/, core/) фиксируются отдельным коммитом в Step 6 — основной commit их не stage'ит.
 
 - [ ] **Step 6: Commit**
 
