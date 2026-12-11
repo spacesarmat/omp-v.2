@@ -1,0 +1,11 @@
+{
+  "infoHash": "0123456789abcdef0123456789abcdef01234567",
+  "name": "test-torrent",
+  "progress": 1.5,
+  "state": "downloading",
+  "downloadRateBps": 0,
+  "uploadRateBps": 0,
+  "totalSizeBytes": 1000,
+  "progressBytes": 1500,
+  "files": []
+}

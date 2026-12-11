@@ -1,0 +1,5 @@
+{
+  "code": "io_error",
+  "retryable": true,
+  "message": "disk write failed"
+}

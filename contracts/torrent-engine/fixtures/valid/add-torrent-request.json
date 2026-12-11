@@ -1,0 +1,10 @@
+{
+  "uri": "magnet:?xt=urn:btih:0000000000000000000000000000000000000000&name=test",
+  "name": "test-torrent",
+  "savePath": "/storage/emulated/0/Download",
+  "options": {
+    "seedRatio": 1.0,
+    "sequential": false,
+    "initialSeeding": true
+  }
+}

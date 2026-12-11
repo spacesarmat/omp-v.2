@@ -1,0 +1,18 @@
+{
+  "infoHash": "0123456789abcdef0123456789abcdef01234567",
+  "name": "test-torrent",
+  "progress": 0.5,
+  "state": "downloading",
+  "downloadRateBps": 1048576,
+  "uploadRateBps": 0,
+  "totalSizeBytes": 2097152000,
+  "progressBytes": 1048576000,
+  "files": [
+    {
+      "index": 0,
+      "path": "test-torrent/file1.bin",
+      "sizeBytes": 2097152000,
+      "progress": 0.5
+    }
+  ]
+}

@@ -236,6 +236,19 @@ importers:
         specifier: ^15.0.4
         version: 15.0.4
 
+  contracts/torrent-engine:
+    dependencies:
+      ajv:
+        specifier: ^8.17.1
+        version: 8.20.0
+      ajv-formats:
+        specifier: ^3.0.1
+        version: 3.0.1(ajv@8.20.0)
+    devDependencies:
+      json-schema-to-typescript:
+        specifier: ^15.0.4
+        version: 15.0.4
+
   core/contracts:
     dependencies:
       ajv:

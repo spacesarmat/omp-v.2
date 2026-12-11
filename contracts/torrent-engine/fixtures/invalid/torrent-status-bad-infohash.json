@@ -1,0 +1,11 @@
+{
+  "infoHash": "not-a-valid-infohash",
+  "name": "test-torrent",
+  "progress": 0.0,
+  "state": "paused",
+  "downloadRateBps": 0,
+  "uploadRateBps": 0,
+  "totalSizeBytes": 1000,
+  "progressBytes": 0,
+  "files": []
+}
