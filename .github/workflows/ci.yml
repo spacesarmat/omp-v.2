@@ -2,7 +2,9 @@ name: architecture-checks
 
 on:
   push:
-    branches: [main]
+    # feat/apps-mobile-skeleton: PR-track branch for the mobile skeleton;
+    # the plan requires a real CI run on the branch (task 4). Remove after merge.
+    branches: [main, feat/apps-mobile-skeleton]
   pull_request:
 
 permissions:
@@ -90,3 +92,44 @@ jobs:
       - name: Test
         working-directory: core/rust
         run: cargo test
+
+  mobile-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba805825da76410c181273ba90b1 # v7.2.0
+        with:
+          node-version: 22
+
+      # @react-native/gradle-plugin (RN 0.89) targets Java 17 bytecode
+      # (JdkConfiguratorUtils.kt); JDK 21 LTS is the version verified locally
+      # for assembleDebug and the S21 device smoke.
+      - name: Setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # The repo's action policy allows only GitHub-owned / owner-owned /
+      # allowlisted actions, so pnpm/action-setup is not usable here.
+      # Corepack ships with Node and installs the exact version pinned in
+      # the root package.json "packageManager" field (single source of truth).
+      - name: Enable pnpm via corepack
+        run: |
+          corepack enable
+          corepack prepare "$(node -p 'require("./package.json").packageManager')" --activate
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Contract types are codegen'd artifacts (git-ignored); the gradle
+      # build and the metro bundle both need them present.
+      - name: Generate contract types
+        run: pnpm codegen
+
+      - name: Build debug APK
+        working-directory: apps/mobile/android
+        run: ./gradlew assembleDebug --console=plain
