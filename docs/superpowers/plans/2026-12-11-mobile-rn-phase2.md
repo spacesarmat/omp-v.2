@@ -76,14 +76,19 @@ tags: [plan, react-native, mobile, phase-2]
 
 Run (из workdir `apps/`):
 ```
-npx --yes @react-native-community/cli@latest init OMPMobile --directory mobile --pm pnpm --skip-install --skip-git-init --install-pods false --title "OMP Mobile"
+npx --yes @react-native-community/cli@21.1.2 init OMPMobile --directory mobile --version 0.89.0 --package-name com.omp.mobile --skip-install --skip-git-init --install-pods false --title "OMP Mobile"
 ```
 Ожидание: каталог `apps/mobile` создан, git не инициализирован внутри, установка зависимостей пропущена.
+Примечания (флаги проверены по исходникам CLI 21.1.2, latest на 2026-12-11): `--pm pnpm` не
+поддерживается (только yarn/npm/bun; при неподдерживаемом значении CLI выходит с ошибкой до
+создания проекта) — зависимости ставит `pnpm install` из корня (Step 5); `--version 0.89.0`
+пинит версию RN (без него CLI берёт latest); `--package-name com.omp.mobile` задаёт Android
+package/namespace и iOS bundle ID согласованно на этапе генерации шаблона.
 
 - [ ] **Step 2: Именные правки шаблона**
 
 - `apps/mobile/package.json`: `"name": "@omp/mobile"`; скрипты: `typecheck: "tsc --noEmit"`, `build: "tsc --noEmit"` (SDK-free); удалить/оставить `start`/`android`/`ios` как в шаблоне (пригодятся для device-сборки).
-- `apps/mobile/android/app/build.gradle`: `applicationId "com.omp.mobile"` (и namespace, если вынесен отдельно).
+- `apps/mobile/android/app/build.gradle`: проверить, что `applicationId` и `namespace` = `com.omp.mobile` (задаётся `--package-name` на Step 1; в шаблоне 0.89 namespace вынесен отдельно, а manifest использует относительные имена `.MainActivity`/`.MainApplication`, которые резолвятся в namespace). Если `--package-name` применился не полностью — менять namespace, package-декларации Kotlin-файлов и относительные имена в manifest одновременно; менять только namespace запрещено (имена укажут на несуществующие классы).
 - `apps/mobile/android/app/src/main/AndroidManifest.xml`: на `<activity>` добавить `android:screenOrientation="portrait"` (ADR-022 D3).
 - Проверить `android/gradle.properties`: `hermesEnabled=true`, `newArchEnabled=true` (дефолт 0.8x; зафиксировать фактические значения в отчёте).
 
@@ -134,7 +139,7 @@ git commit -m "feat(mobile): scaffold @omp/mobile RN 0.89 skeleton (PR-track fea
 
 - [ ] **Step 1: Перенести App в целевую структуру**
 
-- `apps/mobile/src/app/App.tsx`: именованный export `App` — минимальный экран: `View` (фон из токенов пока константа `#101418`, полный theme-объект — Фаза 4) + `Text` «OMP Mobile» + строка диагностики `RN ${Platform.Version}` и признак Hermes (`typeof (global as any).hermesVersion !== 'undefined'`).
+- `apps/mobile/src/app/App.tsx`: именованный export `App` — минимальный экран: `View` (фон из токенов пока константа `#101418`, полный theme-объект — Фаза 4) + `Text` «OMP Mobile» + строка диагностики `OS ${Platform.Version}` (Android — API level, iOS — версия системы; `Platform.Version` не является версией RN) и признак Hermes (`typeof (global as any).hermesVersion !== 'undefined'`).
 - `apps/mobile/index.js`: импорт `{ App }` из `./src/app/App`, регистрация как в шаблоне.
 
 - [ ] **Step 2: Проверки**
@@ -187,17 +192,27 @@ Run (из `apps/mobile/android`): `./gradlew assembleDebug`
 
 - [ ] **Step 5: Device run на S21**
 
+- Metro (заранее, отдельный терминал): RN 0.89 debug-вариант не встраивает JS-бандл в APK — из `apps/mobile` запустить `pnpm exec react-native start --port 8081`.
+- `adb reverse tcp:8081 tcp:8081` (устройство ↔ Metro на хосте; проверить `adb reverse --list`).
 - `adb install -r apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk`
 - Запуск: `adb shell monkey -p com.omp.mobile 1` (или `am start`).
+- Альтернатива без Metro — APK со встроенным бандлом (release-сборка); основной путь smoke-теста: Metro + `adb reverse`.
 - `adb logcat -d` → filtr по `omp-smoke`/`ReactNative`: зафиксировать результат ajv smoke, признак Hermes, отсутствие crash.
 - Скриншот: `adb exec-out screencap -p > <temp>\s21-phase2.png`; проверить portrait-only (ориентация).
-- **Decision point:** если `new Function` упал на Hermes → ветка fallback (Task 3b): AJV standalone precompile для `contracts/events` и `core/contracts` (митигция аудита §9.2), повтор Step 3–5. Итог зафиксировать в отчёте любым исходом.
+- **Decision point:** если `new Function` упал на Hermes → ветка fallback (Task 3b): AJV standalone precompile для `contracts/events` и `core/contracts` (митигция аудита §9.2), повтор Step 3–5. Итог зафиксировать в отчёте любым исходом. Правки precompile (contracts/, core/) фиксируются отдельным коммитом в Step 6 — основной commit их не stage'ит.
 
 - [ ] **Step 6: Commit**
 
+Основной путь:
 ```
 git add apps/mobile/src apps/mobile/package.json pnpm-lock.yaml
 git commit -m "feat(mobile): ajv/event-contracts smoke test on Hermes (S21)"
+```
+
+Если сработал fallback (Task 3b) — правки precompile отдельным коммитом (иначе их не увидит ни финальная проверка Task 5, ни отчёт):
+```
+git add contracts core
+git commit -m "fix(contracts): ajv standalone precompiled validators for Hermes"
 ```
 
 ---
@@ -225,12 +240,13 @@ git commit -m "feat(mobile): ajv/event-contracts smoke test on Hermes (S21)"
 
 Run: `pnpm lint`; `pnpm build`; `pnpm test` (корень) — все зелёные с новым пакетом. `node tools/ci/architecture-checks.mjs` — зелёный.
 
-- [ ] **Step 4: Push + верификация CI**
+- [ ] **Step 4: Commit job + Push + верификация CI**
 
+- Сначала закоммитить джобу: `git add .github/workflows/ci.yml` + `git commit -m "ci: add mobile-android job"` — git пушит только закоммиченные ревизии, без этого прогон не протестирует новый job.
 - `git push origin feat/mobile-rn-skeleton` (разрешено); верифицировать `git rev-parse origin/feat/mobile-rn-skeleton` == HEAD.
-- Дождаться runs: `gh run list --branch feat/mobile-rn-skeleton`; все job'ы (architecture-checks, test, mobile-android) — success. При падении mobile-android — фиксить до отчёта (policy CodeRabbit/CI).
+- Дождаться runs: `gh run list --branch feat/mobile-rn-skeleton`; убедиться, что прогон идёт за этот commit; все job'ы (architecture-checks, test, mobile-android) — success. При падении mobile-android — фиксить до отчёта (policy CodeRabbit/CI).
 
-- [ ] **Step 5: Commit** (правки ci.yml, если потребовались после прогона) + верификация push.
+- [ ] **Step 5: Fix-forward** — правки ci.yml, если потребовались после прогона: commit + push + повторная верификация runs за новый commit.
 
 ---
 
@@ -254,7 +270,7 @@ Run: `pnpm lint`; `pnpm build`; `pnpm test` (корень) — все зелён
 
 - [ ] **Step 3: Финальные проверки**
 
-Run: `pnpm build`; `pnpm test`; `pnpm lint`; `node tools/ci/architecture-checks.mjs`; `pnpm --filter @omp/client build` (TV-сборка не сломана). `git diff origin/main --stat -- core contracts apps/client` — ожидаемо пусто (shared/TV не тронуты).
+Run: `pnpm build`; `pnpm test`; `pnpm lint`; `node tools/ci/architecture-checks.mjs`; `pnpm --filter @omp/client build` (TV-сборка не сломана). `git diff origin/main --stat -- core contracts apps/client` — основной путь: ожидаемо пусто (shared/TV не тронуты); если сработал fallback Task 3b — для `core`/`contracts` допустим ненулевой diff, ограниченный файлами precompile-коммита (перечислить его файлы явно и сверить), `apps/client` — пусто в любом случае.
 
 - [ ] **Step 4: Commit + Agent Report**
 

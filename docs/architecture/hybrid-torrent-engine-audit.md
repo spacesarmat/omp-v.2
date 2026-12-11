@@ -235,8 +235,9 @@ ADR-024; остальные ADR переиспользуются без изме
 
 1. **ADR-024 (проект): «Мобильная стратегия движка: встроенный TorrServer (форма C) + резервный
    локальный движок».** Содержание: решения D-A/D-B (2026-12-11); платформа-матрица (mobile —
-   embedded TorrServer после гейтов + network; TV/desktop — network-only; локальный Rust Engine —
-   резерв); целевой контракт `TorrentEngine` (contracts/, Schema-first); путь интеграции
+   embedded TorrServer после гейтов + network; TV — network-only; desktop — без изменений
+   (ADR-015 D2: network + managed sidecar B); локальный Rust Engine — резерв); целевой контракт
+   `TorrentEngine` (contracts/, Schema-first); путь интеграции
    (TurboModule, ADR-022 D6); security-модель (§10 предложения = усиление ADR-015/018: loopback,
    токен локального stream, SSRF-валидация, лимиты задач/кэша/скорости, path-traversal-защита,
    секреты — только secure storage); **явная фиксация статуса legal opinion GPL**; границы
