@@ -152,7 +152,7 @@ tags: [plan, torrserver, companion, android, mobile, updates, license]
 
 ### Фаза 5: iOS — network-режим
 
-- OMP iOS подключается к TorrServer-экземплярам в LAN: Android companion на том же Wi-Fi (mDNS `_torrserver._tcp`, ADR-018 discovery), desktop/NAS TorrServer (probe/manual).
+- OMP iOS подключается к TorrServer-экземплярам в LAN: desktop/NAS TorrServer (probe/manual, mDNS `_torrserver._tcp`, ADR-018 discovery). Android companion — loopback-only (ADR-024 решение #6) и не является LAN-сервером для iOS в v1; раздача с телефона в LAN — открытый проектный вопрос (ниже).
 - Companion на iOS в v1 нет: форма C (XCFramework in-process) — derivative work, iOS 18+, App Store 5.2.3; только после юрзаключения и отдельного ADR.
 - Открытый вопрос (ADR-024): анонсирует ли companion mDNS в LAN (телефон как сервер для TV/iOS) — loopback исключён из анонса upstream (факт Плана 1); поведение Embedded-режима проверить в Фазе 1/2.
 
