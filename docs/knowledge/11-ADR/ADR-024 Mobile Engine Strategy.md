@@ -31,8 +31,13 @@ ADR-015 зафиксировал режимы интеграции TorrServer; �
   просканированы — 0 ассетов `.apk`/`.aar`; Android-ассеты — ELF-исполняемые файлы
   (для Termux). Мейнтейнер отказал в APK: issues #646 (2026-02), #219 (2023).
 - У upstream есть gomobile-пакет `server/mobile/torrserverkit`
-  (`StartServer`/`StopServer`/`IsRunning`); bind жёстко на `127.0.0.1` (проверено по
-  исходному коду, 2026-12-11); iOS XCFramework собран из него (`build-ios.sh`).
+  (`StartServer`/`StopServer`/`IsRunning`). `127.0.0.1`-bind внутри `StartServer` —
+  только проверка доступности порта (слушатель сразу закрывается): фактический
+  слушатель биндится через `settings.IPs` — в embedded-режиме не задаётся, по
+  умолчанию все интерфейсы (`server/web/server.go`, `server/netbind`; проверено по
+  исходникам MatriX.152, 2026-12-11). Loopback-only НЕ гарантирован upstream — это
+  обязательное требование к сборке companion (решение #6). iOS XCFramework собран
+  из этого пакета (`build-ios.sh`).
 - Поэтому чистая форма A («пользователь устанавливает официальный релиз») на Android
   нереализуема — устанавливать нечего; чистая форма C (библиотека внутри APK OMP)
   загрязняет APK OMP GPL-кодом (ADR-022 D7) и на iOS добавляет риск App Store 5.2.3.
@@ -62,15 +67,18 @@ ADR-015 зафиксировал режимы интеграции TorrServer; �
 
 1. **Android: companion-приложение (модель C).** OMP собирает companion из закреплённого
    тега TorrServer (на дату плана — `MatriX.152`; обновление = новый пин + пересборка)
-   через `gomobile bind` пакета `server/mobile/torrserverkit` (in-process, bind
-   `127.0.0.1`) → AAR → тонкое Kotlin-приложение с Foreground Service. Companion
+   через `gomobile bind` пакета `server/mobile/torrserverkit` (in-process;
+   loopback-only bind — обязательное требование к сборке, не гарантия upstream, см.
+   решение #6) → AAR → тонкое Kotlin-приложение с Foreground Service. Companion
    публикуется в отдельном репозитории (рабочее имя `omp-torrserver-companion`,
    package id `org.omp.torrserver` — к подтверждению владельцем). Установка и
    обновления выполняются внутри OMP: проверка релизов → скачивание APK → проверка
    SHA-256 → системный установщик → reconnect через `/echo`; пользователь не заходит
    на GitHub.
-2. **iOS: network-режим в v1** — подключение к LAN-экземплярам (Android companion,
-   desktop/NAS; mDNS `_torrserver._tcp`, ADR-018). Форма C (XCFramework in-process) —
+2. **iOS: network-режим в v1** — подключение к LAN-экземплярам (desktop/NAS TorrServer;
+   mDNS `_torrserver._tcp`, ADR-018). Android companion слушает только loopback
+   (решение #6) и не является LAN-сервером для iOS; раздача с телефона в LAN —
+   отдельный проектный вопрос (открытые вопросы). Форма C (XCFramework in-process) —
    отложена до юрзаключения GPL и отдельного ADR (ADR-015 D3; App Store 5.2.3).
 3. **TV и desktop — без изменений** (ADR-015 D1/D2; desktop — форма B, вне объёма
    companion-плана).
@@ -83,8 +91,12 @@ ADR-015 зафиксировал режимы интеграции TorrServer; �
    без динамической загрузки кода); companion — отдельный пакет, устанавливаемый
    системным установщиком (arms-length: separate app + localhost HTTP).
 6. **Жизненный цикл companion:** Foreground Service (Android 14+:
-   `foregroundServiceType` + уведомление + `POST_NOTIFICATIONS`); loopback-only bind
-   (гарантирован кодом upstream); порт 8090, при занятости 8091..8100 (ADR-015 D5);
+   `foregroundServiceType` + уведомление + `POST_NOTIFICATIONS`); loopback-only bind —
+   обязательное требование к сборке (upstream НЕ гарантирует: проверка `StartServer` —
+   только probe доступности, фактический bind идёт через `settings.IPs`, по умолчанию
+   все интерфейсы); верификация — обязательный гейт спайка: порт должен быть
+   недоступен со второго устройства в той же Wi-Fi-сети, до прохождения проверки
+   спайк не принимается; порт 8090, при занятости 8091..8100 (ADR-015 D5);
    dataDir в app-private каталоге с лимитом кэша и очисткой (ADR-015 D5); restart с
    backoff. OMP жизненным циклом companion не управляет (отдельное приложение, свой
    FGS); OMP — чистый клиент: probe → `/echo` → `TorrServerClient` (План 1).
@@ -111,9 +123,20 @@ ADR-015 зафиксировал режимы интеграции TorrServer; �
 
 ## Security and Platform Impact
 
-- Loopback-only bind companion гарантирован кодом upstream `torrserverkit.go`
-  (проверено 2026-12-11); `SearchWA=true` в `StartServer` — допустим только при
-  loopback-bind; помечается в security-ревю.
+- Loopback-only bind — обязательное требование к companion, НЕ гарантия upstream
+  (проверено по MatriX.152: `127.0.0.1`-bind в `StartServer` — только probe
+  доступности порта; фактический слушатель биндится через `settings.IPs`, по
+  умолчанию все интерфейсы). Обеспечивается и проверяется гейтом спайка: порт
+  недоступен со второго устройства в той же Wi-Fi-сети. `SearchWA=true` в
+  `StartServer` — допустим только после подтверждения loopback-bind гейтом;
+  помечается в security-ревю.
+- Loopback-bind не изолирует приложения на устройстве: любой установленный app
+  обращается к `127.0.0.1:<port>` (CWE-306). API companion требует
+  аутентификации вызывающей стороны (например, per-install secret, выдаваемый через
+  signature-защищённый Android IPC, или эквивалент); механизм фиксируется по
+  результатам спайка (фаза 1), ADR его не предрешает. До реализации границы
+  аутентификации companion — только internal builds. Loopback-bind сам по себе
+  аутентификацией не считается.
 - Trust-model: `/stream` и `/play` без Basic auth — предупреждение показывается
   всегда при подключении к не-loopback экземпляру (ADR-015, гейт CodeRabbit PR #8
   round 2, CWE-200); онбординг `/echo`-проверка — всегда.
