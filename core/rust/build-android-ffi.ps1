@@ -1,0 +1,68 @@
+#Requires -Version 7
+# Cross-build the omp-ffi cdylib for aarch64-linux-android (plan Phase 4,
+# Task 4). Machine-agnostic: NDK resolved from ANDROID_NDK_HOME or
+# ANDROID_HOME/<sdk>/ndk/<NdkVersion> (same convention as the Phase 3 spike
+# script spikes/rqbit-android/build-android.ps1).
+#
+# Usage:
+#   pwsh -File build-android-ffi.ps1 [-NdkVersion 28.2.13676358] [-ApiLevel 24] [-DebugBuild]
+#
+# Artifact (release): target/aarch64-linux-android/release/libomp_ffi.so
+# This script is the reproducible build command referenced by
+# core/rust/bindings/README.md and the R1 doc (plan Task 7).
+[CmdletBinding()]
+param(
+    [string]$NdkVersion = "28.2.13676358",
+    [string]$ApiLevel = "24",
+    [switch]$DebugBuild
+)
+
+$ErrorActionPreference = "Stop"
+Set-Location $PSScriptRoot
+
+# --- Resolve NDK -------------------------------------------------------------
+$ndkHome = $env:ANDROID_NDK_HOME
+if (-not $ndkHome) {
+    $sdk = $env:ANDROID_HOME
+    if (-not $sdk) { $sdk = Join-Path $env:LOCALAPPDATA "Android\Sdk" }
+    $ndkHome = Join-Path $sdk "ndk\$NdkVersion"
+}
+if (-not (Test-Path $ndkHome)) { throw "NDK not found: $ndkHome (set ANDROID_NDK_HOME)" }
+
+$llvmBin = Join-Path $ndkHome "toolchains\llvm\prebuilt\windows-x86_64\bin"
+$clang = Join-Path $llvmBin "aarch64-linux-android${ApiLevel}-clang.cmd"
+$llvmAr = Join-Path $llvmBin "llvm-ar.exe"
+if (-not (Test-Path $clang)) { throw "clang not found: $clang" }
+if (-not (Test-Path $llvmAr)) { throw "llvm-ar not found: $llvmAr" }
+
+# --- Toolchain target --------------------------------------------------------
+rustup target list --installed | ForEach-Object {
+    if ($_ -eq "aarch64-linux-android") { $script:targetInstalled = $true }
+}
+if (-not $script:targetInstalled) {
+    Write-Host "installing rust target aarch64-linux-android..."
+    rustup target add aarch64-linux-android
+    if ($LASTEXITCODE -ne 0) { throw "rustup target add failed" }
+}
+
+# --- Linker/compiler env (cargo env-var config, no committed .cargo/config) ---
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $clang
+$env:CC_AARCH64_LINUX_ANDROID = $clang
+$env:AR_AARCH64_LINUX_ANDROID = $llvmAr
+
+# --- Build -------------------------------------------------------------------
+$profileDir = if ($DebugBuild) { "debug" } else { "release" }
+$targetDir = Join-Path "target\aarch64-linux-android" $profileDir
+$cargoArgs = @("build", "-p", "omp-ffi", "--target", "aarch64-linux-android")
+if (-not $DebugBuild) { $cargoArgs += "--release" }
+
+Write-Host "cargo $($cargoArgs -join ' ') (clang: $clang)"
+cargo @cargoArgs
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
+
+# cdylib artifact: libomp_ffi.so (Android/ELF naming, no host .exe suffix).
+$so = Join-Path $targetDir "libomp_ffi.so"
+if (-not (Test-Path $so)) { throw "built library not found: $so" }
+
+$size = [math]::Round((Get-Item $so).Length / 1MB, 2)
+Write-Host "built: $((Get-Item $so).FullName) ($size MB)"
