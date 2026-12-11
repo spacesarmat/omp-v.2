@@ -1,0 +1,36 @@
+# OMP Rust engine plan (docs/superpowers/plans/2026-12-11-rust-engine-plan.md),
+# Phase 3 spike: librqbit 9.1.0 on Android (S21). BRANCH GATE.
+#
+# This is a SEPARATE cargo workspace: it is NOT a member of the core/rust
+# workspace (see DEC-3A in .superpowers/sdd ledger), so the CI `rust` job
+# (cargo fmt/clippy/test in core/rust) does not build it. Throwaway spike code,
+# committed for reproducibility of the device checks (plan: "фиксируем
+# фактические версии зависимостей").
+[package]
+name = "rqbit-android-spike"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[workspace]
+# Standalone (empty) workspace so this crate is isolated from core/rust.
+
+[dependencies]
+# default-features = false disables default-tls (native-tls/OpenSSL via reqwest).
+# rust-tls = reqwest/rustls + librqbit-core/sha1-ring + sha1w/sha1-ring
+#   (plan Phase 3: "rust-tls + sha1-ring (без OpenSSL)").
+# http-api = axum + tower-http: built-in HTTP API with
+#   GET /torrents/{id}/stream/{file_id} (Range/seek), GET /dht/stats, /dht/table,
+#   POST /torrents, POST /torrents/limits, POST /torrents/{id}/pause|start.
+# tracing-subscriber-utils: REQUIRED with http-api on 9.1.0 — the /stream_logs
+#   handler calls Api::api_log_lines_stream which is cfg-gated behind this
+#   feature, but http-api does not declare it (upstream feature-gating bug;
+#   recorded in the Phase 3 spike report).
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls", "http-api", "tracing-subscriber-utils"] }
+# TcpListener type required by HttpApi::make_http_api_and_run; librqbit does not
+# re-export it, so it is a direct dependency (version matches librqbit 9.1.0 workspace pin).
+librqbit-dualstack-sockets = { version = "0.7", features = ["axum"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+anyhow = "1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
