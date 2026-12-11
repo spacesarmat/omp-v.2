@@ -225,18 +225,12 @@ importers:
 
   apps/mobile:
     dependencies:
-      '@react-native/new-app-screen':
-        specifier: 0.89.0
-        version: 0.89.0(@types/react@19.3.3)(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)
       react:
         specifier: 19.3.0
         version: 19.3.0
       react-native:
         specifier: 0.89.0
         version: 0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0)
-      react-native-safe-area-context:
-        specifier: ^5.5.2
-        version: 5.11.1(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)
     devDependencies:
       '@babel/core':
         specifier: ^7.25.2
@@ -1193,17 +1187,6 @@ packages:
   '@react-native/metro-config@0.89.0':
     resolution: {integrity: sha512-uzxCMVYKb0FWpatwxAWB7XDvIl82qW2gwoH+xRQUmCOHqpJHsR321j1NjlmXMqiAUAaDOQ2Zko1Y4AR0bliT+A==}
     engines: {node: ^22.13.0 || ^24.3.0 || >= 26.0.0}
-
-  '@react-native/new-app-screen@0.89.0':
-    resolution: {integrity: sha512-g4Vyo7MxogHDT9bx5YJVp2X1L3zUrodeeQpQO4DjSQK0kkf3eWNJdH0goO2T9ln4y55NEY0Za7zm7YULi/YaPw==}
-    engines: {node: ^22.13.0 || ^24.3.0 || >= 26.0.0}
-    peerDependencies:
-      '@types/react': ^19.1.0
-      react: '*'
-      react-native: 0.89.0
-    peerDependenciesMeta:
-      '@types/react':
-        optional: true
 
   '@react-native/normalize-colors@0.89.0':
     resolution: {integrity: sha512-BWBABqwzrsIcWK3VUW+AkGSFF7QTbQe3YdjJb9TxuWKmhP9GATFm/M0IorPCl8SzvCp1anT9i6fJfV/d0BjGYw==}
@@ -2805,12 +2788,6 @@ packages:
 
   react-is@18.3.1:
     resolution: {integrity: sha512-/LLMVyas0ljjAtoYiPqYiL8VWXzUUdThrmU5+n20DZv+a+ClRoevUzw5JxU+Ieh5/c87ytoTBV9G1FiKfNJdmg==}
-
-  react-native-safe-area-context@5.11.1:
-    resolution: {integrity: sha512-yCltXXwhwp42vMqfhAsH5BWgAysbLNgwfn3PDwNpOn/CgwfM+eMWgScZIbHbMzJYNLi5bKJEOIUEG4RwKNiECA==}
-    peerDependencies:
-      react: '*'
-      react-native: '*'
 
   react-native@0.89.0:
     resolution: {integrity: sha512-UoE1leIocT4lQwM7gej2oQm0N9gAjr83vgPuVtMXo7b2fmFiIPO5fiGPn9qIED5LgydhhD7uqAYsrq3oEIcPAw==}
@@ -4548,13 +4525,6 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@react-native/new-app-screen@0.89.0(@types/react@19.3.3)(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)':
-    dependencies:
-      react: 19.3.0
-      react-native: 0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0)
-    optionalDependencies:
-      '@types/react': 19.3.3
-
   '@react-native/normalize-colors@0.89.0': {}
 
   '@react-native/virtualized-lists@0.89.0(@types/react@19.3.3)(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)':
@@ -6183,11 +6153,6 @@ snapshots:
       - utf-8-validate
 
   react-is@18.3.1: {}
-
-  react-native-safe-area-context@5.11.1(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0):
-    dependencies:
-      react: 19.3.0
-      react-native: 0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0)
 
   react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0):
     dependencies:
