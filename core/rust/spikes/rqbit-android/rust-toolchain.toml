@@ -1,0 +1,4 @@
+# Same toolchain pin as core/rust (ADR-025 decision 2 / plan Q-3: stable 1.100.1).
+# librqbit 9.1.0 requires edition 2024 / rust-version 1.85, satisfied by 1.100.1.
+[toolchain]
+channel = "1.100.1"
