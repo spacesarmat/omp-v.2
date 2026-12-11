@@ -18,7 +18,9 @@ ajv против `@omp/event-contracts` на устройстве (S21); см. �
    обязателен перед Metro-бандлом и Gradle-сборкой.
 2. Monorepo: Metro резолвит pnpm-workspace через `metro.config.js`
    (`nodeModulesPaths` + `watchFolders`); Gradle-сборка использует
-   `@react-native/gradle-plugin` из `node_modules` пакета (прямая devDependency).
+   `@react-native/gradle-plugin` и `hermes-compiler` из `node_modules`
+   пакета (прямые devDependencies: строгий layout pnpm не выносит
+   транзитивные зависимости react-native в node_modules приложения).
 
 ## Ограничения платформ
 

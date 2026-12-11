@@ -262,6 +262,9 @@ importers:
       '@types/react':
         specifier: ^19.2.0
         version: 19.3.3
+      hermes-compiler:
+        specifier: 260318099.0.9
+        version: 260318099.0.9
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
