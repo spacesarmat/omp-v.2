@@ -34,11 +34,16 @@ Run from `core/rust/` (Windows host — the same requirement as the Android
 build script below):
 
 ```pwsh
-# 1. host cdylib (the generator reads metadata from the compiled library);
-#    --target-dir pins the output so CARGO_TARGET_DIR cannot redirect it
-cargo build -p omp-ffi --release --target-dir target
+# 1. host cdylib (the generator reads metadata from the compiled library).
+#    The host triple is resolved explicitly and the target root is pinned, so
+#    neither CARGO_BUILD_TARGET/Cargo config nor CARGO_TARGET_DIR can move the
+#    output away from the exact path step 2 reads. The exit code is checked so
+#    a failed build can never leave an older DLL for step 2 to pick up.
+$hostTriple = (rustc -vV | Select-String '^host: ').Line.Split(' ')[1]
+cargo build -p omp-ffi --release --target $hostTriple --target-dir target
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed - not generating bindings" }
 # 2. generate from the library (NOT from `src:omp-ffi` — see note below)
-uniffi-bindgen generate target/release/omp_ffi.dll --language kotlin --out-dir bindings/kotlin
+uniffi-bindgen generate "target/$hostTriple/release/omp_ffi.dll" --language kotlin --out-dir bindings/kotlin
 ```
 
 **Why library mode, not `src:omp-ffi`:** uniffi-bindgen 0.33.0 intentionally

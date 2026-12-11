@@ -150,8 +150,10 @@ bindings, cross-сборка .so + анализ ELF/символов. НЕ ве�
 
 ```pwsh
 cargo install --locked uniffi --version 0.33.0 --features cli --bin uniffi-bindgen
-cargo build -p omp-ffi --release --target-dir target   # host cdylib: target/release/omp_ffi.dll; --target-dir пинит вывод, даже если задан CARGO_TARGET_DIR
-uniffi-bindgen generate target/release/omp_ffi.dll --language kotlin --out-dir bindings/kotlin
+$hostTriple = (rustc -vV | Select-String '^host: ').Line.Split(' ')[1]
+cargo build -p omp-ffi --release --target $hostTriple --target-dir target   # host cdylib: target/<triple>/release/omp_ffi.dll; --target пинит host-triple (защита от CARGO_BUILD_TARGET), --target-dir пинит корень target (защита от CARGO_TARGET_DIR)
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed - not generating bindings" }
+uniffi-bindgen generate "target/$hostTriple/release/omp_ffi.dll" --language kotlin --out-dir bindings/kotlin
 # опционально: java -jar ktlint.jar -F bindings/kotlin/uniffi/omp_ffi/omp_ffi.kt
 ```
 
