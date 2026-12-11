@@ -18,8 +18,9 @@
 //! concern, not the FFI surface's.
 //!
 //! Numeric trap: `u64` fields (rates, sizes) cross the boundary as Kotlin
-//! `Long`, but React Native's JS bridge loses precision above 2^53. This is
-//! documented in the R1 doc (plan Task 7); tests cannot catch it.
+//! `kotlin.ULong` (verified in the generated bindings, uniffi 0.33.0), but
+//! React Native's JS bridge loses precision above 2^53. This is documented
+//! in the R1 doc (plan Task 7); tests cannot catch it.
 
 use crate::error::FfiError;
 use omp_engine::models::Validate;
