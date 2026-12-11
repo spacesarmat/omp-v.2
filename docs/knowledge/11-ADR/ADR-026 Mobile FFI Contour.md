@@ -1,7 +1,7 @@
 ---
 type: adr
 id: ADR-026
-status: proposed
+status: approved
 date: 2026-12-11
 decision_owner: spacesarmat (repository owner)
 tags: [adr, ffi, uniffi, turbomodule, android, ios, mobile]
@@ -11,10 +11,11 @@ tags: [adr, ffi, uniffi, turbomodule, android, ios, mobile]
 
 ## Status
 
-Proposed. Черновик подготовлен 2026-12-11 по решениям владельца (чат, 2026-12-11:
-defaults приняты, включая proc-macros для UniFFI). Основание:
-`docs/architecture/rust-core-migration-audit.md` (proposed) §6.2–§6.3, §7 (R-1, R-2, R-6)
-и §10.3 (проект P-2). Запись в Decision Log — только после утверждения владельцем.
+Approved 2026-12-11 (владелец, чат: «Приступаем» — утверждение ADR-025/ADR-026 по
+defaults, принятым ранее в тот же день, включая proc-macros для UniFFI). Черновик
+подготовлен 2026-12-11. Основание: `docs/architecture/rust-core-migration-audit.md`
+(proposed) §6.2–§6.3, §7 (R-1, R-2, R-6) и §10.3 (проект P-2). Запись в Decision Log
+добавлена 2026-12-11 после утверждения.
 
 ## Context
 

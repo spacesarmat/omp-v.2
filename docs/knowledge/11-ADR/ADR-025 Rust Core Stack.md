@@ -1,7 +1,7 @@
 ---
 type: adr
 id: ADR-025
-status: proposed
+status: approved
 date: 2026-12-11
 decision_owner: spacesarmat (repository owner)
 tags: [adr, rust, core, toolchain, ci, ffi, license]
@@ -11,11 +11,12 @@ tags: [adr, rust, core, toolchain, ci, ffi, license]
 
 ## Status
 
-Proposed. Черновик подготовлен 2026-12-11 по решениям владельца (чат, 2026-12-11:
-defaults Q-2/Q-3/UDL приняты). Основание: `docs/architecture/rust-core-migration-audit.md`
-(proposed) §6.2 и §10.3 (проект P-1); `docs/architecture/hybrid-torrent-engine-audit.md`
-(approved) §5.2 и §7.4. Запись в Decision Log — только после утверждения владельцем
-(до этого файл не затрагивает проверку 4 architecture-checks).
+Approved 2026-12-11 (владелец, чат: «Приступаем» — утверждение ADR-025/ADR-026 по
+defaults, принятым ранее в тот же день). Черновик подготовлен 2026-12-11 по решениям
+владельца (чат, 2026-12-11: defaults Q-2/Q-3/UDL приняты). Основание:
+`docs/architecture/rust-core-migration-audit.md` (proposed) §6.2 и §10.3 (проект P-1);
+`docs/architecture/hybrid-torrent-engine-audit.md` (approved) §5.2 и §7.4.
+Запись в Decision Log добавлена 2026-12-11 после утверждения.
 
 ## Context
 
