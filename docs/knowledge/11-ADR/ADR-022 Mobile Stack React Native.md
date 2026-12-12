@@ -16,6 +16,20 @@ Approved. Подтверждено владельцем spacesarmat 2026-12-11. 
 аудит `docs/architecture/react-native-migration-audit.md` (approved,
 2026-12-11).
 
+Amended 2026-12-11 (решение владельца spacesarmat; finding CodeRabbit
+на PR #26; уточнение ОС устройства от 2026-12-12 — finding CodeRabbit
+PR #27) — large-screen exception к решению 3: начиная с Android 16
+(API 36), для приложений с targetSdk 36+ Android игнорирует
+ограничения ориентации на дисплеях с smallest width ≥ 600dp (setRequestedOrientation() на таких экранах игнорируется;
+временный opt-out PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY
+на Android 16 ещё действует даже для targetSdk 37, но игнорируется
+начиная с Android 17; приложением opt-out не декларируется); на Android
+15 и ниже portrait enforced независимо от targetSdk. Контракт
+portrait-only применяется к телефонам (sw < 600dp); планшетам на
+Android 16+ разрешена rotation; ландшафтные раскладки планшетов не
+проектируются (адаптация — отдельная будущая фаза). Манифест и
+runtime не меняются; продуктовый контракт для телефонов не изменён.
+
 ## Context
 
 Документированный мобильный стек до этого решения: «Native Host + shared
@@ -63,7 +77,9 @@ origin). Владелец 2026-12-11 принял решение: мобильн
    Android/iOS-каталоги внутри `apps/mobile/` (требование allowlist
    `tools/ci/architecture-checks.mjs`); пакет `@omp/mobile` в pnpm workspace.
 3. **Portrait-only** для мобильного клиента (решение владельца 2026-12-11;
-   контракт переносится из `test-app/app/src/main/AndroidManifest.xml`).
+   контракт переносится из `test-app/app/src/main/AndroidManifest.xml`;
+   large-screen exception — см. поправку в Status: телефоны — portrait,
+   планшеты на Android 16+ — rotation разрешена при targetSdk 36+).
 4. **Кэш изображений** по контракту механики-ТЗ §3.4 (LRU 300 файлов,
    eviction по дате, 10 s timeout, network fallback) — реализация в RN
    (нативный модуль или готовая обёртка), контракт не меняется.
@@ -107,8 +123,9 @@ origin). Владелец 2026-12-11 принял решение: мобильн
 - Ключи/токены (TMDB v4, TorrServer Basic-креды) — только Keychain/Keystore
   (security-правила §12; ADR-015/016); keystores подписи — только CI
   secrets (§7, §11).
-- Portrait-only и лимиты кэша изображений — продуктовые контракты владельца,
-  переносятся без изменений.
+- Portrait-only (с large-screen exception — см. поправку в Status) и
+  лимиты кэша изображений — продуктовые контракты владельца; контракт
+  для телефонов переносится без изменений.
 - TorrServer-топология mobile не меняется: Android Phone — форма A только
   после engine-spike, iOS — сетевой до формы C (ADR-015).
 
