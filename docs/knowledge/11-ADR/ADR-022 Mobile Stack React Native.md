@@ -20,9 +20,10 @@ Amended 2026-12-11 (решение владельца spacesarmat; finding CodeR
 на PR #26; уточнение ОС устройства от 2026-12-12 — finding CodeRabbit
 PR #27) — large-screen exception к решению 3: начиная с Android 16
 (API 36), для приложений с targetSdk 36+ Android игнорирует
-ограничения ориентации на дисплеях с smallest width ≥ 600dp (у
-приложения targetSdk 37 обходные средства не работают:
-setRequestedOrientation и API-36 opt-out не помогают); на Android
+ограничения ориентации на дисплеях с smallest width ≥ 600dp (setRequestedOrientation() на таких экранах игнорируется;
+временный opt-out PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY
+на Android 16 ещё действует даже для targetSdk 37, но игнорируется
+начиная с Android 17; приложением opt-out не декларируется); на Android
 15 и ниже portrait enforced независимо от targetSdk. Контракт
 portrait-only применяется к телефонам (sw < 600dp); планшетам на
 Android 16+ разрешена rotation; ландшафтные раскладки планшетов не
