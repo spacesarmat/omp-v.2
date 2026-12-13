@@ -8,8 +8,18 @@ description = "TorrentEngine contract models: serde mirror of contracts/torrent-
 # License position (ADR-025 decision 5): serde/serde_json are MIT/Apache-2.0,
 # no copyleft obligations for OMP code. No further dependencies without a
 # documented justification (repository rule).
+#
+# librqbit 9.1.0 / tokio (optional, behind the `librqbit` feature — plan
+# Phase 5) are MIT/Apache-2.0. Justification: plan
+# docs/superpowers/plans/2026-12-12-rust-local-adapter-plan.md (task 1) and
+# design docs/superpowers/specs/2026-12-11-rust-local-adapter-design.md.
+[features]
+librqbit = ["dep:librqbit", "dep:tokio"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+librqbit = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 # Used by the contract tests (shared fixtures), not by the lib itself.
 [dev-dependencies]
