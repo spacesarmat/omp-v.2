@@ -18,7 +18,10 @@
     }
   },
   "dependencies": {
+    "@omp/engine-manager": "workspace:*",
+    "@omp/event-bus": "workspace:*",
     "@omp/event-contracts": "workspace:*",
+    "@omp/torrent-engine-contracts": "workspace:*",
     "react": "19.3.0",
     "react-native": "0.89.0"
   },

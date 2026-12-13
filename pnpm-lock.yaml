@@ -225,9 +225,18 @@ importers:
 
   apps/mobile:
     dependencies:
+      '@omp/engine-manager':
+        specifier: workspace:*
+        version: link:../../core/engine-manager
+      '@omp/event-bus':
+        specifier: workspace:*
+        version: link:../../core/event-bus
       '@omp/event-contracts':
         specifier: workspace:*
         version: link:../../contracts/events
+      '@omp/torrent-engine-contracts':
+        specifier: workspace:*
+        version: link:../../contracts/torrent-engine
       react:
         specifier: 19.3.0
         version: 19.3.0
