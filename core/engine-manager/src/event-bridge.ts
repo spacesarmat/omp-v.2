@@ -74,6 +74,14 @@ export function createEventBridge(deps: EventBridgeDeps): {
   /** Engine state of the previous successful poll (ready->stopped detection). */
   let prevEngineState: EngineStatus['state'] | null = null;
   let intervalHandle: ReturnType<typeof setInterval> | null = null;
+  /**
+   * KS (PR #28 review): the serialization chain for polls. Every pollOnce()
+   * chains onto it, so a scheduled (interval) poll and a direct pollOnce()
+   * call run strictly one-at-a-time and a stale completion can never commit
+   * an OLD snapshot over a newer baseline. runPollOnce never rejects, so the
+   * chain can never break.
+   */
+  let pollQueue: Promise<void> = Promise.resolve();
 
   /**
    * Diagnostics for operational failures (engine-manager #recordFailure
@@ -152,38 +160,100 @@ export function createEventBridge(deps: EventBridgeDeps): {
    * outcomes (R33: the snapshot is truth). EngineStopped is emitted only on
    * the ready->stopped transition, once per transition, and last (after the
    * diff events).
+   *
+   * KS (PR #28 review): polls are SERIALIZED through a single chain, so a
+   * scheduled (interval) poll and a direct pollOnce() call can never run
+   * concurrently. Without this, a slow poll's stale completion could commit
+   * an OLD snapshot over a newer baseline and re-emit events for unchanged
+   * progress (the exact interleave: poll A reads 0.25 and stalls, poll B
+   * reads 0.5 and commits, A then commits 0.25 over it).
    */
-  async function pollOnce(): Promise<void> {
-    let torrents: TorrentStatus[];
-    let status: EngineStatus;
-    try {
-      [torrents, status] = await Promise.all([
-        adapter.listTorrents(),
-        adapter.getEngineStatus(),
-      ]);
-    } catch (err) {
+  function pollOnce(): Promise<void> {
+    pollQueue = pollQueue.then(() => runPollOnce()).catch(() => undefined);
+    return pollQueue;
+  }
+
+  /**
+   * The actual poll body (runs strictly serialized via pollOnce). KN/KP
+   * (PR #28 review) govern the list/status handling below.
+   */
+  async function runPollOnce(): Promise<void> {
+    // KN (PR #28 review): retrieve the list and the status INDEPENDENTLY
+    // (allSettled). Promise.all coupled them: after a normal stop the Rust
+    // backends REJECT listTorrents() with engine_stopped while
+    // getEngineStatus() still resolves 'stopped', so the coupled await
+    // rejected and returned before the lifecycle check — the bridge never
+    // published engine-stopped for a normal stop.
+    const [listResult, statusResult] = await Promise.allSettled([
+      adapter.listTorrents(),
+      adapter.getEngineStatus(),
+    ]);
+
+    // The engine status is essential (it drives both the lifecycle
+    // transition and the ready/stopped baseline). A rejection leaves us
+    // unable to conclude anything: record a failed poll, keep the baseline.
+    // NOTE: PromiseSettledResult discriminates on `status` (NOT `state`).
+    if (statusResult.status === 'rejected') {
       recordFailure(
         'unknown',
-        `poll failed for engine '${engineId}': ${errorMessage(err)}`,
+        `poll failed for engine '${engineId}': ${errorMessage(statusResult.reason)}`,
+        { engineId, phase: 'poll' },
+      );
+      return;
+    }
+    const status = statusResult.value;
+
+    if (listResult.status === 'rejected') {
+      const reason = listResult.reason;
+      // KN: the EXPECTED stop — listTorrents rejects with engine_stopped
+      // AND the status confirms 'stopped'. Process the lifecycle transition
+      // exactly once and PRESERVE the torrent baseline (there is no
+      // trustworthy list to commit). An UNRELATED listing failure (any other
+      // code, or a status that is not 'stopped') is NOT treated as a stop:
+      // it stays a failed poll.
+      if (
+        hasErrorCode(reason, 'engine_stopped') &&
+        engineStateOf(status) === 'stopped'
+      ) {
+        if (prevEngineState === 'ready') {
+          publishEvent({ type: 'engine-stopped' });
+        }
+        prevEngineState = 'stopped';
+        return;
+      }
+      recordFailure(
+        'unknown',
+        `poll failed for engine '${engineId}': ${errorMessage(reason)}`,
         { engineId, phase: 'poll' },
       );
       return;
     }
 
+    const torrents = listResult.value;
     try {
+      // KP (PR #28 review): compute BOTH baselines into locals FIRST and
+      // commit only after both succeed. Previously prevSnapshot was
+      // committed before prevEngineState was read; if getEngineStatus()
+      // resolved with a malformed value (e.g. undefined), the lifecycle
+      // check short-circuited on a null prevEngineState, the torrent
+      // baseline was committed, and only THEN did reading status.state
+      // throw — leaving the snapshot advanced while the engine-state memory
+      // stayed stale (the next poll would emit events instead of the
+      // required silent baseline). Reading status.state first makes a
+      // malformed resolve throw BEFORE any commit.
+      const nextState = status.state;
+      const nextSnapshot = toSnapshotMap(torrents);
       // R31: the FIRST successful poll establishes the baseline and emits no
       // torrent events (no added-flood of pre-existing torrents).
       const events =
         prevSnapshot === null ? [] : deriveEvents(prevSnapshot, torrents);
       const engineStopped =
-        prevEngineState === 'ready' && status.state === 'stopped';
+        prevEngineState === 'ready' && nextState === 'stopped';
 
       // Advance the baseline BEFORE emitting: publish outcomes never affect
-      // it. A throw anywhere above (adapter RESOLVED with malformed data,
-      // e.g. a non-iterable list or null entries) leaves the baseline and
-      // the engine-state memory UNADVANCED.
-      prevSnapshot = toSnapshotMap(torrents);
-      prevEngineState = status.state;
+      // it. Both values are committed together (atomic baseline).
+      prevSnapshot = nextSnapshot;
+      prevEngineState = nextState;
 
       for (const event of events) {
         publishEvent(event);
@@ -193,7 +263,9 @@ export function createEventBridge(deps: EventBridgeDeps): {
       }
     } catch (err) {
       // Malformed adapter RESOLVE (contract-violating data): recorded like
-      // a failed poll; pollOnce still resolves (R33 hardening).
+      // a failed poll; pollOnce still resolves (R33 hardening). The baseline
+      // is NOT advanced (KP: the commit happens only after both locals
+      // succeed).
       recordFailure(
         'unknown',
         `snapshot derivation failed for engine '${engineId}': ${errorMessage(err)}`,
@@ -348,4 +420,30 @@ function toSnapshotMap(list: TorrentStatus[]): Map<string, TorrentStatus> {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * KN (PR #28 review): true when a rejection carries the given
+ * EngineErrorCode. Adapters reject with EngineError-shaped values (e.g.
+ * RustLocalEngineError with code 'engine_stopped' once the engine is
+ * stopped), so the code is read off the rejection object.
+ */
+function hasErrorCode(err: unknown, code: string): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { code?: unknown }).code === code
+  );
+}
+
+/**
+ * KN (PR #28 review): safe read of EngineStatus.state. The status may be a
+ * contract-violating resolve (undefined/null/non-object); this never throws.
+ */
+function engineStateOf(value: unknown): string | undefined {
+  if (typeof value === 'object' && value !== null) {
+    const state = (value as { state?: unknown }).state;
+    if (typeof state === 'string') return state;
+  }
+  return undefined;
 }

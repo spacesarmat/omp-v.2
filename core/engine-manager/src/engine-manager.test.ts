@@ -129,8 +129,23 @@ class FakeEngine implements TorrentEngineAdapter {
     has: false,
     value: undefined,
   };
+  /**
+   * KG (PR #28 review): optional manual gate for getEngineStatus — the probe
+   * stays pending until release()/reject() is called, so a test can interleave
+   * unregister()/register() with an in-flight probe (registration-generation
+   * scenarios).
+   */
+  #gated: {
+    has: boolean;
+    release?: (status: EngineStatus) => void;
+    reject?: (reason: unknown) => void;
+  } = { has: false };
+  #gatedPromise: Promise<EngineStatus> | null = null;
 
   readonly getEngineStatus = vi.fn((): Promise<EngineStatus> => {
+    if (this.#gated.has && this.#gatedPromise !== null) {
+      return this.#gatedPromise;
+    }
     if (this.#rejection.has) return Promise.reject(this.#rejection.value);
     return Promise.resolve(this.#status);
   });
@@ -181,6 +196,30 @@ class FakeEngine implements TorrentEngineAdapter {
 
   clearProbeRejection(): void {
     this.#rejection = { has: false, value: undefined };
+  }
+
+  /**
+   * KG: holds the NEXT getEngineStatus probe pending until the returned
+   * handle is released (resolve) or rejected. Subsequent probes after
+   * clearGate() behave normally again.
+   */
+  gateProbe(): {
+    release: (status: EngineStatus) => void;
+    reject: (reason: unknown) => void;
+  } {
+    let release!: (status: EngineStatus) => void;
+    let rejectFn!: (reason: unknown) => void;
+    this.#gatedPromise = new Promise<EngineStatus>((resolve, reject) => {
+      release = resolve;
+      rejectFn = reject;
+    });
+    this.#gated = { has: true, release, reject: rejectFn };
+    return { release, reject: rejectFn };
+  }
+
+  clearGate(): void {
+    this.#gated = { has: false };
+    this.#gatedPromise = null;
   }
 }
 
@@ -647,6 +686,107 @@ describe('EngineManager.refresh()', () => {
   it('resolves normally with no engines registered', async () => {
     const manager = new EngineManager(CONFIGS['prefer-network']);
     await expect(manager.refresh()).resolves.toBeUndefined();
+  });
+});
+
+describe('EngineManager — registration generation (KG, PR #28 review)', () => {
+  it('a probe in flight during unregister() does NOT restore the health-cache entry', async () => {
+    const { manager, local } = setup('local-only');
+    const gate = local.gateProbe();
+
+    // health() probes synchronously up to the gated getEngineStatus.
+    const probe = manager.health(LOCAL_ID);
+    expect(local.getEngineStatus).toHaveBeenCalledTimes(1);
+
+    manager.unregister(LOCAL_ID);
+    gate.release({ state: 'ready', message: null });
+
+    // The in-flight probe completes (its value was computed for the adapter
+    // that WAS registered at call time) — but the result is stale: the cache
+    // write is skipped.
+    await expect(probe).resolves.toMatchObject({
+      engineId: LOCAL_ID,
+      status: 'healthy',
+    });
+
+    // A later health() must NOT succeed for the unregistered engine: the
+    // stale probe did not restore the cache entry, and the adapter is gone.
+    const rejected = await rejectionOf(manager.health(LOCAL_ID));
+    expectEngineError(rejected, { code: 'not_found', retryable: false });
+  });
+
+  it('unregistering the primary during an in-flight probe does NOT commit it as active (fallback wins)', async () => {
+    const { manager, network, local } = setup('prefer-network');
+    const gate = network.gateProbe();
+
+    const selection = manager.select();
+    expect(network.getEngineStatus).toHaveBeenCalledTimes(1);
+
+    manager.unregister(NETWORK_ID);
+    gate.release({ state: 'ready', message: null });
+
+    // The stale probe completion is discarded: the removed adapter is NOT
+    // restored as active; the still-registered fallback is selected instead.
+    const selected = await selection;
+    expect(selected.engineId).toBe(LOCAL_ID);
+    expect(manager.activeEngineId()).toBe(LOCAL_ID);
+    expect(local.getEngineStatus).toHaveBeenCalledTimes(0); // fallback: no probe
+  });
+
+  it('replacing an engine id during an in-flight probe discards the stale completion (no selection commit, no cache write)', async () => {
+    const { manager, network } = setup('prefer-network');
+    const gate = network.gateProbe();
+
+    const selection = manager.select();
+    expect(network.getEngineStatus).toHaveBeenCalledTimes(1);
+
+    // Replace the registration while the probe is in flight: the old adapter
+    // is unregistered, a NEW adapter takes the same id (error state).
+    manager.unregister(NETWORK_ID);
+    const replacement = new FakeEngine(NETWORK_ID, 'network-torrserver');
+    replacement.setStatus({ state: 'error', message: 'broken replacement' });
+    manager.register(replacement);
+
+    gate.release({ state: 'ready', message: null });
+
+    // The stale (old-adapter) probe is discarded: the primary is treated as
+    // unavailable; the fallback (local) is selected, NOT the old adapter.
+    const selected = await selection;
+    expect(selected.engineId).toBe(LOCAL_ID);
+
+    // health(NETWORK_ID) probes the REPLACEMENT fresh (no stale cache entry
+    // from the old adapter): 'error' -> unavailable, not the stale 'healthy'.
+    const health = await manager.health(NETWORK_ID);
+    expect(health.status).toBe('unavailable');
+    expect(replacement.getEngineStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it('a refresh failure for a replaced registration does NOT delete the new cache entry', async () => {
+    const { manager, network } = setup('prefer-network');
+    const gate = network.gateProbe();
+
+    // refresh() snapshots the adapters; the old network probe stays pending.
+    const refresh = manager.refresh();
+    expect(network.getEngineStatus).toHaveBeenCalledTimes(1);
+
+    // Replace the registration while the refresh probe is in flight, and give
+    // the NEW registration a fresh cache entry.
+    manager.unregister(NETWORK_ID);
+    const replacement = new FakeEngine(NETWORK_ID, 'network-torrserver');
+    manager.register(replacement);
+    const fresh = await manager.health(NETWORK_ID);
+    expect(fresh.status).toBe('healthy');
+    expect(replacement.getEngineStatus).toHaveBeenCalledTimes(1);
+
+    // The stale probe now fails.
+    gate.reject(new Error('stale registration failed'));
+    await expect(refresh).resolves.toBeUndefined();
+
+    // The failure cleanup was generation-guarded: the NEW cache entry
+    // survived, so health() is served from cache WITHOUT re-probing.
+    const again = await manager.health(NETWORK_ID);
+    expect(again.status).toBe('healthy');
+    expect(replacement.getEngineStatus).toHaveBeenCalledTimes(1);
   });
 });
 

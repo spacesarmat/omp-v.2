@@ -11,7 +11,9 @@
  * - [RustLocalEngineAdapter]: contract TorrentEngineAdapter over the
  *   TurboModule (see its file header for the error contract).
  * - Event bridge (createEventBridge): polling -> diff -> EventEnvelope
- *   publishing into the bus (design 3.3 variant A).
+ *   publishing into the bus (design 3.3 variant A). Envelope ids come from
+ *   the injected Hermes-compatible uuidV4 provider (KJ follow-up: Hermes
+ *   lacks crypto.randomUUID; the core bridge stays platform-agnostic).
  *
  * ## Configuration decision (documented, owner-reviewable)
  *
@@ -45,6 +47,7 @@ import { EngineManager, createEventBridge } from '@omp/engine-manager';
 import { EventBus } from '@omp/event-bus';
 import type { EngineManagerConfig } from '@omp/torrent-engine-contracts';
 import { RustLocalEngineAdapter } from '../platform/torrent-engine/RustLocalEngineAdapter';
+import { uuidV4 } from '../platform/uuid';
 
 /** production-v1 engine configuration (rationale in the file header). */
 const ENGINE_MANAGER_CONFIG: EngineManagerConfig = {
@@ -84,6 +87,11 @@ export function createAppEngine(): AppEngine {
     engineId: adapter.engineId,
     adapter,
     eventBus,
+    // KJ follow-up (PR #28 review): Hermes has no crypto.randomUUID (and
+    // react-native 0.89 polyfills no WebCrypto global), so the composition
+    // root injects the Hermes-compatible provider; the core package stays
+    // independent of platform globals.
+    uuidProvider: uuidV4,
   });
   return { eventBus, engineManager, adapter, eventBridge };
 }

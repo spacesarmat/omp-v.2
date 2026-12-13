@@ -102,6 +102,20 @@ class BridgeFakeEngine implements TorrentEngineAdapter {
     has: false,
     value: undefined,
   };
+  /** Malformed RESOLVE injection for getEngineStatus (KP tests). */
+  #statusResolveOverride: { has: boolean; value: unknown } = {
+    has: false,
+    value: undefined,
+  };
+  /**
+   * KS (PR #28 review): manual gate for getEngineStatus — the probe stays
+   * pending until release() is called, so a test can interleave overlapping
+   * pollOnce() calls with an in-flight poll.
+   */
+  #statusGate: { has: boolean; release?: (status: EngineStatus) => void } = {
+    has: false,
+  };
+  #gatedStatus: Promise<EngineStatus> | null = null;
   /** Malformed RESOLVE injection (contract-violating data, e.g. undefined). */
   #listResolveOverride: { has: boolean; value: unknown } = {
     has: false,
@@ -122,8 +136,18 @@ class BridgeFakeEngine implements TorrentEngineAdapter {
   });
 
   readonly getEngineStatus = vi.fn((): Promise<EngineStatus> => {
+    if (this.#statusGate.has && this.#gatedStatus !== null) {
+      return this.#gatedStatus;
+    }
     if (this.#statusRejection.has) {
       return Promise.reject(this.#statusRejection.value);
+    }
+    if (this.#statusResolveOverride.has) {
+      // Resolves with contract-violating data on purpose (KP: malformed
+      // status resolve must not commit either baseline).
+      return Promise.resolve(
+        this.#statusResolveOverride.value as EngineStatus,
+      );
     }
     const next = this.#statusQueue.shift();
     return Promise.resolve(next ?? this.#statusFallback);
@@ -185,6 +209,29 @@ class BridgeFakeEngine implements TorrentEngineAdapter {
   clearListResolveOverride(): void {
     this.#listResolveOverride = { has: false, value: undefined };
   }
+
+  setStatusResolveOverride(value: unknown): void {
+    this.#statusResolveOverride = { has: true, value };
+  }
+
+  clearStatusResolveOverride(): void {
+    this.#statusResolveOverride = { has: false, value: undefined };
+  }
+
+  /** KS: hold the NEXT getEngineStatus probe pending until release(). */
+  gateStatus(): { release: (status: EngineStatus) => void } {
+    let release!: (status: EngineStatus) => void;
+    this.#gatedStatus = new Promise<EngineStatus>((resolve) => {
+      release = resolve;
+    });
+    this.#statusGate = { has: true, release };
+    return { release };
+  }
+
+  clearStatusGate(): void {
+    this.#statusGate = { has: false };
+    this.#gatedStatus = null;
+  }
 }
 
 interface SetupOptions {
@@ -221,6 +268,16 @@ function setup(options: SetupOptions = {}) {
     intervalMs: options.intervalMs,
   });
   return { engine, bus, envelopes, publish, bridge };
+}
+
+/**
+ * Lets all pending microtasks drain (real-timer tests only): enough for a
+ * chained runPollOnce() to reach the adapter calls without fake timers.
+ */
+function flushMicrotasks(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
 }
 
 describe('createEventBridge — fixed poll sequence (R31 baseline, diff rules)', () => {
@@ -364,6 +421,34 @@ describe('createEventBridge — fixed poll sequence (R31 baseline, diff rules)',
       progress: 0.75,
       downloadRateBps: 0,
     });
+  });
+
+  it('Kg: a NEW hash that is already complete (progress >= 1.0) emits Added + Completed (Added first)', async () => {
+    const { engine, envelopes, bridge } = setup();
+    engine.queueLists(
+      [status(HASH_A, 0.5)], // baseline: A at 50%
+      [status(HASH_A, 0.5), status(HASH_B, 1.0)], // B appears ALREADY complete
+    );
+
+    await bridge.pollOnce();
+    await bridge.pollOnce();
+
+    // Rule 1 emits Added for B; the Kg rule (deriveEvents phase 2) also
+    // emits Completed — later snapshots would never derive it (rule 2
+    // requires prev.progress < 1.0). Order per rule 5: ALL Added first,
+    // then completed/progress in curr order.
+    expect(envelopes.map((envelope) => envelope.type)).toEqual([
+      'torrent.engine.torrent-added',
+      'torrent.engine.torrent-completed',
+    ]);
+    expect(envelopes.map((envelope) => envelope.payload)).toEqual([
+      { type: 'torrent-added', infoHash: HASH_B, name: `torrent-${HASH_B}` },
+      {
+        type: 'torrent-completed',
+        infoHash: HASH_B,
+        name: `torrent-${HASH_B}`,
+      },
+    ]);
   });
 });
 
@@ -622,6 +707,195 @@ describe('createEventBridge — poll errors (R31 baseline, plan:453)', () => {
       progress: 0.5,
       downloadRateBps: 0,
     });
+  });
+
+  it('KN: engine_stopped list rejection + stopped status emits engine-stopped once and preserves the torrent baseline', async () => {
+    const { logger, entries } = createCapturingLogger();
+    const recorder = new ErrorRecorder();
+    const { engine, envelopes, bridge } = setup({
+      logger,
+      errorRecorder: recorder,
+    });
+    engine.queueLists([status(HASH_A, 0.25)]); // poll 1: baseline
+    await bridge.pollOnce();
+
+    // A normal stop: the Rust backends REJECT listTorrents with
+    // engine_stopped while getEngineStatus still resolves 'stopped'. The
+    // bridge must process the lifecycle transition (not treat it as a
+    // failed poll).
+    const stoppedError = Object.assign(new Error('engine is stopped'), {
+      code: 'engine_stopped',
+    });
+    engine.setListRejection(stoppedError);
+    engine.queueStatuses({ state: 'stopped', message: null });
+
+    await bridge.pollOnce(); // poll 2: the expected stop
+    expect(envelopes.map((envelope) => envelope.type)).toEqual([
+      'torrent.engine.engine-stopped',
+    ]);
+    expect(recorder.items).toHaveLength(0); // expected transition, not a failure
+
+    // Still stopped: the transition is emitted ONCE per transition.
+    engine.queueStatuses({ state: 'stopped', message: null });
+    await bridge.pollOnce(); // poll 3
+    expect(envelopes).toHaveLength(1);
+
+    // The torrent baseline was PRESERVED (there was no trustworthy list to
+    // commit): after the engine comes back, the diff runs against poll 1's
+    // snapshot (A at 0.25) and emits the progress event.
+    engine.clearListRejection();
+    engine.queueLists([status(HASH_A, 0.5)]);
+    engine.queueStatuses({ state: 'ready', message: null });
+    await bridge.pollOnce(); // poll 4
+    expect(envelopes).toHaveLength(2);
+    expect(envelopes[1]?.payload).toEqual({
+      type: 'torrent-progress',
+      infoHash: HASH_A,
+      progress: 0.5,
+      downloadRateBps: 0,
+    });
+    expect(recorder.items).toHaveLength(0);
+    expect(entries).toHaveLength(0);
+  });
+
+  it('KN: an engine_stopped list rejection with a NON-stopped status stays a failed poll', async () => {
+    const recorder = new ErrorRecorder();
+    const { engine, envelopes, bridge } = setup({ errorRecorder: recorder });
+    engine.queueLists([status(HASH_A, 0.25)]); // poll 1: baseline (ready)
+    await bridge.pollOnce();
+
+    // Unrelated listing failure: the code is engine_stopped BUT the status
+    // does not confirm 'stopped' -> NOT a lifecycle transition.
+    const stoppedError = Object.assign(new Error('engine is stopped'), {
+      code: 'engine_stopped',
+    });
+    engine.setListRejection(stoppedError);
+    engine.queueStatuses({ state: 'error', message: 'engine crashed' });
+
+    await bridge.pollOnce(); // poll 2
+
+    expect(envelopes).toHaveLength(0); // no engine-stopped published
+    expect(recorder.items).toHaveLength(1);
+    expect(recorder.items[0]?.code).toBe('unknown');
+    expect(recorder.items[0]?.details).toMatchObject({
+      engineId: ENGINE_ID,
+      phase: 'poll',
+    });
+  });
+
+  it('KP: a malformed status resolve commits NEITHER baseline — the next successful poll establishes the silent baseline', async () => {
+    const recorder = new ErrorRecorder();
+    const { engine, envelopes, bridge } = setup({ errorRecorder: recorder });
+
+    // Poll 1: valid torrent list, but getEngineStatus RESOLVES with
+    // undefined (contract-violating). Reading status.state must throw
+    // BEFORE either baseline value is committed.
+    engine.queueLists([status(HASH_A, 0.25)]);
+    engine.setStatusResolveOverride(undefined);
+    await expect(bridge.pollOnce()).resolves.toBeUndefined();
+
+    expect(recorder.items).toHaveLength(1);
+    expect(recorder.items[0]?.code).toBe('unknown');
+    expect(recorder.items[0]?.details).toMatchObject({
+      engineId: ENGINE_ID,
+      phase: 'derive',
+    });
+
+    // Poll 2: healthy again, and the list NOW ALSO contains a new torrent
+    // B. Because poll 1 committed nothing, poll 2 is the FIRST successful
+    // poll: silent baseline. (The pre-KP code committed the torrent
+    // baseline despite the failed poll, so this poll would have emitted a
+    // torrent-added for B instead of staying silent.)
+    engine.clearStatusResolveOverride();
+    engine.queueLists([status(HASH_A, 0.25), status(HASH_B, 0.0)]);
+    await bridge.pollOnce();
+    expect(envelopes).toHaveLength(0);
+
+    // Poll 3: A progresses -> the first (and only) event so far.
+    engine.queueLists([status(HASH_A, 0.5), status(HASH_B, 0.0)]);
+    await bridge.pollOnce();
+    expect(envelopes).toHaveLength(1);
+    expect(envelopes[0]?.payload).toEqual({
+      type: 'torrent-progress',
+      infoHash: HASH_A,
+      progress: 0.5,
+      downloadRateBps: 0,
+    });
+    expect(recorder.items).toHaveLength(1); // still only poll 1's failure
+  });
+});
+
+describe('createEventBridge — poll serialization (KS, PR #28 review)', () => {
+  it('overlapping polls are serialized: a slow poll cannot commit a stale snapshot over a newer baseline', async () => {
+    const { engine, envelopes, bridge } = setup();
+    engine.queueLists([status(HASH_A, 0.25)]); // poll 1: baseline
+    await bridge.pollOnce();
+    expect(envelopes).toHaveLength(0);
+
+    // Both overlapping polls will read A at 0.5.
+    engine.queueLists([status(HASH_A, 0.5)], [status(HASH_A, 0.5)]);
+    const gate = engine.gateStatus();
+
+    // Poll A: starts immediately, reads the list, stalls on the gated status.
+    const pollA = bridge.pollOnce();
+    await flushMicrotasks();
+    expect(engine.listTorrents).toHaveBeenCalledTimes(2); // baseline + A
+
+    // Poll B: chains behind A (shared serialization) — it must NOT start
+    // while A is in flight. (Pre-KS code ran polls concurrently: B would
+    // have read the list here and committed 0.5 while A was still pending.)
+    const pollB = bridge.pollOnce();
+    await flushMicrotasks();
+    expect(engine.listTorrents).toHaveBeenCalledTimes(2); // B queued, not started
+    expect(engine.getEngineStatus).toHaveBeenCalledTimes(2); // baseline + A
+
+    // Release A: it commits A@0.5 and emits the single progress event; B
+    // then runs against the SAME state (unchanged -> no event).
+    gate.release({ state: 'ready', message: null });
+    await pollA;
+    await pollB;
+
+    expect(envelopes.map((envelope) => envelope.type)).toEqual([
+      'torrent.engine.torrent-progress',
+    ]);
+    expect(envelopes[0]?.payload).toEqual({
+      type: 'torrent-progress',
+      infoHash: HASH_A,
+      progress: 0.5,
+      downloadRateBps: 0,
+    });
+    expect(engine.listTorrents).toHaveBeenCalledTimes(3); // baseline + A + B
+
+    // The baseline is A@0.5 (no stale rollback to 0.25): a third poll with
+    // unchanged state emits nothing (the KS duplicate-event scenario).
+    engine.queueLists([status(HASH_A, 0.5)]);
+    await bridge.pollOnce();
+    expect(envelopes).toHaveLength(1);
+  });
+
+  it('scheduled (interval) and direct pollOnce() calls share the same serialization', async () => {
+    vi.useFakeTimers();
+    try {
+      const { engine, bridge } = setup({ intervalMs: 1000 });
+      engine.queueLists([status(HASH_A, 0.25)]); // poll 1: baseline
+
+      bridge.start();
+      // The immediate poll (via the interval callback path) runs first.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(engine.listTorrents).toHaveBeenCalledTimes(1);
+
+      // A direct pollOnce() while the scheduled path owns the queue: the
+      // second poll must wait for the first to finish (no concurrent read).
+      const direct = bridge.pollOnce();
+      await vi.advanceTimersByTimeAsync(0);
+      // Both polls consumed the queue in order (serialized, not concurrent).
+      expect(engine.listTorrents).toHaveBeenCalledTimes(2);
+
+      await direct;
+      bridge.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

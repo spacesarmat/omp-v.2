@@ -63,6 +63,15 @@ export class EngineManager {
   readonly #config: EngineManagerConfig;
   readonly #engines = new Map<string, TorrentEngineAdapter>();
   readonly #healthCache = new Map<string, EngineHealth>();
+  /**
+   * KG (PR #28 review): per-engine registration generation. Bumped on every
+   * register()/unregister() of that id, so an asynchronous probe/selection
+   * started for one registration can detect that the id was unregistered or
+   * REPLACED while it was in flight (and discard its stale result instead of
+   * writing the health cache / committing the selection for a registration
+   * that no longer exists). Monotonic per id; entries are never deleted.
+   */
+  readonly #registrationGen = new Map<string, number>();
   #activeEngineId: string | null = null;
   readonly #logger: Logger;
   readonly #errorRecorder?: ErrorRecorder;
@@ -93,6 +102,9 @@ export class EngineManager {
       throw new Error(`duplicate engineId: ${engineId}`);
     }
     this.#engines.set(engineId, adapter);
+    // KG (PR #28 review): a (re-)registration is a new epoch for this id, so
+    // any probe still in flight from a previous registration is stale.
+    this.#bumpRegistrationGen(engineId);
   }
 
   /**
@@ -104,9 +116,25 @@ export class EngineManager {
     if (!this.#engines.has(engineId)) return;
     this.#engines.delete(engineId);
     this.#healthCache.delete(engineId);
+    // KG (PR #28 review): ending the registration invalidates every probe
+    // for this id that is still in flight (their completions are discarded).
+    this.#bumpRegistrationGen(engineId);
     if (this.#activeEngineId === engineId) {
       this.#activeEngineId = null;
     }
+  }
+
+  /** KG: advances the registration generation of one engine id (monotonic). */
+  #bumpRegistrationGen(engineId: string): void {
+    this.#registrationGen.set(
+      engineId,
+      (this.#registrationGen.get(engineId) ?? 0) + 1,
+    );
+  }
+
+  /** KG: the current registration generation of an engine id (0 if unknown). */
+  #registrationGenOf(engineId: string): number {
+    return this.#registrationGen.get(engineId) ?? 0;
   }
 
   /** The engine selected by the last successful select(), if any. */
@@ -156,14 +184,23 @@ export class EngineManager {
       reason = `engine '${preferredEngine}' is not registered`;
     } else {
       try {
-        const { health, status } = await this.#probe(primary);
-        primaryState = status.state;
-        if (health.status === 'healthy') {
-          this.#activeEngineId = preferredEngine;
-          return primary;
+        // KG (PR #28 review): #probe captures the registration generation
+        // before its await and flags the result stale if the engine was
+        // unregistered (or replaced) while the probe was in flight. A stale
+        // probe must NOT commit the selection (it would restore the removed
+        // adapter as active).
+        const { health, status, stale } = await this.#probe(primary);
+        if (stale) {
+          reason = `engine '${preferredEngine}' was unregistered during selection`;
+        } else {
+          primaryState = status.state;
+          if (health.status === 'healthy') {
+            this.#activeEngineId = preferredEngine;
+            return primary;
+          }
+          // Degraded/unavailable -> fallback path (degraded = not-healthy, R24).
+          reason = `engine '${preferredEngine}' is ${health.status} (state '${status.state}')`;
         }
-        // Degraded/unavailable -> fallback path (degraded = not-healthy, R24).
-        reason = `engine '${preferredEngine}' is ${health.status} (state '${status.state}')`;
       } catch (err) {
         // A probe rejection means health is unconfirmed = worst case (R24).
         const normalized = this.#normalizeProbeError(err);
@@ -258,9 +295,19 @@ export class EngineManager {
    * failure is recorded (logger.error + errorRecorder) and the engine's
    * cache entry is DELETED: stale is worse than absent, the next health(id)
    * re-probes.
+   *
+   * KG (PR #28 review): the registration generation of each adapter is
+   * captured before probing; the failure cleanup (cache delete) only runs
+   * while the registration is unchanged, so a refresh started for one
+   * registration can never delete the cache entry of a later replacement
+   * (unregister + re-register with the same id while the probe is in
+   * flight).
    */
   async refresh(): Promise<void> {
     const adapters = [...this.#engines.values()];
+    const generations = adapters.map((adapter) =>
+      this.#registrationGenOf(adapter.engineId),
+    );
     const results = await Promise.allSettled(
       adapters.map((adapter) => this.#probe(adapter)),
     );
@@ -269,7 +316,10 @@ export class EngineManager {
       const adapter = adapters[index];
       if (result === undefined || adapter === undefined) continue;
       if (result.status === 'rejected') {
-        this.#healthCache.delete(adapter.engineId);
+        // KG: clean up only while the registration is unchanged.
+        if (this.#registrationGenOf(adapter.engineId) === generations[index]) {
+          this.#healthCache.delete(adapter.engineId);
+        }
         const normalized = this.#normalizeProbeError(result.reason);
         this.#recordFailure(normalized, {
           engineId: adapter.engineId,
@@ -285,15 +335,28 @@ export class EngineManager {
    * The adapter's own health() method is NOT called (it serves other
    * consumers; EngineStatus.state is the source of truth, design 191-192).
    * Rejections propagate to the caller for normalization (R26).
+   *
+   * KG (PR #28 review): the registration generation of the probed engine is
+   * captured BEFORE the await and re-checked before the cache write. If the
+   * engine was unregistered or replaced while the probe was in flight, the
+   * result is marked `stale` and the health cache is NOT written (otherwise
+   * the write would restore the deleted entry: a later health(id) would
+   * succeed for an unregistered engine, and a replacement with the same id
+   * would receive the old adapter's health without a probe).
    */
   async #probe(adapter: TorrentEngineAdapter): Promise<{
     health: EngineHealth;
     status: EngineStatus;
+    stale: boolean;
   }> {
+    const generation = this.#registrationGenOf(adapter.engineId);
     const status = await adapter.getEngineStatus();
     const health = deriveHealth(status, adapter.engineId);
-    this.#healthCache.set(adapter.engineId, health);
-    return { health, status };
+    const stale = this.#registrationGenOf(adapter.engineId) !== generation;
+    if (!stale) {
+      this.#healthCache.set(adapter.engineId, health);
+    }
+    return { health, status, stale };
   }
 
   /**
