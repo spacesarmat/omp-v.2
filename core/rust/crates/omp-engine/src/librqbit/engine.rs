@@ -100,6 +100,15 @@ struct EngineInner {
     api: Option<Api>,
     /// Message of the last session-creation error (shown while `state == Error`).
     last_error: Option<String>,
+    /// Lifecycle generation (PR #28 review, architecture Major): bumped
+    /// whenever the live session is torn down or replaced (`stop()`,
+    /// `initialize()`). `add_torrent` binds itself to the generation it
+    /// observed BEFORE queueing on `add_serial`, and `admit_add` rejects
+    /// the add when that generation ended - a successful `stop()` is a
+    /// fence for QUEUED adds too, not just for admitted ones (a queued
+    /// add can never land on a successor session, e.g. one initialized
+    /// with a different data dir).
+    generation: u64,
 }
 
 impl EngineInner {
@@ -111,6 +120,7 @@ impl EngineInner {
             session: None,
             api: None,
             last_error: None,
+            generation: 0,
         }
     }
 }
@@ -136,6 +146,30 @@ pub struct LibrqbitEngine {
     in_flight_adds: Mutex<usize>,
     /// Condvar signalled when `in_flight_adds` reaches 0 (KW).
     drain_condvar: Condvar,
+    /// Test-only admission-checkpoint hook (PR #28 review, nitpick):
+    /// invoked after a SUCCESSFUL admission (in-flight counter armed,
+    /// `inner` released), so a test can hold an add in flight at a
+    /// deterministic point and exercise the `stop()`/`initialize()`
+    /// drain path instead of relying on incidental timing. The hook runs
+    /// without holding `inner`, but MUST NOT block on engine locks (it
+    /// can interleave with `drain_in_flight_adds`, which holds the
+    /// counter lock). Production (`new`) never sets it.
+    #[cfg(test)]
+    on_admitted: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Test-only drain-entry hook (PR #28 review, nitpick): invoked by
+    /// `drain_in_flight_adds` when it is about to wait with adds in
+    /// flight. Same constraints as `on_admitted` (MUST NOT block).
+    #[cfg(test)]
+    on_draining: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Test-only generation-capture hook (PR #28 review, architecture
+    /// Major): invoked by `add_torrent` with the lifecycle generation the
+    /// caller observed, right after capture and BEFORE queueing on
+    /// `add_serial`. Lets a test deterministically pin the moment a queued
+    /// add is bound to its generation, then end that generation while the
+    /// add waits. Runs without holding any engine lock; MUST NOT block.
+    /// Production (`new`) never sets it.
+    #[cfg(test)]
+    on_generation_captured: Option<Box<dyn Fn(u64) + Send + Sync>>,
     /// Test-only flag (set by `new_offline`): keeps session creation fully
     /// offline. Production (`new`) never sets it.
     #[cfg(test)]
@@ -181,6 +215,12 @@ impl LibrqbitEngine {
             add_serial: Mutex::new(()),
             in_flight_adds: Mutex::new(0),
             drain_condvar: Condvar::new(),
+            #[cfg(test)]
+            on_admitted: None,
+            #[cfg(test)]
+            on_draining: None,
+            #[cfg(test)]
+            on_generation_captured: None,
             #[cfg(test)]
             offline: false,
         }
@@ -304,6 +344,11 @@ impl LibrqbitEngine {
         state.state = EngineState::Initializing;
         state.config = Some(config);
         state.last_error = None;
+        // PR #28 review (architecture Major): initialize() ends the current
+        // lifecycle generation (the Ready branch above may have replaced
+        // the session; a queued add bound to the old generation must be
+        // rejected by `admit_add`, never admitted against the successor).
+        state.generation += 1;
         Ok(())
     }
 
@@ -380,6 +425,11 @@ impl LibrqbitEngine {
         state.api = None;
         self.runtime.block_on(session.stop());
         state.state = EngineState::Stopped;
+        // PR #28 review (architecture Major): leaving `Ready` ends the
+        // lifecycle generation - adds queued on `add_serial` with an
+        // older generation are rejected by `admit_add` instead of landing
+        // on a successor session.
+        state.generation += 1;
         Ok(())
     }
 
@@ -428,6 +478,16 @@ impl LibrqbitEngine {
             .in_flight_adds
             .lock()
             .expect("in_flight_adds mutex poisoned");
+        #[cfg(test)]
+        if *count > 0 {
+            // Test-only (PR #28 review, nitpick): signal that the drain is
+            // about to wait with adds in flight, so a test can release a
+            // held admission deterministically. Runs while the counter
+            // lock is held - the hook MUST NOT block.
+            if let Some(hook) = &self.on_draining {
+                hook();
+            }
+        }
         while *count > 0 {
             count = self
                 .drain_condvar
@@ -453,36 +513,63 @@ impl LibrqbitEngine {
     /// `drain_in_flight_adds` follows the same order (it is called while
     /// holding `inner`); no path acquires `inner` while holding
     /// `in_flight_adds` (the guard's Drop locks only `in_flight_adds`).
-    fn admit_add(&self) -> Result<(RunningSession, InFlightGuard<'_>), EngineFailure> {
-        let state = self.lock();
-        if state.state != EngineState::Ready {
-            return Err(EngineFailure::engine_stopped(
-                "engine is not running".to_string(),
-            ));
-        }
-        // Invariant: Ready implies both handles are set (start sets them
-        // together; stop clears them together).
-        let session = state
-            .session
-            .clone()
-            .expect("Ready invariant: session handle is set");
-        let api = state
-            .api
-            .clone()
-            .expect("Ready invariant: api handle is set");
-        // Count as in-flight under the SAME lock, then arm the guard.
-        {
-            let mut count = self
-                .in_flight_adds
-                .lock()
-                .expect("in_flight_adds mutex poisoned");
-            *count += 1;
-        }
-        let guard = InFlightGuard {
-            count: &self.in_flight_adds,
-            condvar: &self.drain_condvar,
+    ///
+    /// PR #28 review (architecture Major): the caller passes the lifecycle
+    /// `generation` it observed BEFORE queueing on `add_serial`. If
+    /// `stop()`/`initialize()` ended that generation while the add waited
+    /// for the serial slot, the add is REJECTED (`engine_stopped`) instead
+    /// of being admitted against a successor session (possibly one with a
+    /// different data dir) - a successful `stop()` fences queued adds too.
+    fn admit_add(
+        &self,
+        generation: u64,
+    ) -> Result<(RunningSession, InFlightGuard<'_>), EngineFailure> {
+        let admitted = {
+            let state = self.lock();
+            if state.state != EngineState::Ready {
+                return Err(EngineFailure::engine_stopped(
+                    "engine is not running".to_string(),
+                ));
+            }
+            if state.generation != generation {
+                return Err(EngineFailure::engine_stopped(
+                    "engine is not running (the add was queued across a lifecycle change)"
+                        .to_string(),
+                ));
+            }
+            // Invariant: Ready implies both handles are set (start sets them
+            // together; stop clears them together).
+            let session = state
+                .session
+                .clone()
+                .expect("Ready invariant: session handle is set");
+            let api = state
+                .api
+                .clone()
+                .expect("Ready invariant: api handle is set");
+            // Count as in-flight under the SAME lock, then arm the guard.
+            {
+                let mut count = self
+                    .in_flight_adds
+                    .lock()
+                    .expect("in_flight_adds mutex poisoned");
+                *count += 1;
+            }
+            let guard = InFlightGuard {
+                count: &self.in_flight_adds,
+                condvar: &self.drain_condvar,
+            };
+            (RunningSession { session, api }, guard)
         };
-        Ok((RunningSession { session, api }, guard))
+        // `inner` is released here. Test-only checkpoint hook (PR #28
+        // review, nitpick): lets a test hold the admitted add in flight at
+        // a deterministic point. The hook runs without `inner`; it MUST
+        // not block on engine locks.
+        #[cfg(test)]
+        if let Some(hook) = &self.on_admitted {
+            hook();
+        }
+        Ok(admitted)
     }
 
     /// Adds a torrent (design lines 112-136, variant (a): sync-first, the
@@ -525,6 +612,18 @@ impl LibrqbitEngine {
             .validate()
             .map_err(|error| EngineFailure::invalid_input(error.to_string()))?;
 
+        // PR #28 review (architecture Major): bind the add to the lifecycle
+        // generation the caller observed, BEFORE queueing on `add_serial`.
+        // `stop()`/`initialize()` end a generation; `admit_add` rejects an
+        // add whose generation ended while it waited for the serial slot,
+        // so a queued add can never register/persist against a successor
+        // session (e.g. one initialized with a different data dir).
+        let generation = self.lock().generation;
+        #[cfg(test)]
+        if let Some(hook) = &self.on_generation_captured {
+            hook(generation);
+        }
+
         // KX (PR #28 review): serialize concurrent adds. librqbit's
         // `next_id()` computes `max(persisted_ids) + 1` from the in-memory
         // JSON mirror WITHOUT reserving, so two concurrent adds can
@@ -533,12 +632,13 @@ impl LibrqbitEngine {
         let _serial = self.add_serial.lock().expect("add_serial mutex poisoned");
 
         // KW (PR #28 review) + deadlock follow-up: admit the add ATOMICALLY
-        // under `inner` (readiness check + in-flight increment + session
-        // capture in one critical section - see `admit_add`). An admitted
-        // add never re-acquires `inner`, so `stop()`/`initialize()` can hold
-        // `inner` while draining without deadlocking against this add, and
-        // a lifecycle change can never interleave with an uncounted add.
-        let (running, _guard) = self.admit_add()?;
+        // under `inner` (readiness check + generation check + in-flight
+        // increment + session capture in one critical section - see
+        // `admit_add`). An admitted add never re-acquires `inner`, so
+        // `stop()`/`initialize()` can hold `inner` while draining without
+        // deadlocking against this add, and a lifecycle change can never
+        // interleave with an uncounted add.
+        let (running, _guard) = self.admit_add(generation)?;
 
         // 2. Source selection (brief step 2): an existing local file -> bytes;
         // otherwise -> from_url (magnet / http(s) / path; librqbit parses it).
@@ -700,7 +800,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{LibrqbitEngine, LibrqbitEngineConfig};
+    use super::{EngineFailure, LibrqbitEngine, LibrqbitEngineConfig};
     use crate::models::{EngineErrorCode, EngineState};
 
     /// Per-test unique temp dirs: `std::env::temp_dir()` + unique suffix
@@ -1340,6 +1440,199 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Deterministic drain exercise (PR #28 review, nitpick on
+    /// `add_racing_with_stop_always_settles`): test-only synchronization
+    /// pins an add AT the admission checkpoint (counted in-flight, `inner`
+    /// released), then `stop()` MUST drain it - not reject it, not race it.
+    /// Every wait is bounded (`recv_timeout`); both calls must settle with
+    /// `Ok` (the add was admitted before the lifecycle change, so it
+    /// succeeds via the drain path).
+    #[test]
+    fn stop_drains_an_add_held_at_the_admission_checkpoint() {
+        let dirs = TempDirs::new("drain-checkpoint");
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (draining_tx, draining_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+
+        let mut engine = running_engine(&dirs);
+        engine.on_admitted = Some(Box::new(move || {
+            let _ = admitted_tx.send(());
+            // Hold the add AT the checkpoint until the test releases it.
+            let _ = release_rx.lock().expect("release mutex poisoned").recv();
+        }));
+        engine.on_draining = Some(Box::new(move || {
+            // Non-blocking: the channel is unbounded (std mpsc), so `send`
+            // never waits. Runs while drain holds the counter lock.
+            let _ = draining_tx.send(());
+        }));
+        let engine = std::sync::Arc::new(engine);
+        let (torrent_path, _hash) = {
+            let engine_ref = &*engine;
+            write_torrent_file(engine_ref, &dirs)
+        };
+
+        let engine_ref = std::sync::Arc::clone(&engine);
+        let torrent_path_clone = torrent_path.to_string_lossy().into_owned();
+        let save_path = dirs.base.join("downloads").to_string_lossy().into_owned();
+        let (add_tx, add_rx) = std::sync::mpsc::channel::<Result<String, EngineFailure>>();
+        let add_handle = std::thread::spawn(move || {
+            let request = add_request(torrent_path_clone, "payload", save_path, None);
+            let _ = add_tx.send(engine_ref.add_torrent(&request));
+        });
+
+        // 1. Bounded: the add must reach the admission checkpoint (counted
+        //    in-flight, `inner` released, `add_serial` held by the add).
+        admitted_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("add must reach the admission checkpoint");
+
+        // 2. stop() now: it must drain the held add.
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<Result<(), EngineFailure>>();
+        let engine_ref = std::sync::Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let _ = stop_tx.send(engine_ref.stop());
+        });
+
+        // 3. Bounded: stop() must actually be draining (add in flight).
+        draining_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("stop() must reach the drain with the add in flight");
+
+        // 4. Release the held add: both calls must settle with Ok.
+        release_tx.send(()).expect("release receiver alive");
+        let stop_result = stop_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("stop() must settle");
+        stop_result.expect("stop() must succeed after draining");
+        let add_result = add_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the add must settle");
+        add_result.expect("the admitted add must succeed (drain, not rejection)");
+        add_handle.join().expect("add thread panicked");
+    }
+
+    /// PR #28 review (nitpick): the separate, deterministic case - an add
+    /// arriving AFTER `stop()` is rejected with `engine_stopped` (no race,
+    /// no hooks).
+    #[test]
+    fn add_after_stop_is_rejected() {
+        let dirs = TempDirs::new("add-after-stop");
+        let engine = running_engine(&dirs);
+        let (torrent_path, _hash) = {
+            let engine_ref = &engine;
+            write_torrent_file(engine_ref, &dirs)
+        };
+        engine.stop().expect("stop");
+
+        let request = add_request(
+            torrent_path.to_string_lossy().into_owned(),
+            "payload",
+            dirs.base.join("downloads").to_string_lossy().into_owned(),
+            None,
+        );
+        let err = engine
+            .add_torrent(&request)
+            .expect_err("add after stop must be rejected");
+        assert_eq!(err.code, EngineErrorCode::EngineStopped);
+    }
+
+    /// PR #28 review (architecture Major): an add QUEUED on `add_serial`
+    /// is bound to the lifecycle generation its caller observed. If
+    /// `stop()` + `initialize()` (successor config, DIFFERENT data dir) +
+    /// `start()` end that generation while the add waits, the add is
+    /// REJECTED (`engine_stopped`) - it can never register/persist against
+    /// the successor session. A fresh add after the lifecycle change (new
+    /// generation) is still admitted: the fence rejects STALE adds, not
+    /// all adds.
+    #[test]
+    fn queued_add_is_rejected_after_lifecycle_change() {
+        let dirs = TempDirs::new("gen-fence");
+        let mut engine = running_engine(&dirs);
+        let (torrent_path, _hash) = {
+            let engine_ref = &engine;
+            write_torrent_file(engine_ref, &dirs)
+        };
+
+        // The engine is Ready at generation 1 (initialize bumped it once;
+        // start does not).
+        let (captured_tx, captured_rx) = std::sync::mpsc::channel::<u64>();
+        engine.on_generation_captured = Some(Box::new(move |generation| {
+            let _ = captured_tx.send(generation);
+        }));
+        let engine = std::sync::Arc::new(engine);
+
+        // The test holds the serial door: the queued add CANNOT reach
+        // admission until released (tests live in the same module).
+        let serial = engine.add_serial.lock().expect("add_serial poisoned");
+
+        let engine_ref = std::sync::Arc::clone(&engine);
+        let torrent_path_clone = torrent_path.to_string_lossy().into_owned();
+        let save_path = dirs.base.join("downloads").to_string_lossy().into_owned();
+        let (add_tx, add_rx) = std::sync::mpsc::channel::<Result<String, EngineFailure>>();
+        let add_handle = std::thread::spawn(move || {
+            let request = add_request(torrent_path_clone, "payload", save_path, None);
+            let _ = add_tx.send(engine_ref.add_torrent(&request));
+        });
+
+        // Bounded: the add captured generation 1 BEFORE queueing.
+        let captured = captured_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the add must capture its generation");
+        assert_eq!(
+            captured, 1,
+            "the add must bind to the generation its caller observed"
+        );
+
+        // Lifecycle change WHILE the add is queued: stop -> initialize
+        // with a DIFFERENT data dir -> start (successor session).
+        engine.stop().expect("stop");
+        let successor = LibrqbitEngineConfig {
+            data_dir: dirs
+                .base
+                .join("data-successor")
+                .to_string_lossy()
+                .into_owned(),
+            downloads_dir: dirs
+                .base
+                .join("downloads-successor")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        engine.initialize(successor).expect("initialize successor");
+        engine.start().expect("start successor");
+
+        // Release the queued add: REJECTED (its generation ended).
+        drop(serial);
+        let add_result = add_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the queued add must settle");
+        let err = add_result.expect_err("the queued add must be rejected");
+        assert_eq!(err.code, EngineErrorCode::EngineStopped);
+        add_handle.join().expect("add thread panicked");
+
+        // Sanity: a fresh add on the successor generation is admitted (the
+        // successor data dir is fresh, so the same torrent is not
+        // AlreadyManaged there).
+        let engine_ref = std::sync::Arc::clone(&engine);
+        let torrent_path_clone = torrent_path.to_string_lossy().into_owned();
+        let save_path = dirs
+            .base
+            .join("downloads-successor")
+            .to_string_lossy()
+            .into_owned();
+        let result = std::thread::spawn(move || {
+            let request = add_request(torrent_path_clone, "payload", save_path, None);
+            engine_ref.add_torrent(&request)
+        })
+        .join()
+        .expect("successor add thread panicked");
+        assert!(
+            result.is_ok(),
+            "an add on the successor generation must be admitted: {result:?}"
+        );
     }
 
     /// KX (PR #28 review): concurrent `add_torrent` calls are serialized to
