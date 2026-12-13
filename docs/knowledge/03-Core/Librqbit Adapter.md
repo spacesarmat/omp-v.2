@@ -121,6 +121,13 @@ metadata — это `metadata`, удалённый torrent просто отсу
   librqbit 9.1.0 не имеет `Session::start()`, и сетевая активность до
   `start()` недопустима → сессия создаётся в `start()`. Отклонение
   approved в ревью;
+- **D-2/D-3**: опции контракта `options` (`seedRatio`/`sequential`/
+  `initialSeeding`) и `name` не имеют per-torrent аналога в librqbit
+  9.1.0 — `AddTorrentOptions` не несёт этих полей; имя torrent берётся из
+  метаданных (`add_torrent`, engine.rs :385-389). Контрактные поля
+  сохраняются: маппинг задокументирован в коде; из контракта маппится
+  только `output_folder` (save_path) (engine.rs :414); семантика
+  `sequential` — stream-aware prioritization (дизайн :121-123, :326).
 - offline-добавление «голого» магнита невозможно: librqbit
   (session.rs:1267-1270) до регистрации возвращает «no known way to resolve
   peers» для torrent без metadata/DHT/trackers/initial_peers — запинено
