@@ -4,14 +4,13 @@
 //! that diffs two consecutive lists of contract [`TorrentStatus`]es and
 //! yields the contract [`EngineEvent`]s for the engine-manager event bridge.
 //!
-//! The TypeScript event bridge of task 12
-//! (`core/engine-manager/src/event-bridge.ts`) mirrors these rules. That
-//! file does not exist yet - it is created in task 12. The mirroring is
-//! manual: any change to the derivation rules must be applied to the TS
-//! bridge as well, and the two implementations must stay in sync.
+//! The TypeScript event bridge (`core/engine-manager/src/event-bridge.ts`,
+//! task 12) mirrors these rules. The mirroring is manual: any change to the
+//! derivation rules must be applied to the TS bridge as well, and the two
+//! implementations must stay in sync.
 //!
-//! `EngineStopped` is NOT derived here: the lifecycle bridge (task 12) emits
-//! it.
+//! `EngineStopped` is NOT derived here: the lifecycle branch of the TS
+//! event bridge emits it (once per ready->stopped transition).
 
 use crate::models::{EngineEvent, TorrentStatus};
 
@@ -48,10 +47,10 @@ use crate::models::{EngineEvent, TorrentStatus};
 ///
 /// # Mirroring
 ///
-/// The TS event bridge of task 12
-/// (`core/engine-manager/src/event-bridge.ts`, created in task 12) mirrors
-/// these rules manually: any change here must be applied there as well, and
-/// vice versa, so the two implementations stay in sync.
+/// The TS event bridge (`core/engine-manager/src/event-bridge.ts`,
+/// `deriveEvents`) mirrors these rules manually: any change here must be
+/// applied there as well, and vice versa, so the two implementations stay
+/// in sync.
 pub fn derive_events(prev: &[TorrentStatus], curr: &[TorrentStatus]) -> Vec<EngineEvent> {
     let mut events = Vec::new();
 
