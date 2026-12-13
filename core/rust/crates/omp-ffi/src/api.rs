@@ -2,9 +2,12 @@
 //!
 //! Sync-first contract (ADR-025 decision 6 / ADR-026 decision 2): every
 //! method is a plain synchronous call; no async, no callbacks, no events in
-//! the minimal contract. The object holds a `Box<dyn EngineBackend>`; today
-//! that is the in-memory [`StubEngine`], and the librqbit adapter swaps in
-//! behind the same trait in plan Phase 5 without touching this surface.
+//! the minimal contract. The object holds a `Box<dyn EngineBackend>`; the
+//! default backend is selected by the `librqbit` cargo feature (off by
+//! default): feature on — `LibrqbitBackend`, the librqbit adapter (plan
+//! Phase 5, task 8); feature off — the in-memory `StubEngine`. The UniFFI
+//! surface (this object's signature, the records, the errors) is identical
+//! in both configurations, pinned by the ADR-026 bindings checksum-guard.
 //!
 //! Method names carry the `get_` prefix on the two status accessors so the
 //! generated Kotlin API reads naturally (`getTorrentStatus`,
@@ -12,8 +15,12 @@
 
 use std::sync::Arc;
 
-use crate::engine::{EngineBackend, StubEngine};
+use crate::engine::EngineBackend;
+#[cfg(not(feature = "librqbit"))]
+use crate::engine::StubEngine;
 use crate::error::FfiError;
+#[cfg(feature = "librqbit")]
+use crate::librqbit_backend::LibrqbitBackend;
 use crate::types::{AddTorrentRequest, EngineConfig, EngineStatus, TorrentStatus};
 
 /// UniFFI object exposing the torrent-engine contract to foreign languages.
@@ -22,17 +29,42 @@ pub struct RustEngine {
     backend: Box<dyn EngineBackend>,
 }
 
+#[cfg(feature = "librqbit")]
 #[uniffi::export]
 impl RustEngine {
-    /// Creates the engine wired to the default backend (the in-memory
-    /// [`StubEngine`] until the librqbit adapter lands in plan Phase 5).
+    /// Creates the engine wired to the default backend, which the
+    /// `librqbit` cargo feature selects (off by default): feature on —
+    /// `LibrqbitBackend`, the librqbit adapter (plan Phase 5, task 8);
+    /// feature off — the in-memory `StubEngine`. The UniFFI surface (this
+    /// signature, records, errors) is identical in both configurations
+    /// (ADR-026; bindings checksum-guard).
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            backend: Box::new(LibrqbitBackend::default()),
+        })
+    }
+}
+
+#[cfg(not(feature = "librqbit"))]
+#[uniffi::export]
+impl RustEngine {
+    /// Creates the engine wired to the default backend, which the
+    /// `librqbit` cargo feature selects (off by default): feature on —
+    /// `LibrqbitBackend`, the librqbit adapter (plan Phase 5, task 8);
+    /// feature off — the in-memory `StubEngine`. The UniFFI surface (this
+    /// signature, records, errors) is identical in both configurations
+    /// (ADR-026; bindings checksum-guard).
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             backend: Box::new(StubEngine::new()),
         })
     }
+}
 
+#[uniffi::export]
+impl RustEngine {
     /// Validates and stores the configuration; moves the engine to
     /// `Initializing`.
     pub fn initialize(&self, config: EngineConfig) -> Result<(), FfiError> {
