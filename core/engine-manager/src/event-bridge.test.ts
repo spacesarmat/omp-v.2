@@ -102,10 +102,20 @@ class BridgeFakeEngine implements TorrentEngineAdapter {
     has: false,
     value: undefined,
   };
+  /** Malformed RESOLVE injection (contract-violating data, e.g. undefined). */
+  #listResolveOverride: { has: boolean; value: unknown } = {
+    has: false,
+    value: undefined,
+  };
 
   readonly listTorrents = vi.fn((): Promise<TorrentStatus[]> => {
     if (this.#listRejection.has) {
       return Promise.reject(this.#listRejection.value);
+    }
+    if (this.#listResolveOverride.has) {
+      // Resolves with contract-violating data on purpose (test of the
+      // derive-phase hardening in pollOnce).
+      return Promise.resolve(this.#listResolveOverride.value as TorrentStatus[]);
     }
     const next = this.#listQueue.shift();
     return Promise.resolve(next ?? this.#listFallback);
@@ -166,6 +176,14 @@ class BridgeFakeEngine implements TorrentEngineAdapter {
 
   clearStatusRejection(): void {
     this.#statusRejection = { has: false, value: undefined };
+  }
+
+  setListResolveOverride(value: unknown): void {
+    this.#listResolveOverride = { has: true, value };
+  }
+
+  clearListResolveOverride(): void {
+    this.#listResolveOverride = { has: false, value: undefined };
   }
 }
 
@@ -277,6 +295,26 @@ describe('createEventBridge — fixed poll sequence (R31 baseline, diff rules)',
     });
     expect(envelopes[3]?.payload).toEqual({ type: 'engine-stopped' });
     expect(envelopes[4]?.payload).toEqual({ type: 'engine-stopped' });
+
+    // Schema coverage for ALL FOUR envelope types captured above
+    // (torrent-added, torrent-progress, torrent-completed and the strict
+    // single-field engine-stopped payload): every captured envelope must
+    // satisfy the event-envelope schema (the bridge itself does NOT
+    // duplicate this — EventBus.publish validates, design line 226).
+    const validatedTypes = new Set<string>();
+    for (const captured of envelopes) {
+      const validation = validateEventEnvelope(captured);
+      expect(validation.valid).toBe(true);
+      validatedTypes.add(captured.type);
+    }
+    expect(validatedTypes).toEqual(
+      new Set([
+        'torrent.engine.torrent-added',
+        'torrent.engine.torrent-progress',
+        'torrent.engine.torrent-completed',
+        'torrent.engine.engine-stopped',
+      ]),
+    );
   });
 
   it('all added events come before progress/completed, in curr order (Rust events.rs case 7)', async () => {
@@ -362,6 +400,64 @@ describe('createEventBridge — envelope format (D4)', () => {
       const validation = validateEventEnvelope(captured);
       expect(validation.valid).toBe(true);
     }
+  });
+
+  it('real EventBus end-to-end: all four envelope types pass bus validation and reach subscribers', async () => {
+    const { logger, entries } = createCapturingLogger();
+    const recorder = new ErrorRecorder();
+    const engine = new BridgeFakeEngine();
+    const bus = new EventBus(); // real bus, NO spy: publish() validates with ajv
+    const received: string[] = [];
+    for (const type of [
+      'torrent.engine.torrent-added',
+      'torrent.engine.torrent-progress',
+      'torrent.engine.torrent-completed',
+      'torrent.engine.engine-stopped',
+    ]) {
+      bus.subscribe(type, (envelope) => {
+        received.push(envelope.type);
+      });
+    }
+    const bridge = createEventBridge({
+      engineId: ENGINE_ID,
+      adapter: engine,
+      eventBus: bus,
+      now: () => FIXED_DATE,
+      logger,
+      errorRecorder: recorder,
+    });
+    engine.queueLists(
+      [status(HASH_A, 0.25)], // poll 1: baseline
+      [status(HASH_A, 0.25), status(HASH_B, 0.0)], // poll 2: B added
+      [status(HASH_A, 0.5), status(HASH_B, 0.0)], // poll 3: A progressed
+      [status(HASH_A, 1.0), status(HASH_B, 0.0)], // poll 4: A completed
+      [status(HASH_A, 1.0), status(HASH_B, 0.0)], // poll 5: engine stops
+    );
+    engine.queueStatuses(
+      { state: 'ready', message: null },
+      { state: 'ready', message: null },
+      { state: 'ready', message: null },
+      { state: 'ready', message: null },
+      { state: 'stopped', message: null },
+    );
+
+    for (let poll = 0; poll < 5; poll += 1) {
+      await bridge.pollOnce();
+    }
+
+    // The real bus validated AND delivered every envelope, including the
+    // strict single-field engine-stopped payload (additionalProperties:
+    // false), in derivation order.
+    expect(received).toEqual([
+      'torrent.engine.torrent-added',
+      'torrent.engine.torrent-progress',
+      'torrent.engine.torrent-completed',
+      'torrent.engine.engine-stopped',
+    ]);
+    // An invalid envelope would make publish() return ok:false -> the
+    // bridge records diagnostics; zero records prove full bus acceptance.
+    expect(recorder.items).toHaveLength(0);
+    expect(entries).toHaveLength(0);
   });
 });
 
@@ -485,6 +581,40 @@ describe('createEventBridge — poll errors (R31 baseline, plan:453)', () => {
 
     // The failed poll did not advance the torrent baseline: poll 3 still
     // diffs against poll 1 (A at 0.25) -> progress event published.
+    expect(envelopes).toHaveLength(1);
+    expect(envelopes[0]?.payload).toEqual({
+      type: 'torrent-progress',
+      infoHash: HASH_A,
+      progress: 0.5,
+      downloadRateBps: 0,
+    });
+  });
+
+  it('malformed adapter RESOLVE (non-iterable list): pollOnce resolves, diagnostics recorded, baseline not advanced', async () => {
+    const recorder = new ErrorRecorder();
+    const { engine, envelopes, bridge } = setup({ errorRecorder: recorder });
+    engine.queueLists([status(HASH_A, 0.25)]); // poll 1: healthy baseline
+
+    await bridge.pollOnce(); // poll 1: baseline established
+    // Poll 2: listTorrents RESOLVES with contract-violating data (undefined
+    // is not iterable) — the derive phase throws; pollOnce must still
+    // resolve and the failure must be recorded.
+    engine.setListResolveOverride(undefined);
+    await expect(bridge.pollOnce()).resolves.toBeUndefined();
+    engine.clearListResolveOverride();
+    engine.queueLists([status(HASH_A, 0.5)]); // poll 3: healthy again
+    await bridge.pollOnce(); // poll 3
+
+    // Diagnostics: code unknown, phase names the derive step.
+    expect(recorder.items).toHaveLength(1);
+    expect(recorder.items[0]?.code).toBe('unknown');
+    expect(recorder.items[0]?.details).toMatchObject({
+      engineId: ENGINE_ID,
+      phase: 'derive',
+    });
+
+    // The malformed poll did not advance the baseline: poll 3 diffs against
+    // poll 1 (A at 0.25) and emits the progress event.
     expect(envelopes).toHaveLength(1);
     expect(envelopes[0]?.payload).toEqual({
       type: 'torrent-progress',

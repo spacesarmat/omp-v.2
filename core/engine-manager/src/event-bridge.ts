@@ -131,12 +131,16 @@ export function createEventBridge(deps: EventBridgeDeps): {
   }
 
   /**
-   * One polling cycle (plan task 12). Resolves ALWAYS: adapter rejections
-   * are recorded ('unknown', phase 'poll') and the poll is abandoned
-   * WITHOUT advancing the baseline (R31). After a successful poll the
-   * baseline advances regardless of individual publish outcomes (R33: the
-   * snapshot is truth). EngineStopped is emitted only on the ready->stopped
-   * transition, once per transition, and last (after the diff events).
+   * One polling cycle (plan task 12). NEVER REJECTS: adapter rejections
+   * (phase 'poll') AND throws from contract-violating RESOLVES during
+   * snapshot derivation (phase 'derive') are both caught and recorded, and
+   * the cycle always resolves. A failed poll — rejection or malformed
+   * resolve — neither establishes nor advances the baseline (R31/R33: the
+   * snapshot was not trustworthy, treat it like a failed poll). After a
+   * successful poll the baseline advances regardless of individual publish
+   * outcomes (R33: the snapshot is truth). EngineStopped is emitted only on
+   * the ready->stopped transition, once per transition, and last (after the
+   * diff events).
    */
   async function pollOnce(): Promise<void> {
     let torrents: TorrentStatus[];
@@ -155,26 +159,43 @@ export function createEventBridge(deps: EventBridgeDeps): {
       return;
     }
 
-    // R31: the FIRST successful poll establishes the baseline and emits no
-    // torrent events (no added-flood of pre-existing torrents).
-    const events =
-      prevSnapshot === null ? [] : deriveEvents(prevSnapshot, torrents);
-    const engineStopped =
-      prevEngineState === 'ready' && status.state === 'stopped';
+    try {
+      // R31: the FIRST successful poll establishes the baseline and emits no
+      // torrent events (no added-flood of pre-existing torrents).
+      const events =
+        prevSnapshot === null ? [] : deriveEvents(prevSnapshot, torrents);
+      const engineStopped =
+        prevEngineState === 'ready' && status.state === 'stopped';
 
-    // Advance the baseline BEFORE emitting: publish outcomes never affect it.
-    prevSnapshot = toSnapshotMap(torrents);
-    prevEngineState = status.state;
+      // Advance the baseline BEFORE emitting: publish outcomes never affect
+      // it. A throw anywhere above (adapter RESOLVED with malformed data,
+      // e.g. a non-iterable list or null entries) leaves the baseline and
+      // the engine-state memory UNADVANCED.
+      prevSnapshot = toSnapshotMap(torrents);
+      prevEngineState = status.state;
 
-    for (const event of events) {
-      publishEvent(event);
-    }
-    if (engineStopped) {
-      publishEvent({ type: 'engine-stopped' });
+      for (const event of events) {
+        publishEvent(event);
+      }
+      if (engineStopped) {
+        publishEvent({ type: 'engine-stopped' });
+      }
+    } catch (err) {
+      // Malformed adapter RESOLVE (contract-violating data): recorded like
+      // a failed poll; pollOnce still resolves (R33 hardening).
+      recordFailure(
+        'unknown',
+        `snapshot derivation failed for engine '${engineId}': ${errorMessage(err)}`,
+        { engineId, phase: 'derive' },
+      );
     }
   }
 
-  /** pollOnce never rejects by construction; the catch is the R33 safety net. */
+  /**
+   * pollOnce never rejects (all failure paths are caught and recorded
+   * inside it); this catch is the R33 safety net for start()/interval
+   * callers only.
+   */
   function guardedPoll(): void {
     void pollOnce().catch((err: unknown) => {
       recordFailure(

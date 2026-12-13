@@ -446,7 +446,7 @@ describe('EngineManager constructor — config validation (R25)', () => {
       preferredEngine: NETWORK_ID,
       fallbackEngine: LOCAL_ID,
       fallbackPolicy: 'prefer-whatever',
-    } as EngineManagerConfig;
+    } as unknown as EngineManagerConfig;
     expect(() => new EngineManager(bad)).toThrow(
       /must be equal to one of the allowed values/,
     );
