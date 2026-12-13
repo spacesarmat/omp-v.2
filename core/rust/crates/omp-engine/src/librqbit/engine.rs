@@ -28,16 +28,20 @@
 //! - `engine_status`: state + message (in `Error` state - the message of
 //!   the last error); never panics.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
+use librqbit::api::TorrentIdOrHash;
 use librqbit::{
-    Api, DhtSessionConfig, Session, SessionOptions, SessionPersistenceConfig,
-    dht::DhtPersistenceConfig,
+    AddTorrent, AddTorrentOptions as LibrqbitAddTorrentOptions, AddTorrentResponse, Api,
+    DhtSessionConfig, Session, SessionOptions, SessionPersistenceConfig, dht::DhtPersistenceConfig,
 };
 
 use crate::librqbit::error::EngineFailure;
-use crate::models::{EngineState, EngineStatus};
+use crate::librqbit::registry::HashRegistry;
+use crate::librqbit::state_map::to_torrent_status;
+use crate::models::{AddTorrentRequest, EngineState, EngineStatus, TorrentStatus, Validate};
 
 // Provisional CPU/RAM mitigation limits (design lines 124-126; spike
 // reference on S21: CPU ~90-98% of one core, RAM ~38 MB with librqbit
@@ -48,6 +52,12 @@ use crate::models::{EngineState, EngineStatus};
 const CONCURRENT_INIT_LIMIT: usize = 2;
 const RUNTIME_WORKER_THREADS: usize = 2;
 const PEER_LIMIT_PER_TORRENT: usize = 50;
+
+/// Cap on the metadata wait in `add_torrent` (design variant (a), lines
+/// 132-136): the add future - which resolves magnet metadata internally - is
+/// capped at this; on expiry the future is dropped and the caller gets
+/// `EngineFailure::unknown`.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Engine configuration for the librqbit adapter (mirrors the contract
 /// `EngineConfig` shape: `data_dir` + `downloads_dir`).
@@ -338,6 +348,181 @@ impl LibrqbitEngine {
             .expect("Ready invariant: api handle is set");
         Ok(RunningSession { session, api })
     }
+
+    /// Adds a torrent (design lines 112-136, variant (a): sync-first, the
+    /// real info hash from librqbit).
+    ///
+    /// Flow (brief):
+    /// 1. contract validation -> [`EngineFailure::invalid_input`];
+    /// 2. source: an existing local file -> read its bytes ->
+    ///    [`AddTorrent::from_bytes`]; anything else (magnet / http(s) / path)
+    ///    -> [`AddTorrent::from_url`];
+    /// 3. `session.add_torrent` with `output_folder = save_path`. The
+    ///    in-process `Api::api_add_torrent` is deliberately NOT used: it
+    ///    converts `AlreadyManaged` into a normal response (librqbit 9.1.0
+    ///    src/api.rs:385-405), hiding the duplicate signal that the
+    ///    StubEngine-parity test requires;
+    /// 4. the add future resolves magnet metadata internally; it is capped at
+    ///    [`METADATA_TIMEOUT`] (10 s) - on expiry the future is dropped and
+    ///    `EngineFailure::unknown("infoHash не получен за 10s")` is returned
+    ///    (design variant (a));
+    /// 5. `AlreadyManaged` -> `InvalidInput` whose message contains
+    ///    "already exists" (StubEngine parity);
+    /// 6. a set `request.info_hash` that differs from the real hash ->
+    ///    `InvalidInput` ("infoHash не соответствует torrent"); the torrent
+    ///    REMAINS added (no rollback; the brief does not require one).
+    ///
+    /// # Deviations
+    ///
+    /// - D-2/D-3: the contract `options` (`seed_ratio` / `sequential` /
+    ///   `initial_seeding`) and `name` have no per-torrent analogue in
+    ///   librqbit 9.1.0 (`AddTorrentOptions` carries neither; the torrent name
+    ///   comes from the metadata). The contract fields are preserved and the
+    ///   mapping is documented here.
+    /// - Brief step 3 names `api.api_add_torrent`, but step 5 requires
+    ///   `AlreadyManaged` detection, which `api_add_torrent` hides - so
+    ///   `session.add_torrent` is called directly (the same future, with the
+    ///   observable `AddTorrentResponse` enum).
+    pub fn add_torrent(&self, request: &AddTorrentRequest) -> Result<String, EngineFailure> {
+        // 1. Contract validation first (parity: empty uri -> InvalidInput).
+        request
+            .validate()
+            .map_err(|error| EngineFailure::invalid_input(error.to_string()))?;
+
+        // R12(b): fresh ready-guard per operation.
+        let running = self.require_ready()?;
+
+        // 2. Source selection (brief step 2): an existing local file -> bytes;
+        // otherwise -> from_url (magnet / http(s) / path; librqbit parses it).
+        let uri = request.uri.as_str();
+        let add = if Path::new(uri).is_file() {
+            let bytes = std::fs::read(uri)
+                .map_err(|e| EngineFailure::io(format!("error reading torrent file {uri}: {e}")))?;
+            AddTorrent::from_bytes(bytes)
+        } else {
+            AddTorrent::from_url(uri.to_string())
+        };
+
+        // 3. Only `output_folder` maps from the contract (deviations D-2/D-3).
+        let opts = LibrqbitAddTorrentOptions {
+            output_folder: Some(request.save_path.clone()),
+            ..Default::default()
+        };
+
+        // 4. Run the add on the runtime, capped at METADATA_TIMEOUT.
+        //
+        // `tokio::time` is not in the workspace-pinned tokio feature set
+        // (`rt-multi-thread` only), but it IS enabled in the resolved graph
+        // (librqbit 9.1.0 -> axum -> tokio/time; verified with
+        // `cargo tree -e features -i tokio`). The `=9.1.0` pin makes the graph
+        // deterministic; if the feature ever disappeared this would fail to
+        // compile (loud, not silent). Follow-up: declare `time` in the
+        // workspace tokio features when Cargo.toml is in scope.
+        let session = running.session.clone();
+        let outcome = self.runtime.block_on(async {
+            tokio::time::timeout(METADATA_TIMEOUT, session.add_torrent(add, Some(opts))).await
+        });
+        let response = match outcome {
+            Ok(result) => result.map_err(|e| {
+                // Full anyhow chain ({:#}): add failures are often nested.
+                EngineFailure::unknown(format!("error adding torrent: {e:#}"))
+            })?,
+            Err(_elapsed) => {
+                return Err(EngineFailure::unknown(
+                    "infoHash не получен за 10s".to_string(),
+                ));
+            }
+        };
+
+        // 5-6. Match the `session.add_torrent` response (NOT api_add_torrent -
+        // see the method docs).
+        let info_hash = match response {
+            AddTorrentResponse::Added(_id, handle) => handle.shared().info_hash.as_string(),
+            AddTorrentResponse::AlreadyManaged(_id, _handle) => {
+                // StubEngine parity (stub_engine.rs
+                // duplicate_info_hash_rejected): the message must contain
+                // "already exists".
+                return Err(EngineFailure::invalid_input(
+                    "torrent with this infoHash already exists".to_string(),
+                ));
+            }
+            AddTorrentResponse::ListOnly(_list_only) => {
+                // Unreachable: list_only is never requested.
+                return Err(EngineFailure::unknown(
+                    "unexpected list-only add response".to_string(),
+                ));
+            }
+        };
+
+        if let Some(expected) = &request.info_hash
+            && !expected.eq_ignore_ascii_case(&info_hash)
+        {
+            // The torrent REMAINS added (no rollback; the brief does not
+            // require one) - the mismatch is reported, the state not undone.
+            return Err(EngineFailure::invalid_input(
+                "infoHash не соответствует torrent".to_string(),
+            ));
+        }
+
+        Ok(info_hash)
+    }
+
+    /// Lists every torrent as a contract status.
+    ///
+    /// `api_torrent_list` (with_stats: false) provides the torrent list; per
+    /// torrent, `api_torrent_details` fills files/name/output_folder (the list
+    /// entries carry `files: None`) and `mgr_handle(..).stats()` provides the
+    /// runtime stats (the details response never fills `stats`). The N+1
+    /// detail calls are acceptable: N is small (registry docs, task 4).
+    pub fn list_torrents(&self) -> Result<Vec<TorrentStatus>, EngineFailure> {
+        let running = self.require_ready()?;
+        let list = running.api.api_torrent_list();
+        let mut statuses = Vec::with_capacity(list.torrents.len());
+        for torrent in &list.torrents {
+            // Invariant: api_torrent_list_ext always sets id: Some(id)
+            // (librqbit 9.1.0 src/api.rs:215).
+            let id = torrent
+                .id
+                .expect("api_torrent_list_ext always sets the torrent id");
+            statuses.push(self.torrent_status_for(&running, id)?);
+        }
+        Ok(statuses)
+    }
+
+    /// Returns the status of the torrent with the given info hash.
+    ///
+    /// The registry (task 4) is rebuilt from the current list on every call
+    /// (stateless - no persistent cache): ids may change between sessions
+    /// (fastresume), the info hash is stable. Unknown hash ->
+    /// [`EngineFailure::not_found`].
+    pub fn torrent_status(&self, info_hash: &str) -> Result<TorrentStatus, EngineFailure> {
+        let running = self.require_ready()?;
+        let list = running.api.api_torrent_list();
+        let registry = HashRegistry::from_list(&list.torrents);
+        let id = registry
+            .get(info_hash)
+            .ok_or_else(|| EngineFailure::not_found(format!("torrent not found: {info_hash}")))?;
+        self.torrent_status_for(&running, id)
+    }
+
+    /// Assembles the contract status for one torrent id: full details
+    /// (files/name) via the Api facade + runtime stats via the managed handle.
+    fn torrent_status_for(
+        &self,
+        running: &RunningSession,
+        id: usize,
+    ) -> Result<TorrentStatus, EngineFailure> {
+        let idx = TorrentIdOrHash::Id(id);
+        let details = running.api.api_torrent_details(idx).map_err(|e| {
+            EngineFailure::unknown(format!("error reading torrent {id} details: {e}"))
+        })?;
+        let stats = running
+            .api
+            .mgr_handle(idx)
+            .map_err(|e| EngineFailure::unknown(format!("error reading torrent {id} stats: {e}")))?
+            .stats();
+        to_torrent_status(&details, &stats)
+    }
 }
 
 #[cfg(test)]
@@ -572,6 +757,307 @@ mod tests {
             .expect("start after fixing the persistence file");
         assert_eq!(engine.engine_status().state, EngineState::Ready);
 
+        engine.stop().expect("cleanup stop");
+    }
+
+    // ---------------------------------------------------------------------
+    // Task 6: torrent operations (add / list / status).
+    // ---------------------------------------------------------------------
+
+    use crate::models::{AddTorrentOptions, AddTorrentRequest, TorrentState};
+
+    /// Contract add options that pass validation (`seedRatio` finite and
+    /// non-negative). The librqbit adapter maps none of these fields
+    /// (deviations D-2/D-3), but the contract requires them to be present
+    /// and valid.
+    fn add_options() -> AddTorrentOptions {
+        AddTorrentOptions {
+            seed_ratio: 0.0,
+            sequential: false,
+            initial_seeding: false,
+        }
+    }
+
+    /// Builds an [`AddTorrentRequest`] with the given uri/name/save_path/
+    /// info_hash and valid default options.
+    fn add_request(
+        uri: String,
+        name: &str,
+        save_path: String,
+        info_hash: Option<String>,
+    ) -> AddTorrentRequest {
+        AddTorrentRequest {
+            info_hash,
+            uri,
+            name: name.to_string(),
+            save_path,
+            options: add_options(),
+        }
+    }
+
+    /// Creates a REAL `.torrent` file (via `librqbit::create_torrent`, R13
+    /// #12) from a tiny payload under `dirs` and returns
+    /// `(torrent file path, real lowercase info hash)`. The payload is 16
+    /// bytes, so the torrent holds one 16-byte file named `payload.bin`.
+    fn write_torrent_file(engine: &LibrqbitEngine, dirs: &TempDirs) -> (PathBuf, String) {
+        let payload = dirs.base.join("payload.bin");
+        std::fs::write(&payload, b"hello omp task 6").expect("write payload");
+        let created = engine
+            .runtime
+            .block_on(async {
+                // BlockingSpawner needs a current runtime handle -> build it
+                // inside block_on (R13 #12).
+                let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
+                librqbit::create_torrent(
+                    &payload,
+                    librqbit::CreateTorrentOptions::default(),
+                    &spawner,
+                )
+                .await
+            })
+            .expect("create_torrent");
+        let expected_hash = created.info_hash().as_string();
+        // Id20::as_string is hex::encode -> lowercase (R13).
+        assert_eq!(expected_hash, expected_hash.to_ascii_lowercase());
+        let torrent_path = dirs.base.join("payload.torrent");
+        std::fs::write(&torrent_path, created.as_bytes().expect("torrent bytes"))
+            .expect("write .torrent file");
+        (torrent_path, expected_hash)
+    }
+
+    #[test]
+    fn add_magnet_offline_reports_peer_resolution_error() {
+        // DEVIATION from the brief's test (a) - see the task report. The brief
+        // expected a magnet add to return the real hash + a state. Observed
+        // reality (librqbit 9.1.0 src/session.rs:1267-1270): in the offline
+        // test profile (dht: None, disable_trackers: true) a metadata-less
+        // torrent has NO peer source, so `session.add_torrent` fails BEFORE
+        // any registration with "no known way to resolve peers (no DHT, no
+        // trackers, no initial_peers)". The real-hash + observed-state
+        // requirement is pinned by the .torrent-bytes test below (the
+        // metadata-carrying path); this test pins the offline error mapping.
+        let dirs = TempDirs::new("add-magnet");
+        let engine = running_engine(&dirs);
+        let hash = "b".repeat(40);
+        let request = add_request(
+            format!("magnet:?xt=urn:btih:{hash}"),
+            "magnet-torrent",
+            dirs.base.join("downloads").to_string_lossy().into_owned(),
+            Some(hash),
+        );
+        let err = engine
+            .add_torrent(&request)
+            .expect_err("offline magnet add must fail");
+        assert_eq!(err.code, EngineErrorCode::Unknown);
+        assert!(
+            err.message.contains("no known way to resolve peers"),
+            "expected the librqbit peer-resolution error, got: {}",
+            err.message
+        );
+        // Nothing was added (the add failed before registration).
+        assert!(engine.list_torrents().expect("list").is_empty());
+        engine.stop().expect("cleanup stop");
+    }
+
+    #[test]
+    fn add_torrent_file_returns_real_hash_and_observed_state() {
+        let dirs = TempDirs::new("add-bytes");
+        let engine = running_engine(&dirs);
+        let (torrent_path, expected_hash) = write_torrent_file(&engine, &dirs);
+
+        let request = add_request(
+            torrent_path.to_string_lossy().into_owned(),
+            "payload",
+            dirs.base.join("downloads").to_string_lossy().into_owned(),
+            None,
+        );
+        let returned = engine.add_torrent(&request).expect("add .torrent file");
+        // The real, lowercase hash from librqbit (design variant (a)).
+        assert_eq!(returned, expected_hash);
+
+        // Observed state (R13 #13 - do NOT force). A freshly added offline
+        // .torrent evolves: at t~0 `Initializing { paused: false }` with
+        // total_bytes > 0 -> mapped `Checking`; by t~200ms `Live` -> mapped
+        // `Downloading` (stable offline: no peers, no error). Assert the
+        // observed set, plus the deterministic metadata fields.
+        let status = engine.torrent_status(&returned).expect("status");
+        assert_eq!(status.info_hash, expected_hash);
+        assert_eq!(status.name, "payload.bin");
+        assert!(
+            matches!(
+                status.state,
+                TorrentState::Checking | TorrentState::Downloading
+            ),
+            "expected Checking or Downloading (observed evolution), got {:?}",
+            status.state
+        );
+        assert_eq!(status.total_size_bytes, 16);
+        assert_eq!(status.progress_bytes, 0);
+        assert_eq!(status.progress, 0.0);
+        assert_eq!(status.files.len(), 1);
+        assert_eq!(status.files[0].path, "payload.bin");
+        assert_eq!(status.files[0].size_bytes, 16);
+        engine.stop().expect("cleanup stop");
+    }
+
+    #[test]
+    fn list_torrents_contains_added() {
+        let dirs = TempDirs::new("list");
+        let engine = running_engine(&dirs);
+        assert!(engine.list_torrents().expect("empty list").is_empty());
+
+        let (torrent_path, expected_hash) = write_torrent_file(&engine, &dirs);
+        let request = add_request(
+            torrent_path.to_string_lossy().into_owned(),
+            "payload",
+            dirs.base.join("downloads").to_string_lossy().into_owned(),
+            None,
+        );
+        engine.add_torrent(&request).expect("add");
+
+        let list = engine.list_torrents().expect("list");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].info_hash, expected_hash);
+        assert_eq!(list[0].name, "payload.bin");
+        assert_eq!(list[0].total_size_bytes, 16);
+        engine.stop().expect("cleanup stop");
+    }
+
+    #[test]
+    fn torrent_status_unknown_hash_not_found() {
+        let dirs = TempDirs::new("status-unknown");
+        let engine = running_engine(&dirs);
+        let err = engine
+            .torrent_status(&"a".repeat(40))
+            .expect_err("unknown hash must be NotFound");
+        assert_eq!(err.code, EngineErrorCode::NotFound);
+        assert!(
+            err.message.contains("torrent not found"),
+            "expected 'torrent not found', got: {}",
+            err.message
+        );
+        engine.stop().expect("cleanup stop");
+    }
+
+    #[test]
+    fn duplicate_torrent_rejected_with_already_exists() {
+        let dirs = TempDirs::new("duplicate");
+        let engine = running_engine(&dirs);
+        let (torrent_path, expected_hash) = write_torrent_file(&engine, &dirs);
+        let save_path = dirs.base.join("downloads").to_string_lossy().into_owned();
+
+        let first = add_request(
+            torrent_path.to_string_lossy().into_owned(),
+            "payload",
+            save_path.clone(),
+            None,
+        );
+        engine.add_torrent(&first).expect("first add");
+
+        // Second add of the same .torrent -> librqbit AlreadyManaged ->
+        // InvalidInput containing "already exists" (StubEngine parity,
+        // stub_engine.rs duplicate_info_hash_rejected lines 174-189).
+        let second = add_request(
+            torrent_path.to_string_lossy().into_owned(),
+            "payload",
+            save_path,
+            None,
+        );
+        let err = engine
+            .add_torrent(&second)
+            .expect_err("duplicate must fail");
+        assert_eq!(err.code, EngineErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("already exists"),
+            "expected 'already exists', got: {}",
+            err.message
+        );
+        // The list is unchanged (still exactly one torrent).
+        assert_eq!(engine.list_torrents().expect("list").len(), 1);
+        assert_eq!(expected_hash.len(), 40);
+        engine.stop().expect("cleanup stop");
+    }
+
+    #[test]
+    fn torrent_ops_when_stopped_return_engine_stopped() {
+        let dirs = TempDirs::new("ops-stopped");
+        let engine = running_engine(&dirs);
+        let (_torrent_path, hash) = write_torrent_file(&engine, &dirs);
+        engine.stop().expect("stop");
+
+        let request = add_request(
+            dirs.base
+                .join("payload.torrent")
+                .to_string_lossy()
+                .into_owned(),
+            "payload",
+            dirs.base.join("downloads").to_string_lossy().into_owned(),
+            None,
+        );
+        let err = engine.add_torrent(&request).expect_err("add while stopped");
+        assert_eq!(err.code, EngineErrorCode::EngineStopped);
+
+        let err = engine.list_torrents().expect_err("list while stopped");
+        assert_eq!(err.code, EngineErrorCode::EngineStopped);
+
+        let err = engine
+            .torrent_status(&hash)
+            .expect_err("status while stopped");
+        assert_eq!(err.code, EngineErrorCode::EngineStopped);
+    }
+
+    #[test]
+    fn add_torrent_empty_uri_invalid_input() {
+        let dirs = TempDirs::new("empty-uri");
+        let engine = running_engine(&dirs);
+        let request = add_request(
+            String::new(),
+            "payload",
+            dirs.base.join("downloads").to_string_lossy().into_owned(),
+            None,
+        );
+        let err = engine
+            .add_torrent(&request)
+            .expect_err("empty uri must fail");
+        assert_eq!(err.code, EngineErrorCode::InvalidInput);
+        // Rejected request adds nothing.
+        assert!(engine.list_torrents().expect("list").is_empty());
+        engine.stop().expect("cleanup stop");
+    }
+
+    #[test]
+    fn add_torrent_info_hash_mismatch_invalid_input() {
+        let dirs = TempDirs::new("mismatch");
+        let engine = running_engine(&dirs);
+        let (torrent_path, expected_hash) = write_torrent_file(&engine, &dirs);
+
+        // A 40-hex value guaranteed to differ from the real hash (flip the
+        // first character) - deterministic, never flaky.
+        let first = if expected_hash.starts_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        let wrong_hash = format!("{first}{}", &expected_hash[1..]);
+
+        let request = add_request(
+            torrent_path.to_string_lossy().into_owned(),
+            "payload",
+            dirs.base.join("downloads").to_string_lossy().into_owned(),
+            Some(wrong_hash),
+        );
+        let err = engine
+            .add_torrent(&request)
+            .expect_err("mismatched infoHash must fail");
+        assert_eq!(err.code, EngineErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("не соответствует"),
+            "expected the mismatch message, got: {}",
+            err.message
+        );
+        // No rollback: the torrent REMAINS added (the brief does not require
+        // undoing the add on a mismatch).
+        assert_eq!(engine.list_torrents().expect("list").len(), 1);
         engine.stop().expect("cleanup stop");
     }
 
