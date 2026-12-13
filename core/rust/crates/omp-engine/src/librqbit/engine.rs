@@ -142,6 +142,25 @@ pub struct LibrqbitEngine {
     offline: bool,
 }
 
+/// KW (PR #28 review): RAII guard that decrements `in_flight_adds` and
+/// notifies the drain condvar when the count reaches 0. Ensures the counter
+/// is released on ALL exit paths of an admitted add (success, error,
+/// timeout).
+struct InFlightGuard<'a> {
+    count: &'a Mutex<usize>,
+    condvar: &'a Condvar,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut count = self.count.lock().expect("in_flight_adds mutex poisoned");
+        *count -= 1;
+        if *count == 0 {
+            self.condvar.notify_all();
+        }
+    }
+}
+
 impl Default for LibrqbitEngine {
     fn default() -> Self {
         Self::new()
@@ -417,6 +436,55 @@ impl LibrqbitEngine {
         }
     }
 
+    /// KW (PR #28 review, deadlock follow-up): atomically ADMIT an add -
+    /// the readiness check, the in-flight counter increment and the session
+    /// capture all happen under ONE `inner` critical section.
+    ///
+    /// Why atomic: `stop()`/`initialize()` hold `inner` while draining (a
+    /// session replacement must not interleave with an admitting add). If
+    /// admission were split (increment the counter, THEN `require_ready()`),
+    /// a draining lifecycle call holding `inner` would block the add on
+    /// `inner` inside `require_ready()` while waiting for the counter the
+    /// add could then never decrement - a deadlock. An admitted add never
+    /// re-acquires `inner` (the rest of `add_torrent` drives the librqbit
+    /// future through the runtime only), so the drain always settles.
+    ///
+    /// Lock order: `inner` -> `in_flight_adds` (short, non-blocking).
+    /// `drain_in_flight_adds` follows the same order (it is called while
+    /// holding `inner`); no path acquires `inner` while holding
+    /// `in_flight_adds` (the guard's Drop locks only `in_flight_adds`).
+    fn admit_add(&self) -> Result<(RunningSession, InFlightGuard<'_>), EngineFailure> {
+        let state = self.lock();
+        if state.state != EngineState::Ready {
+            return Err(EngineFailure::engine_stopped(
+                "engine is not running".to_string(),
+            ));
+        }
+        // Invariant: Ready implies both handles are set (start sets them
+        // together; stop clears them together).
+        let session = state
+            .session
+            .clone()
+            .expect("Ready invariant: session handle is set");
+        let api = state
+            .api
+            .clone()
+            .expect("Ready invariant: api handle is set");
+        // Count as in-flight under the SAME lock, then arm the guard.
+        {
+            let mut count = self
+                .in_flight_adds
+                .lock()
+                .expect("in_flight_adds mutex poisoned");
+            *count += 1;
+        }
+        let guard = InFlightGuard {
+            count: &self.in_flight_adds,
+            condvar: &self.drain_condvar,
+        };
+        Ok((RunningSession { session, api }, guard))
+    }
+
     /// Adds a torrent (design lines 112-136, variant (a): sync-first, the
     /// real info hash from librqbit).
     ///
@@ -464,38 +532,13 @@ impl LibrqbitEngine {
         // for a DIFFERENT info-hash. This mutex closes that window.
         let _serial = self.add_serial.lock().expect("add_serial mutex poisoned");
 
-        // KW (PR #28 review): count this add as in-flight so `stop()` and
-        // `initialize()` can drain before stopping/replacing the session.
-        {
-            let mut count = self
-                .in_flight_adds
-                .lock()
-                .expect("in_flight_adds mutex poisoned");
-            *count += 1;
-        }
-
-        // Ensure the counter is decremented and condvar notified on ALL
-        // exit paths (success, error, timeout).
-        struct InFlightGuard<'a> {
-            count: &'a Mutex<usize>,
-            condvar: &'a Condvar,
-        }
-        impl Drop for InFlightGuard<'_> {
-            fn drop(&mut self) {
-                let mut count = self.count.lock().expect("in_flight_adds mutex poisoned");
-                *count -= 1;
-                if *count == 0 {
-                    self.condvar.notify_all();
-                }
-            }
-        }
-        let _guard = InFlightGuard {
-            count: &self.in_flight_adds,
-            condvar: &self.drain_condvar,
-        };
-
-        // R12(b): fresh ready-guard per operation.
-        let running = self.require_ready()?;
+        // KW (PR #28 review) + deadlock follow-up: admit the add ATOMICALLY
+        // under `inner` (readiness check + in-flight increment + session
+        // capture in one critical section - see `admit_add`). An admitted
+        // add never re-acquires `inner`, so `stop()`/`initialize()` can hold
+        // `inner` while draining without deadlocking against this add, and
+        // a lifecycle change can never interleave with an uncounted add.
+        let (running, _guard) = self.admit_add()?;
 
         // 2. Source selection (brief step 2): an existing local file -> bytes;
         // otherwise -> from_url (magnet / http(s) / path; librqbit parses it).
@@ -1245,6 +1288,58 @@ mod tests {
             .join()
             .expect("add thread panicked")
             .expect("add should succeed");
+    }
+
+    /// Deadlock regression (PR #28 review, follow-up on KW): an `add_torrent`
+    /// racing with `stop()` must ALWAYS settle.
+    ///
+    /// The previous (broken) admission - increment `in_flight_adds`, THEN
+    /// call `require_ready()` - deadlocked when `stop()` acquired `inner`
+    /// and drained while the add waited for `inner` inside `require_ready()`:
+    /// stop waited for a counter the add could then never decrement. The
+    /// atomic `admit_add` closes the window: an admitted add never
+    /// re-acquires `inner`, and an add arriving after the lifecycle change
+    /// sees the new state and is rejected with `engine_stopped`.
+    ///
+    /// NO sleep between spawning the add and calling `stop()` - the race IS
+    /// the point. Several iterations raise the chance of hitting both
+    /// outcomes (add admitted before stop -> drain path; add rejected after
+    /// stop -> stopped-state path). Both must settle: stop returns Ok, the
+    /// add succeeds or reports `engine_stopped` - never hangs.
+    #[test]
+    fn add_racing_with_stop_always_settles() {
+        for iteration in 0..5 {
+            let dirs = TempDirs::new("add-stop-race");
+            let engine = std::sync::Arc::new(running_engine(&dirs));
+            let (torrent_path, _hash) = {
+                let engine_ref = &*engine;
+                write_torrent_file(engine_ref, &dirs)
+            };
+
+            let engine_ref = std::sync::Arc::clone(&engine);
+            let torrent_path_clone = torrent_path.to_string_lossy().into_owned();
+            let save_path = dirs.base.join("downloads").to_string_lossy().into_owned();
+            let add_handle = std::thread::spawn(move || {
+                let request = add_request(torrent_path_clone, "payload", save_path, None);
+                engine_ref.add_torrent(&request)
+            });
+
+            // Race stop() against the add with NO sleep.
+            engine.stop().expect("stop must settle");
+
+            let add_result = add_handle
+                .join()
+                .expect("add thread must settle (no deadlock)");
+            // Both outcomes are correct: admitted before the lifecycle
+            // change (success), or rejected after it (engine_stopped).
+            if let Err(e) = add_result {
+                assert_eq!(
+                    e.code,
+                    EngineErrorCode::EngineStopped,
+                    "iteration {iteration}: unexpected add failure: {e:?}",
+                );
+            }
+        }
     }
 
     /// KX (PR #28 review): concurrent `add_torrent` calls are serialized to
