@@ -7,4 +7,5 @@
 //! build on these.
 
 pub mod error;
+pub mod events;
 pub mod state_map;
