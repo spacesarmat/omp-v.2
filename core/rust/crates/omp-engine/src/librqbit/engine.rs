@@ -47,11 +47,12 @@ use crate::models::{AddTorrentRequest, EngineState, EngineStatus, TorrentStatus,
 // CPU ~90-98% of one core, RAM ~38 MB with librqbit defaults). All three
 // are BELOW the librqbit 9.1.0 defaults (concurrent init default 3,
 // blocking-thread default 8, per-torrent peer limit default 128). FINALIZED
-// by the plan task 15 device measurement (S21, 2026-12-13, feature-on .so,
-// 5-minute active Ubuntu-ISO download window): ~30-58% of one core (mean
-// ~44%) vs the ~90-98% spike baseline, native heap +15 MB then plateau
-// (~99.7 MB; app-wide PSS ~238 MB), battery flat at 79%. Values confirmed
-// as final; full evidence in task-15-report.md.
+// by the plan task 15 device measurement (S21 Ultra, Android 15, 2026-12-13,
+// feature-on .so, 5-minute active Ubuntu-ISO download window): CPU mean
+// ~48-65% of one core across 3 runs (47.6 / 64.1 / 57.1%; interval peaks up
+// to 100% at 35+ MB/s) vs the ~90-98% spike baseline, native heap +10-17 MB
+// then plateau, battery flat at 79%. Values confirmed as final; full
+// evidence in task-15-report.md.
 const CONCURRENT_INIT_LIMIT: usize = 2;
 const RUNTIME_WORKER_THREADS: usize = 2;
 const PEER_LIMIT_PER_TORRENT: usize = 50;

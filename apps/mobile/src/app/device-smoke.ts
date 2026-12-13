@@ -449,11 +449,14 @@ export async function runRestoreSmoke(
  * condition for the spike baselines (native RAM ~32.6/38 MB, CPU ~90-98% of
  * one core, battery flat 79%; 2026-12-11 report §3.7).
  *
- * `add` is idempotent for an already-persisted torrent (librqbit returns the
- * existing one), so this run measures download+DHT load, not a metadata
- * fetch. Every 30 s the torrent status is logged (`[omp-smoke] load-sample`)
- * as evidence that the load window is real. The engine is stopped at the end
- * (clean exit); failures still run the stop step best-effort.
+ * On a CLEAN session `add` performs the full metadata fetch + download; on
+ * a DIRTY session (the torrent is already persisted) the re-add returns
+ * `AlreadyManaged` -> `InvalidInput`, the `add` step fails, and the load
+ * window still proceeds by sampling the persisted torrent via the known
+ * `SMOKE_INFO_HASH` fallback. Every 30 s the torrent status is logged
+ * (`[omp-smoke] load-sample`) as evidence that the load window is real.
+ * The engine is stopped at the end (clean exit); failures still run the
+ * stop step best-effort.
  */
 export async function runSustainedSmoke(
   options: {
