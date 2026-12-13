@@ -87,9 +87,10 @@ approved владельцем 2026-12-12). Sync-first: все librqbit-futures �
   сессию (fastresume восстанавливает состояние — сессия не resumable после
   `stop()`);
 - torrent-операции вне `Ready` → `EngineStopped` (ready-guard);
-- `add_torrent`: add-future ограничен `METADATA_TIMEOUT` = 10 s (дизайн,
-  вариант (a)): по истечении future дропается, вызывающий получает
-  `unknown`;
+- `add_torrent`: add-future ограничен `METADATA_TIMEOUT` = 180 s (дизайн,
+  вариант (a); значение зафиксировано 2026-12-13 по device-замеру задачи 15 —
+  вариативность DHT-латентности, cold-спайк ~2 мин): по истечении future
+  дропается, вызывающий получает `unknown`;
 - `engine_status`: state + message (в `Error` — сообщение последней ошибки);
   не паникует никогда.
 

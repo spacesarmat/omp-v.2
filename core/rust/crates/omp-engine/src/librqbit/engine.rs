@@ -68,9 +68,8 @@ const PEER_LIMIT_PER_TORRENT: usize = 50;
 /// (DHT latency variance), and the phase-3 spike measured a cold DHT
 /// bootstrap of ~2 min (148 nodes) before metadata. 180 s covers the cold
 /// spike case with ~50% margin while still bounding a pathological wait.
-/// NOTE: the timeout error message in `add_torrent` below still names "10s"
-/// (stale after this finalization; it is Cyrillic text, so changing it
-/// requires the owner byte-protocol - tracked as a follow-up).
+/// The timeout error message in `add_torrent` was updated together with this
+/// finalization (owner byte-protocol, 2026-12-13).
 const METADATA_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Engine configuration for the librqbit adapter (mirrors the contract
@@ -385,9 +384,9 @@ impl LibrqbitEngine {
     ///    src/api.rs:385-405), hiding the duplicate signal that the
     ///    StubEngine-parity test requires;
     /// 4. the add future resolves magnet metadata internally; it is capped at
-    ///    [`METADATA_TIMEOUT`] (10 s) - on expiry the future is dropped and
-    ///    `EngineFailure::unknown("infoHash не получен за 10s")` is returned
-    ///    (design variant (a));
+    ///    [`METADATA_TIMEOUT`] (180 s) - on expiry the future is dropped and
+    ///    `EngineFailure::unknown("infoHash metadata not received within 180s")`
+    ///    is returned (design variant (a));
     /// 5. `AlreadyManaged` -> `InvalidInput` whose message contains
     ///    "already exists" (StubEngine parity);
     /// 6. a set `request.info_hash` that differs from the real hash ->
@@ -451,7 +450,7 @@ impl LibrqbitEngine {
             })?,
             Err(_elapsed) => {
                 return Err(EngineFailure::unknown(
-                    "infoHash не получен за 10s".to_string(),
+                    "infoHash metadata not received within 180s".to_string(),
                 ));
             }
         };

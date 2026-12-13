@@ -19,7 +19,8 @@ ADR-026). План R0 (`docs/superpowers/plans/2026-12-11-rust-engine-plan.md`):
 librqbit на устройстве (завершена, PR #24, verdict GO); Фаза 4 ч.1 —
 UniFFI FFI-контур (`omp-ffi`, Kotlin bindings, TurboModule-обёртка,
 план `docs/superpowers/plans/2026-12-11-rust-ffi-phase4.md`); сам
-torrent-функционал (librqbit-адаптер) — Фаза 5.
+torrent-функционал (librqbit-адаптер) — Фаза 5 (завершена 2026-12-13:
+`core/rust/crates/omp-engine/src/librqbit/`, feature `librqbit`, device smoke S21 Ultra).
 
 ## Scope
 

@@ -180,8 +180,8 @@ test).
 - [x] событийный мост polling → envelope (задача 12);
 - [x] валидация конфига/payload контрактными валидаторами;
 - [x] docs: ADR-027 + Module-док (задача 13);
-- [ ] wiring в composition root (задача 14);
-- [ ] device smoke S21 (задача 15).
+- [x] wiring в composition root (задача 14);
+- [x] device smoke S21 (задача 15) — S21 Ultra, Android 15, 2026-12-13.
 
 ## Related ADRs
 

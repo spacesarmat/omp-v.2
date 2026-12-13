@@ -153,6 +153,12 @@ bindings, cross-сборка .so + анализ ELF/символов. НЕ ве�
 компиляция Kotlin, загрузка .so на устройстве, JNI-вызовы — всё это
 смoke-задачи после `apps/mobile`.
 
+**Обновление 2026-12-13 (Фаза 5, задача 15):** device-смoke выполнен на
+`R5CR102C5AA` (SM-G998B, Android 15): stage 1 — StubEngine-контур при feature
+`librqbit` OFF (lifecycle 15/15, crash-free); stage 2 — реальный librqbit-адаптер
+при feature ON (add → metadata 2.2–3.5 s, fastresume, lifecycle 15/15 + restore 7/7 +
+sustained 10/10). Компиляция Kotlin, загрузка .so, JNI-вызовы — верифицированы.
+
 ## Команды (воспроизводимость)
 
 Регенерация Kotlin bindings (рабочий каталог `core/rust/`, Windows host):
