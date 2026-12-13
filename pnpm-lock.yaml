@@ -310,6 +310,21 @@ importers:
 
   core/diagnostics: {}
 
+  core/engine-manager:
+    dependencies:
+      '@omp/diagnostics':
+        specifier: workspace:*
+        version: link:../diagnostics
+      '@omp/event-bus':
+        specifier: workspace:*
+        version: link:../event-bus
+      '@omp/event-contracts':
+        specifier: workspace:*
+        version: link:../../contracts/events
+      '@omp/torrent-engine-contracts':
+        specifier: workspace:*
+        version: link:../../contracts/torrent-engine
+
   core/event-bus:
     dependencies:
       '@omp/diagnostics':
