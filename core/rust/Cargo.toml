@@ -21,4 +21,4 @@ rust-version = "1.100.1"
 # librqbit, but the Phase 5 adapter runs its own runtime, so it is pinned here.
 [workspace.dependencies]
 librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
