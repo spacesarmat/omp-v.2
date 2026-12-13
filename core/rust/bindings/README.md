@@ -56,21 +56,32 @@ skips the per-method checksum comparison in `src:` mode
 parsing), so src-mode output declares the checksum externals but never calls
 them. Library-mode output includes `uniffiCheckApiChecksums(this)` in
 `IntegrityCheckingUniffiLib.init`, making the stale-library guarantee below
-real (CodeRabbit PR #25, thread 1). Checksums are signature-derived and
-identical for the host `.dll` and the Android `.so` built from the same
-code. Side effect: the crate-level doc header (`lib.rs` `//!` docs) appears
-only in src-mode output; the committed file is library-mode output.
+real (CodeRabbit PR #25, thread 1). Checksums are derived from the full
+signature metadata *including the docstring* (`uniffi_macros` 0.33.0
+`src/fnsig.rs:367-382`: the constructor buffer ends with
+`.concat_long_str(#docstring)`; the checksum is an FNV hash of that buffer,
+`uniffi_meta` 0.33.0 `src/metadata.rs:83-101`) — a doc-comment edit alone
+moves the checksum. They are identical for the host `.dll` and the Android
+`.so` built from the same code. Side effect: the crate-level doc header
+(`lib.rs` `//!` docs) appears only in src-mode output; the committed file
+is library-mode output.
 
-Optional formatting (what was applied to the committed file):
+Optional formatting:
 
 ```pwsh
 java -jar ktlint.jar -F bindings/kotlin/uniffi/omp_ffi/omp_ffi.kt
 ```
 
-Note: ktlint 2.0.0 reports some non-auto-fixable style findings on the
-generated templates (spacing/ordering rules); they are inherent to
-uniffi's Kotlin output and were left as-is. Formatting is cosmetic — the
-generated file is functionally identical with or without it.
+Note: the committed file is the **raw** `uniffi-bindgen` output. The
+2026-12-13 refresh (plan Task 14, R18-CARRY) ran on a host without ktlint
+2.0.0, so no formatting pass was applied; the previously committed version
+had been `ktlint -F`-formatted. The two differ cosmetically only (rewrap,
+spacing, trailing commas, import order) and are functionally identical.
+Keeping the artifact byte-identical to the plain regeneration commands
+above is deliberate: the bindings guard (regenerate into a temp dir, then
+diff) then passes without a formatting step. ktlint 2.0.0 also reports
+some non-auto-fixable style findings on the generated templates
+(spacing/ordering rules); they are inherent to uniffi's Kotlin output.
 
 ## Native library
 
