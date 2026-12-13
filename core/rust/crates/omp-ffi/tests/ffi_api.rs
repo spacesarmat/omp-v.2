@@ -4,6 +4,16 @@
 //! bindings) is verified in plan Task 5; these tests pin the contract the
 //! scaffolding exposes: every method delegates 1:1 to the backend.
 
+#![cfg(not(feature = "librqbit"))]
+
+// These tests pin StubEngine-specific behavior through RustEngine::new()
+// (Android absolute paths, Queued state, placeholder-hash echo). After the
+// Phase 5 task 8 swap, the feature-ON configuration constructs
+// LibrqbitBackend, where these expectations do not hold (and start() would
+// create a real session = network). Feature-OFF keeps the full Phase 4
+// surface pin; feature-ON surface coverage lives in tests/librqbit_engine.rs
+// (task 9) + the wrapper unit tests in librqbit_backend.rs.
+
 use omp_ffi::api::RustEngine;
 use omp_ffi::error::FfiError;
 use omp_ffi::types::{

@@ -56,6 +56,10 @@ yarn-error.log
 # Bundle artifact
 *.jsbundle
 
+# Native .so libraries (built by core/rust/build-android-ffi.ps1,
+# plan Task 14; committed bindings live in core/rust/bindings/)
+jniLibs/
+
 # Ruby / CocoaPods
 **/Pods/
 /vendor/bundle/

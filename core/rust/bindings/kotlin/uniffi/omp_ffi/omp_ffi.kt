@@ -17,20 +17,20 @@ package uniffi.omp_ffi
 // compile the Rust component. The easiest way to ensure this is to bundle the Kotlin
 // helpers directly inline like we're doing here.
 
-import com.sun.jna.Callback
-import com.sun.jna.IntegerType
 import com.sun.jna.Library
+import com.sun.jna.IntegerType
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.Structure
+import com.sun.jna.Callback
 import com.sun.jna.ptr.*
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 // This is a helper for safely working with byte buffers returned from the Rust code.
 // A rust-owned buffer is represented by its capacity, its current length, and a
@@ -44,41 +44,29 @@ open class RustBuffer : Structure() {
     // Note: `capacity` and `len` are actually `ULong` values, but JVM only supports signed values.
     // When dealing with these fields, make sure to call `toULong()`.
     @JvmField var capacity: Long = 0
-
     @JvmField var len: Long = 0
-
     @JvmField var data: Pointer? = null
 
-    class ByValue :
-        RustBuffer(),
-        Structure.ByValue
+    class ByValue: RustBuffer(), Structure.ByValue
+    class ByReference: RustBuffer(), Structure.ByReference
 
-    class ByReference :
-        RustBuffer(),
-        Structure.ByReference
-
-    internal fun setValue(other: RustBuffer) {
+   internal fun setValue(other: RustBuffer) {
         capacity = other.capacity
         len = other.len
         data = other.data
     }
 
     companion object {
-        internal fun alloc(size: ULong = 0UL) =
-            uniffiRustCall { status ->
-                // Note: need to convert the size to a `Long` value to make this work with JVM.
-                UniffiLib.ffi_omp_ffi_rustbuffer_alloc(size.toLong(), status)
-            }.also {
-                if (it.data == null) {
-                    throw RuntimeException("RustBuffer.alloc() returned null data pointer (size=$size)")
-                }
-            }
+        internal fun alloc(size: ULong = 0UL) = uniffiRustCall() { status ->
+            // Note: need to convert the size to a `Long` value to make this work with JVM.
+            UniffiLib.ffi_omp_ffi_rustbuffer_alloc(size.toLong(), status)
+        }.also {
+            if(it.data == null) {
+               throw RuntimeException("RustBuffer.alloc() returned null data pointer (size=${size})")
+           }
+        }
 
-        internal fun create(
-            capacity: ULong,
-            len: ULong,
-            data: Pointer?,
-        ): RustBuffer.ByValue {
+        internal fun create(capacity: ULong, len: ULong, data: Pointer?): RustBuffer.ByValue {
             var buf = RustBuffer.ByValue()
             buf.capacity = capacity.toLong()
             buf.len = len.toLong()
@@ -86,10 +74,9 @@ open class RustBuffer : Structure() {
             return buf
         }
 
-        internal fun free(buf: RustBuffer.ByValue) =
-            uniffiRustCall { status ->
-                UniffiLib.ffi_omp_ffi_rustbuffer_free(buf, status)
-            }
+        internal fun free(buf: RustBuffer.ByValue) = uniffiRustCall() { status ->
+            UniffiLib.ffi_omp_ffi_rustbuffer_free(buf, status)
+        }
     }
 
     @Suppress("TooGenericExceptionThrown")
@@ -108,12 +95,9 @@ open class RustBuffer : Structure() {
 @Structure.FieldOrder("len", "data")
 internal open class ForeignBytes : Structure() {
     @JvmField var len: Int = 0
-
     @JvmField var data: Pointer? = null
 
-    class ByValue :
-        ForeignBytes(),
-        Structure.ByValue
+    class ByValue : ForeignBytes(), Structure.ByValue
 }
 
 // Converter for `&[u8]` / `[ByRef] bytes` AND `&mut [u8]` / `[ByMutRef] bytes`
@@ -146,14 +130,7 @@ internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, Forei
         // Zero-length direct buffers: skip getDirectBufferPointer (platform-variable behavior)
         // and pass null. The Rust side treats (null, 0) as &[].
         // getDirectBufferPointer ignores position(), so offset the pointer by it.
-        fb.data =
-            if (remaining == 0) {
-                null
-            } else {
-                com.sun.jna.Native
-                    .getDirectBufferPointer(value)
-                    ?.share(value.position().toLong())
-            }
+        fb.data = if (remaining == 0) null else com.sun.jna.Native.getDirectBufferPointer(value)?.share(value.position().toLong())
         return fb
     }
 
@@ -161,24 +138,14 @@ internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, Forei
         error("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
 
     override fun read(buf: java.nio.ByteBuffer): java.nio.ByteBuffer =
-        error(
-            "ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.",
-        )
+        error("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
 
-    override fun write(
-        value: java.nio.ByteBuffer,
-        buf: java.nio.ByteBuffer,
-    ): Unit =
-        error(
-            "ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.",
-        )
+    override fun write(value: java.nio.ByteBuffer, buf: java.nio.ByteBuffer): Unit =
+        error("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
 
     override fun allocationSize(value: java.nio.ByteBuffer): ULong =
-        error(
-            "ByRef bytes have no RustBuffer allocation size: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.",
-        )
+        error("ByRef bytes have no RustBuffer allocation size: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
 }
-
 /**
  * The FfiConverter interface handles converter types to and from the FFI
  *
@@ -208,10 +175,7 @@ public interface FfiConverter<KotlinType, FfiType> {
     fun allocationSize(value: KotlinType): ULong
 
     // Write a Kotlin type to a `ByteBuffer`
-    fun write(
-        value: KotlinType,
-        buf: ByteBuffer,
-    )
+    fun write(value: KotlinType, buf: ByteBuffer)
 
     // Lower a value into a `RustBuffer`
     //
@@ -222,10 +186,9 @@ public interface FfiConverter<KotlinType, FfiType> {
     fun lowerIntoRustBuffer(value: KotlinType): RustBuffer.ByValue {
         val rbuf = RustBuffer.alloc(allocationSize(value))
         try {
-            val bbuf =
-                rbuf.data!!.getByteBuffer(0, rbuf.capacity).also {
-                    it.order(ByteOrder.BIG_ENDIAN)
-                }
+            val bbuf = rbuf.data!!.getByteBuffer(0, rbuf.capacity).also {
+                it.order(ByteOrder.BIG_ENDIAN)
+            }
             write(value, bbuf)
             rbuf.writeField("len", bbuf.position().toLong())
             return rbuf
@@ -242,11 +205,11 @@ public interface FfiConverter<KotlinType, FfiType> {
     fun liftFromRustBuffer(rbuf: RustBuffer.ByValue): KotlinType {
         val byteBuf = rbuf.asByteBuffer()!!
         try {
-            val item = read(byteBuf)
-            if (byteBuf.hasRemaining()) {
-                throw RuntimeException("junk remaining in buffer after lifting, something is very wrong!!")
-            }
-            return item
+           val item = read(byteBuf)
+           if (byteBuf.hasRemaining()) {
+               throw RuntimeException("junk remaining in buffer after lifting, something is very wrong!!")
+           }
+           return item
         } finally {
             RustBuffer.free(rbuf)
         }
@@ -258,9 +221,8 @@ public interface FfiConverter<KotlinType, FfiType> {
  *
  * @suppress
  */
-public interface FfiConverterRustBuffer<KotlinType> : FfiConverter<KotlinType, RustBuffer.ByValue> {
+public interface FfiConverterRustBuffer<KotlinType>: FfiConverter<KotlinType, RustBuffer.ByValue> {
     override fun lift(value: RustBuffer.ByValue) = liftFromRustBuffer(value)
-
     override fun lower(value: KotlinType) = lowerIntoRustBuffer(value)
 }
 // A handful of classes and functions to support the generated data structures.
@@ -273,24 +235,24 @@ internal const val UNIFFI_CALL_UNEXPECTED_ERROR = 2.toByte()
 @Structure.FieldOrder("code", "error_buf")
 internal open class UniffiRustCallStatus : Structure() {
     @JvmField var code: Byte = 0
-
     @JvmField var error_buf: RustBuffer.ByValue = RustBuffer.ByValue()
 
-    class ByValue :
-        UniffiRustCallStatus(),
-        Structure.ByValue
+    class ByValue: UniffiRustCallStatus(), Structure.ByValue
 
-    fun isSuccess(): Boolean = code == UNIFFI_CALL_SUCCESS
+    fun isSuccess(): Boolean {
+        return code == UNIFFI_CALL_SUCCESS
+    }
 
-    fun isError(): Boolean = code == UNIFFI_CALL_ERROR
+    fun isError(): Boolean {
+        return code == UNIFFI_CALL_ERROR
+    }
 
-    fun isPanic(): Boolean = code == UNIFFI_CALL_UNEXPECTED_ERROR
+    fun isPanic(): Boolean {
+        return code == UNIFFI_CALL_UNEXPECTED_ERROR
+    }
 
     companion object {
-        fun create(
-            code: Byte,
-            errorBuf: RustBuffer.ByValue,
-        ): UniffiRustCallStatus.ByValue {
+        fun create(code: Byte, errorBuf: RustBuffer.ByValue): UniffiRustCallStatus.ByValue {
             val callStatus = UniffiRustCallStatus.ByValue()
             callStatus.code = code
             callStatus.error_buf = errorBuf
@@ -299,9 +261,7 @@ internal open class UniffiRustCallStatus : Structure() {
     }
 }
 
-class InternalException(
-    message: String,
-) : kotlin.Exception(message)
+class InternalException(message: String) : kotlin.Exception(message)
 
 /**
  * Each top-level error class has a companion object that can lift the error from the call status's rust buffer
@@ -309,7 +269,7 @@ class InternalException(
  * @suppress
  */
 interface UniffiRustCallStatusErrorHandler<E> {
-    fun lift(error_buf: RustBuffer.ByValue): E
+    fun lift(error_buf: RustBuffer.ByValue): E;
 }
 
 /**
@@ -338,13 +298,9 @@ internal object UniffiRustCallStatusBuffer {
     private val size: Int = UniffiRustCallStatus().size()
 
     // Not `ThreadLocal.withInitial`, which needs Android API level 26.
-    private val buffer =
-        object : ThreadLocal<com.sun.jna.Memory>() {
-            override fun initialValue() =
-                com.sun.jna
-                    .Memory(size.toLong())
-                    .also { it.clear() }
-        }
+    private val buffer = object : ThreadLocal<com.sun.jna.Memory>() {
+        override fun initialValue() = com.sun.jna.Memory(size.toLong()).also { it.clear() }
+    }
 
     // get() is nullable on some platforms (Android) and not on others (JDK).
     // `!!` ensures it works in both environments.
@@ -368,10 +324,7 @@ internal object UniffiRustCallStatusBuffer {
 // Call a rust function that returns a Result<>.  Pass in the Error class companion that corresponds to the Err
 //
 // `callback` receives a pointer to the `RustCallStatus` to pass to the FFI function.
-private inline fun <U, E : kotlin.Exception> uniffiRustCallWithError(
-    errorHandler: UniffiRustCallStatusErrorHandler<E>,
-    callback: (Pointer) -> U,
-): U {
+private inline fun <U, E: kotlin.Exception> uniffiRustCallWithError(errorHandler: UniffiRustCallStatusErrorHandler<E>, callback: (Pointer) -> U): U {
     val status = UniffiRustCallStatusBuffer.get()
     val return_value = callback(status)
     // `code` is the first field, a single byte.
@@ -382,10 +335,7 @@ private inline fun <U, E : kotlin.Exception> uniffiRustCallWithError(
 }
 
 // Throw the exception for a failed call's UniffiRustCallStatus
-private fun <E : kotlin.Exception> uniffiHandleCallError(
-    errorHandler: UniffiRustCallStatusErrorHandler<E>,
-    status: UniffiRustCallStatus,
-): Nothing {
+private fun<E: kotlin.Exception> uniffiHandleCallError(errorHandler: UniffiRustCallStatusErrorHandler<E>, status: UniffiRustCallStatus): Nothing {
     if (status.isError()) {
         throw errorHandler.lift(status.error_buf)
     } else if (status.isPanic()) {
@@ -407,7 +357,7 @@ private fun <E : kotlin.Exception> uniffiHandleCallError(
  *
  * @suppress
  */
-object UniffiNullRustCallStatusErrorHandler : UniffiRustCallStatusErrorHandler<InternalException> {
+object UniffiNullRustCallStatusErrorHandler: UniffiRustCallStatusErrorHandler<InternalException> {
     override fun lift(error_buf: RustBuffer.ByValue): InternalException {
         RustBuffer.free(error_buf)
         return InternalException("Unexpected CALL_ERROR")
@@ -415,53 +365,44 @@ object UniffiNullRustCallStatusErrorHandler : UniffiRustCallStatusErrorHandler<I
 }
 
 // Call a rust function that returns a plain value
-private inline fun <U> uniffiRustCall(callback: (Pointer) -> U): U = uniffiRustCallWithError(UniffiNullRustCallStatusErrorHandler, callback)
+private inline fun <U> uniffiRustCall(callback: (Pointer) -> U): U {
+    return uniffiRustCallWithError(UniffiNullRustCallStatusErrorHandler, callback)
+}
 
-internal inline fun <T> uniffiTraitInterfaceCall(
+internal inline fun<T> uniffiTraitInterfaceCall(
     callStatus: UniffiRustCallStatus,
     makeCall: () -> T,
     writeReturn: (T) -> Unit,
 ) {
     try {
         writeReturn(makeCall())
-    } catch (e: kotlin.Throwable) {
-        val err =
-            try {
-                e.stackTraceToString()
-            } catch (_: Throwable) {
-                ""
-            }
+    } catch(e: kotlin.Throwable) {
+        val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
         callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
         callStatus.error_buf = FfiConverterString.lower(err)
     }
 }
 
-internal inline fun <T, reified E : Throwable> uniffiTraitInterfaceCallWithError(
+internal inline fun<T, reified E: Throwable> uniffiTraitInterfaceCallWithError(
     callStatus: UniffiRustCallStatus,
     makeCall: () -> T,
     writeReturn: (T) -> Unit,
-    lowerError: (E) -> RustBuffer.ByValue,
+    lowerError: (E) -> RustBuffer.ByValue
 ) {
     try {
         writeReturn(makeCall())
-    } catch (e: kotlin.Throwable) {
+    } catch(e: kotlin.Throwable) {
         if (e is E) {
             callStatus.code = UNIFFI_CALL_ERROR
             callStatus.error_buf = lowerError(e)
         } else {
-            val err =
-                try {
-                    e.stackTraceToString()
-                } catch (_: Throwable) {
-                    ""
-                }
+            val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
             callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
             callStatus.error_buf = FfiConverterString.lower(err)
         }
     }
 }
-
-// Initial value and increment amount for handles.
+// Initial value and increment amount for handles. 
 // These ensure that Kotlin-generated handles always have the lowest bit set
 private const val UNIFFI_HANDLEMAP_INITIAL = 1.toLong()
 private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
@@ -469,13 +410,10 @@ private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
 // Map handles to objects
 //
 // This is used pass an opaque 64-bit handle representing a foreign object to the Rust code.
-internal class UniffiHandleMap<T : Any> {
+internal class UniffiHandleMap<T: Any> {
     private val map = ConcurrentHashMap<Long, T>()
-
-    // Start
-    private val counter =
-        java.util.concurrent.atomic
-            .AtomicLong(UNIFFI_HANDLEMAP_INITIAL)
+    // Start 
+    private val counter = java.util.concurrent.atomic.AtomicLong(UNIFFI_HANDLEMAP_INITIAL)
 
     val size: Int
         get() = map.size
@@ -494,10 +432,14 @@ internal class UniffiHandleMap<T : Any> {
     }
 
     // Get an object from the handle map
-    fun get(handle: Long): T = map.get(handle) ?: throw InternalException("UniffiHandleMap.get: Invalid handle")
+    fun get(handle: Long): T {
+        return map.get(handle) ?: throw InternalException("UniffiHandleMap.get: Invalid handle")
+    }
 
     // Remove an entry from the handlemap and get the Kotlin object back
-    fun remove(handle: Long): T = map.remove(handle) ?: throw InternalException("UniffiHandleMap: Invalid handle")
+    fun remove(handle: Long): T {
+        return map.remove(handle) ?: throw InternalException("UniffiHandleMap: Invalid handle")
+    }
 }
 
 // Contains loading, initialization code,
@@ -513,24 +455,18 @@ private fun findLibraryName(componentName: String): String {
 
 // Define FFI callback types
 internal interface UniffiRustFutureContinuationCallback : com.sun.jna.Callback {
-    fun callback(
-        `data`: Long,
-        `pollResult`: Byte,
-    )
+    fun callback(`data`: Long,`pollResult`: Byte,)
 }
-
 internal interface UniffiForeignFutureDroppedCallback : com.sun.jna.Callback {
-    fun callback(`handle`: Long)
+    fun callback(`handle`: Long,)
 }
-
 internal interface UniffiCallbackInterfaceFree : com.sun.jna.Callback {
-    fun callback(`handle`: Long)
+    fun callback(`handle`: Long,)
 }
-
 internal interface UniffiCallbackInterfaceClone : com.sun.jna.Callback {
-    fun callback(`handle`: Long): Long
+    fun callback(`handle`: Long,)
+    : Long
 }
-
 @Structure.FieldOrder("handle", "free")
 internal open class UniffiForeignFutureDroppedCallbackStruct(
     @JvmField internal var `handle`: Long = 0.toLong(),
@@ -539,15 +475,14 @@ internal open class UniffiForeignFutureDroppedCallbackStruct(
     class UniffiByValue(
         `handle`: Long = 0.toLong(),
         `free`: UniffiForeignFutureDroppedCallback? = null,
-    ) : UniffiForeignFutureDroppedCallbackStruct(`handle`, `free`),
-        Structure.ByValue
+    ): UniffiForeignFutureDroppedCallbackStruct(`handle`,`free`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureDroppedCallbackStruct) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureDroppedCallbackStruct) {
         `handle` = other.`handle`
         `free` = other.`free`
     }
-}
 
+}
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultU8(
     @JvmField internal var `returnValue`: Byte = 0.toByte(),
@@ -556,22 +491,17 @@ internal open class UniffiForeignFutureResultU8(
     class UniffiByValue(
         `returnValue`: Byte = 0.toByte(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultU8(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultU8(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultU8) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU8) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteU8 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultU8.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU8.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultI8(
     @JvmField internal var `returnValue`: Byte = 0.toByte(),
@@ -580,22 +510,17 @@ internal open class UniffiForeignFutureResultI8(
     class UniffiByValue(
         `returnValue`: Byte = 0.toByte(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultI8(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultI8(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultI8) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI8) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteI8 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultI8.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI8.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultU16(
     @JvmField internal var `returnValue`: Short = 0.toShort(),
@@ -604,22 +529,17 @@ internal open class UniffiForeignFutureResultU16(
     class UniffiByValue(
         `returnValue`: Short = 0.toShort(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultU16(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultU16(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultU16) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU16) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteU16 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultU16.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU16.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultI16(
     @JvmField internal var `returnValue`: Short = 0.toShort(),
@@ -628,22 +548,17 @@ internal open class UniffiForeignFutureResultI16(
     class UniffiByValue(
         `returnValue`: Short = 0.toShort(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultI16(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultI16(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultI16) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI16) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteI16 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultI16.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI16.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultU32(
     @JvmField internal var `returnValue`: Int = 0,
@@ -652,22 +567,17 @@ internal open class UniffiForeignFutureResultU32(
     class UniffiByValue(
         `returnValue`: Int = 0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultU32(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultU32(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultU32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteU32 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultU32.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU32.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultI32(
     @JvmField internal var `returnValue`: Int = 0,
@@ -676,22 +586,17 @@ internal open class UniffiForeignFutureResultI32(
     class UniffiByValue(
         `returnValue`: Int = 0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultI32(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultI32(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultI32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteI32 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultI32.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI32.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultU64(
     @JvmField internal var `returnValue`: Long = 0.toLong(),
@@ -700,22 +605,17 @@ internal open class UniffiForeignFutureResultU64(
     class UniffiByValue(
         `returnValue`: Long = 0.toLong(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultU64(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultU64(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultU64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteU64 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultU64.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU64.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultI64(
     @JvmField internal var `returnValue`: Long = 0.toLong(),
@@ -724,22 +624,17 @@ internal open class UniffiForeignFutureResultI64(
     class UniffiByValue(
         `returnValue`: Long = 0.toLong(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultI64(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultI64(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultI64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteI64 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultI64.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI64.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultF32(
     @JvmField internal var `returnValue`: Float = 0.0f,
@@ -748,22 +643,17 @@ internal open class UniffiForeignFutureResultF32(
     class UniffiByValue(
         `returnValue`: Float = 0.0f,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultF32(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultF32(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultF32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultF32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteF32 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultF32.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultF32.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultF64(
     @JvmField internal var `returnValue`: Double = 0.0,
@@ -772,22 +662,17 @@ internal open class UniffiForeignFutureResultF64(
     class UniffiByValue(
         `returnValue`: Double = 0.0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultF64(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultF64(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultF64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultF64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteF64 : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultF64.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultF64.UniffiByValue,)
 }
-
 @Structure.FieldOrder("returnValue", "callStatus")
 internal open class UniffiForeignFutureResultRustBuffer(
     @JvmField internal var `returnValue`: RustBuffer.ByValue = RustBuffer.ByValue(),
@@ -796,41 +681,32 @@ internal open class UniffiForeignFutureResultRustBuffer(
     class UniffiByValue(
         `returnValue`: RustBuffer.ByValue = RustBuffer.ByValue(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultRustBuffer(`returnValue`, `callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultRustBuffer(`returnValue`,`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultRustBuffer) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultRustBuffer) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteRustBuffer : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultRustBuffer.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultRustBuffer.UniffiByValue,)
 }
-
 @Structure.FieldOrder("callStatus")
 internal open class UniffiForeignFutureResultVoid(
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ) : UniffiForeignFutureResultVoid(`callStatus`),
-        Structure.ByValue
+    ): UniffiForeignFutureResultVoid(`callStatus`,), Structure.ByValue
 
-    internal fun uniffiSetValue(other: UniffiForeignFutureResultVoid) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultVoid) {
         `callStatus` = other.`callStatus`
     }
-}
 
+}
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
-    fun callback(
-        `callbackData`: Long,
-        `result`: UniffiForeignFutureResultVoid.UniffiByValue,
-    )
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
 
 // A JNA Library to expose the extern-C FFI definitions.
@@ -857,289 +733,169 @@ internal object IntegrityCheckingUniffiLib {
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_omp_ffi_checksum_method_rustengine_add_torrent(
+    ): Int
+    external fun uniffi_omp_ffi_checksum_method_rustengine_get_engine_status(
+    ): Int
+    external fun uniffi_omp_ffi_checksum_method_rustengine_get_torrent_status(
+    ): Int
+    external fun uniffi_omp_ffi_checksum_method_rustengine_initialize(
+    ): Int
+    external fun uniffi_omp_ffi_checksum_method_rustengine_list_torrents(
+    ): Int
+    external fun uniffi_omp_ffi_checksum_method_rustengine_start(
+    ): Int
+    external fun uniffi_omp_ffi_checksum_method_rustengine_stop(
+    ): Int
+    external fun uniffi_omp_ffi_checksum_constructor_rustengine_new(
+    ): Int
+    external fun ffi_omp_ffi_uniffi_contract_version(
+    ): Int
 
-    external fun uniffi_omp_ffi_checksum_method_rustengine_add_torrent(): Int
-
-    external fun uniffi_omp_ffi_checksum_method_rustengine_get_engine_status(): Int
-
-    external fun uniffi_omp_ffi_checksum_method_rustengine_get_torrent_status(): Int
-
-    external fun uniffi_omp_ffi_checksum_method_rustengine_initialize(): Int
-
-    external fun uniffi_omp_ffi_checksum_method_rustengine_list_torrents(): Int
-
-    external fun uniffi_omp_ffi_checksum_method_rustengine_start(): Int
-
-    external fun uniffi_omp_ffi_checksum_method_rustengine_stop(): Int
-
-    external fun uniffi_omp_ffi_checksum_constructor_rustengine_new(): Int
-
-    external fun ffi_omp_ffi_uniffi_contract_version(): Int
+        
 }
 
 internal object UniffiLib {
+    
     // The Cleaner for the whole library
     internal val CLEANER: UniffiCleaner by lazy {
         UniffiCleaner.create()
     }
+    
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "omp_ffi"))
         uniffiEnsureInitialized()
+        
     }
 
     internal fun ensureInitialized() = Unit
-
-    external fun uniffi_omp_ffi_fn_clone_rustengine(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun uniffi_omp_ffi_fn_clone_rustengine(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-
-    external fun uniffi_omp_ffi_fn_free_rustengine(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun uniffi_omp_ffi_fn_free_rustengine(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-
-    external fun uniffi_omp_ffi_fn_constructor_rustengine_new(uniffi_out_err: Pointer): Long
-
-    external fun uniffi_omp_ffi_fn_method_rustengine_add_torrent(
-        `ptr`: Long,
-        `request`: RustBuffer.ByValue,
-        uniffi_out_err: Pointer,
+    external fun uniffi_omp_ffi_fn_constructor_rustengine_new(uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_omp_ffi_fn_method_rustengine_add_torrent(`ptr`: Long,`request`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-
-    external fun uniffi_omp_ffi_fn_method_rustengine_get_engine_status(
-        `ptr`: Long,
-        uniffi_out_err: Pointer,
+    external fun uniffi_omp_ffi_fn_method_rustengine_get_engine_status(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-
-    external fun uniffi_omp_ffi_fn_method_rustengine_get_torrent_status(
-        `ptr`: Long,
-        `infoHash`: RustBuffer.ByValue,
-        uniffi_out_err: Pointer,
+    external fun uniffi_omp_ffi_fn_method_rustengine_get_torrent_status(`ptr`: Long,`infoHash`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-
-    external fun uniffi_omp_ffi_fn_method_rustengine_initialize(
-        `ptr`: Long,
-        `config`: RustBuffer.ByValue,
-        uniffi_out_err: Pointer,
+    external fun uniffi_omp_ffi_fn_method_rustengine_initialize(`ptr`: Long,`config`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-
-    external fun uniffi_omp_ffi_fn_method_rustengine_list_torrents(
-        `ptr`: Long,
-        uniffi_out_err: Pointer,
+    external fun uniffi_omp_ffi_fn_method_rustengine_list_torrents(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-
-    external fun uniffi_omp_ffi_fn_method_rustengine_start(
-        `ptr`: Long,
-        uniffi_out_err: Pointer,
+    external fun uniffi_omp_ffi_fn_method_rustengine_start(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-
-    external fun uniffi_omp_ffi_fn_method_rustengine_stop(
-        `ptr`: Long,
-        uniffi_out_err: Pointer,
+    external fun uniffi_omp_ffi_fn_method_rustengine_stop(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-
-    external fun ffi_omp_ffi_rustbuffer_alloc(
-        `size`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-
-    external fun ffi_omp_ffi_rustbuffer_from_bytes(
-        `bytes`: ForeignBytes.ByValue,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-
-    external fun ffi_omp_ffi_rustbuffer_free(
-        `buf`: RustBuffer.ByValue,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-
-    external fun ffi_omp_ffi_rustbuffer_reserve(
-        `buf`: RustBuffer.ByValue,
-        `additional`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-
-    external fun ffi_omp_ffi_rust_future_poll_u8(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_u8(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_u8(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_u8(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_u8(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_u8(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_u8(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
-
-    external fun ffi_omp_ffi_rust_future_poll_i8(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_i8(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_i8(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_i8(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_i8(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_i8(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_i8(`handle`: Long,uniffi_out_err: Pointer, 
     ): Byte
-
-    external fun ffi_omp_ffi_rust_future_poll_u16(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_u16(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_u16(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_u16(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_u16(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_u16(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_u16(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
-
-    external fun ffi_omp_ffi_rust_future_poll_i16(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_i16(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_i16(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_i16(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_i16(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_i16(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_i16(`handle`: Long,uniffi_out_err: Pointer, 
     ): Short
-
-    external fun ffi_omp_ffi_rust_future_poll_u32(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_u32(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_u32(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_u32(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_u32(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_u32(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_u32(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
-
-    external fun ffi_omp_ffi_rust_future_poll_i32(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_i32(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_i32(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_i32(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_i32(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_i32(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_i32(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
-
-    external fun ffi_omp_ffi_rust_future_poll_u64(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_u64(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_u64(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_u64(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_u64(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_u64(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_u64(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-
-    external fun ffi_omp_ffi_rust_future_poll_i64(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_i64(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_i64(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_i64(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_i64(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_i64(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_i64(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-
-    external fun ffi_omp_ffi_rust_future_poll_f32(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_f32(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_f32(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_f32(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_f32(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_f32(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_f32(`handle`: Long,uniffi_out_err: Pointer, 
     ): Float
-
-    external fun ffi_omp_ffi_rust_future_poll_f64(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_f64(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_f64(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_f64(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_f64(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_f64(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_f64(`handle`: Long,uniffi_out_err: Pointer, 
     ): Double
-
-    external fun ffi_omp_ffi_rust_future_poll_rust_buffer(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-
-    external fun ffi_omp_ffi_rust_future_cancel_rust_buffer(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_rust_buffer(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_rust_buffer(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
+    external fun ffi_omp_ffi_rust_future_cancel_rust_buffer(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_rust_buffer(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-
-    external fun ffi_omp_ffi_rust_future_poll_void(
-        `handle`: Long,
-        `callback`: UniffiRustFutureContinuationCallback,
-        `callbackData`: Long,
+    external fun ffi_omp_ffi_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_cancel_void(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_free_void(`handle`: Long,
+    ): Unit
+    external fun ffi_omp_ffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
 
-    external fun ffi_omp_ffi_rust_future_cancel_void(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_free_void(`handle`: Long): Unit
-
-    external fun ffi_omp_ffi_rust_future_complete_void(
-        `handle`: Long,
-        uniffi_out_err: Pointer,
-    ): Unit
+        
 }
 
 private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
@@ -1151,7 +907,6 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI contract version mismatch: try cleaning and rebuilding your project")
     }
 }
-
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_omp_ffi_checksum_method_rustengine_add_torrent() and 0xFFFF) != 29412) {
@@ -1175,7 +930,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_omp_ffi_checksum_method_rustengine_stop() and 0xFFFF) != 61155) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_omp_ffi_checksum_constructor_rustengine_new() and 0xFFFF) != 55872) {
+    if ((lib.uniffi_omp_ffi_checksum_constructor_rustengine_new() and 0xFFFF) != 9659) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1194,6 +949,7 @@ public fun uniffiEnsureInitialized() {
 
 // Public interface members begin here.
 
+
 // Interface implemented by anything that can contain an object reference.
 //
 // Such types expose a `destroy()` method that must be called to cleanly
@@ -1204,15 +960,11 @@ public fun uniffiEnsureInitialized() {
 // helper method to execute a block and destroy the object at the end.
 interface Disposable {
     fun destroy()
-
     companion object {
         fun destroy(vararg args: Any?) {
             for (arg in args) {
                 when (arg) {
-                    is Disposable -> {
-                        arg.destroy()
-                    }
-
+                    is Disposable -> arg.destroy()
                     is ArrayList<*> -> {
                         for (idx in arg.indices) {
                             val element = arg[idx]
@@ -1221,7 +973,6 @@ interface Disposable {
                             }
                         }
                     }
-
                     is Map<*, *> -> {
                         for (element in arg.values) {
                             if (element is Disposable) {
@@ -1229,7 +980,6 @@ interface Disposable {
                             }
                         }
                     }
-
                     is Iterable<*> -> {
                         for (element in arg) {
                             if (element is Disposable) {
@@ -1258,7 +1008,7 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
         }
     }
 
-/**
+/** 
  * Placeholder object used to signal that we're constructing an interface with a FFI handle.
  *
  * This is the first argument for interface constructors that input a raw handle. It exists is that
@@ -1269,13 +1019,12 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
  * */
 object UniffiWithHandle
 
-/**
+/** 
  * Used to instantiate an interface without an actual pointer, for fakes in tests, mostly.
  *
  * @suppress
  * */
 object NoHandle
-
 /**
  * The cleaner interface for Object finalization code to run.
  * This is the entry point to any implementation that we're using.
@@ -1291,24 +1040,17 @@ interface UniffiCleaner {
         fun clean()
     }
 
-    fun register(
-        value: Any,
-        cleanUpTask: Runnable,
-    ): UniffiCleaner.Cleanable
+    fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable
 
     companion object
 }
 
 // The fallback Jna cleaner, which is available for both Android, and the JVM.
 private class UniffiJnaCleaner : UniffiCleaner {
-    private val cleaner =
-        com.sun.jna.internal.Cleaner
-            .getCleaner()
+    private val cleaner = com.sun.jna.internal.Cleaner.getCleaner()
 
-    override fun register(
-        value: Any,
-        cleanUpTask: Runnable,
-    ): UniffiCleaner.Cleanable = UniffiJnaCleanable(cleaner.register(value, cleanUpTask))
+    override fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable =
+        UniffiJnaCleanable(cleaner.register(value, cleanUpTask))
 }
 
 private class UniffiJnaCleanable(
@@ -1317,24 +1059,29 @@ private class UniffiJnaCleanable(
     override fun clean() = cleanable.clean()
 }
 
+
 private fun UniffiCleaner.Companion.create(): UniffiCleaner = UniffiJnaCleaner()
+
 
 /**
  * @suppress
  */
-public object FfiConverterUInt : FfiConverter<UInt, Int> {
-    override fun lift(value: Int): UInt = value.toUInt()
+public object FfiConverterUInt: FfiConverter<UInt, Int> {
+    override fun lift(value: Int): UInt {
+        return value.toUInt()
+    }
 
-    override fun read(buf: ByteBuffer): UInt = lift(buf.getInt())
+    override fun read(buf: ByteBuffer): UInt {
+        return lift(buf.getInt())
+    }
 
-    override fun lower(value: UInt): Int = value.toInt()
+    override fun lower(value: UInt): Int {
+        return value.toInt()
+    }
 
     override fun allocationSize(value: UInt) = 4UL
 
-    override fun write(
-        value: UInt,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: UInt, buf: ByteBuffer) {
         buf.putInt(value.toInt())
     }
 }
@@ -1342,19 +1089,22 @@ public object FfiConverterUInt : FfiConverter<UInt, Int> {
 /**
  * @suppress
  */
-public object FfiConverterULong : FfiConverter<ULong, Long> {
-    override fun lift(value: Long): ULong = value.toULong()
+public object FfiConverterULong: FfiConverter<ULong, Long> {
+    override fun lift(value: Long): ULong {
+        return value.toULong()
+    }
 
-    override fun read(buf: ByteBuffer): ULong = lift(buf.getLong())
+    override fun read(buf: ByteBuffer): ULong {
+        return lift(buf.getLong())
+    }
 
-    override fun lower(value: ULong): Long = value.toLong()
+    override fun lower(value: ULong): Long {
+        return value.toLong()
+    }
 
     override fun allocationSize(value: ULong) = 8UL
 
-    override fun write(
-        value: ULong,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: ULong, buf: ByteBuffer) {
         buf.putLong(value.toLong())
     }
 }
@@ -1362,19 +1112,22 @@ public object FfiConverterULong : FfiConverter<ULong, Long> {
 /**
  * @suppress
  */
-public object FfiConverterDouble : FfiConverter<Double, Double> {
-    override fun lift(value: Double): Double = value
+public object FfiConverterDouble: FfiConverter<Double, Double> {
+    override fun lift(value: Double): Double {
+        return value
+    }
 
-    override fun read(buf: ByteBuffer): Double = buf.getDouble()
+    override fun read(buf: ByteBuffer): Double {
+        return buf.getDouble()
+    }
 
-    override fun lower(value: Double): Double = value
+    override fun lower(value: Double): Double {
+        return value
+    }
 
     override fun allocationSize(value: Double) = 8UL
 
-    override fun write(
-        value: Double,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: Double, buf: ByteBuffer) {
         buf.putDouble(value)
     }
 }
@@ -1382,19 +1135,22 @@ public object FfiConverterDouble : FfiConverter<Double, Double> {
 /**
  * @suppress
  */
-public object FfiConverterBoolean : FfiConverter<Boolean, Byte> {
-    override fun lift(value: Byte): Boolean = value.toInt() != 0
+public object FfiConverterBoolean: FfiConverter<Boolean, Byte> {
+    override fun lift(value: Byte): Boolean {
+        return value.toInt() != 0
+    }
 
-    override fun read(buf: ByteBuffer): Boolean = lift(buf.get())
+    override fun read(buf: ByteBuffer): Boolean {
+        return lift(buf.get())
+    }
 
-    override fun lower(value: Boolean): Byte = if (value) 1.toByte() else 0.toByte()
+    override fun lower(value: Boolean): Byte {
+        return if (value) 1.toByte() else 0.toByte()
+    }
 
     override fun allocationSize(value: Boolean) = 1UL
 
-    override fun write(
-        value: Boolean,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: Boolean, buf: ByteBuffer) {
         buf.put(lower(value))
     }
 }
@@ -1402,7 +1158,7 @@ public object FfiConverterBoolean : FfiConverter<Boolean, Byte> {
 /**
  * @suppress
  */
-public object FfiConverterString : FfiConverter<String, RustBuffer.ByValue> {
+public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     // Note: we don't inherit from FfiConverterRustBuffer, because we use a
     // special encoding when lowering/lifting.  We can use `RustBuffer.len` to
     // store our length and avoid writing it out to the buffer.
@@ -1449,15 +1205,13 @@ public object FfiConverterString : FfiConverter<String, RustBuffer.ByValue> {
         return sizeForLength + sizeForString
     }
 
-    override fun write(
-        value: String,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: String, buf: ByteBuffer) {
         val byteBuf = toUtf8(value)
         buf.putInt(byteBuf.limit())
         buf.put(byteBuf)
     }
 }
+
 
 // This template implements a class for working with a Rust struct via a handle
 // to the live Rust struct on the other side of the FFI.
@@ -1553,64 +1307,65 @@ public object FfiConverterString : FfiConverter<String, RustBuffer.ByValue> {
 // [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
 //
 
+
 /**
  * UniFFI object exposing the torrent-engine contract to foreign languages.
  */
 public interface RustEngineInterface {
+    
     /**
      * Adds a torrent; returns its info-hash (the request's own hash when
      * given; otherwise a deterministic placeholder that skips identities
      * already occupied by explicit adds).
      */
     fun `addTorrent`(`request`: AddTorrentRequest): kotlin.String
-
+    
     /**
      * Returns the engine status snapshot (never fails).
      */
     fun `getEngineStatus`(): EngineStatus
-
+    
     /**
      * Returns the status snapshot of one torrent by info-hash.
      */
     fun `getTorrentStatus`(`infoHash`: kotlin.String): TorrentStatus
-
+    
     /**
      * Validates and stores the configuration; moves the engine to
      * `Initializing`.
      */
     fun `initialize`(`config`: EngineConfig)
-
+    
     /**
      * Lists all torrents.
      */
     fun `listTorrents`(): List<TorrentStatus>
-
+    
     /**
      * Starts the engine (`Initializing`/`Stopped` -> `Ready`). Requires a
      * prior `initialize`: a fresh engine reports `Stopped`, but `start`
      * fails with `InvalidInput` until the first `initialize`.
      */
     fun `start`()
-
+    
     /**
      * Stops the engine (`Ready` -> `Stopped`).
      */
     fun `stop`()
-
+    
     companion object
 }
 
 /**
  * UniFFI object exposing the torrent-engine contract to foreign languages.
  */
-open class RustEngine :
-    Disposable,
-    AutoCloseable,
-    RustEngineInterface {
+open class RustEngine: Disposable, AutoCloseable, RustEngineInterface
+{
+
+    @Suppress("UNUSED_PARAMETER")
     /**
      * @suppress
      */
-    @Suppress("UNUSED_PARAMETER")
     constructor(withHandle: UniffiWithHandle, handle: Long) {
         this.handle = handle
         this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
@@ -1628,27 +1383,28 @@ open class RustEngine :
         this.handle = 0
         this.cleanable = null
     }
-
     /**
-     * Creates the engine wired to the default backend (the in-memory
-     * [`StubEngine`] until the librqbit adapter lands in plan Phase 5).
+     * Creates the engine wired to the default backend, which the
+     * `librqbit` cargo feature selects (off by default): feature on —
+     * `LibrqbitBackend`, the librqbit adapter (plan Phase 5, task 8);
+     * feature off — the in-memory `StubEngine`. The UniFFI surface (this
+     * signature, records, errors) is identical in both configurations
+     * (ADR-026; bindings checksum-guard).
      */
     constructor() :
-        this(
-            UniffiWithHandle,
-            uniffiRustCall { _status ->
-                UniffiLib.uniffi_omp_ffi_fn_constructor_rustengine_new(
-                    _status,
-                )
-            },
-        )
+        this(UniffiWithHandle, 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_omp_ffi_fn_constructor_rustengine_new(
+    
+        _status)
+}
+    )
 
     protected val handle: Long
     protected val cleanable: UniffiCleaner.Cleanable?
 
     private val wasDestroyed = AtomicBoolean(false)
     private val callCounter = AtomicLong(1)
-
     /**
      * @suppress
      */
@@ -1687,7 +1443,7 @@ open class RustEngine :
             if (c == Long.MAX_VALUE) {
                 throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
             }
-        } while (!this.callCounter.compareAndSet(c, c + 1L))
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
         // Now we can safely do the method call without the handle being freed concurrently.
         try {
             return block(this.uniffiCloneHandle())
@@ -1701,13 +1457,11 @@ open class RustEngine :
 
     // Use a static inner class instead of a closure so as not to accidentally
     // capture `this` as part of the cleanable's action.
-    private class UniffiCleanAction(
-        private val handle: Long,
-    ) : Runnable {
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
         override fun run() {
             if (handle == 0.toLong()) {
                 // Fake object created with `NoHandle`, don't try to free.
-                return
+                return;
             }
             uniffiRustCall { status ->
                 UniffiLib.uniffi_omp_ffi_fn_free_rustengine(handle, status)
@@ -1720,11 +1474,11 @@ open class RustEngine :
      */
     fun uniffiCloneHandle(): Long {
         if (handle == 0.toLong()) {
-            throw InternalException("uniffiCloneHandle() called on NoHandle object")
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
-        return uniffiRustCall { status ->
+        return uniffiRustCall() { status ->
             UniffiLib.uniffi_omp_ffi_fn_clone_rustengine(handle, status).also {
-                // We want to ensure this object isn't finalized while `handle` is "in-flight" to the Rust side of things.
+                // We want to ensure this object isn't finalized while `handle` is "in-flight" to the Rust side of things. 
                 // However, the `java_8_compatible` flag is set, so we can't use `reachabilityFence`.
                 // Mutate a volatile variable instead, which achieves the same thing at the cost of some performance
                 reachabilityFenceWorkaround = !reachabilityFenceWorkaround
@@ -1732,254 +1486,294 @@ open class RustEngine :
         }
     }
 
+    
     /**
      * Adds a torrent; returns its info-hash (the request's own hash when
      * given; otherwise a deterministic placeholder that skips identities
      * already occupied by explicit adds).
      */
-    @Throws(FfiException::class)
-    override fun `addTorrent`(`request`: AddTorrentRequest): kotlin.String =
-        FfiConverterString.lift(
-            callWithHandle {
-                uniffiRustCallWithError(FfiException) { _status ->
-                    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_add_torrent(
-                        it,
-                        FfiConverterTypeAddTorrentRequest.lower(`request`),
-                        _status,
-                    )
-                }
-            },
-        )
+    @Throws(FfiException::class)override fun `addTorrent`(`request`: AddTorrentRequest): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_add_torrent(
+        it,
+        
+        FfiConverterTypeAddTorrentRequest.lower(`request`),_status)
+}
+    }
+    )
+    }
+    
 
+    
     /**
      * Returns the engine status snapshot (never fails).
-     */
-    override fun `getEngineStatus`(): EngineStatus =
-        FfiConverterTypeEngineStatus.lift(
-            callWithHandle {
-                uniffiRustCall { _status ->
-                    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_get_engine_status(
-                        it,
-                        _status,
-                    )
-                }
-            },
-        )
+     */override fun `getEngineStatus`(): EngineStatus {
+            return FfiConverterTypeEngineStatus.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_get_engine_status(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
 
+    
     /**
      * Returns the status snapshot of one torrent by info-hash.
      */
-    @Throws(FfiException::class)
-    override fun `getTorrentStatus`(`infoHash`: kotlin.String): TorrentStatus =
-        FfiConverterTypeTorrentStatus.lift(
-            callWithHandle {
-                uniffiRustCallWithError(FfiException) { _status ->
-                    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_get_torrent_status(
-                        it,
-                        FfiConverterString.lower(`infoHash`),
-                        _status,
-                    )
-                }
-            },
-        )
+    @Throws(FfiException::class)override fun `getTorrentStatus`(`infoHash`: kotlin.String): TorrentStatus {
+            return FfiConverterTypeTorrentStatus.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_get_torrent_status(
+        it,
+        
+        FfiConverterString.lower(`infoHash`),_status)
+}
+    }
+    )
+    }
+    
 
+    
     /**
      * Validates and stores the configuration; moves the engine to
      * `Initializing`.
      */
-    @Throws(FfiException::class)
-    override fun `initialize`(`config`: EngineConfig) =
-        callWithHandle {
-            uniffiRustCallWithError(FfiException) { _status ->
-                UniffiLib.uniffi_omp_ffi_fn_method_rustengine_initialize(
-                    it,
-                    FfiConverterTypeEngineConfig.lower(`config`),
-                    _status,
-                )
-            }
-        }
+    @Throws(FfiException::class)override fun `initialize`(`config`: EngineConfig)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_initialize(
+        it,
+        
+        FfiConverterTypeEngineConfig.lower(`config`),_status)
+}
+    }
+    
+    
 
+    
     /**
      * Lists all torrents.
      */
-    @Throws(FfiException::class)
-    override fun `listTorrents`(): List<TorrentStatus> =
-        FfiConverterSequenceTypeTorrentStatus.lift(
-            callWithHandle {
-                uniffiRustCallWithError(FfiException) { _status ->
-                    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_list_torrents(
-                        it,
-                        _status,
-                    )
-                }
-            },
-        )
+    @Throws(FfiException::class)override fun `listTorrents`(): List<TorrentStatus> {
+            return FfiConverterSequenceTypeTorrentStatus.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_list_torrents(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
 
+    
     /**
      * Starts the engine (`Initializing`/`Stopped` -> `Ready`). Requires a
      * prior `initialize`: a fresh engine reports `Stopped`, but `start`
      * fails with `InvalidInput` until the first `initialize`.
      */
-    @Throws(FfiException::class)
-    override fun `start`() =
-        callWithHandle {
-            uniffiRustCallWithError(FfiException) { _status ->
-                UniffiLib.uniffi_omp_ffi_fn_method_rustengine_start(
-                    it,
-                    _status,
-                )
-            }
-        }
+    @Throws(FfiException::class)override fun `start`()
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_start(
+        it,
+        _status)
+}
+    }
+    
+    
 
+    
     /**
      * Stops the engine (`Ready` -> `Stopped`).
      */
-    @Throws(FfiException::class)
-    override fun `stop`() =
-        callWithHandle {
-            uniffiRustCallWithError(FfiException) { _status ->
-                UniffiLib.uniffi_omp_ffi_fn_method_rustengine_stop(
-                    it,
-                    _status,
-                )
-            }
-        }
+    @Throws(FfiException::class)override fun `stop`()
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_omp_ffi_fn_method_rustengine_stop(
+        it,
+        _status)
+}
+    }
+    
+    
 
+    
+
+    
+
+
+    
+    
     /**
      * @suppress
      */
     companion object
+    
 }
+
 
 /**
  * @suppress
  */
-public object FfiConverterTypeRustEngine : FfiConverter<RustEngine, Long> {
-    override fun lower(value: RustEngine): Long = value.uniffiCloneHandle()
+public object FfiConverterTypeRustEngine: FfiConverter<RustEngine, Long> {
+    override fun lower(value: RustEngine): Long {
+        return value.uniffiCloneHandle()
+    }
 
-    override fun lift(value: Long): RustEngine = RustEngine(UniffiWithHandle, value)
+    override fun lift(value: Long): RustEngine {
+        return RustEngine(UniffiWithHandle, value)
+    }
 
-    override fun read(buf: ByteBuffer): RustEngine = lift(buf.getLong())
+    override fun read(buf: ByteBuffer): RustEngine {
+        return lift(buf.getLong())
+    }
 
     override fun allocationSize(value: RustEngine) = 8UL
 
-    override fun write(
-        value: RustEngine,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: RustEngine, buf: ByteBuffer) {
         buf.putLong(lower(value))
     }
 }
 
+
+
 /**
  * Per-torrent options (mirror of `omp_engine::models::AddTorrentOptions`).
  */
-data class AddTorrentOptions(
+data class AddTorrentOptions (
     /**
      * Seed ratio target (finite, >= 0; validated on conversion).
      */
-    var `seedRatio`: kotlin.Double,
+    var `seedRatio`: kotlin.Double
+    , 
     /**
      * Download files sequentially.
      */
-    var `sequential`: kotlin.Boolean,
+    var `sequential`: kotlin.Boolean
+    , 
     /**
      * Start seeding immediately after completion.
      */
-    var `initialSeeding`: kotlin.Boolean,
-) {
+    var `initialSeeding`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
     companion object
 }
 
 /**
  * @suppress
  */
-public object FfiConverterTypeAddTorrentOptions : FfiConverterRustBuffer<AddTorrentOptions> {
-    override fun read(buf: ByteBuffer): AddTorrentOptions =
-        AddTorrentOptions(
+public object FfiConverterTypeAddTorrentOptions: FfiConverterRustBuffer<AddTorrentOptions> {
+    override fun read(buf: ByteBuffer): AddTorrentOptions {
+        return AddTorrentOptions(
             FfiConverterDouble.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
         )
+    }
 
-    override fun allocationSize(value: AddTorrentOptions) =
-        (
+    override fun allocationSize(value: AddTorrentOptions) = (
             FfiConverterDouble.allocationSize(value.`seedRatio`) +
-                FfiConverterBoolean.allocationSize(value.`sequential`) +
-                FfiConverterBoolean.allocationSize(value.`initialSeeding`)
-        )
+            FfiConverterBoolean.allocationSize(value.`sequential`) +
+            FfiConverterBoolean.allocationSize(value.`initialSeeding`)
+    )
 
-    override fun write(
-        value: AddTorrentOptions,
-        buf: ByteBuffer,
-    ) {
-        FfiConverterDouble.write(value.`seedRatio`, buf)
-        FfiConverterBoolean.write(value.`sequential`, buf)
-        FfiConverterBoolean.write(value.`initialSeeding`, buf)
+    override fun write(value: AddTorrentOptions, buf: ByteBuffer) {
+            FfiConverterDouble.write(value.`seedRatio`, buf)
+            FfiConverterBoolean.write(value.`sequential`, buf)
+            FfiConverterBoolean.write(value.`initialSeeding`, buf)
     }
 }
+
+
 
 /**
  * Add-torrent request (mirror of `omp_engine::models::AddTorrentRequest`).
  */
-data class AddTorrentRequest(
+data class AddTorrentRequest (
     /**
      * Optional info-hash (40 hex chars when present; validated on conversion).
      */
-    var `infoHash`: kotlin.String?,
+    var `infoHash`: kotlin.String?
+    , 
     /**
      * Magnet URI or .torrent file location (non-empty; validated).
      */
-    var `uri`: kotlin.String,
+    var `uri`: kotlin.String
+    , 
     /**
      * Display name (non-empty; validated).
      */
-    var `name`: kotlin.String,
+    var `name`: kotlin.String
+    , 
     /**
      * Target directory (non-empty; validated).
      */
-    var `savePath`: kotlin.String,
+    var `savePath`: kotlin.String
+    , 
     /**
      * Per-torrent options.
      */
-    var `options`: AddTorrentOptions,
-) {
+    var `options`: AddTorrentOptions
+    
+){
+    
+
+    
+
+    
     companion object
 }
 
 /**
  * @suppress
  */
-public object FfiConverterTypeAddTorrentRequest : FfiConverterRustBuffer<AddTorrentRequest> {
-    override fun read(buf: ByteBuffer): AddTorrentRequest =
-        AddTorrentRequest(
+public object FfiConverterTypeAddTorrentRequest: FfiConverterRustBuffer<AddTorrentRequest> {
+    override fun read(buf: ByteBuffer): AddTorrentRequest {
+        return AddTorrentRequest(
             FfiConverterOptionalString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterTypeAddTorrentOptions.read(buf),
         )
+    }
 
-    override fun allocationSize(value: AddTorrentRequest) =
-        (
+    override fun allocationSize(value: AddTorrentRequest) = (
             FfiConverterOptionalString.allocationSize(value.`infoHash`) +
-                FfiConverterString.allocationSize(value.`uri`) +
-                FfiConverterString.allocationSize(value.`name`) +
-                FfiConverterString.allocationSize(value.`savePath`) +
-                FfiConverterTypeAddTorrentOptions.allocationSize(value.`options`)
-        )
+            FfiConverterString.allocationSize(value.`uri`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`savePath`) +
+            FfiConverterTypeAddTorrentOptions.allocationSize(value.`options`)
+    )
 
-    override fun write(
-        value: AddTorrentRequest,
-        buf: ByteBuffer,
-    ) {
-        FfiConverterOptionalString.write(value.`infoHash`, buf)
-        FfiConverterString.write(value.`uri`, buf)
-        FfiConverterString.write(value.`name`, buf)
-        FfiConverterString.write(value.`savePath`, buf)
-        FfiConverterTypeAddTorrentOptions.write(value.`options`, buf)
+    override fun write(value: AddTorrentRequest, buf: ByteBuffer) {
+            FfiConverterOptionalString.write(value.`infoHash`, buf)
+            FfiConverterString.write(value.`uri`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`savePath`, buf)
+            FfiConverterTypeAddTorrentOptions.write(value.`options`, buf)
     }
 }
+
+
 
 /**
  * Engine configuration.
@@ -1988,190 +1782,224 @@ public object FfiConverterTypeAddTorrentRequest : FfiConverterRustBuffer<AddTorr
  * deployment concern). Fields are validated by the backend
  * (`EngineBackend::initialize`), not here.
  */
-data class EngineConfig(
+data class EngineConfig (
     /**
      * Directory for engine state/metadata (must not be empty).
      */
-    var `dataDir`: kotlin.String,
+    var `dataDir`: kotlin.String
+    , 
     /**
      * Directory for downloaded content (must not be empty).
      */
-    var `downloadsDir`: kotlin.String,
-) {
+    var `downloadsDir`: kotlin.String
+    
+){
+    
+
+    
+
+    
     companion object
 }
 
 /**
  * @suppress
  */
-public object FfiConverterTypeEngineConfig : FfiConverterRustBuffer<EngineConfig> {
-    override fun read(buf: ByteBuffer): EngineConfig =
-        EngineConfig(
+public object FfiConverterTypeEngineConfig: FfiConverterRustBuffer<EngineConfig> {
+    override fun read(buf: ByteBuffer): EngineConfig {
+        return EngineConfig(
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
         )
+    }
 
-    override fun allocationSize(value: EngineConfig) =
-        (
+    override fun allocationSize(value: EngineConfig) = (
             FfiConverterString.allocationSize(value.`dataDir`) +
-                FfiConverterString.allocationSize(value.`downloadsDir`)
-        )
+            FfiConverterString.allocationSize(value.`downloadsDir`)
+    )
 
-    override fun write(
-        value: EngineConfig,
-        buf: ByteBuffer,
-    ) {
-        FfiConverterString.write(value.`dataDir`, buf)
-        FfiConverterString.write(value.`downloadsDir`, buf)
+    override fun write(value: EngineConfig, buf: ByteBuffer) {
+            FfiConverterString.write(value.`dataDir`, buf)
+            FfiConverterString.write(value.`downloadsDir`, buf)
     }
 }
+
+
 
 /**
  * Engine status snapshot (mirror of `omp_engine::models::EngineStatus`).
  */
-data class EngineStatus(
+data class EngineStatus (
     /**
      * Lifecycle state.
      */
-    var `state`: EngineState,
+    var `state`: EngineState
+    , 
     /**
      * Optional human-readable message (contract: required field, nullable).
      */
-    var `message`: kotlin.String?,
-) {
+    var `message`: kotlin.String?
+    
+){
+    
+
+    
+
+    
     companion object
 }
 
 /**
  * @suppress
  */
-public object FfiConverterTypeEngineStatus : FfiConverterRustBuffer<EngineStatus> {
-    override fun read(buf: ByteBuffer): EngineStatus =
-        EngineStatus(
+public object FfiConverterTypeEngineStatus: FfiConverterRustBuffer<EngineStatus> {
+    override fun read(buf: ByteBuffer): EngineStatus {
+        return EngineStatus(
             FfiConverterTypeEngineState.read(buf),
             FfiConverterOptionalString.read(buf),
         )
+    }
 
-    override fun allocationSize(value: EngineStatus) =
-        (
+    override fun allocationSize(value: EngineStatus) = (
             FfiConverterTypeEngineState.allocationSize(value.`state`) +
-                FfiConverterOptionalString.allocationSize(value.`message`)
-        )
+            FfiConverterOptionalString.allocationSize(value.`message`)
+    )
 
-    override fun write(
-        value: EngineStatus,
-        buf: ByteBuffer,
-    ) {
-        FfiConverterTypeEngineState.write(value.`state`, buf)
-        FfiConverterOptionalString.write(value.`message`, buf)
+    override fun write(value: EngineStatus, buf: ByteBuffer) {
+            FfiConverterTypeEngineState.write(value.`state`, buf)
+            FfiConverterOptionalString.write(value.`message`, buf)
     }
 }
+
+
 
 /**
  * One file inside a torrent (mirror of `omp_engine::models::TorrentFile`).
  */
-data class TorrentFile(
+data class TorrentFile (
     /**
      * File index within the torrent.
      */
-    var `index`: kotlin.UInt,
+    var `index`: kotlin.UInt
+    , 
     /**
      * File path relative to the save path.
      */
-    var `path`: kotlin.String,
+    var `path`: kotlin.String
+    , 
     /**
      * Total file size in bytes (see the u64/JS precision note above).
      */
-    var `sizeBytes`: kotlin.ULong,
+    var `sizeBytes`: kotlin.ULong
+    , 
     /**
      * Download progress within 0..=1.
      */
-    var `progress`: kotlin.Double,
-) {
+    var `progress`: kotlin.Double
+    
+){
+    
+
+    
+
+    
     companion object
 }
 
 /**
  * @suppress
  */
-public object FfiConverterTypeTorrentFile : FfiConverterRustBuffer<TorrentFile> {
-    override fun read(buf: ByteBuffer): TorrentFile =
-        TorrentFile(
+public object FfiConverterTypeTorrentFile: FfiConverterRustBuffer<TorrentFile> {
+    override fun read(buf: ByteBuffer): TorrentFile {
+        return TorrentFile(
             FfiConverterUInt.read(buf),
             FfiConverterString.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterDouble.read(buf),
         )
+    }
 
-    override fun allocationSize(value: TorrentFile) =
-        (
+    override fun allocationSize(value: TorrentFile) = (
             FfiConverterUInt.allocationSize(value.`index`) +
-                FfiConverterString.allocationSize(value.`path`) +
-                FfiConverterULong.allocationSize(value.`sizeBytes`) +
-                FfiConverterDouble.allocationSize(value.`progress`)
-        )
+            FfiConverterString.allocationSize(value.`path`) +
+            FfiConverterULong.allocationSize(value.`sizeBytes`) +
+            FfiConverterDouble.allocationSize(value.`progress`)
+    )
 
-    override fun write(
-        value: TorrentFile,
-        buf: ByteBuffer,
-    ) {
-        FfiConverterUInt.write(value.`index`, buf)
-        FfiConverterString.write(value.`path`, buf)
-        FfiConverterULong.write(value.`sizeBytes`, buf)
-        FfiConverterDouble.write(value.`progress`, buf)
+    override fun write(value: TorrentFile, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`index`, buf)
+            FfiConverterString.write(value.`path`, buf)
+            FfiConverterULong.write(value.`sizeBytes`, buf)
+            FfiConverterDouble.write(value.`progress`, buf)
     }
 }
+
+
 
 /**
  * Torrent status snapshot (mirror of `omp_engine::models::TorrentStatus`).
  */
-data class TorrentStatus(
+data class TorrentStatus (
     /**
      * 40-hex info-hash identifying the torrent.
      */
-    var `infoHash`: kotlin.String,
+    var `infoHash`: kotlin.String
+    , 
     /**
      * Display name.
      */
-    var `name`: kotlin.String,
+    var `name`: kotlin.String
+    , 
     /**
      * Overall progress within 0..=1.
      */
-    var `progress`: kotlin.Double,
+    var `progress`: kotlin.Double
+    , 
     /**
      * Lifecycle state.
      */
-    var `state`: TorrentState,
+    var `state`: TorrentState
+    , 
     /**
      * Current download rate in bytes per second (u64; see the JS note above).
      */
-    var `downloadRateBps`: kotlin.ULong,
+    var `downloadRateBps`: kotlin.ULong
+    , 
     /**
      * Current upload rate in bytes per second (u64; see the JS note above).
      */
-    var `uploadRateBps`: kotlin.ULong,
+    var `uploadRateBps`: kotlin.ULong
+    , 
     /**
      * Total size in bytes (u64; see the JS note above).
      */
-    var `totalSizeBytes`: kotlin.ULong,
+    var `totalSizeBytes`: kotlin.ULong
+    , 
     /**
      * Downloaded bytes so far (u64; see the JS note above).
      */
-    var `progressBytes`: kotlin.ULong,
+    var `progressBytes`: kotlin.ULong
+    , 
     /**
      * Per-file statuses.
      */
-    var `files`: List<TorrentFile>,
-) {
+    var `files`: List<TorrentFile>
+    
+){
+    
+
+    
+
+    
     companion object
 }
 
 /**
  * @suppress
  */
-public object FfiConverterTypeTorrentStatus : FfiConverterRustBuffer<TorrentStatus> {
-    override fun read(buf: ByteBuffer): TorrentStatus =
-        TorrentStatus(
+public object FfiConverterTypeTorrentStatus: FfiConverterRustBuffer<TorrentStatus> {
+    override fun read(buf: ByteBuffer): TorrentStatus {
+        return TorrentStatus(
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterDouble.read(buf),
@@ -2182,70 +2010,75 @@ public object FfiConverterTypeTorrentStatus : FfiConverterRustBuffer<TorrentStat
             FfiConverterULong.read(buf),
             FfiConverterSequenceTypeTorrentFile.read(buf),
         )
+    }
 
-    override fun allocationSize(value: TorrentStatus) =
-        (
+    override fun allocationSize(value: TorrentStatus) = (
             FfiConverterString.allocationSize(value.`infoHash`) +
-                FfiConverterString.allocationSize(value.`name`) +
-                FfiConverterDouble.allocationSize(value.`progress`) +
-                FfiConverterTypeTorrentState.allocationSize(value.`state`) +
-                FfiConverterULong.allocationSize(value.`downloadRateBps`) +
-                FfiConverterULong.allocationSize(value.`uploadRateBps`) +
-                FfiConverterULong.allocationSize(value.`totalSizeBytes`) +
-                FfiConverterULong.allocationSize(value.`progressBytes`) +
-                FfiConverterSequenceTypeTorrentFile.allocationSize(value.`files`)
-        )
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterDouble.allocationSize(value.`progress`) +
+            FfiConverterTypeTorrentState.allocationSize(value.`state`) +
+            FfiConverterULong.allocationSize(value.`downloadRateBps`) +
+            FfiConverterULong.allocationSize(value.`uploadRateBps`) +
+            FfiConverterULong.allocationSize(value.`totalSizeBytes`) +
+            FfiConverterULong.allocationSize(value.`progressBytes`) +
+            FfiConverterSequenceTypeTorrentFile.allocationSize(value.`files`)
+    )
 
-    override fun write(
-        value: TorrentStatus,
-        buf: ByteBuffer,
-    ) {
-        FfiConverterString.write(value.`infoHash`, buf)
-        FfiConverterString.write(value.`name`, buf)
-        FfiConverterDouble.write(value.`progress`, buf)
-        FfiConverterTypeTorrentState.write(value.`state`, buf)
-        FfiConverterULong.write(value.`downloadRateBps`, buf)
-        FfiConverterULong.write(value.`uploadRateBps`, buf)
-        FfiConverterULong.write(value.`totalSizeBytes`, buf)
-        FfiConverterULong.write(value.`progressBytes`, buf)
-        FfiConverterSequenceTypeTorrentFile.write(value.`files`, buf)
+    override fun write(value: TorrentStatus, buf: ByteBuffer) {
+            FfiConverterString.write(value.`infoHash`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterDouble.write(value.`progress`, buf)
+            FfiConverterTypeTorrentState.write(value.`state`, buf)
+            FfiConverterULong.write(value.`downloadRateBps`, buf)
+            FfiConverterULong.write(value.`uploadRateBps`, buf)
+            FfiConverterULong.write(value.`totalSizeBytes`, buf)
+            FfiConverterULong.write(value.`progressBytes`, buf)
+            FfiConverterSequenceTypeTorrentFile.write(value.`files`, buf)
     }
 }
+
+
 
 /**
  * Engine lifecycle state (mirror of `omp_engine::models::EngineState`).
  */
 
 enum class EngineState {
+    
     STOPPED,
     INITIALIZING,
     READY,
-    ERROR,
-    ;
+    ERROR;
+
+    
+
 
     companion object
 }
 
+
 /**
  * @suppress
  */
-public object FfiConverterTypeEngineState : FfiConverterRustBuffer<EngineState> {
-    override fun read(buf: ByteBuffer) =
-        try {
-            EngineState.values()[buf.getInt() - 1]
-        } catch (e: IndexOutOfBoundsException) {
-            throw RuntimeException("invalid enum value, something is very wrong!!", e)
-        }
+public object FfiConverterTypeEngineState: FfiConverterRustBuffer<EngineState> {
+    override fun read(buf: ByteBuffer) = try {
+        EngineState.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
 
     override fun allocationSize(value: EngineState) = 4UL
 
-    override fun write(
-        value: EngineState,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: EngineState, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
+
+
+
+
+
+
 
 /**
  * Error thrown across the FFI boundary.
@@ -2256,206 +2089,177 @@ public object FfiConverterTypeEngineState : FfiConverterRustBuffer<EngineState> 
  * against uniffi_macros-0.33.0 `VariantAttr`); flat errors (which would
  * reduce to `to_string()` only) are opt-in via `#[uniffi(flat_error)]`.
  */
-sealed class FfiException : kotlin.Exception() {
+sealed class FfiException: kotlin.Exception() {
+    
     /**
      * A requested entity (e.g. torrent by info-hash) does not exist.
      */
     class NotFound(
-        val v1: kotlin.String,
-    ) : FfiException() {
+        
+        val v1: kotlin.String
+        ) : FfiException() {
         override val message
             get() = "v1=${ v1 }"
     }
-
+    
     /**
      * The input failed validation (contract `Validate` or FFI-bound rules).
      */
     class InvalidInput(
-        val v1: kotlin.String,
-    ) : FfiException() {
+        
+        val v1: kotlin.String
+        ) : FfiException() {
         override val message
             get() = "v1=${ v1 }"
     }
-
+    
     /**
      * Local I/O failure (filesystem, persistence).
      */
     class IoException(
-        val v1: kotlin.String,
-    ) : FfiException() {
+        
+        val v1: kotlin.String
+        ) : FfiException() {
         override val message
             get() = "v1=${ v1 }"
     }
-
+    
     /**
      * Network failure (trackers, DHT, peers).
      */
     class NetworkException(
-        val v1: kotlin.String,
-    ) : FfiException() {
+        
+        val v1: kotlin.String
+        ) : FfiException() {
         override val message
             get() = "v1=${ v1 }"
     }
-
+    
     /**
      * The operation requires a running engine, but the engine is stopped.
      */
     class EngineStopped(
-        val v1: kotlin.String,
-    ) : FfiException() {
+        
+        val v1: kotlin.String
+        ) : FfiException() {
         override val message
             get() = "v1=${ v1 }"
     }
-
+    
     /**
      * Anything not covered by the variants above.
      */
     class Unknown(
-        val v1: kotlin.String,
-    ) : FfiException() {
+        
+        val v1: kotlin.String
+        ) : FfiException() {
         override val message
             get() = "v1=${ v1 }"
     }
+    
+
+    
+
 
     companion object ErrorHandler : UniffiRustCallStatusErrorHandler<FfiException> {
         override fun lift(error_buf: RustBuffer.ByValue): FfiException = FfiConverterTypeFfiError.lift(error_buf)
     }
+
+    
 }
 
 /**
  * @suppress
  */
 public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
-    override fun read(buf: ByteBuffer): FfiException =
+    override fun read(buf: ByteBuffer): FfiException {
+        
 
-        when (buf.getInt()) {
-            1 -> {
-                FfiException.NotFound(
-                    FfiConverterString.read(buf),
+        return when(buf.getInt()) {
+            1 -> FfiException.NotFound(
+                FfiConverterString.read(buf),
                 )
-            }
-
-            2 -> {
-                FfiException.InvalidInput(
-                    FfiConverterString.read(buf),
+            2 -> FfiException.InvalidInput(
+                FfiConverterString.read(buf),
                 )
-            }
-
-            3 -> {
-                FfiException.IoException(
-                    FfiConverterString.read(buf),
+            3 -> FfiException.IoException(
+                FfiConverterString.read(buf),
                 )
-            }
-
-            4 -> {
-                FfiException.NetworkException(
-                    FfiConverterString.read(buf),
+            4 -> FfiException.NetworkException(
+                FfiConverterString.read(buf),
                 )
-            }
-
-            5 -> {
-                FfiException.EngineStopped(
-                    FfiConverterString.read(buf),
+            5 -> FfiException.EngineStopped(
+                FfiConverterString.read(buf),
                 )
-            }
-
-            6 -> {
-                FfiException.Unknown(
-                    FfiConverterString.read(buf),
+            6 -> FfiException.Unknown(
+                FfiConverterString.read(buf),
                 )
-            }
-
-            else -> {
-                throw RuntimeException("invalid error enum value, something is very wrong!!")
-            }
+            else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
+    }
 
-    override fun allocationSize(value: FfiException): ULong =
-        when (value) {
-            is FfiException.NotFound -> {
-                (
-                    // Add the size for the Int that specifies the variant plus the size needed for all fields
-                    4UL +
-                        FfiConverterString.allocationSize(value.v1)
-                )
-            }
-
-            is FfiException.InvalidInput -> {
-                (
-                    // Add the size for the Int that specifies the variant plus the size needed for all fields
-                    4UL +
-                        FfiConverterString.allocationSize(value.v1)
-                )
-            }
-
-            is FfiException.IoException -> {
-                (
-                    // Add the size for the Int that specifies the variant plus the size needed for all fields
-                    4UL +
-                        FfiConverterString.allocationSize(value.v1)
-                )
-            }
-
-            is FfiException.NetworkException -> {
-                (
-                    // Add the size for the Int that specifies the variant plus the size needed for all fields
-                    4UL +
-                        FfiConverterString.allocationSize(value.v1)
-                )
-            }
-
-            is FfiException.EngineStopped -> {
-                (
-                    // Add the size for the Int that specifies the variant plus the size needed for all fields
-                    4UL +
-                        FfiConverterString.allocationSize(value.v1)
-                )
-            }
-
-            is FfiException.Unknown -> {
-                (
-                    // Add the size for the Int that specifies the variant plus the size needed for all fields
-                    4UL +
-                        FfiConverterString.allocationSize(value.v1)
-                )
-            }
+    override fun allocationSize(value: FfiException): ULong {
+        return when(value) {
+            is FfiException.NotFound -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.v1)
+            )
+            is FfiException.InvalidInput -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.v1)
+            )
+            is FfiException.IoException -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.v1)
+            )
+            is FfiException.NetworkException -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.v1)
+            )
+            is FfiException.EngineStopped -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.v1)
+            )
+            is FfiException.Unknown -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.v1)
+            )
         }
+    }
 
-    override fun write(
-        value: FfiException,
-        buf: ByteBuffer,
-    ) {
-        when (value) {
+    override fun write(value: FfiException, buf: ByteBuffer) {
+        when(value) {
             is FfiException.NotFound -> {
                 buf.putInt(1)
                 FfiConverterString.write(value.v1, buf)
                 Unit
             }
-
             is FfiException.InvalidInput -> {
                 buf.putInt(2)
                 FfiConverterString.write(value.v1, buf)
                 Unit
             }
-
             is FfiException.IoException -> {
                 buf.putInt(3)
                 FfiConverterString.write(value.v1, buf)
                 Unit
             }
-
             is FfiException.NetworkException -> {
                 buf.putInt(4)
                 FfiConverterString.write(value.v1, buf)
                 Unit
             }
-
             is FfiException.EngineStopped -> {
                 buf.putInt(5)
                 FfiConverterString.write(value.v1, buf)
                 Unit
             }
-
             is FfiException.Unknown -> {
                 buf.putInt(6)
                 FfiConverterString.write(value.v1, buf)
@@ -2463,7 +2267,10 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
+
 }
+
+
 
 /**
  * Torrent lifecycle state (mirror of `omp_engine::models::TorrentState`;
@@ -2471,6 +2278,7 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
  */
 
 enum class TorrentState {
+    
     QUEUED,
     METADATA,
     DOWNLOADING,
@@ -2478,37 +2286,41 @@ enum class TorrentState {
     PAUSED,
     CHECKING,
     ERROR,
-    REMOVED,
-    ;
+    REMOVED;
+
+    
+
 
     companion object
 }
 
+
 /**
  * @suppress
  */
-public object FfiConverterTypeTorrentState : FfiConverterRustBuffer<TorrentState> {
-    override fun read(buf: ByteBuffer) =
-        try {
-            TorrentState.values()[buf.getInt() - 1]
-        } catch (e: IndexOutOfBoundsException) {
-            throw RuntimeException("invalid enum value, something is very wrong!!", e)
-        }
+public object FfiConverterTypeTorrentState: FfiConverterRustBuffer<TorrentState> {
+    override fun read(buf: ByteBuffer) = try {
+        TorrentState.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
 
     override fun allocationSize(value: TorrentState) = 4UL
 
-    override fun write(
-        value: TorrentState,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: TorrentState, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
 
+
+
+
+
+
 /**
  * @suppress
  */
-public object FfiConverterOptionalString : FfiConverterRustBuffer<kotlin.String?> {
+public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
     override fun read(buf: ByteBuffer): kotlin.String? {
         if (buf.get().toInt() == 0) {
             return null
@@ -2524,10 +2336,7 @@ public object FfiConverterOptionalString : FfiConverterRustBuffer<kotlin.String?
         }
     }
 
-    override fun write(
-        value: kotlin.String?,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: kotlin.String?, buf: ByteBuffer) {
         if (value == null) {
             buf.put(0)
         } else {
@@ -2537,10 +2346,13 @@ public object FfiConverterOptionalString : FfiConverterRustBuffer<kotlin.String?
     }
 }
 
+
+
+
 /**
  * @suppress
  */
-public object FfiConverterSequenceTypeTorrentFile : FfiConverterRustBuffer<List<TorrentFile>> {
+public object FfiConverterSequenceTypeTorrentFile: FfiConverterRustBuffer<List<TorrentFile>> {
     override fun read(buf: ByteBuffer): List<TorrentFile> {
         val len = buf.getInt()
         return List<TorrentFile>(len) {
@@ -2554,10 +2366,7 @@ public object FfiConverterSequenceTypeTorrentFile : FfiConverterRustBuffer<List<
         return sizeForLength + sizeForItems
     }
 
-    override fun write(
-        value: List<TorrentFile>,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: List<TorrentFile>, buf: ByteBuffer) {
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeTorrentFile.write(it, buf)
@@ -2565,10 +2374,13 @@ public object FfiConverterSequenceTypeTorrentFile : FfiConverterRustBuffer<List<
     }
 }
 
+
+
+
 /**
  * @suppress
  */
-public object FfiConverterSequenceTypeTorrentStatus : FfiConverterRustBuffer<List<TorrentStatus>> {
+public object FfiConverterSequenceTypeTorrentStatus: FfiConverterRustBuffer<List<TorrentStatus>> {
     override fun read(buf: ByteBuffer): List<TorrentStatus> {
         val len = buf.getInt()
         return List<TorrentStatus>(len) {
@@ -2582,13 +2394,11 @@ public object FfiConverterSequenceTypeTorrentStatus : FfiConverterRustBuffer<Lis
         return sizeForLength + sizeForItems
     }
 
-    override fun write(
-        value: List<TorrentStatus>,
-        buf: ByteBuffer,
-    ) {
+    override fun write(value: List<TorrentStatus>, buf: ByteBuffer) {
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeTorrentStatus.write(it, buf)
         }
     }
 }
+

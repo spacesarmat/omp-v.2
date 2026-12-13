@@ -150,14 +150,19 @@ RN. TV/desktop не затрагиваются. Engine Manager проектир�
 
 ## Фаза 5 — Адаптер `rust-local` за `TorrentEngine`
 
-- [ ] Реализация контракта Фазы 1 поверх librqbit `Api`-фасада (сериализуемые типы → FFI).
-- [ ] Engine Manager: регистрация движка, capabilities, выбор «network / rust-local»,
+- [x] Реализация контракта Фазы 1 поверх librqbit `Api`-фасада (сериализуемые типы → FFI).
+- [x] Engine Manager: регистрация движка, capabilities, выбор «network / rust-local»,
       fallback-политика TOR-005 (contract-level, из Фазы 1).
-- [ ] События движка → `contracts/events` (envelope); статусы — унифицированная карта Фазы 1.
-- [ ] Security: loopback-only локальный API (если используется), аутентификация вызывающей
+- [x] События движка → `contracts/events` (envelope); статусы — унифицированная карта Фазы 1.
+- [x] Security: loopback-only локальный API (если используется), аутентификация вызывающей
       стороны (аналогично ADR-024 Security), секреты — только secure storage, лимиты кэша/задач.
 
 **Критерии выхода:** TOR-016 и TOR-005 покрыты тестами; contract-тесты зелёные; security-ревю.
+
+**Фаза 5 завершена 2026-12-13** (вариант (b), ADR-027 approved: Engine Manager — TS-слой
+`core/engine-manager`; Rust — librqbit 9.1.0-адаптер за `EngineBackend`, feature `librqbit`):
+план `docs/superpowers/plans/2026-12-12-rust-local-adapter-plan.md` (задачи 1–15);
+доказательства — task-15-report.md (device smoke S21 Ultra, Android 15).
 
 ## Фаза 6 — iOS-верификация (отдельный этап, позже)
 

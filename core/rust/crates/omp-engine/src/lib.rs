@@ -14,3 +14,6 @@
 //! dependency; license position: ADR-025 decision 5).
 
 pub mod models;
+
+#[cfg(feature = "librqbit")]
+pub mod librqbit;

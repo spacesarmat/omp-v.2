@@ -10,3 +10,15 @@ version = "0.1.0"
 edition = "2024"
 # MSRV: ADR-025 decision 2 / plan Q-3 — pin stable 1.100.1, MSRV workspace 1.100.1.
 rust-version = "1.100.1"
+
+# Workspace-pinned dependency versions (plan Phase 5, task 1:
+# docs/superpowers/plans/2026-12-12-rust-local-adapter-plan.md).
+# librqbit: `=9.1.0` is the device-verified pin from the Phase 3 spike
+# (core/rust/spikes/rqbit-android/Cargo.toml). default-features = false
+# disables native-tls/OpenSSL; rust-tls = rustls. http-api /
+# tracing-subscriber-utils are intentionally NOT enabled (design D5: no HTTP
+# API in Phase 5; ENC-3A not affected). tokio: required transitively by
+# librqbit, but the Phase 5 adapter runs its own runtime, so it is pinned here.
+[workspace.dependencies]
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }

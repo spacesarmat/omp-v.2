@@ -8,7 +8,14 @@
 # spikes/rqbit-android/build-android.ps1).
 #
 # Usage:
-#   pwsh -File build-android-ffi.ps1 [-NdkVersion 28.2.13676358] [-ApiLevel 24] [-DebugBuild]
+#   pwsh -File build-android-ffi.ps1 [-NdkVersion 28.2.13676358] [-ApiLevel 24] [-DebugBuild] [-Librqbit]
+#
+# -Librqbit (plan Task 14, R14-2): enables the omp-ffi `librqbit` feature
+# (passthrough to omp-engine/librqbit — the production rust-local backend,
+# librqbit 9.1.0/tokio). Without it the cdylib builds the feature-off
+# StubEngine configuration (~0.67 MB baseline). The artifact name is the
+# same either way; the configuration is a build-time decision (record which
+# one produced a packaged .so in the task report).
 #
 # Artifact (release): target/aarch64-linux-android/release/libomp_ffi.so
 # The target dir is pinned via --target-dir so the reported artifact path
@@ -20,7 +27,8 @@
 param(
     [string]$NdkVersion = "28.2.13676358",
     [string]$ApiLevel = "24",
-    [switch]$DebugBuild
+    [switch]$DebugBuild,
+    [switch]$Librqbit
 )
 
 $ErrorActionPreference = "Stop"
@@ -69,8 +77,10 @@ $cargoArgs = @(
     "--target-dir", $targetRoot
 )
 if (-not $DebugBuild) { $cargoArgs += "--release" }
+if ($Librqbit) { $cargoArgs += @("--features", "librqbit") }
 
-Write-Host "cargo $($cargoArgs -join ' ') (clang: $clang)"
+$config = if ($Librqbit) { "librqbit ON (production rust-local backend)" } else { "librqbit OFF (StubEngine)" }
+Write-Host "cargo $($cargoArgs -join ' ') (clang: $clang) [config: $config]"
 cargo @cargoArgs
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
 
@@ -79,4 +89,4 @@ $so = Join-Path $targetDir "libomp_ffi.so"
 if (-not (Test-Path $so)) { throw "built library not found: $so" }
 
 $size = [math]::Round((Get-Item $so).Length / 1MB, 2)
-Write-Host "built: $((Get-Item $so).FullName) ($size MB)"
+Write-Host "built: $((Get-Item $so).FullName) ($size MB) [config: $config]"

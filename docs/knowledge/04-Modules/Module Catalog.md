@@ -26,5 +26,6 @@ tags: [modules]
 | User Data | Пользовательские данные на устройстве (IndexedDB, outbox, sync engine) | proposed |
 | Profiles | Личные профили и семейный экран | proposed |
 | Pairing | QR-пейринг TV с телефоном/десктопом (device code flow) | proposed |
+| Engine Manager | Выбор и fallback torrent-движков (TOR-005), событийный мост | in-progress |
 
 Создавать страницу модуля после появления реального scope. Указывать contracts, зависимости, платформы, permissions, тесты и владельца.

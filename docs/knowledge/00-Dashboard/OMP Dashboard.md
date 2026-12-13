@@ -31,6 +31,7 @@ tags: [omp, dashboard]
 - Mobile (Android Phone, iOS): React Native, Hermes (ADR-022); плеер — research открыт (`15-Research/Media Player Candidates.md`).
 - TV: Samsung Tizen 4+ и LG webOS 4+.
 - Backend: Go; REST + WebSocket; PostgreSQL; Redis; Docker; GitHub Actions.
+- Torrent-движок: Rust (librqbit 9.1.0) за контрактом `TorrentEngine`; Engine Manager — TS-слой (ADR-025/026/027).
 
 ## Утверждённые принципы
 - Vault находится в `docs/knowledge/`.

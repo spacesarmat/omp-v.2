@@ -17,6 +17,9 @@ pub mod engine;
 pub mod error;
 pub mod types;
 
+#[cfg(feature = "librqbit")]
+pub mod librqbit_backend;
+
 // UniFFI scaffolding (generates `UniFfiTag` and the FFI machinery the derives
 // reference). Pulled forward from plan Task 3: every `uniffi::Record`/`Enum`/
 // `Error` derive in Tasks 1-2 needs the tag to compile. Exported functions and
