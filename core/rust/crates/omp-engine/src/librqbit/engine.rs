@@ -29,7 +29,7 @@
 //!   the last error); never panics.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use librqbit::api::TorrentIdOrHash;
@@ -122,6 +122,20 @@ pub struct LibrqbitEngine {
     /// through `block_on` - the FFI surface stays synchronous.
     runtime: tokio::runtime::Runtime,
     inner: Mutex<EngineInner>,
+    /// Serializes concurrent `add_torrent` calls (KX, PR #28 review):
+    /// librqbit's `next_id()` is `max(persisted_ids) + 1` computed from the
+    /// in-memory JSON mirror WITHOUT reserving, so two concurrent adds can
+    /// allocate the SAME ID and the second add gets `AlreadyManaged` even
+    /// for a DIFFERENT info-hash. This mutex closes that window.
+    add_serial: Mutex<()>,
+    /// Number of in-flight `add_torrent` calls (KX/KW, PR #28 review):
+    /// `stop()` and `initialize()` wait for this to drain to 0 BEFORE
+    /// stopping/replacing the session - an add still in flight against the
+    /// OLD session must not flush its persistence snapshot over the new
+    /// session's `session.json` after restart.
+    in_flight_adds: Mutex<usize>,
+    /// Condvar signalled when `in_flight_adds` reaches 0 (KW).
+    drain_condvar: Condvar,
     /// Test-only flag (set by `new_offline`): keeps session creation fully
     /// offline. Production (`new`) never sets it.
     #[cfg(test)]
@@ -145,6 +159,9 @@ impl LibrqbitEngine {
         Self {
             runtime,
             inner: Mutex::new(EngineInner::new()),
+            add_serial: Mutex::new(()),
+            in_flight_adds: Mutex::new(0),
+            drain_condvar: Condvar::new(),
             #[cfg(test)]
             offline: false,
         }
@@ -232,6 +249,9 @@ impl LibrqbitEngine {
     /// module docs). Re-initialize while `Ready` stops the live session
     /// first (StubEngine parity: re-initialize resets the state; stopping
     /// keeps the single-session-per-data_dir invariant).
+    ///
+    /// KW (PR #28 review): waits for all in-flight `add_torrent` calls to
+    /// drain BEFORE stopping the live session (same rationale as `stop()`).
     pub fn initialize(&self, config: LibrqbitEngineConfig) -> Result<(), EngineFailure> {
         if config.data_dir.is_empty() || config.downloads_dir.is_empty() {
             return Err(EngineFailure::invalid_input(
@@ -252,6 +272,8 @@ impl LibrqbitEngine {
         // Re-initialize while Ready: stop the live session first so exactly
         // one session ever exists per data_dir.
         if state.state == EngineState::Ready {
+            // KW: drain in-flight adds before stopping the session.
+            self.drain_in_flight_adds();
             let session = state
                 .session
                 .take()
@@ -316,6 +338,11 @@ impl LibrqbitEngine {
     /// so `start` can run again (a fresh session; fastresume restores the
     /// persisted state - a librqbit session is not resumable after
     /// `stop()`).
+    ///
+    /// KW (PR #28 review): waits for all in-flight `add_torrent` calls to
+    /// drain BEFORE stopping the session. An add still in flight against
+    /// the OLD session could otherwise flush its persistence snapshot over
+    /// the new session's `session.json` after restart.
     pub fn stop(&self) -> Result<(), EngineFailure> {
         let mut state = self.lock();
         if state.state != EngineState::Ready {
@@ -323,6 +350,8 @@ impl LibrqbitEngine {
                 "engine is not running".to_string(),
             ));
         }
+        // KW: drain in-flight adds before taking the session handles.
+        self.drain_in_flight_adds();
         // Take the handles out first: the engine must not observe a
         // half-stopped session, and stop() below needs the Arc alive.
         let session = state
@@ -370,6 +399,24 @@ impl LibrqbitEngine {
         Ok(RunningSession { session, api })
     }
 
+    /// KW (PR #28 review): waits for all in-flight `add_torrent` calls to
+    /// drain to 0. Called by `stop()` and `initialize()` BEFORE stopping or
+    /// replacing the session - an add still in flight against the OLD session
+    /// could otherwise flush its persistence snapshot over the new session's
+    /// `session.json` after restart.
+    fn drain_in_flight_adds(&self) {
+        let mut count = self
+            .in_flight_adds
+            .lock()
+            .expect("in_flight_adds mutex poisoned");
+        while *count > 0 {
+            count = self
+                .drain_condvar
+                .wait(count)
+                .expect("drain_condvar wait poisoned");
+        }
+    }
+
     /// Adds a torrent (design lines 112-136, variant (a): sync-first, the
     /// real info hash from librqbit).
     ///
@@ -409,6 +456,43 @@ impl LibrqbitEngine {
         request
             .validate()
             .map_err(|error| EngineFailure::invalid_input(error.to_string()))?;
+
+        // KX (PR #28 review): serialize concurrent adds. librqbit's
+        // `next_id()` computes `max(persisted_ids) + 1` from the in-memory
+        // JSON mirror WITHOUT reserving, so two concurrent adds can
+        // allocate the SAME ID and the second gets `AlreadyManaged` even
+        // for a DIFFERENT info-hash. This mutex closes that window.
+        let _serial = self.add_serial.lock().expect("add_serial mutex poisoned");
+
+        // KW (PR #28 review): count this add as in-flight so `stop()` and
+        // `initialize()` can drain before stopping/replacing the session.
+        {
+            let mut count = self
+                .in_flight_adds
+                .lock()
+                .expect("in_flight_adds mutex poisoned");
+            *count += 1;
+        }
+
+        // Ensure the counter is decremented and condvar notified on ALL
+        // exit paths (success, error, timeout).
+        struct InFlightGuard<'a> {
+            count: &'a Mutex<usize>,
+            condvar: &'a Condvar,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut count = self.count.lock().expect("in_flight_adds mutex poisoned");
+                *count -= 1;
+                if *count == 0 {
+                    self.condvar.notify_all();
+                }
+            }
+        }
+        let _guard = InFlightGuard {
+            count: &self.in_flight_adds,
+            condvar: &self.drain_condvar,
+        };
 
         // R12(b): fresh ready-guard per operation.
         let running = self.require_ready()?;
@@ -1120,6 +1204,119 @@ mod tests {
         }
         engine.start().expect("start after re-init");
         assert_eq!(engine.engine_status().state, EngineState::Ready);
+        engine.stop().expect("cleanup stop");
+    }
+
+    /// KW (PR #28 review): `stop()` waits for in-flight adds to drain before
+    /// stopping the session. This test simulates a slow add (via a thread
+    /// that adds while `stop()` is called) and verifies that `stop()` does
+    /// not return until the add completes - preventing the old session from
+    /// flushing its persistence snapshot over the new session's `session.json`
+    /// after restart.
+    #[test]
+    fn stop_drains_in_flight_adds_before_stopping_session() {
+        let dirs = TempDirs::new("drain-stop");
+        let engine = std::sync::Arc::new(running_engine(&dirs));
+        let (torrent_path, _hash) = {
+            let engine_ref = &*engine;
+            write_torrent_file(engine_ref, &dirs)
+        };
+
+        // Spawn a thread that adds a torrent (this will be in-flight when
+        // stop() is called). The add is slow (magnet metadata wait), but we
+        // use a local .torrent file so it completes quickly - the point is to
+        // verify the drain logic, not the metadata timeout.
+        let engine_ref = std::sync::Arc::clone(&engine);
+        let torrent_path_clone = torrent_path.to_string_lossy().into_owned();
+        let save_path = dirs.base.join("downloads").to_string_lossy().into_owned();
+        let add_handle = std::thread::spawn(move || {
+            let request = add_request(torrent_path_clone, "payload", save_path, None);
+            engine_ref.add_torrent(&request)
+        });
+
+        // Give the add thread a moment to start and increment in_flight_adds.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // stop() should wait for the add to complete (drain).
+        engine.stop().expect("stop");
+
+        // The add thread should have completed successfully.
+        add_handle
+            .join()
+            .expect("add thread panicked")
+            .expect("add should succeed");
+    }
+
+    /// KX (PR #28 review): concurrent `add_torrent` calls are serialized to
+    /// prevent librqbit's `next_id()` race (two adds computing the same ID
+    /// from the in-memory mirror without reserving, causing the second to get
+    /// `AlreadyManaged` even for a different info-hash). This test creates
+    /// TWO DIFFERENT torrents (different payloads -> different info-hashes)
+    /// and adds them concurrently, verifying BOTH succeed.
+    #[test]
+    fn concurrent_adds_are_serialized_to_prevent_id_race() {
+        let dirs = TempDirs::new("concurrent-adds");
+        let engine = std::sync::Arc::new(running_engine(&dirs));
+
+        // Create the first torrent (payload "hello omp task 6").
+        let (torrent1, hash1) = {
+            let engine_ref = &*engine;
+            write_torrent_file(engine_ref, &dirs)
+        };
+
+        // Create a SECOND torrent with a DIFFERENT payload (different hash).
+        let payload2 = dirs.base.join("payload2.bin");
+        std::fs::write(&payload2, b"KX test different payload").expect("write payload2");
+        let created2 = engine
+            .runtime
+            .block_on(async {
+                let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
+                librqbit::create_torrent(
+                    &payload2,
+                    librqbit::CreateTorrentOptions::default(),
+                    &spawner,
+                )
+                .await
+            })
+            .expect("create_torrent 2");
+        let hash2 = created2.info_hash().as_string();
+        let torrent2 = dirs.base.join("payload2.torrent");
+        std::fs::write(&torrent2, created2.as_bytes().expect("torrent bytes 2"))
+            .expect("write .torrent file 2");
+
+        // Verify the hashes are DIFFERENT.
+        assert_ne!(hash1, hash2, "test requires two different torrents");
+
+        // Spawn two threads that add concurrently.
+        let engine_ref1 = std::sync::Arc::clone(&engine);
+        let engine_ref2 = std::sync::Arc::clone(&engine);
+        let torrent1_clone = torrent1.to_string_lossy().into_owned();
+        let torrent2_clone = torrent2.to_string_lossy().into_owned();
+        let save_path = dirs.base.join("downloads").to_string_lossy().into_owned();
+        let save_path2 = save_path.clone();
+
+        let handle1 = std::thread::spawn(move || {
+            let request = add_request(torrent1_clone, "payload", save_path, None);
+            engine_ref1.add_torrent(&request)
+        });
+        let handle2 = std::thread::spawn(move || {
+            let request = add_request(torrent2_clone, "payload", save_path2, None);
+            engine_ref2.add_torrent(&request)
+        });
+
+        // Both adds should succeed (serialized, no ID race).
+        let result1 = handle1.join().expect("thread 1 panicked");
+        let result2 = handle2.join().expect("thread 2 panicked");
+
+        // If the race occurred, one would get AlreadyManaged (same ID allocated).
+        // With serialization, both should succeed with different hashes.
+        let _hash_result1 = result1.expect("add 1 should succeed");
+        let _hash_result2 = result2.expect("add 2 should succeed");
+
+        // Both torrents should be in the list.
+        let list = engine.list_torrents().expect("list");
+        assert_eq!(list.len(), 2, "both torrents should be added");
+
         engine.stop().expect("cleanup stop");
     }
 }

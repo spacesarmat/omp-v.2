@@ -66,7 +66,9 @@ pub fn map_state(stats: &TorrentStats) -> TorrentState {
 /// - `progress`: `progress_bytes / total_bytes` (0 when `total_bytes == 0`),
 ///   clamped to `0..=1`;
 /// - rates: `stats.live` speeds (`Speed::as_bytes()`), else 0;
-/// - `totalSizeBytes`/`progressBytes`: from `stats`;
+/// - `totalSizeBytes`/`progressBytes`: from `stats` - EXCEPT
+///   `progressBytes` is 0 while `Initializing` (librqbit reports the
+///   check-phase counter there; see the mapping code, KZ);
 /// - `files`: `details.files` -> `TorrentFile { index, path:
 ///   components.join("/"), sizeBytes: length, progress: file_progress[i] /
 ///   length }` (0 when `length == 0`); no files -> empty vec.
@@ -81,10 +83,27 @@ pub fn to_torrent_status(
     let info_hash = details.info_hash.to_ascii_lowercase();
     let name = resolve_name(details, &info_hash);
 
+    // KZ (PR #28 review): while `Initializing`, librqbit reports the
+    // CHECK-phase counter as `progress_bytes` (torrent_state/mod.rs
+    // `stats()`: `progress_bytes = checked_bytes`), and `initial_check`
+    // (file_ops.rs) adds every piece's length to that counter BEFORE
+    // reading the piece - so a fresh, empty download dir transiently shows
+    // `progress_bytes == total_bytes` (progress 1.0) even though nothing
+    // was downloaded or verified. Check progress is NOT download progress:
+    // report 0 payload bytes while `Initializing` (the mapped `checking` /
+    // `paused` state already carries the check phase; librqbit exposes no
+    // separate check-progress field, and adding one would be a contract
+    // change). `Paused`, `Live` and `Error` stats carry real payload bytes
+    // and map unchanged.
+    let progress_bytes = match stats.state {
+        TorrentStatsState::Initializing { .. } => 0,
+        _ => stats.progress_bytes,
+    };
+
     let progress = if stats.total_bytes == 0 {
         0.0
     } else {
-        (stats.progress_bytes as f64 / stats.total_bytes as f64).clamp(0.0, 1.0)
+        (progress_bytes as f64 / stats.total_bytes as f64).clamp(0.0, 1.0)
     };
 
     let (download_rate_bps, upload_rate_bps) = match &stats.live {
@@ -114,7 +133,7 @@ pub fn to_torrent_status(
         download_rate_bps,
         upload_rate_bps,
         total_size_bytes: stats.total_bytes,
-        progress_bytes: stats.progress_bytes,
+        progress_bytes,
         files,
     };
     // The contract's own validation guards the assembled status; a failure
@@ -439,6 +458,42 @@ mod tests {
         stats.progress_bytes = 150;
         stats.total_bytes = 100;
         let status = to_torrent_status(&details_for(HASH), &stats).expect("status must be valid");
+        assert_eq!(status.progress, 1.0);
+    }
+
+    #[test]
+    fn initializing_check_progress_does_not_leak_as_download_progress() {
+        // KZ (PR #28 review): librqbit's `Initializing` stats report the
+        // check-phase counter (`checked_bytes`) as `progress_bytes`, and
+        // `initial_check` increments it BEFORE reading each piece - a fresh
+        // empty download dir transiently shows full "progress" (this exact
+        // leak failed the offline CI test: PR #28). The mapping must report
+        // 0 download bytes while `Initializing` - paused AND unpaused - for
+        // BOTH `progress` and `progressBytes`.
+        let mut stats = stats_for(TorrentStatsState::Initializing { paused: false });
+        stats.progress_bytes = 16; // checked_bytes leaked by librqbit
+        stats.total_bytes = 16;
+        let status = to_torrent_status(&details_for(HASH), &stats).expect("status must be valid");
+        assert_eq!(status.state, TorrentState::Checking);
+        assert_eq!(status.progress_bytes, 0);
+        assert_eq!(status.progress, 0.0);
+
+        let mut paused = stats_for(TorrentStatsState::Initializing { paused: true });
+        paused.progress_bytes = 16;
+        paused.total_bytes = 16;
+        let status = to_torrent_status(&details_for(HASH), &paused).expect("status must be valid");
+        assert_eq!(status.state, TorrentState::Paused);
+        assert_eq!(status.progress_bytes, 0);
+        assert_eq!(status.progress, 0.0);
+
+        // The same bytes in a `Live` state ARE real download progress and
+        // must map unchanged.
+        let mut live = stats_for(TorrentStatsState::Live);
+        live.progress_bytes = 16;
+        live.total_bytes = 16;
+        let status = to_torrent_status(&details_for(HASH), &live).expect("status must be valid");
+        assert_eq!(status.state, TorrentState::Downloading);
+        assert_eq!(status.progress_bytes, 16);
         assert_eq!(status.progress, 1.0);
     }
 

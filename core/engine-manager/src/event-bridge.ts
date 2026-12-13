@@ -24,6 +24,13 @@ export interface EventBridgeDeps {
   eventBus: EventBus;
   intervalMs?: number; // default 1500
   now?: () => Date; // injected in tests for deterministic timestamps
+  /**
+   * KJ (PR #28 review): UUID generator for envelope IDs. Hermes (React Native)
+   * does NOT provide `crypto.randomUUID`, so the mobile app MUST inject a
+   * provider (e.g. `() => crypto.randomUUID()` with a polyfill, or a custom
+   * UUID v4 generator). The default uses `crypto.randomUUID()` when available.
+   */
+  uuidProvider?: () => string;
   logger?: Logger;
   errorRecorder?: ErrorRecorder;
 }
@@ -53,6 +60,10 @@ export function createEventBridge(deps: EventBridgeDeps): {
   const errorRecorder: ErrorRecorder | undefined = deps.errorRecorder;
   const intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS;
   const now = deps.now ?? ((): Date => new Date());
+  // KJ (PR #28 review): UUID provider for envelope IDs. Hermes (React Native)
+  // lacks `crypto.randomUUID`, so the mobile app injects a provider. The
+  // default uses `crypto.randomUUID()` when available (web, Node.js 19+).
+  const uuid = deps.uuidProvider ?? ((): string => crypto.randomUUID());
 
   /**
    * Baseline snapshot for diffing (Map infoHash -> status). null until the
@@ -104,7 +115,7 @@ export function createEventBridge(deps: EventBridgeDeps): {
         schemaVersion: 1,
         source: `org.omp.${engineId}`,
         timestamp: now().toISOString(),
-        id: crypto.randomUUID(),
+        id: uuid(),
         payload: event,
       };
       const result = eventBus.publish(envelope);
@@ -283,7 +294,20 @@ function deriveEvents(
   for (const status of curr) {
     const previous = prev.get(status.infoHash);
     if (previous === undefined) {
-      continue; // New torrent - already handled by rule 1 above.
+      // New torrent: rule 1 already emitted its TorrentAdded (phase 1 above).
+      // Kg (PR #28 review): if it ALSO finished before the first poll saw it
+      // (progress >= 1.0), emit the completion here too - later snapshots see
+      // the hash at 1.0 in both and would never derive it (rule 2 requires
+      // prev.progress < 1.0), and the phase-2 position keeps the rule-5 order
+      // (all Added first, then completed/progress in curr order).
+      if (status.progress >= 1.0) {
+        events.push({
+          type: 'torrent-completed',
+          infoHash: status.infoHash,
+          name: status.name,
+        });
+      }
+      continue;
     }
     // Rule 2: completed is derived from the FINAL state (curr.progress
     // >= 1.0 while prev.progress < 1.0), not from the transition itself

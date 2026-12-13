@@ -22,7 +22,10 @@ use crate::models::{EngineEvent, TorrentStatus};
 /// Rules (verbatim from the task brief; priority order matters):
 ///
 /// 1. hash in curr, not in prev -> [`EngineEvent::TorrentAdded`] with
-///    `infoHash` and `name` from the curr entry;
+///    `infoHash` and `name` from the curr entry; when the new entry is
+///    already at `progress >= 1.0` (finished before the first poll saw it),
+///    a [`EngineEvent::TorrentCompleted`] for the same hash follows in the
+///    phase-2 order (Kg, PR #28 review);
 /// 2. hash in both, `curr.progress >= 1.0 && prev.progress < 1.0` ->
 ///    [`EngineEvent::TorrentCompleted`] with `infoHash` and `name`
 ///    (completed is derived from the final state, not from the transition -
@@ -73,7 +76,20 @@ pub fn derive_events(prev: &[TorrentStatus], curr: &[TorrentStatus]) -> Vec<Engi
             .iter()
             .find(|other| other.info_hash == status.info_hash)
         else {
-            continue; // New torrent - already handled by rule 1 above.
+            // New torrent: rule 1 already emitted its TorrentAdded (phase 1
+            // above). Kg (PR #28 review): if it ALSO finished before the
+            // first poll saw it (progress >= 1.0), emit the completion here
+            // too - later snapshots see the hash at 1.0 in both and would
+            // never derive it (rule 2 requires prev.progress < 1.0), and the
+            // phase-2 position keeps the rule-5 order (all Added first, then
+            // completed/progress in curr order).
+            if status.progress >= 1.0 {
+                events.push(EngineEvent::TorrentCompleted {
+                    info_hash: status.info_hash.clone(),
+                    name: status.name.clone(),
+                });
+            }
+            continue;
         };
         // Rule 2: completed is derived from the FINAL state (curr.progress
         // >= 1.0 while prev.progress < 1.0), not from the transition itself
@@ -246,6 +262,44 @@ mod tests {
                     info_hash: HASH_B.to_string(),
                     progress: 0.6,
                     download_rate_bps: 0,
+                },
+            ]
+        );
+    }
+
+    /// Case 8 (rule 1 + Kg, PR #28 review): a torrent that finished before
+    /// the first poll ever saw it (new hash at progress 1.0) derives
+    /// TorrentAdded AND TorrentCompleted - the completion AFTER all added
+    /// events (rule 5 order). Without this, later snapshots (1.0 in both)
+    /// would never derive the completion (rule 2 needs prev.progress < 1.0).
+    #[test]
+    fn new_hash_already_completed_derives_added_then_completed() {
+        // curr order: A (0.5 -> added only), B (1.0 -> added + completed),
+        // C (0.0 -> added only). Expected: all three Added first, then
+        // Completed(B).
+        let curr = vec![
+            status(HASH_A, 0.5),
+            status(HASH_B, 1.0),
+            status(HASH_C, 0.0),
+        ];
+        assert_eq!(
+            derive_events(&[], &curr),
+            vec![
+                EngineEvent::TorrentAdded {
+                    info_hash: HASH_A.to_string(),
+                    name: format!("torrent-{HASH_A}"),
+                },
+                EngineEvent::TorrentAdded {
+                    info_hash: HASH_B.to_string(),
+                    name: format!("torrent-{HASH_B}"),
+                },
+                EngineEvent::TorrentAdded {
+                    info_hash: HASH_C.to_string(),
+                    name: format!("torrent-{HASH_C}"),
+                },
+                EngineEvent::TorrentCompleted {
+                    info_hash: HASH_B.to_string(),
+                    name: format!("torrent-{HASH_B}"),
                 },
             ]
         );
