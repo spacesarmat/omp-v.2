@@ -1,4 +1,5 @@
 export { deriveHealth, isValidEngineId } from './types.js';
+export { EngineManager, EngineManagerError } from './engine-manager.js';
 export type {
   AddTorrentRequest,
   EngineCapabilities,
