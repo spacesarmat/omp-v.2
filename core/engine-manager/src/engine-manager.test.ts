@@ -261,6 +261,44 @@ describe('EngineManager.select() — TOR-005 matrix (R24)', () => {
       });
     }
   }
+
+  // R24: the manager performs NO kind check — selection follows the config
+  // ids unconditionally, even when the policy name and the preferred engine's
+  // kind disagree (the contract validates pattern+enum only).
+  it('no kind check: prefer-network with a LOCAL preferred engine selects the config preferredEngine', async () => {
+    const manager = new EngineManager({
+      preferredEngine: LOCAL_ID,
+      fallbackEngine: NETWORK_ID,
+      fallbackPolicy: 'prefer-network',
+    });
+    const network = new FakeEngine(NETWORK_ID, 'network-torrserver');
+    const local = new FakeEngine(LOCAL_ID, 'rust-local');
+    manager.register(network);
+    manager.register(local);
+
+    const selected = await manager.select();
+    expect(selected.engineId).toBe(LOCAL_ID);
+    expect(manager.activeEngineId()).toBe(LOCAL_ID);
+    // The healthy primary short-circuits; the mismatched-kind fallback is untouched.
+    expect(network.getEngineStatus).not.toHaveBeenCalled();
+  });
+
+  it('no kind check on the error-free path: network-only with a LOCAL preferred engine, healthy -> local selected', async () => {
+    const manager = new EngineManager({
+      preferredEngine: LOCAL_ID,
+      fallbackEngine: NETWORK_ID,
+      fallbackPolicy: 'network-only',
+    });
+    const network = new FakeEngine(NETWORK_ID, 'network-torrserver');
+    const local = new FakeEngine(LOCAL_ID, 'rust-local');
+    manager.register(network);
+    manager.register(local);
+
+    const selected = await manager.select();
+    expect(selected.engineId).toBe(LOCAL_ID);
+    expect(manager.activeEngineId()).toBe(LOCAL_ID);
+    expect(network.getEngineStatus).not.toHaveBeenCalled();
+  });
 });
 
 describe('EngineManager.select() — prefer-* without a registered fallback', () => {
@@ -541,6 +579,28 @@ describe('EngineManager.health()', () => {
     expect(entries.length).toBeGreaterThan(0);
     expect(entries[0]?.scope).toBe('engine-manager');
     expect(recorder.items[0]?.code).toBe('io_error');
+  });
+
+  // The health() JSDoc documents that not_found rejections are usage errors,
+  // not operational failures, so they are deliberately NOT recorded. Pin it:
+  // a capturing logger + a real ErrorRecorder must observe ZERO entries.
+  it('not_found rejections (no active engine / unknown id) are NOT recorded in diagnostics', async () => {
+    const { logger, entries } = createCapturingLogger();
+    const recorder = new ErrorRecorder();
+    const { manager } = setup('prefer-network', {
+      logger,
+      errorRecorder: recorder,
+    });
+
+    const noActive = await rejectionOf(manager.health());
+    expectEngineError(noActive, { code: 'not_found', retryable: false });
+    expect(recorder.items).toHaveLength(0);
+    expect(entries).toHaveLength(0);
+
+    const unknownId = await rejectionOf(manager.health('ghost-engine'));
+    expectEngineError(unknownId, { code: 'not_found', retryable: false });
+    expect(recorder.items).toHaveLength(0);
+    expect(entries).toHaveLength(0);
   });
 });
 
