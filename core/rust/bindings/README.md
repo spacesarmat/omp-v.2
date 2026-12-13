@@ -9,11 +9,16 @@ for generated artifacts (same as `contracts/torrent-engine/dist`).
 ## Status
 
 - Generated and committed as the canonical artifact of plan Phase 4 part 1
-  (`docs/superpowers/plans/2026-12-11-rust-ffi-phase4.md`, Task 5).
-- **Compilation is NOT verified yet**: the `apps/mobile` skeleton does not
-  exist (hard prerequisite, ADR-026 decision 6; device smoke deferred by
-  owner decision 2026-12-11). Kotlin compilation + device smoke land with
-  the RN skeleton (Phase 4 smoke / Phase 5).
+  (`docs/superpowers/plans/2026-12-11-rust-ffi-phase4.md`, Task 5); refreshed
+  2026-12-13 (plan Task 14, R18-CARRY — see «Optional formatting» below).
+- **Compilation wired** (plan Task 14): the bindings are compiled as part of
+  the `apps/mobile` gradle build — `core/rust/bindings/kotlin/` is added to
+  the app's java source set (`apps/mobile/android/app/build.gradle`) and the
+  TurboModule wrapper
+  (`apps/mobile/android/app/src/main/kotlin/com/omp/torrent/engine/`)
+  compiles against them. Build result: Task 14 report.
+- Device smoke: still deferred (plan Task 15; ENC-3B platform-verifier init
+  is a Task 15 requirement).
 
 ## Tool versions (pinned)
 

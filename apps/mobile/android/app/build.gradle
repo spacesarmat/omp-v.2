@@ -105,11 +105,35 @@ android {
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
     }
+    sourceSets {
+        main {
+            // UniFFI-generated Kotlin bindings (plan Task 14): compiled together
+            // with the app so the TurboModule wrapper's `uniffi.omp_ffi` imports
+            // resolve (CodeRabbit PR #25, thread 6). The path is relative to this
+            // module's build.gradle (apps/mobile/android/app): four levels up
+            // reaches the repo root, then core/rust/bindings/kotlin.
+            java.srcDirs += "../../../../core/rust/bindings/kotlin"
+            // jniLibs: AGP's default source dir is already src/main/jniLibs, which
+            // is where the libomp_ffi.so artifact is copied (see
+            // core/rust/build-android-ffi.ps1); no extra srcDir is needed. The
+            // directory is gitignored (binary .so artifacts are not committed).
+        }
+    }
 }
 
 dependencies {
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
+
+    // JNA (ADR-026 decision 4): the UniFFI-generated bindings use JNA direct
+    // mapping (Native.register) to call into libomp_ffi.so. The AAR — not the
+    // plain JAR — is required: it packages jni/<abi>/libjnidispatch.so for
+    // arm64-v8a, which JNA needs before Native.register can run
+    // (CodeRabbit PR #25, thread 7). Floor >= 5.12.0 per ADR-026.
+    // No kotlinx-coroutines: the TurboModule contract is sync-first
+    // (ADR-025 decision 6 / ADR-026 decision 2), so no coroutines dependency
+    // is needed.
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
