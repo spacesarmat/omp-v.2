@@ -80,8 +80,14 @@ export function createEventBridge(deps: EventBridgeDeps): {
    * call run strictly one-at-a-time and a stale completion can never commit
    * an OLD snapshot over a newer baseline. runPollOnce never rejects, so the
    * chain can never break.
+   *
+   * J40 (PR #28 review): scheduled (interval) polls also carry a run token
+   * (`pollRunId`); `stop()` bumps it so any queued-but-not-yet-started
+   * scheduled body is skipped instead of issuing adapter calls after stop.
    */
   let pollQueue: Promise<void> = Promise.resolve();
+  /** J40: bumped by stop() to invalidate queued scheduled polls. */
+  let pollRunId = 0;
 
   /**
    * Diagnostics for operational failures (engine-manager #recordFailure
@@ -278,15 +284,21 @@ export function createEventBridge(deps: EventBridgeDeps): {
    * pollOnce never rejects (all failure paths are caught and recorded
    * inside it); this catch is the R33 safety net for start()/interval
    * callers only.
+   *
+   * J40 (PR #28 review): captures the run token BEFORE queueing. If stop()
+   * bumps pollRunId while this body is queued behind a pending poll, the
+   * token check skips it — no adapter calls, no baseline updates, no event
+   * publishing after stop(). Direct pollOnce() calls are unaffected (they
+   * do not carry a token).
    */
   function guardedPoll(): void {
-    void pollOnce().catch((err: unknown) => {
-      recordFailure(
-        'unknown',
-        `unexpected poll failure for engine '${engineId}': ${errorMessage(err)}`,
-        { engineId, phase: 'poll' },
-      );
-    });
+    const capturedRunId = pollRunId;
+    pollQueue = pollQueue
+      .then(() => {
+        if (capturedRunId !== pollRunId) return;
+        return runPollOnce();
+      })
+      .catch(() => undefined);
   }
 
   return {
@@ -301,11 +313,12 @@ export function createEventBridge(deps: EventBridgeDeps): {
       guardedPoll();
     },
 
-    /** Stops the interval. Idempotent: stop-before-start / double-stop are no-ops (R33). */
+    /** Stops the interval and invalidates queued scheduled polls (J40). Idempotent: stop-before-start / double-stop are no-ops (R33). */
     stop(): void {
       if (intervalHandle === null) return;
       clearInterval(intervalHandle);
       intervalHandle = null;
+      pollRunId++;
     },
 
     pollOnce,

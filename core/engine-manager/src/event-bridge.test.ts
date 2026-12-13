@@ -999,4 +999,48 @@ describe('createEventBridge — start()/stop() lifecycle', () => {
 
     bridge.stop();
   });
+
+  it('J40: stop() while a poll is pending skips queued scheduled polls', async () => {
+    vi.useFakeTimers();
+    try {
+      const { engine, envelopes, bridge } = setup({ intervalMs: 1000 });
+      // Queue lists for the immediate poll and a potential scheduled poll.
+      engine.queueLists(
+        [status(HASH_A, 0.25)], // poll A (immediate from start())
+        [status(HASH_A, 0.5)],  // poll B (scheduled) - should be skipped
+      );
+      const gate = engine.gateStatus();
+
+      bridge.start();
+      // Poll A (immediate) starts and stalls on the gated status.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(engine.listTorrents).toHaveBeenCalledTimes(1);
+
+      // Interval tick: poll B is queued behind A (serialization).
+      await vi.advanceTimersByTimeAsync(1000);
+      // B is queued but NOT started (A is still pending).
+      expect(engine.listTorrents).toHaveBeenCalledTimes(1);
+
+      // stop() invalidates queued scheduled polls (J40).
+      bridge.stop();
+
+      // Release the gate: poll A completes and establishes the baseline.
+      gate.release({ state: 'ready', message: null });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Poll A completed: baseline established (no events on first poll).
+      expect(envelopes).toHaveLength(0);
+
+      // Poll B should have been SKIPPED (token mismatch): no additional
+      // adapter calls. Only poll A's calls are recorded.
+      expect(engine.listTorrents).toHaveBeenCalledTimes(1); // Only A
+      expect(engine.getEngineStatus).toHaveBeenCalledTimes(1); // Only A
+
+      // Advance further to ensure no delayed execution.
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(engine.listTorrents).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
