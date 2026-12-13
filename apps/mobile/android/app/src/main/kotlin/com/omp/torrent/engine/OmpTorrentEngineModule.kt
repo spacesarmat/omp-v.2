@@ -32,6 +32,9 @@ import uniffi.omp_ffi.TorrentStatus
  * - The TS-side consumer is `RustLocalEngineAdapter`
  *   (`apps/mobile/src/platform/torrent-engine/`), which implements the
  *   contract's `TorrentEngineAdapter` on top of this module.
+ * - ENC-3B (TODO below) gates the feature-on device path: HTTPS tracker
+ *   calls fail TLS verification until Task 15 stage 2 (lifecycle methods
+ *   themselves work regardless).
  *
  * TODO(ENC-3B, Task 15 — do NOT implement here): initialize
  *   `rustls-platform-verifier` from the Kotlin bootstrap BEFORE the first
@@ -61,6 +64,13 @@ import uniffi.omp_ffi.TorrentStatus
  * invocations land on various RN worker threads). Moving them to a background
  * dispatcher is a device-smoke/performance decision (Task 15); the sync-first
  * contract does not justify it yet.
+ *
+ * ## Error handling
+ *
+ * FfiException variants are mapped exhaustively in [rejectFfi] (contract
+ * EngineErrorCode). Every method additionally carries a final
+ * `RuntimeException` catch-all — a deliberate defensive safety net rejecting
+ * `unknown` (documented in JNI note 4 below); `Error` is not caught.
  */
 class OmpTorrentEngineModule(reactContext: ReactApplicationContext) :
     NativeOmpTorrentEngineSpec(reactContext) {

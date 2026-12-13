@@ -16,7 +16,9 @@ for generated artifacts (same as `contracts/torrent-engine/dist`).
   the app's java source set (`apps/mobile/android/app/build.gradle`) and the
   TurboModule wrapper
   (`apps/mobile/android/app/src/main/kotlin/com/omp/torrent/engine/`)
-  compiles against them. Build result: Task 14 report.
+  compiles against them (`assembleDebug` green). Build result: Task 14
+  report. **Not yet device-smoke verified** — device verification lands
+  with Task 15 (two-stage S21 smoke).
 - Device smoke: still deferred (plan Task 15; ENC-3B platform-verifier init
   is a Task 15 requirement).
 
