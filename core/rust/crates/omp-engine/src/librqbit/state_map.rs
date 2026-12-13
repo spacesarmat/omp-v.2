@@ -329,6 +329,10 @@ mod tests {
         stats.total_bytes = 1200;
         stats.file_progress = vec![600, 0];
         stats.live = Some(LiveStats {
+            // librqbit's `Speed` carries MiB/s (`Speed::mbps`); its
+            // `as_bytes()` conversion multiplies by 1024 * 1024, so the
+            // values below mean 1 MiB/s and 0.5 MiB/s (asserted below as
+            // 1024 * 1024 and 512 * 1024 bytes/s).
             download_speed: 1.0.into(),
             upload_speed: 0.5.into(),
             ..LiveStats::default()
@@ -397,6 +401,31 @@ mod tests {
     }
 
     #[test]
+    fn empty_name_string_falls_back_like_a_missing_name() {
+        // R7 carry (task 2 review): an EMPTY-STRING name counts as
+        // unusable exactly like `None` - `resolve_name`'s filter continues
+        // the fallback chain (output_folder basename -> info hash) instead
+        // of erroring or yielding an empty name. The explicit-name and
+        // None-name cases are pinned by
+        // name_falls_back_to_output_folder_basename_then_hash; this test
+        // pins the `Some("")` branch.
+        // Empty name -> basename of output_folder.
+        let mut details = details_for(HASH);
+        details.name = Some(String::new());
+        details.output_folder = "/downloads/Movie Title".to_string();
+        let status = to_torrent_status(&details, &stats_for(TorrentStatsState::Live))
+            .expect("status must be valid");
+        assert_eq!(status.name, "Movie Title");
+
+        // Empty name and no usable folder -> the info hash itself.
+        let mut details = details_for(HASH);
+        details.name = Some(String::new());
+        let status = to_torrent_status(&details, &stats_for(TorrentStatsState::Live))
+            .expect("status must be valid");
+        assert_eq!(status.name, HASH);
+    }
+
+    #[test]
     fn progress_is_zero_without_total_and_clamped_to_one() {
         // total_bytes == 0 -> progress 0 even if progress_bytes > 0.
         let mut stats = stats_for(TorrentStatsState::Live);
@@ -440,6 +469,36 @@ mod tests {
         let status = to_torrent_status(&details, &stats).expect("status must be valid");
         assert_eq!(status.files[0].progress, 0.0); // length == 0
         assert_eq!(status.files[1].progress, 0.0); // missing entry -> 0
+    }
+
+    #[test]
+    fn per_file_progress_above_one_fails_validation() {
+        // R7 carry (task 2 review): per-file progress is NOT clamped (only
+        // the overall progress is, in `to_torrent_status`); an out-of-range
+        // `file_progress` entry makes the assembled status fail the
+        // contract's `TorrentFile` validation (progress must be within
+        // 0..=1), which `to_torrent_status` reports as an internal
+        // invariant violation -> `EngineFailure::invalid_input`. Safety net
+        // pinning the CURRENT semantics.
+        let mut details = details_for(HASH);
+        details.files = Some(vec![file(&["payload.bin"], 100)]);
+        let mut stats = stats_for(TorrentStatsState::Live);
+        stats.total_bytes = 100;
+        stats.progress_bytes = 100;
+        stats.file_progress = vec![150]; // 150 / 100 = 1.5 > 1.0
+
+        let failure = to_torrent_status(&details, &stats).expect_err("validation must fail");
+        assert_eq!(failure.code, EngineErrorCode::InvalidInput);
+        assert!(
+            failure.message.contains("internal invariant violation"),
+            "message must flag the invariant violation, got: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("progress must be within 0..=1"),
+            "message must carry the contract validation error, got: {}",
+            failure.message
+        );
     }
 
     #[test]

@@ -189,6 +189,15 @@ impl LibrqbitEngine {
         };
         #[cfg(test)]
         let opts = self.apply_test_overrides(opts);
+        // TEST-ONLY (feature `offline-tests`, plan Phase 5 task 9 / ruling
+        // R20): forces the offline profile on EVERY session so integration
+        // tests in other crates (omp-ffi) can drive the full lifecycle
+        // through the public `RustEngine::new()` without network. Double
+        // application with the test path above is idempotent; with the
+        // feature off (the default everywhere) this line is not compiled
+        // and the behaviour is identical to the pre-feature code.
+        #[cfg(feature = "offline-tests")]
+        let opts = apply_offline_profile(opts);
         opts
     }
 
@@ -197,13 +206,12 @@ impl LibrqbitEngine {
     /// `listen` stays None (default), so no listener is bound either -
     /// session creation is fully offline).
     #[cfg(test)]
-    fn apply_test_overrides(&self, mut opts: SessionOptions) -> SessionOptions {
+    fn apply_test_overrides(&self, opts: SessionOptions) -> SessionOptions {
         if self.offline {
-            opts.dht = None;
-            opts.disable_trackers = true;
-            opts.disable_local_service_discovery = true;
+            apply_offline_profile(opts)
+        } else {
+            opts
         }
-        opts
     }
 
     /// Validates and stores the configuration; moves the engine to
@@ -523,6 +531,28 @@ impl LibrqbitEngine {
             .stats();
         to_torrent_status(&details, &stats)
     }
+}
+
+/// Single source of truth for the offline session profile: no DHT, no
+/// trackers, no LSD multicast; `listen` stays `None` (default), so no
+/// listener is bound either - session creation is fully offline.
+///
+/// Shared by BOTH the engine's own test mode (`new_offline` ->
+/// `apply_test_overrides`, cfg(test)) and the feature-gated path in
+/// [`LibrqbitEngine::session_options`] (`offline-tests` feature), so the
+/// two can never diverge (plan Phase 5, task 9; owner ruling R20).
+///
+/// TEST-ONLY: the `offline-tests` feature exists so the omp-ffi
+/// integration tests can drive the FULL lifecycle through
+/// `RustEngine::new()` without network. Production builds never enable
+/// it; with the feature off this function is not compiled at all and the
+/// behaviour is identical to the pre-feature code.
+#[cfg(any(test, feature = "offline-tests"))]
+fn apply_offline_profile(mut opts: SessionOptions) -> SessionOptions {
+    opts.dht = None;
+    opts.disable_trackers = true;
+    opts.disable_local_service_discovery = true;
+    opts
 }
 
 #[cfg(test)]

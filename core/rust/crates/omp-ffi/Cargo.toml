@@ -21,6 +21,10 @@ description = "FFI contour (UniFFI proc-macros, sync-first): plan Phase 4 per AD
 # docs/superpowers/specs/2026-12-11-rust-local-adapter-design.md.
 [features]
 librqbit = ["omp-engine/librqbit"]
+# TEST-ONLY (plan Phase 5, task 9; owner ruling R20): the librqbit backend
+# PLUS the omp-engine offline session profile, so tests/librqbit_engine.rs
+# can drive the full lifecycle offline. Not a production configuration.
+librqbit-offline = ["librqbit", "omp-engine/offline-tests"]
 
 [dependencies]
 uniffi = "0.33.0"

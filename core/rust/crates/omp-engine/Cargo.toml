@@ -15,6 +15,13 @@ description = "TorrentEngine contract models: serde mirror of contracts/torrent-
 # design docs/superpowers/specs/2026-12-11-rust-local-adapter-design.md.
 [features]
 librqbit = ["dep:librqbit", "dep:tokio"]
+# TEST-ONLY (plan Phase 5, task 9; owner ruling R20): forces every session
+# the engine creates to run fully offline (no DHT, no trackers, no LSD, no
+# listener). Exists so the omp-ffi integration tests can drive the full
+# lifecycle through the public `RustEngine::new()` without network.
+# Production builds must never enable it; with the feature off the compiled
+# behaviour is identical to the pre-feature code.
+offline-tests = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
