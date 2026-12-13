@@ -93,6 +93,52 @@ jobs:
         working-directory: core/rust
         run: cargo test
 
+  # Plan 2026-12-12 task 13: feature-on coverage for the librqbit adapter.
+  # The `rust` job above stays feature-off and byte-identical (librqbit is
+  # never pulled there — mitigation R-4). Mirrors the `rust` job
+  # infrastructure: same SHA-pinned GitHub-owned actions only (repo action
+  # policy), same cargo target cache.
+  rust-librqbit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # No third-party toolchain action: the repo's action policy allows only
+      # GitHub-owned / owner-owned / allowlisted actions. The runners ship
+      # rustup, and core/rust/rust-toolchain.toml pins 1.100.1 (ADR-025
+      # decision 2), so the pinned toolchain + components (rustfmt, clippy)
+      # auto-install on the first cargo invocation.
+
+      - name: Cache cargo target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: core/rust/target
+          key: >-
+            rust-target-${{ runner.os }}-${{ hashFiles('core/rust/Cargo.lock', 'core/rust/Cargo.toml', 'core/rust/rust-toolchain.toml') }}
+          restore-keys: rust-target-${{ runner.os }}-
+
+      - name: Clippy (librqbit)
+        working-directory: core/rust
+        run: cargo clippy -p omp-engine -p omp-ffi --features librqbit --all-targets -- -D warnings
+
+      - name: Test (librqbit)
+        working-directory: core/rust
+        run: cargo test -p omp-engine -p omp-ffi --features librqbit
+
+      # The two offline steps below cover the `librqbit-offline`-gated parity
+      # tests (crates/omp-ffi/tests/librqbit_engine.rs, plan task 9 / owner
+      # ruling R20): clippy lints the offline-gated code paths, and the test
+      # step runs the parity suite fully offline (no DHT/trackers/LSD/listener;
+      # the feature implies librqbit). Plan carry from task 9.
+      - name: Clippy (librqbit-offline)
+        working-directory: core/rust
+        run: cargo clippy -p omp-engine -p omp-ffi --features librqbit,librqbit-offline --all-targets -- -D warnings
+
+      - name: Test (librqbit-offline)
+        working-directory: core/rust
+        run: cargo test -p omp-ffi --features librqbit-offline
+
   mobile-android:
     runs-on: ubuntu-latest
     steps:
