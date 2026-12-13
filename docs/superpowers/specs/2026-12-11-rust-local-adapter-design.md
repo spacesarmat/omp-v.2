@@ -147,7 +147,8 @@ rustls-platform-verifier из Kotlin ДО первого HTTPS-вызова (boo
 - **Вариант A (рекомендуется):** новый пакет `core/engine-manager` (`@omp/engine-manager`,
   чистый TS без RN/Node/DOM — ADR-011 D5; vitest-тесты в существующем CI-джобe `test`;
   переиспользуем TV/desktop-треками; зависит от `@omp/torrent-engine-contracts` +
-  `@omp/event-bus` + `@omp/diagnostics` — все workspace, без внешних зависимостей).
+  `@omp/event-bus` + `@omp/event-contracts` + `@omp/diagnostics` — все
+  workspace, без внешних зависимостей).
   Обоснование нового пакета: manager-модели уже заложены в контракте Фазы 1 именно под
   реализацию («Реализация выбора/fallback — этапы 3–4», contracts/torrent-engine README);
   гибрид-аудит называет слой «новым, в репозитории не проектированным».

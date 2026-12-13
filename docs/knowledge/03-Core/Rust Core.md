@@ -17,7 +17,7 @@ tags: [module, core, rust, torrent-engine]
 ADR-026). План R0 (`docs/superpowers/plans/2026-12-11-rust-engine-plan.md`):
 Фаза 2 — toolchain-каркас и кросс-языковые contract-тесты; Фаза 3 — spike
 librqbit на устройстве (завершена, PR #24, verdict GO); Фаза 4 ч.1 —
-UniFFI FFI-контур (`omp-ffi`, Kotlin bindings, TurboModule-обёртка staging,
+UniFFI FFI-контур (`omp-ffi`, Kotlin bindings, TurboModule-обёртка,
 план `docs/superpowers/plans/2026-12-11-rust-ffi-phase4.md`); сам
 torrent-функционал (librqbit-адаптер) — Фаза 5.
 
@@ -35,8 +35,9 @@ torrent-функционал (librqbit-адаптер) — Фаза 5.
     list_torrents/get_torrent_status/get_engine_status);
   - `bindings/kotlin/` — сгенерированные UniFFI Kotlin bindings (скоммичены
     как generated-артефакт; команды регенерации — `bindings/README.md`);
-  - `bindings/turbomodule/` — hand-written TurboModule-обёртка (staging до
-    `apps/mobile`; R-1: generated bindings ≠ TurboModules);
+  - `bindings/turbomodule/` — README миграции hand-written
+    TurboModule-обёртки (обёртка перенесена в `apps/mobile`, задача 14;
+    R-1: generated bindings ≠ TurboModules);
   - `build-android-ffi.ps1` — cross-сборка `libomp_ffi.so`
     (aarch64-linux-android, NDK 28.2.13676358).
 - `core/rust/rust-toolchain.toml` — pin toolchain 1.100.1 (components:
@@ -222,7 +223,8 @@ unknown/duplicate поля (зеркало `additionalProperties: false`), seq-�
   Фазы 4 ч.1: UniFFI ≠ TurboModules, sync-first, JNI-ловушки (R-1/R-2).
 - `docs/superpowers/plans/2026-12-11-rust-ffi-phase4.md` — план Фазы 4 ч.1.
 - `core/rust/bindings/README.md` — регенерация Kotlin bindings;
-  `core/rust/bindings/turbomodule/README.md` — staging-обёртка и миграция.
+  `core/rust/bindings/turbomodule/README.md` — миграция staging-обёртки
+  в `apps/mobile` (выполнена, задача 14).
 
 ## Open Questions
 

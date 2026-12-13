@@ -13,7 +13,7 @@ tags: [module, core, engine-manager, tor005, events]
 ## Purpose
 
 Слой TOR-005: регистрация движков, выбор/fallback по политике, health и
-событийный мост (polling → `EventEnvelope`). Решение (b) ADR-027 (proposed):
+событийный мост (polling → `EventEnvelope`). Решение (b) ADR-027 (approved):
 Engine Manager размещён в TS-слое — чистый TS без RN/Node/DOM (ADR-011 D5);
 Rust получает чистый librqbit-адаптер без manager-логики. Реализация: задачи
 10-12 плана `docs/superpowers/plans/2026-12-12-rust-local-adapter-plan.md`
@@ -185,7 +185,7 @@ test).
 
 ## Related ADRs
 
-- ADR-027 Engine Manager Placement (proposed) — решение (b): manager в TS;
+- ADR-027 Engine Manager Placement (approved) — решение (b): manager в TS;
 - ADR-025 Rust Core Stack (approved) — sync-first FFI (решение 6);
 - ADR-026 Mobile FFI Contour (approved) — FFI-поверхность не меняется;
 - ADR-011 D5 — чистый TS (без RN/Node/DOM) в core-пакетах;
@@ -204,9 +204,9 @@ test).
 
 ## Open Questions
 
-- дизайн §3.2: число зависимостей 3 vs 4 (carry задачи 10) — выровнять в
-  owner-батче с утверждением ADR-027;
+- ~~дизайн §3.2: число зависимостей 3 vs 4 (carry задачи 10)~~ — решено
+  2026-12-13 (owner-батч: +`@omp/event-contracts`);
 - `drain_events()` (D2, вариант B) — при появлении потребителя точных
   переходов событий;
-- утверждение ADR-027 владельцем → `approved` + запись в Decision Log
-  (отдельный шаг, не входит в задачу 13).
+- ~~утверждение ADR-027 владельцем~~ — решено 2026-12-13 (`approved` +
+  запись в Decision Log, owner-батч).

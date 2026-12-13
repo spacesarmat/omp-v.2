@@ -29,9 +29,10 @@ tags: [rust, ffi, uniffi, android, turbomodule, torrent-engine]
   (library-режим): init-блок выполняет проверку contract API version и
   per-method checksums против загруженной библиотеки. Команды регенерации —
   ниже и в `core/rust/bindings/README.md`.
-- Hand-written TurboModule-обёртка (staging):
-  `core/rust/bindings/turbomodule/OmpTorrentEngineModule.kt` — загрузка
-  native-библиотеки + 7 методов 1:1; RN-классы не импортируются.
+- Hand-written TurboModule-обёртка (перенесена в `apps/mobile`, задача 14):
+  `apps/mobile/android/app/src/main/kotlin/com/omp/torrent/engine/`
+  `OmpTorrentEngineModule.kt` — загрузка native-библиотеки + 7 методов 1:1;
+  RN-классы не импортируются.
 - Android cross-сборка: `core/rust/build-android-ffi.ps1` (NDK
   28.2.13676358, aarch64-linux-android). Факт: `libomp_ffi.so` 0.67 MB,
   ELF64 DYN, экспортированы все UniFFI-символы (checksum-функции,
@@ -52,8 +53,9 @@ enum'ы + `FfiException`. У него нет:
 Поэтому обёртка **hand-written и обязательна**: она — единственное место,
 где RN-специфика (спека, маппинг типов, загрузка .so) изолирована от
 машинно-генерированного кода, который перегенерируется целиком и не
-редактируется руками. Обёртка лежит в staging (`bindings/turbomodule/`) до
-появления `apps/mobile` (ADR-026 решение 6). Перенос — не только смена
+редактируется руками. Обёртка создавалась в staging
+(`bindings/turbomodule/`) до появления `apps/mobile` (ADR-026
+решение 6); перенесена туда (задача 14). Перенос — не только смена
 базового класса: обёртка принимает и возвращает UniFFI-типы (включая
 records с `ULong`-полями), поэтому интеграция требует также Codegen-спеки
 (TS-типы, мостовые конверсии) и подключения generated bindings к source set

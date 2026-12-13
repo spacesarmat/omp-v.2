@@ -239,7 +239,7 @@ metadata — это `metadata`, удалённый torrent просто отсу
 - ADR-026 Mobile FFI Contour (approved) — UniFFI/TurboModules; FFI-поверхность
   не меняется при смене backend;
 - ADR-024 Mobile Engine Strategy (proposed) — rust-local как резерв D-B;
-- ADR-027 Engine Manager Placement (proposed) — вариант (b): manager в TS,
+- ADR-027 Engine Manager Placement (approved) — вариант (b): manager в TS,
   Rust — чистый адаптер;
 - ADR-011 D2 — schema-first контракты.
 
