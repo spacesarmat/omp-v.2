@@ -1,0 +1,306 @@
+import { validateEngineEvent } from '@omp/torrent-engine-contracts';
+import type {
+  EngineEvent,
+  EngineStatus,
+  TorrentStatus,
+} from '@omp/torrent-engine-contracts';
+import {
+  NOOP_LOGGER,
+  type ErrorRecorder,
+  type Logger,
+  type OmpError,
+} from '@omp/diagnostics';
+import type { EventBus } from '@omp/event-bus';
+import type { TorrentEngineAdapter } from './types.js';
+
+const SCOPE = 'event-bridge';
+
+/** Default polling interval (~1.5 s; design §3.3: ~1-2 s, configurable). */
+const DEFAULT_INTERVAL_MS = 1500;
+
+export interface EventBridgeDeps {
+  engineId: string;
+  adapter: TorrentEngineAdapter;
+  eventBus: EventBus;
+  intervalMs?: number; // default 1500
+  now?: () => Date; // injected in tests for deterministic timestamps
+  logger?: Logger;
+  errorRecorder?: ErrorRecorder;
+}
+
+/**
+ * Event bridge: polling -> EventEnvelope publishing (design §3.3 variant A,
+ * plan task 12; envelope convention D4, design lines 201-209).
+ *
+ * Polls adapter.listTorrents() + adapter.getEngineStatus() on an interval,
+ * diffs consecutive snapshots and publishes contract EngineEvents as
+ * EventEnvelopes. Envelope validation is NOT duplicated here:
+ * EventBus.publish validates itself (design line 226); validateEngineEvent
+ * is applied to the payload BEFORE packaging.
+ *
+ * The derivation rules below manually mirror the Rust implementation in
+ * core/rust/crates/omp-engine/src/librqbit/events.rs (derive_events, rules
+ * at lines 23-54): any change to the rules must be applied to both files,
+ * and the two implementations must stay in sync.
+ */
+export function createEventBridge(deps: EventBridgeDeps): {
+  start(): void;
+  stop(): void;
+  pollOnce(): Promise<void>;
+} {
+  const { engineId, adapter, eventBus } = deps;
+  const logger: Logger = deps.logger ?? NOOP_LOGGER;
+  const errorRecorder: ErrorRecorder | undefined = deps.errorRecorder;
+  const intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS;
+  const now = deps.now ?? ((): Date => new Date());
+
+  /**
+   * Baseline snapshot for diffing (Map infoHash -> status). null until the
+   * FIRST successful poll (R31): a failed poll never establishes or advances
+   * the baseline, and the first successful poll emits no torrent events.
+   */
+  let prevSnapshot: Map<string, TorrentStatus> | null = null;
+  /** Engine state of the previous successful poll (ready->stopped detection). */
+  let prevEngineState: EngineStatus['state'] | null = null;
+  let intervalHandle: ReturnType<typeof setInterval> | null = null;
+
+  /**
+   * Diagnostics for operational failures (engine-manager #recordFailure
+   * pattern, R30): record first, then log. OmpError.code uses the
+   * EngineErrorCode vocabulary ('invalid_input' for payload validation
+   * failures, 'unknown' for poll/adapter and publish failures).
+   */
+  function recordFailure(
+    code: string,
+    message: string,
+    details: Record<string, unknown>,
+  ): void {
+    const ompError: OmpError = { code, message, details };
+    errorRecorder?.record(ompError);
+    logger.error(SCOPE, message, ompError);
+  }
+
+  /**
+   * Validates the payload, packs the D4 envelope and publishes it
+   * best-effort. Never throws: an invalid payload is recorded
+   * ('invalid_input') and skipped; a failed publish is recorded ('unknown')
+   * without aborting the remaining events of the poll (R33). The envelope
+   * itself is NOT validated here - EventBus.publish validates it
+   * (design line 226).
+   */
+  function publishEvent(event: EngineEvent): void {
+    try {
+      const validation = validateEngineEvent(event);
+      if (!validation.valid) {
+        recordFailure(
+          'invalid_input',
+          `invalid engine event payload for engine '${engineId}': ${validation.errors.join('; ')}`,
+          { engineId, phase: 'validate', errors: validation.errors },
+        );
+        return;
+      }
+      const envelope = {
+        type: `torrent.engine.${event.type}`,
+        schemaVersion: 1,
+        source: `org.omp.${engineId}`,
+        timestamp: now().toISOString(),
+        id: crypto.randomUUID(),
+        payload: event,
+      };
+      const result = eventBus.publish(envelope);
+      if (!result.ok) {
+        recordFailure(
+          'unknown',
+          `event publish failed for engine '${engineId}': ${result.error.message}`,
+          {
+            engineId,
+            phase: 'publish',
+            publishError: result.error.message,
+          },
+        );
+      }
+    } catch (err) {
+      // Defensive net (e.g. an injected clock or a misbehaving bus): the
+      // bridge survives, the failure is recorded per event.
+      recordFailure(
+        'unknown',
+        `event emission failed for engine '${engineId}': ${errorMessage(err)}`,
+        { engineId, phase: 'publish' },
+      );
+    }
+  }
+
+  /**
+   * One polling cycle (plan task 12). Resolves ALWAYS: adapter rejections
+   * are recorded ('unknown', phase 'poll') and the poll is abandoned
+   * WITHOUT advancing the baseline (R31). After a successful poll the
+   * baseline advances regardless of individual publish outcomes (R33: the
+   * snapshot is truth). EngineStopped is emitted only on the ready->stopped
+   * transition, once per transition, and last (after the diff events).
+   */
+  async function pollOnce(): Promise<void> {
+    let torrents: TorrentStatus[];
+    let status: EngineStatus;
+    try {
+      [torrents, status] = await Promise.all([
+        adapter.listTorrents(),
+        adapter.getEngineStatus(),
+      ]);
+    } catch (err) {
+      recordFailure(
+        'unknown',
+        `poll failed for engine '${engineId}': ${errorMessage(err)}`,
+        { engineId, phase: 'poll' },
+      );
+      return;
+    }
+
+    // R31: the FIRST successful poll establishes the baseline and emits no
+    // torrent events (no added-flood of pre-existing torrents).
+    const events =
+      prevSnapshot === null ? [] : deriveEvents(prevSnapshot, torrents);
+    const engineStopped =
+      prevEngineState === 'ready' && status.state === 'stopped';
+
+    // Advance the baseline BEFORE emitting: publish outcomes never affect it.
+    prevSnapshot = toSnapshotMap(torrents);
+    prevEngineState = status.state;
+
+    for (const event of events) {
+      publishEvent(event);
+    }
+    if (engineStopped) {
+      publishEvent({ type: 'engine-stopped' });
+    }
+  }
+
+  /** pollOnce never rejects by construction; the catch is the R33 safety net. */
+  function guardedPoll(): void {
+    void pollOnce().catch((err: unknown) => {
+      recordFailure(
+        'unknown',
+        `unexpected poll failure for engine '${engineId}': ${errorMessage(err)}`,
+        { engineId, phase: 'poll' },
+      );
+    });
+  }
+
+  return {
+    /**
+     * Starts polling: an immediate pollOnce (rejection caught ->
+     * diagnostics, no unhandled rejection) + setInterval(intervalMs).
+     * start() while running is a no-op (no stacked intervals).
+     */
+    start(): void {
+      if (intervalHandle !== null) return;
+      intervalHandle = setInterval(guardedPoll, intervalMs);
+      guardedPoll();
+    },
+
+    /** Stops the interval. Idempotent: stop-before-start / double-stop are no-ops (R33). */
+    stop(): void {
+      if (intervalHandle === null) return;
+      clearInterval(intervalHandle);
+      intervalHandle = null;
+    },
+
+    pollOnce,
+  };
+}
+
+/**
+ * Derives the contract EngineEvents for the transition between two
+ * consecutive snapshots. Pure function (no I/O, no async, no global state).
+ *
+ * MANUAL MIRROR of core/rust/crates/omp-engine/src/librqbit/events.rs
+ * (derive_events, rules at lines 23-54). Any change to the rules must be
+ * applied to both implementations so they stay in sync.
+ *
+ * Rules (priority order matters):
+ *
+ * 1. hash in curr, not in prev -> TorrentAdded with infoHash and name from
+ *    the curr entry;
+ * 2. hash in both, curr.progress >= 1.0 && prev.progress < 1.0 ->
+ *    TorrentCompleted with infoHash and name (completed is derived from the
+ *    final state, not from the transition - design line 219);
+ * 3. hash in both, curr.progress > prev.progress and not completed ->
+ *    TorrentProgress with infoHash, progress and downloadRateBps from the
+ *    curr entry;
+ * 4. hash in prev, not in curr - no event (the contract has no removal
+ *    event);
+ * 5. order: ALL TorrentAdded first, then per-curr progress/completed in
+ *    curr order.
+ *
+ * Hash comparison is exact string equality: inputs are contract strings
+ * already normalized to lowercase upstream (ruling R4a), mirroring the Rust
+ * hash-comparison note (events.rs lines 42-47).
+ *
+ * EngineStopped is NOT derived here: the lifecycle branch of pollOnce emits
+ * it (mirrors events.rs lines 13-14).
+ */
+function deriveEvents(
+  prev: Map<string, TorrentStatus>,
+  curr: TorrentStatus[],
+): EngineEvent[] {
+  const events: EngineEvent[] = [];
+
+  // Rule 1 (and rule 5, phase 1): every hash in curr but not in prev is a
+  // new torrent -> TorrentAdded, in curr order.
+  for (const status of curr) {
+    if (!prev.has(status.infoHash)) {
+      events.push({
+        type: 'torrent-added',
+        infoHash: status.infoHash,
+        name: status.name,
+      });
+    }
+  }
+
+  // Rules 2-3 (and rule 5, phase 2): hashes present in both snapshots, in
+  // curr order. Rule 4 needs no loop of its own: a hash only in prev simply
+  // yields no event here (the contract has no removal event).
+  for (const status of curr) {
+    const previous = prev.get(status.infoHash);
+    if (previous === undefined) {
+      continue; // New torrent - already handled by rule 1 above.
+    }
+    // Rule 2: completed is derived from the FINAL state (curr.progress
+    // >= 1.0 while prev.progress < 1.0), not from the transition itself
+    // (design line 219).
+    if (status.progress >= 1.0 && previous.progress < 1.0) {
+      events.push({
+        type: 'torrent-completed',
+        infoHash: status.infoHash,
+        name: status.name,
+      });
+    } else if (status.progress > previous.progress) {
+      // Rule 3: growth without completion -> TorrentProgress carrying the
+      // current download rate.
+      events.push({
+        type: 'torrent-progress',
+        infoHash: status.infoHash,
+        progress: status.progress,
+        downloadRateBps: status.downloadRateBps,
+      });
+    }
+  }
+
+  return events;
+}
+
+/**
+ * Snapshot keyed by infoHash. The Rust mirror uses a linear first-match
+ * search (events.rs lines 61, 73-77); infoHash is the torrent identity, so
+ * a Map with last-write-wins is equivalent for contract-valid inputs.
+ */
+function toSnapshotMap(list: TorrentStatus[]): Map<string, TorrentStatus> {
+  const map = new Map<string, TorrentStatus>();
+  for (const status of list) {
+    map.set(status.infoHash, status);
+  }
+  return map;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
