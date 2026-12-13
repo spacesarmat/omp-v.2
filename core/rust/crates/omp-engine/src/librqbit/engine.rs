@@ -43,12 +43,15 @@ use crate::librqbit::registry::HashRegistry;
 use crate::librqbit::state_map::to_torrent_status;
 use crate::models::{AddTorrentRequest, EngineState, EngineStatus, TorrentStatus, Validate};
 
-// Provisional CPU/RAM mitigation limits (design lines 124-126; spike
-// reference on S21: CPU ~90-98% of one core, RAM ~38 MB with librqbit
-// defaults). All three are BELOW the librqbit 9.1.0 defaults (concurrent
-// init default 3, blocking-thread default 8, per-torrent peer limit
-// default 128). PROVISIONAL: the final values are fixed by the device
-// measurement of plan task 15.
+// CPU/RAM mitigation limits (design lines 124-126; spike reference on S21:
+// CPU ~90-98% of one core, RAM ~38 MB with librqbit defaults). All three
+// are BELOW the librqbit 9.1.0 defaults (concurrent init default 3,
+// blocking-thread default 8, per-torrent peer limit default 128). FINALIZED
+// by the plan task 15 device measurement (S21, 2026-12-13, feature-on .so,
+// 5-minute active Ubuntu-ISO download window): ~30-58% of one core (mean
+// ~44%) vs the ~90-98% spike baseline, native heap +15 MB then plateau
+// (~99.7 MB; app-wide PSS ~238 MB), battery flat at 79%. Values confirmed
+// as final; full evidence in task-15-report.md.
 const CONCURRENT_INIT_LIMIT: usize = 2;
 const RUNTIME_WORKER_THREADS: usize = 2;
 const PEER_LIMIT_PER_TORRENT: usize = 50;
@@ -57,7 +60,17 @@ const PEER_LIMIT_PER_TORRENT: usize = 50;
 /// 132-136): the add future - which resolves magnet metadata internally - is
 /// capped at this; on expiry the future is dropped and the caller gets
 /// `EngineFailure::unknown`.
-const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// FINALIZED by the plan task 15 device measurement (S21, 2026-12-13): the
+/// provisional 10 s proved too tight - the SAME DHT-only magnet resolved in
+/// ~2.5 s on the first add but exceeded 10 s on a re-add minutes later
+/// (DHT latency variance), and the phase-3 spike measured a cold DHT
+/// bootstrap of ~2 min (148 nodes) before metadata. 180 s covers the cold
+/// spike case with ~50% margin while still bounding a pathological wait.
+/// NOTE: the timeout error message in `add_torrent` below still names "10s"
+/// (stale after this finalization; it is Cyrillic text, so changing it
+/// requires the owner byte-protocol - tracked as a follow-up).
+const METADATA_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Engine configuration for the librqbit adapter (mirrors the contract
 /// `EngineConfig` shape: `data_dir` + `downloads_dir`).
