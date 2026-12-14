@@ -230,8 +230,8 @@ metadata — это `metadata`, удалённый torrent просто отсу
 - [x] фиксированная таблица состояний + `to_torrent_status` с `Validate`
   (задача 2);
 - [x] CI-джоба `rust-librqbit` (задача 13);
-- [ ] device smoke S21, два этапа (задача 15);
-- [ ] финальные константы лимитов зафиксированы замером (задача 15).
+- [x] device smoke S21, два этапа (задача 15) — 2026-12-13, S21 Ultra (SM-G998B, Android 15), stage 1+2 выполнены; детали — [[12-Development/UniFFI TurboModule Contour|UniFFI TurboModule Contour]];
+- [x] финальные константы лимитов зафиксированы замером (задача 15) — METADATA_TIMEOUT 10→180 s по device-замеру (owner batch 2, 594224c); остальные константы (2/2/50) — spike-дефолты, не менялись.
 
 ## Related ADRs
 

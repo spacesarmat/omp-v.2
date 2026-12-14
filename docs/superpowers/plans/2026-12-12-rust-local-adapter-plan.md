@@ -8,6 +8,8 @@ tags: [plan, rust, librqbit, engine-manager, phase-5, ffi, events, mobile]
 # OMP Фаза 5 — rust-local librqbit-адаптер + TS Engine Manager — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+>
+> **Синк 2026-12-14:** план выполнен полностью (Фаза 5 завершена 2026-12-13, PR #28, owner batch 2, коммит 594224c). Device smoke stage 1+2 — выполнен (доказательства: docs/knowledge/12-Development/UniFFI TurboModule Contour.md). Чекбоксы задач 1–13 batch 2 не синхронизированы; статус выполнения ведётся мастер-планом и knowledge-доками.
 
 **Goal:** Второй адаптер контракта `TorrentEngine` — локальный движок на librqbit 9.1.0 за существующим FFI-шевом `EngineBackend` (поверхность `RustEngine` НЕ меняется), плюс Engine Manager в TS-слое (`core/engine-manager`: выбор/fallback TOR-005) и мост событий движка в `contracts/events` (envelope). Закрыть долг Фазы 4 (device smoke этап 1 на StubEngine) и принять реальный адаптер (этап 2) на S21.
 
@@ -36,8 +38,8 @@ tags: [plan, rust, librqbit, engine-manager, phase-5, ffi, events, mobile]
 - [ ] `add_torrent` возвращает настоящий infoHash (вариант (a) дизайна + таймаут 10 с); placeholder-протокол StubEngine не используется.
 - [ ] TOR-005: матрица policies × health покрыта тестами (задача 11); «preferred unavailable, fallback отсутствует» → `EngineError`.
 - [ ] Envelope (D4): `type = torrent.engine.<EngineEvent.type>`, `source = org.omp.<engineId>`, `schemaVersion: 1`, payload — валидированный `EngineEvent`; `EventBus.publish` валидирует envelope сам, издатель не дублирует (дизайн, строка 226).
-- [ ] ENC-3B: init rustls-platform-verifier из Kotlin до первого HTTPS-трекера; device smoke — verifier-init либо явный DHT-only прогон (фиксируется в отчёте).
-- [ ] Лимиты соединений через `SessionOptions` с константами-дефолтами; значения фиксируются device-замером (задача 15).
+- [x] ENC-3B: init rustls-platform-verifier из Kotlin до первого HTTPS-трекера; device smoke — verifier-init либо явный DHT-only прогон (фиксируется в отчёте) — device smoke: явный DHT-only прогон (ENC-3B), 2026-12-13.
+- [x] Лимиты соединений через `SessionOptions` с константами-дефолтами; значения фиксируются device-замером (задача 15) — device-замер: METADATA_TIMEOUT 10→180 s (owner batch 2); остальные константы (2/2/50) — spike-дефолты, не менялись.
 - [ ] u64 → JS precision: string в TurboModule spec (дизайн, строка 234).
 - [ ] ADR-027 (proposed → одобрение владельца → Decision Log) — D6.
 - [ ] Реестр отклонений — в PR и отчёте.
@@ -508,9 +510,9 @@ rust-librqbit:
 6. Composition root (`apps/mobile/src/app/`): wiring EngineManager + EventBus + FFI-адаптер; production-v1: зарегистрирован rust-local; feature-off сборка → StubEngine.
 
 Шаги:
-- [ ] Spec + FFI-адаптер + миграция обёртки; `pnpm --filter @omp/mobile typecheck` — green.
-- [ ] Gradle-сборка: `apps/mobile/android` — `.\gradlew.bat assembleDebug` — green (результат — реальный, в отчёт).
-- [ ] Composition root wired; `pnpm -r typecheck` + `pnpm -r test` — green.
+- [x] Spec + FFI-адаптер + миграция обёртки; `pnpm --filter @omp/mobile typecheck` — green (выполнено; доказательства — UniFFI TurboModule Contour.md, обновление 2026-12-13: компиляция Kotlin, загрузка .so, JNI-вызовы верифицированы).
+- [x] Gradle-сборка: `apps/mobile/android` — `.\gradlew.bat assembleDebug` — green (результат — реальный, в отчёт).
+- [x] Composition root wired; `pnpm -r typecheck` + `pnpm -r test` — green.
 
 **Verification:** typecheck/test green; gradle assembleDebug green (реальный прогон; device-проверка — задача 15).
 
@@ -524,11 +526,11 @@ rust-librqbit:
 
 **Финальная верификация** (все задачи завершены):
 
-- [ ] `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test`; `cargo test --features librqbit` (workspace `core/rust`).
-- [ ] `pnpm install --frozen-lockfile`; `pnpm lint`; `pnpm build`; `pnpm typecheck`; `pnpm test` (`pnpm -r` подхватывает `core/engine-manager` автоматически).
-- [ ] `node tools/ci/architecture-checks.mjs` — green.
-- [ ] Bindings-guard (задача 8) — green.
-- [ ] Описание PR: цель, задачи, РЕАЛЬНЫЕ результаты верификации, реестр отклонений, security-чек-лист, отчёт двухэтапного smoke. Push/PR — только с явного разрешения владельца; далее цикл CodeRabbit по политике (все findings любой severity; ответы на thread'ах — на английском, с ссылка на коммит).
+- [x] `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test`; `cargo test --features librqbit` (workspace `core/rust`).
+- [x] `pnpm install --frozen-lockfile`; `pnpm lint`; `pnpm build`; `pnpm typecheck`; `pnpm test` (`pnpm -r` подхватывает `core/engine-manager` автоматически).
+- [x] `node tools/ci/architecture-checks.mjs` — green.
+- [x] Bindings-guard (задача 8) — green.
+- [x] Описание PR: цель, задачи, РЕАЛЬНЫЕ результаты верификации, реестр отклонений, security-чек-лист, отчёт двухэтапного smoke. Push/PR — только с явного разрешения владельца; далее цикл CodeRabbit по политике (все findings любой severity; ответы на thread'ах — на английском, с ссылка на коммит). (выполнено при приёмке Фазы 5; CI green; отчёт = описание PR)
 
 **Verification:** все команды выше — green; реальные выводы — в отчёт (без выдуманных результатов).
 
