@@ -236,12 +236,19 @@ torrent_media_links(account_id uuid, infohash text, media_type text, tmdb_id int
 sync_seq(account_id uuid pk, last_seq bigint not null default 0)
 sync_ops(account_id uuid, op_id uuid, applied_seq bigint, created_at, primary key(account_id, op_id))
 devices(id uuid pk, account_id uuid, name text, platform text, last_seen_at timestamptz)
+device_tokens(id uuid pk, device_id uuid not null fk devices(id), token_hash text not null,
+              token_enc bytea null, status text not null default 'active',
+              created_at timestamptz, revoked_at timestamptz null)
 device_pairings(pairing_id uuid pk, user_code text, device_name text, platform text,
                 app_version text, account_id uuid null, profile_id uuid null,
                 source_url text null, status text, expires_at timestamptz,
+                poll_secret_hash text not null, poll_secret_expires_at timestamptz null,
+                device_token_id uuid null fk device_tokens(id),
                 approved_at timestamptz, created_at timestamptz,
                 unique index device_pairings_code on (user_code) where status = 'pending')
 ```
+
+Состояние пейринга персистентно в БД и переживает рестарт backend: `pairing/start` генерирует `pollSecret`, хранит только его хэш (`poll_secret_hash`; проверка constant-time) и отдаёт plaintext только TV один раз. При `approve` создаются строки `devices` и `device_tokens`; значение токена хранится в форме, позволяющей повторную выдачу в grace-период (`token_enc`, шифрование at-rest), плюс `token_hash` для проверки; `poll_secret_expires_at = approved_at + grace-период` (например, 60 с). Повторный polling с валидным секретом до истечения срока возвращает тот же токен (идемпотентная выдача); после истечения или отзыва — 404. `DELETE /v1/devices/{deviceId}` отзывает токен через ссылку `devices → device_tokens` (`status='revoked'`, `revoked_at`).
 
 `seq` выдаётся в транзакции через `UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`. Индексы `(account_id, seq)` на каждой синхронизируемой таблице. Tombstones (`deleted=true`): профили и их каскадные данные - 30 дней, остальные сущности - 90 дней, затем purge job. `FAMILY_PROFILE_ID` - виртуальный семейный экран; в пользовательских таблицах `profile_id` - `not null` и указывает только на личные профили. Legacy-данные мигрируют в первый личный профиль (при необходимости создаётся «Мой профиль»).
 
@@ -452,9 +459,9 @@ export interface TorrServerClient {
 
 - [ ] Тесты `url.ts`: нормализация `http://host:8090/` → без хвостового слэша; запрет `file:`, `javascript:`, пустого host; поддержка IPv4/IPv6/hostname; порт по умолчанию 8090; путь `/stream` строится через `URL`/`URLSearchParams` с `encodeURIComponent`.
 - [ ] Тесты `auth.ts`: Basic-заголовок строится из пары, не логируется; 401 → `TorrServerAuthError`; повтор без кредов не выполняется.
-- [ ] TLS-only credentials: Basic-креды и токены передаются только по HTTPS; единственное исключение — HTTP на loopback (`127.0.0.1`/`::1`). LAN-экземпляр — только по HTTPS, в том числе self-signed сертификат после явного подтверждения fingerprint пользователем (fingerprint гарантирует TLS, а не plaintext HTTP). Попытка отправить креды по HTTP на не-loopback хост (включая LAN-экземпляр без TLS) → `InsecureTransportError`, запрос не выполняется; UI предлагает включить TLS на экземпляре или подключиться без кредов.
+- [ ] TLS-only credentials: Basic-креды и токены передаются только по HTTPS (минимум TLS 1.2); соединения, согласовавшие TLS 1.1/1.0, отклоняются (`InsecureTransportError`); единственное исключение — HTTP на loopback (`127.0.0.1`/`::1`). LAN-экземпляр — только по HTTPS, в том числе self-signed сертификат после явного подтверждения fingerprint пользователем (fingerprint гарантирует TLS, а не plaintext HTTP). Попытка отправить креды по HTTP на не-loopback хост (включая LAN-экземпляр без TLS) → `InsecureTransportError`, запрос не выполняется; UI предлагает включить TLS на экземпляре или подключиться без кредов.
 - [ ] Политика редиректов: на любом редиректе заголовок `Authorization` снимается; HTTPS→HTTP downgrade запрещён (исключение — loopback); цепочка редиректов ограничена (≤3) и каждый переход проходит ту же SSRF-валидацию, что и исходный URL.
-- [ ] Тесты: креды по `http://` на не-loopback хост не отправляются; HTTPS на LAN-хост с неподтверждённым self-signed сертификатом → креды не отправляются до подтверждения fingerprint; `Authorization` снимается на редиректе; https→http редирект блокируется; цепочка >3 редиректов → ошибка.
+- [ ] Тесты: креды по `http://` на не-loopback хост не отправляются; TLS < 1.2 (согласованная версия) → соединение отклоняется, креды не отправляются; HTTPS на LAN-хост с неподтверждённым self-signed сертификатом → креды не отправляются до подтверждения fingerprint; `Authorization` снимается на редиректе; https→http редирект блокируется; цепочка >3 редиректов → ошибка.
 - [ ] Реализовать; Run: `pnpm --filter @omp/torrserver test` → PASS.
 
 ### Task 1.2: Клиент API
@@ -700,7 +707,7 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 
 ### Task 4.1: Схема и последовательность
 
-- [ ] Миграция: таблицы из Data Model, включая `profiles` (`family_visible`), `torrents`, `torrent_media_links`, `device_pairings`; индексы `(account_id, seq)`, unique-индекс имён профилей, `sync_seq`, `sync_ops`, `devices`.
+- [ ] Миграция: таблицы из Data Model, включая `profiles` (`family_visible`), `torrents`, `torrent_media_links`, `devices`, `device_tokens`, `device_pairings` (`poll_secret_hash`, `poll_secret_expires_at`, `device_token_id`); индексы `(account_id, seq)`, unique-индекс имён профилей, `sync_seq`, `sync_ops`.
 - [ ] Тест: два параллельных push получают разные `seq` без разрывов; `seq` монотонен на аккаунт; другой аккаунт начинает с 1.
 - [ ] Тест: при создании аккаунта создаётся первый личный профиль «Мой профиль» (adult); `FAMILY_PROFILE_ID` — виртуальный, данные под ним не создаются; повторное создание идемпотентно.
 
@@ -750,7 +757,7 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 - [ ] `POST /v1/pairing/approve`: только авторизованный; проверяет TTL/статус/принадлежность профиля; опционально `sourceUrl` с SSRF-валидацией; привязывает `deviceId`; `pollSecret` остаётся валиден для доставки токена и инвалидируется через grace-период (например, 60 с) после `approved`.
 - [ ] `POST /v1/pairing/{pairingId}/cancel`, `GET /v1/devices`, `DELETE /v1/devices/{deviceId}`; отзыв инвалидирует device token.
 - [ ] Тест: QR без секретов; polling без `pollSecret` и с неверным `pollSecret` → 404; polling с валидным секретом в состоянии `expired` → статус `expired` без токена; device token идемпотентен — два polling с валидным секретом после `approved` возвращают один и тот же токен; после grace-периода polling с секретом → 404; повторный approve → `pairing_not_pending`; истёкший код → `pairing_expired`; чужой `profileId` → `rejected`; `sourceUrl` с `file:`/`javascript:` → `rejected`; device token не равен пользовательскому refresh token.
-- [ ] Тест: после approve TV получает токен и bootstrap; после revoke — 401.
+- [ ] Тест: после approve TV получает токен и bootstrap; после revoke (`device_tokens.status='revoked'`, `revoked_at`) — 401; состояние пейринга переживает рестарт backend (polling с тем же секретом после рестарта работает до истечения grace-периода).
 - [ ] Run: `go test ./internal/userdata` → PASS.
 
 ---
@@ -839,7 +846,7 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 - [ ] Профили: создание/переключение/удаление на всех платформах; виртуальный семейный экран (`kind=family`) и `familyVisible`; лимит 8 личных; поведение при конфликте имени; PIN (если включён); дети.
 - [ ] Торренты: дубликаты (exact/media/fuzzy) на desktop и TV; синхронизация библиотеки между двумя устройствами; «нет локальной копии»; удаление из библиотеки vs с TorrServer.
 - [ ] Экспорт/импорт данных (включая профили и торренты), удаление аккаунта, документация для пользователя (что синхронизируется, что нет; какие платформы поддерживают on-device).
-- [ ] Security review: креды, TLS fingerprint, TLS-only credentials (креды/токены только по HTTPS, кроме loopback), политика пересылки credentials на редиректах (strip `Authorization`, запрет HTTPS→HTTP), TV-only `pollSecret` пейринга, `/stream` без auth, логи.
+- [ ] Security review: креды, TLS fingerprint, TLS-only credentials (креды/токены только по HTTPS, минимум TLS 1.2, кроме loopback), политика пересылки credentials на редиректах (strip `Authorization`, запрет HTTPS→HTTP), TV-only `pollSecret` пейринга, `/stream` без auth, логи.
 - [ ] Обновить `docs/knowledge/`: Platform Strategy (TorrServer-матрица), Security Principles (LAN-сервисы), API Strategy (sync-контракт), Roadmap.
 
 ## Verification Matrix
