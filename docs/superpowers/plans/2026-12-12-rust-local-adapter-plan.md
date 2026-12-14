@@ -35,7 +35,7 @@ tags: [plan, rust, librqbit, engine-manager, phase-5, ffi, events, mobile]
 - [ ] Фича по умолчанию off; джоб `rust` не тянет librqbit.
 - [ ] FFI-поверхность не изменилась: сигнатура `RustEngine::new()`, records, errors; bindings-guard зелёный.
 - [ ] Карта состояний librqbit → `TorrentState` зафиксирована в задаче 2; недостижимость `queued`/`removed` обоснована в отчёте.
-- [ ] `add_torrent` возвращает настоящий infoHash (вариант (a) дизайна + таймаут 10 с); placeholder-протокол StubEngine не используется.
+- [ ] `add_torrent` возвращает настоящий infoHash (вариант (a) дизайна + таймаут 180 с, финализирован device-замером задачи 15); placeholder-протокол StubEngine не используется.
 - [ ] TOR-005: матрица policies × health покрыта тестами (задача 11); «preferred unavailable, fallback отсутствует» → `EngineError`.
 - [ ] Envelope (D4): `type = torrent.engine.<EngineEvent.type>`, `source = org.omp.<engineId>`, `schemaVersion: 1`, payload — валидированный `EngineEvent`; `EventBus.publish` валидирует envelope сам, издатель не дублирует (дизайн, строка 226).
 - [x] ENC-3B: init rustls-platform-verifier из Kotlin до первого HTTPS-трекера; device smoke — verifier-init либо явный DHT-only прогон (фиксируется в отчёте) — device smoke: явный DHT-only прогон (ENC-3B), 2026-12-13.
@@ -270,7 +270,7 @@ impl LibrqbitEngine {
 1. `request.validate()` → `InvalidInput` при ошибке.
 2. Источник: `uri` — существующий локальный `.torrent`-файл → прочитать байты → `AddTorrent::from_bytes`; иначе → `AddTorrent::from_url(uri)` (magnet/http(s)/path).
 3. `block_on(api.api_add_torrent(add, Some(librqbit::AddTorrentOptions { output_folder: Some(request.save_path), ..Default::default() })))`. Контрактные `options` (`seedRatio`/`sequential`/`initialSeeding`) per-torrent аналогов в librqbit 9.1.0 не имеют — отклонения D-2/D-3: поля контракта сохраняются, маппинг документируется.
-4. infoHash (вариант (a) дизайна): `response.details.info_hash` — у magnet btih парсится синхронно, хэш доступен сразу; если пуст — poll `api_torrent_details` до `METADATA_TIMEOUT = 10s`; всё ещё неизвестен → `EngineFailure::unknown("infoHash не получен за 10s")`. Возвращается хэш движка (настоящий); если `request.infoHash` задан и не совпадает → `InvalidInput` («infoHash не соответствует torrent»).
+4. infoHash (вариант (a) дизайна): `response.details.info_hash` — у magnet btih парсится синхронно, хэш доступен сразу; если пуст — poll `api_torrent_details` до `METADATA_TIMEOUT = 180s` (финализировано device-замером задачи 15); всё ещё неизвестен → `EngineFailure::unknown("infoHash metadata not received within 180s")`. Возвращается хэш движка (настоящий); если `request.infoHash` задан и не совпадает → `InvalidInput` («infoHash не соответствует torrent»).
 5. `AlreadyManaged` → `InvalidInput("duplicate infoHash")` (parity StubEngine).
 6. Рефреш реестра; возврат хэша.
 
@@ -552,4 +552,4 @@ rust-librqbit:
 | D-2 | Контрактный `sequential` не применяется | У librqbit 9.1.0 нет флага (documented deviation spike-отчёта; stream-aware prioritization — отдельная будущая задача) |
 | D-3 | `seedRatio`/`initialSeeding` не применяются per-torrent | В librqbit 9.1.0 Api нет аналогов; поля контракта сохраняются |
 | D-4 | Состояния `queued`/`removed` недостижимы из движка | Не деривируются из статсов librqbit; обоснование в таблице задачи 2 |
-| D-5 | infoHash — вариант (a) дизайна: хэш движка из add-ответа + таймаут 10 с | У magnet/.torrent btih парсится синхронно; финальная фиксация — после device smoke (дизайн, строки 128–136) |
+| D-5 | infoHash — вариант (a) дизайна: хэш движка из add-ответа + таймаут METADATA_TIMEOUT (180 с — финализирован device-замером) | У magnet/.torrent btih парсится синхронно; финальная фиксация — device smoke 2026-12-13 (дизайн, строки 128–136) |
