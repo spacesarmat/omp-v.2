@@ -345,10 +345,16 @@ export async function runLifecycleSmoke(
  * the list step polls for up to ~20 s before failing.
  */
 export async function runRestoreSmoke(
-  options: { dataDir?: string; downloadsDir?: string; expectedInfoHash?: string } = {},
+  options: {
+    dataDir?: string;
+    downloadsDir?: string;
+    expectedInfoHash?: string;
+    expectedName?: string;
+  } = {},
 ): Promise<SmokeReport> {
   const dataDir = options.dataDir ?? SMOKE_DATA_DIR;
   const expectedHash = options.expectedInfoHash ?? SMOKE_INFO_HASH;
+  const expectedName = options.expectedName ?? SMOKE_TORRENT_NAME;
   const steps: SmokeStep[] = [];
   const events: SmokeEvent[] = [];
   const report: SmokeReport = { kind: 'restore', ok: false, steps, events };
@@ -402,8 +408,15 @@ export async function runRestoreSmoke(
         const statuses = await app.adapter.listTorrents();
         const found = statuses.find((s) => s.infoHash === expectedHash);
         if (found !== undefined) {
-          if (found.name.length === 0) {
-            throw new Error('restored torrent has no name (metadata not restored)');
+          // The name must come from the persisted metadata: resolve_name falls
+          // back to the output-folder basename or the info hash when metadata
+          // is absent, and every fallback is non-empty, so an emptiness check
+          // can never fail (CodeRabbit PR #28). Require the real metadata name.
+          if (found.name !== expectedName) {
+            throw new Error(
+              `restored torrent name is not the persisted metadata name ` +
+                `(expected '${expectedName}', got '${found.name}'; metadata not restored)`,
+            );
           }
           return `name=${found.name} state=${found.state} progress=${found.progress.toFixed(4)}`;
         }
@@ -417,8 +430,11 @@ export async function runRestoreSmoke(
 
     await step('restored-status', async () => {
       const status = await app.adapter.getTorrentStatus(expectedHash);
-      if (status.name.length === 0) {
-        throw new Error('restored status has no name');
+      if (status.name !== expectedName) {
+        throw new Error(
+          `restored status name is not the persisted metadata name ` +
+            `(expected '${expectedName}', got '${status.name}'; metadata not restored)`,
+        );
       }
       return `state=${status.state} name=${status.name}`;
     });
@@ -534,15 +550,33 @@ export async function runSustainedSmoke(
     // --- load window: keep the engine running, journal the torrent -------
     const windowStartedAt = Date.now();
     await step('load-window', async () => {
+      // Sample outcomes are gated, not merely journaled: a rejected status
+      // request or an error-state torrent must fail the window instead of
+      // passing silently (CodeRabbit PR #28). The best-effort stop afterwards
+      // still runs, because step() records the failure and the smoke continues.
+      let okSamples = 0;
+      let errorStateSamples = 0;
+      let sampleErrors = 0;
       for (;;) {
         const elapsedMs = Date.now() - windowStartedAt;
         if (elapsedMs >= durationMs) {
-          return `duration=${Math.round(elapsedMs / 1000)}s events=${events.length}`;
+          if (sampleErrors > 0 || errorStateSamples > 0 || okSamples === 0) {
+            throw new Error(
+              `load-window had failing samples ` +
+                `(ok=${okSamples}, errorState=${errorStateSamples}, errors=${sampleErrors})`,
+            );
+          }
+          return `duration=${Math.round(elapsedMs / 1000)}s events=${events.length} samples=${okSamples}`;
         }
         await sleep(Math.min(30_000, durationMs - elapsedMs));
         const hash = infoHash ?? SMOKE_INFO_HASH;
         try {
           const status = await app.adapter.getTorrentStatus(hash);
+          if (status.state === 'error') {
+            errorStateSamples += 1;
+          } else {
+            okSamples += 1;
+          }
           log({
             phase: 'load-sample',
             elapsedMs: Date.now() - windowStartedAt,
@@ -552,6 +586,7 @@ export async function runSustainedSmoke(
             totalSizeBytes: status.totalSizeBytes,
           });
         } catch (err) {
+          sampleErrors += 1;
           log({
             phase: 'load-sample-error',
             detail: err instanceof Error ? err.message : String(err),

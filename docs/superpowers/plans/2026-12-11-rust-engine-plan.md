@@ -154,6 +154,12 @@ RN. TV/desktop не затрагиваются. Engine Manager проектир�
 - [x] Engine Manager: регистрация движка, capabilities, выбор «network / rust-local»,
       fallback-политика TOR-005 (contract-level, из Фазы 1).
 - [x] События движка → `contracts/events` (envelope); статусы — унифицированная карта Фазы 1.
+      (Envelope-UUID: Hermes не имеет `crypto.randomUUID`, поэтому mobile
+      composition-root инжектит Hermes-совместимый `uuidProvider` (`uuid.ts`;
+      KJ follow-up PR #28), а core-пакет остаётся platform-agnostic. ОГРАНИЧЕНИЕ:
+      доставка событий на устройстве НЕ гейтится smoke-шагом `event-window`
+      (best-effort, `events=0` принимается) — фактическая доставка на Android ещё
+      не подтверждена прогоном; follow-up: отдельный device-прогон event-flow.)
 - [x] Security: loopback-only локальный API (если используется), аутентификация вызывающей
       стороны (аналогично ADR-024 Security), секреты — только secure storage, лимиты кэша/задач.
 
@@ -163,6 +169,10 @@ RN. TV/desktop не затрагиваются. Engine Manager проектир�
 `core/engine-manager`; Rust — librqbit 9.1.0-адаптер за `EngineBackend`, feature `librqbit`):
 план `docs/superpowers/plans/2026-12-12-rust-local-adapter-plan.md` (задачи 1–15);
 доказательства — task-15-report.md (device smoke S21 Ultra, Android 15).
+Ограничение (PR #28 review): доставка событий на устройстве не гейтётся
+`event-window` smoke (best-effort) и не подтверждена фактическим прогоном;
+Hermes-UUID разрыв закрыт инжектом `uuidProvider` (KJ), но event-flow требует
+отдельного device-прогона как follow-up.
 
 ## Фаза 6 — iOS-верификация (отдельный этап, позже)
 
