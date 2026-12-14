@@ -2,9 +2,7 @@ name: architecture-checks
 
 on:
   push:
-    # feat/apps-mobile-skeleton: PR-track branch for the mobile skeleton;
-    # the plan requires a real CI run on the branch (task 4). Remove after merge.
-    branches: [main, feat/apps-mobile-skeleton]
+    branches: [main]
   pull_request:
 
 permissions:
