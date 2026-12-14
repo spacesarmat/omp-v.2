@@ -88,7 +88,7 @@ ADR-025/ADR-026
 - контракты — единственный источник типов (codegen); дрейф manager-моделей ловят
   кросс-языковые fixture-тесты Фазы 1;
 - Rust-адаптер остаётся тонким (EngineBackend-паритет с `StubEngine`), FFI-
-  поверхность не изменилась (правило ADR-026);
+  поверхность не изменилась (правило дизайна: неизменность при смене backend);
 - CI: новая джоба `rust-librqbit` (clippy/test с feature-on + offline-шаг для
   parity-тестов) покрывает librqbit-сборки; джоба `rust` (feature off) не
   меняется — CI не ослаблен.
@@ -117,8 +117,10 @@ ADR-025/ADR-026
 - `docs/superpowers/plans/2026-12-12-rust-local-adapter-plan.md` — задачи 1-15.
 - ADR-025 (Rust Core Stack, approved) — решение 1: `omp-engine` = типы контракта
   + librqbit-адаптер; решение 6: sync-first.
-- ADR-026 (Mobile FFI Contour, approved) — sync-first FFI (решение 2), FFI-
-  поверхность не меняется при смене бэкенда.
+- ADR-026 (Mobile FFI Contour, approved) — sync-first FFI (решение 2); неизменность
+  FFI-поверхности при смене бэкенда — требование дизайна (спека
+  `2026-12-11-rust-local-adapter-design.md:41-42` цитирует док-строки трейта
+  `EngineBackend`), не текст ADR-026.
 - ADR-024 (Mobile Engine Strategy, proposed) — rust-движок как резерв D-B;
   решением (b) не затронут.
 - `contracts/torrent-engine/` (manager-модели TOR-005), `contracts/events/`
