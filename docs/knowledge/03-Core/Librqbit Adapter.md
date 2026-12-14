@@ -231,7 +231,7 @@ metadata — это `metadata`, удалённый torrent просто отсу
   (задача 2);
 - [x] CI-джоба `rust-librqbit` (задача 13);
 - [x] device smoke S21, два этапа (задача 15) — 2026-12-13, S21 Ultra (SM-G998B, Android 15), stage 1+2 выполнены; детали — [[12-Development/UniFFI TurboModule Contour|UniFFI TurboModule Contour]];
-- [x] финальные константы лимитов зафиксированы замером (задача 15) — METADATA_TIMEOUT 10→180 s по device-замеру (owner batch 2, 594224c); остальные константы (2/2/50) — spike-дефолты, не менялись.
+- [x] финальные константы лимитов зафиксированы замером (задача 15) — METADATA_TIMEOUT 10→180 s по device-замеру (owner batch 2, 594224c); остальные константы (2/2/50) — лимиты ниже дефолтов librqbit 9.1.0, подтверждены замером без изменений.
 
 ## Related ADRs
 

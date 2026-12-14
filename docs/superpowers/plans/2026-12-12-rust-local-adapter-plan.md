@@ -39,7 +39,7 @@ tags: [plan, rust, librqbit, engine-manager, phase-5, ffi, events, mobile]
 - [ ] TOR-005: матрица policies × health покрыта тестами (задача 11); «preferred unavailable, fallback отсутствует» → `EngineError`.
 - [ ] Envelope (D4): `type = torrent.engine.<EngineEvent.type>`, `source = org.omp.<engineId>`, `schemaVersion: 1`, payload — валидированный `EngineEvent`; `EventBus.publish` валидирует envelope сам, издатель не дублирует (дизайн, строка 226).
 - [x] ENC-3B: init rustls-platform-verifier из Kotlin до первого HTTPS-трекера; device smoke — verifier-init либо явный DHT-only прогон (фиксируется в отчёте) — device smoke: явный DHT-only прогон (ENC-3B), 2026-12-13.
-- [x] Лимиты соединений через `SessionOptions` с константами-дефолтами; значения фиксируются device-замером (задача 15) — device-замер: METADATA_TIMEOUT 10→180 s (owner batch 2); остальные константы (2/2/50) — spike-дефолты, не менялись.
+- [x] Лимиты соединений через `SessionOptions` с константами-дефолтами; значения фиксируются device-замером (задача 15) — device-замер: METADATA_TIMEOUT 10→180 s (owner batch 2); остальные константы (2/2/50) — лимиты ниже дефолтов librqbit 9.1.0, подтверждены замером без изменений.
 - [ ] u64 → JS precision: string в TurboModule spec (дизайн, строка 234).
 - [ ] ADR-027 (proposed → одобрение владельца → Decision Log) — D6.
 - [ ] Реестр отклонений — в PR и отчёте.
