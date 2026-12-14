@@ -153,11 +153,20 @@ jobs:
       # @react-native/gradle-plugin (RN 0.89) targets Java 17 bytecode
       # (JdkConfiguratorUtils.kt); JDK 21 LTS is the version verified locally
       # for assembleDebug and the S21 device smoke.
+      # Built-in Gradle caching (setup-java `cache: gradle`): caches the
+      # Gradle wrapper distribution (~/.gradle/wrapper) and the dependency
+      # cache (~/.gradle/caches), which a fresh runner otherwise fetches from
+      # scratch on every run — the baseline log of run 49216046713 shows the
+      # gradle-9.4.1-bin.zip download inside the 203 s "Build debug APK"
+      # step (96% of the job's 211 s). Compilation itself still runs; a
+      # Gradle build cache (--build-cache) is a separate follow-up pending
+      # correctness checks against the git-ignored codegen artifacts.
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
 
       # The repo's action policy allows only GitHub-owned / owner-owned /
       # allowlisted actions, so pnpm/action-setup is not usable here.
