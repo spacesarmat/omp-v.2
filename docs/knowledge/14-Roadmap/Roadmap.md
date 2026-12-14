@@ -31,13 +31,13 @@ tags: [roadmap]
 - [ ] TorrServer Local/Cloud adapters.
 - [ ] Jackett/jacred specifications and adapters.
 - План TorrServer + User Data + Sync: `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (Plans 1–6: TorrServer-адаптер, IndexedDB-хранилище пользовательских данных, sync engine, backend-домен `userdata`, playback/UI, платформенная приёмка). Phase 0 выполнен (ветка `feat/torrserver-phase0`: ADR-015..021, спеки `07-Integrations/TorrServer Integration.md` и `06-Backend/User Data and Sync.md`, research `15-Research/TorrServer Integration.md`); статус планов 1-6: proposed.
-- Security-гейты CodeRabbit (PR #5): до реализации исходный план TorrServer должен получить TV-only poll secret для QR-pairing, TLS-only credentials/tokens и политику пересылки credentials на редиректах (включая HTTPS-to-HTTP); остальные плановые findings будут исправлены в исходном плане с byte-identical re-sync.
+- Security-гейты CodeRabbit (PR #5) — закрыты в плане (ветка `docs/phase3-gates-security`, 2026-12-14): исходный план TorrServer получил TV-only poll secret для QR-pairing, TLS-only credentials/tokens (креды/токены только по HTTPS, кроме loopback) и политику пересылки credentials на редиректах (strip `Authorization`, запрет HTTPS→HTTP); остальные плановые findings будут исправлены в исходном плане с byte-identical re-sync.
 
 ## Phase 3.5 — Backend Catalog Gateway
 - [ ] OpenAPI-контракт каталога; Go-backend: TMDB gateway, кэш метаданных, image proxy.
 - План: `docs/superpowers/plans/2026-12-08-seerr-tmdb-integration.md` (Plans 0–5: документация/ADR, backend, клиентский каталог, Seerr-клиент, requests+billing, авто-fulfillment; статус: proposed).
 - Backend-срез каталога идёт раньше клиентского каталога и раньше Phase 4 (billing) — перестановка согласно решению №7 плана Seerr/TMDB.
-- Плановые findings CodeRabbit (PR #5) до реализации будут исправлены в исходном плане Seerr/TMDB: helper контракт-тестов, дубль префикса /v1, разделение команд lint и test, scoping idempotency-ключа по аккаунту.
+- Плановые findings CodeRabbit (PR #5) — закрыты в плане (ветка `docs/phase3-gates-security`, 2026-12-14): в исходном плане Seerr/TMDB исправлены helper контракт-тестов (`contracts/api/src/test-helpers.ts`), дубль префикса /v1 в `servers`, разделение команд lint и test и scoping idempotency-ключа по аккаунту.
 
 ## Phase 4 — Backend
 - [ ] Account/Auth.
