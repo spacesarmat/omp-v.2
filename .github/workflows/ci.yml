@@ -191,15 +191,42 @@ jobs:
       # cache (~/.gradle/caches), which a fresh runner otherwise fetches from
       # scratch on every run — the baseline log of run 49216046713 shows the
       # gradle-9.4.1-bin.zip download inside the 203 s "Build debug APK"
-      # step (96% of the job's 211 s). Compilation itself still runs; a
-      # Gradle build cache (--build-cache) is a separate follow-up pending
-      # correctness checks against the git-ignored codegen artifacts.
+      # step (96% of the job's 211 s). NOTE: this entry's key hashes only the
+      # gradle config files and its post step skips saving on an exact hit,
+      # so it does NOT reliably persist the Gradle build cache written during
+      # a run — that is cached separately by the dedicated step below.
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 21
           cache: gradle
+
+      # Gradle build cache (~/.gradle/caches/build-cache-1): compiled task
+      # outputs reused across runs via `--build-cache` on the "Build debug
+      # APK" step below. Cached separately from setup-java's dependency cache
+      # because that entry's key hashes only the gradle config files and its
+      # post step skips saving on an exact hit (verified: run 49225034207
+      # logged "Cache hit ... not saving cache"), so build-cache-1 written
+      # during a run would never reach the next runner. A per-commit key
+      # keeps the task-output cache fresh: each new commit misses (new sha)
+      # and saves a fresh entry, while restore-keys warm-start from the most
+      # recent commit so unchanged tasks still hit FROM-CACHE; re-runs of the
+      # same commit hit the exact key and skip the re-save. ~7 MB/run, LRU
+      # eviction bounds growth, and the dependency-cache key is untouched.
+      # Safe vs the git-ignored src/generated codegen: assembleDebug builds
+      # the debug (debuggable) variant, for which the RN gradle plugin
+      # registers no metro bundle task, so no gradle task consumes those
+      # artifacts; cached tasks fingerprint tracked inputs only (verified
+      # locally: warm run 24 tasks FROM-CACHE, and perturbing a git-ignored
+      # generated file changed no cache key).
+      - name: Cache Gradle build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: >-
+            gradle-build-cache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: gradle-build-cache-${{ runner.os }}-
 
       # The repo's action policy allows only GitHub-owned / owner-owned /
       # allowlisted actions, so pnpm/action-setup is not usable here.
@@ -220,4 +247,4 @@ jobs:
 
       - name: Build debug APK
         working-directory: apps/mobile/android
-        run: ./gradlew assembleDebug --console=plain
+        run: ./gradlew assembleDebug --console=plain --build-cache
