@@ -168,7 +168,9 @@ RN. TV/desktop не затрагиваются. Engine Manager проектир�
 **Фаза 5 завершена 2026-12-13** (вариант (b), ADR-027 approved: Engine Manager — TS-слой
 `core/engine-manager`; Rust — librqbit 9.1.0-адаптер за `EngineBackend`, feature `librqbit`):
 план `docs/superpowers/plans/2026-12-12-rust-local-adapter-plan.md` (задачи 1–15);
-доказательства — task-15-report.md (device smoke S21 Ultra, Android 15).
+доказательства — docs/knowledge/12-Development/UniFFI TurboModule Contour.md
+(обновление 2026-12-13: stage 1+2, S21 Ultra, Android 15); отдельный файл
+task-15-report.md не создавался — отчётом служило описание PR.
 Ограничение (PR #28 review): доставка событий на устройстве не гейтётся
 `event-window` smoke (best-effort) и не подтверждена фактическим прогоном;
 Hermes-UUID разрыв закрыт инжектом `uuidProvider` (KJ), но event-flow требует
