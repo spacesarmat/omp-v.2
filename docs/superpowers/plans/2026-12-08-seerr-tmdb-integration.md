@@ -103,6 +103,7 @@ contracts/api/package.json              @omp/api-contracts
 contracts/api/catalog.openapi.yaml      источник истины REST
 contracts/api/scripts/codegen.mjs       openapi-typescript -> src/generated/schema.d.ts
 contracts/api/src/index.ts              реэкспорт типов
+contracts/api/src/test-helpers.ts       helper контракт-тестов (validateExamples и общие утилиты)
 contracts/api/src/contract.test.ts      lint + фикстуры
 backend/go.mod                          module github.com/spacesarmat/omp-v.2/backend; go 1.27
 backend/cmd/omp-backend/main.go
@@ -123,7 +124,7 @@ backend/internal/imageproxy/negative_cache.go
 ### Task 1.1: OpenAPI-контракт каталога
 
 **Files:**
-- Create: `contracts/api/package.json`, `contracts/api/catalog.openapi.yaml`, `contracts/api/scripts/codegen.mjs`, `contracts/api/src/index.ts`, `contracts/api/src/contract.test.ts`, `contracts/api/tsconfig.json`
+- Create: `contracts/api/package.json`, `contracts/api/catalog.openapi.yaml`, `contracts/api/scripts/codegen.mjs`, `contracts/api/src/index.ts`, `contracts/api/src/test-helpers.ts`, `contracts/api/src/contract.test.ts`, `contracts/api/tsconfig.json`
 - Modify: `pnpm-workspace.yaml` (уже включает `contracts/*` — проверить)
 
 **Interfaces:**
@@ -161,7 +162,7 @@ Expected: FAIL — `catalog.openapi.yaml` не существует.
 
 - [ ] **Step 3: Написать `catalog.openapi.yaml`**
 
-Требования: OpenAPI 3.1; `info.title: OMP Catalog API`; `servers: [{url: '{baseUrl}/v1', variables:{baseUrl:{default:'http://localhost:8080'}}}]`; `operationId` у каждого пути; `ErrorResponse {code: enum[tmdb_unavailable, not_found, invalid_request, rate_limited], message, requestId}`.
+Требования: OpenAPI 3.1; `info.title: OMP Catalog API`; `servers: [{url: '{baseUrl}', variables:{baseUrl:{default:'http://localhost:8080'}}}]` — пути в спеке уже включают префикс `/v1`, поэтому в `servers` префикс не дублируется (иначе получится `/v1/v1/...`); `operationId` у каждого пути; `ErrorResponse {code: enum[tmdb_unavailable, not_found, invalid_request, rate_limited], message, requestId}`.
 
 DTO (имена полей фиксированы):
 
@@ -464,7 +465,7 @@ git commit -m "feat(backend): add cached TMDB image proxy"
 - uses: actions/setup-go@<pin SHA> # go 1.27
 - run: cd backend && go test ./...
 ```
-Добавить job `contracts`: `pnpm --filter @omp/api-contracts lint test`.
+Добавить job `contracts`: две отдельные команды — `pnpm --filter @omp/api-contracts lint` (Redocly) и `pnpm --filter @omp/api-contracts test` (vitest). Не объединять в одну `lint test`: Redocly lint не запускает тесты, команды должны быть раздельными.
 
 - [ ] **Step 3: Проверка**
 
@@ -624,7 +625,7 @@ export class SeerrSession {
 **Files:**
 - Create: `backend/migrations/0001_requests.sql`, `backend/internal/requests/model.go`, `backend/internal/requests/state.go`, `backend/internal/requests/state_test.go`
 
-- [ ] Таблицы: `requests(id uuid pk, account_id uuid not null, tmdb_id int not null, media_type text not null, seasons int[], status text not null, priority int not null default 0, idempotency_key text unique, failure_reason text, created_at, updated_at)`; `request_events(id bigserial, request_id uuid fk, type text, actor text, payload jsonb, created_at)`; `fulfillment_attempts(id bigserial, request_id uuid fk, source text, candidate jsonb, result text, error text, created_at)`; `request_quota_usage(account_id uuid, period date, used int, primary key(account_id, period))`. FK на `accounts` не ставить до появления домена Account (задокументировать).
+- [ ] Таблицы: `requests(id uuid pk, account_id uuid not null, tmdb_id int not null, media_type text not null, seasons int[], status text not null, priority int not null default 0, idempotency_key text not null, unique(account_id, idempotency_key), failure_reason text, created_at, updated_at)` — идемпотентность скоупится по аккаунту: один и тот же ключ у разных аккаунтов создаёт разные заявки; `request_events(id bigserial, request_id uuid fk, type text, actor text, payload jsonb, created_at)`; `fulfillment_attempts(id bigserial, request_id uuid fk, source text, candidate jsonb, result text, error text, created_at)`; `request_quota_usage(account_id uuid, period date, used int, primary key(account_id, period))`. FK на `accounts` не ставить до появления домена Account (задокументировать).
 - [ ] State machine табличными тестами: допустимые переходы `submitted→queued→searching→downloading→processing→available`, `*→failed`, `*→manual_review`, `manual_review→queued|rejected`; недопустимые — ошибка `invalid_transition`.
 
 ### Task 4.2: Entitlement-граница
@@ -644,7 +645,7 @@ type Decision struct { Allowed bool; Reason string; Priority int }
 
 - [ ] `POST /v1/requests` (Idempotency-Key), `GET /v1/requests`, `GET /v1/requests/{id}`, `POST /v1/requests/{id}/cancel`, `GET /v1/requests/quota`; админ: `GET /v1/admin/requests?status=manual_review`, `POST /v1/admin/requests/{id}/claim|approve|reject|retry`.
 - [ ] WS `/v1/events`: `request.updated {requestId, status, updatedAt}`; JSON Schema в `contracts/events`.
-- [ ] Тесты: идемпотентность (два POST с одним ключом → одна заявка), дедупликация по `tmdbId` в активных статусах, RBAC админки, доставка WS-события, аудит в `request_events`.
+- [ ] Тесты: идемпотентность (два POST с одним ключом от одного аккаунта → одна заявка; тот же ключ от другого аккаунта → отдельная заявка), дедупликация по `tmdbId` в активных статусах, RBAC админки, доставка WS-события, аудит в `request_events`.
 
 ---
 
@@ -674,7 +675,8 @@ type Decision struct { Allowed bool; Reason string; Priority int }
 
 | Проверка | Команда | Ожидание |
 |---|---|---|
-| Контракты | `pnpm --filter @omp/api-contracts lint test` | 0 ошибок, примеры валидны |
+| Контракты lint | `pnpm --filter @omp/api-contracts lint` | 0 ошибок |
+| Контракты тесты | `pnpm --filter @omp/api-contracts test` | примеры валидны |
 | Backend unit | `cd backend && go test ./...` | PASS |
 | Backend vet | `cd backend && go vet ./...` | без замечаний |
 | Client unit | `pnpm -r test` | PASS |
