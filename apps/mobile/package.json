@@ -12,6 +12,7 @@
   },
   "codegenConfig": {
     "name": "OmpMobile",
+    "type": "modules",
     "jsSrcsDir": "src/platform/torrent-engine",
     "android": {
       "javaPackageName": "com.omp.mobile.generated"
