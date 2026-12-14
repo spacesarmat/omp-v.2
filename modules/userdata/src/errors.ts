@@ -10,7 +10,11 @@ export type UserDataErrorCode =
   | 'SCHEMA_DOWNGRADE'
   | 'OPEN_FAILED'
   | 'INVALID_INPUT'
-  | 'QUOTA_EXCEEDED';
+  | 'QUOTA_EXCEEDED'
+  | 'PROFILE_NAME_TAKEN'
+  | 'PROFILE_LIMIT_REACHED'
+  | 'PROFILE_FAMILY_READONLY'
+  | 'PROFILE_NOT_FOUND';
 
 export class UserDataError extends Error {
   readonly code: UserDataErrorCode;

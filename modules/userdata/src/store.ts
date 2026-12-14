@@ -18,6 +18,7 @@ import {
   importAll as importAllFn,
 } from './export.js';
 import {
+  FAMILY_PROFILE_ID,
   progressKey,
   type ContinueItem,
   type Cursor,
@@ -27,6 +28,7 @@ import {
   type OutboxOp,
   type OutboxOpInput,
   type Progress,
+  type WatchlistItem,
 } from './types.js';
 
 const CURSOR_META_KEY = 'syncCursor';
@@ -126,6 +128,12 @@ export class UserDataStore {
    */
   async putProgress(value: Progress, opts: { opId?: string } = {}): Promise<void> {
     const db = this.database;
+    if (value.profileId === FAMILY_PROFILE_ID) {
+      throw new UserDataError(
+        'PROFILE_FAMILY_READONLY',
+        'the family screen is virtual and never stores progress',
+      );
+    }
     const op: OutboxOp = {
       opId: opts.opId ?? this.#randomId(),
       entity: 'progress',
@@ -152,6 +160,12 @@ export class UserDataStore {
   /** Queues an arbitrary op (opId/createdAt filled in when omitted). */
   async enqueue(input: OutboxOpInput): Promise<void> {
     const db = this.database;
+    if (input.fields?.['profileId'] === FAMILY_PROFILE_ID) {
+      throw new UserDataError(
+        'PROFILE_FAMILY_READONLY',
+        'the family screen is virtual and never owns data',
+      );
+    }
     const op: OutboxOp = {
       ...input,
       opId: input.opId ?? this.#randomId(),
@@ -227,6 +241,12 @@ export class UserDataStore {
     if (typeof event?.profileId !== 'string' || event.profileId.trim() === '') {
       throw new UserDataError('INVALID_INPUT', 'history event requires a profileId');
     }
+    if (event.profileId === FAMILY_PROFILE_ID) {
+      throw new UserDataError(
+        'PROFILE_FAMILY_READONLY',
+        'the family screen is virtual and never stores history',
+      );
+    }
     const op: OutboxOp = {
       opId: this.#randomId(),
       entity: 'history',
@@ -259,9 +279,14 @@ export class UserDataStore {
   /**
    * "Продолжить просмотр": progress records with positionMs > 2% of
    * durationMs and completed = false. Series collapse to their latest
-   * eligible episode; results sort by updatedAt desc.
+   * eligible episode; results sort by updatedAt desc. Tombstoned rows
+   * (deleted profiles, plan 2.5) are excluded; `opts.profileId` scopes the
+   * selection to one profile.
    */
-  async listContinueWatching(limit: number): Promise<ContinueItem[]> {
+  async listContinueWatching(
+    limit: number,
+    opts: { profileId?: string } = {},
+  ): Promise<ContinueItem[]> {
     const db = this.database;
     const tx = db.db.transaction('progress', 'readonly');
     const request = tx.objectStore('progress').getAll();
@@ -273,6 +298,8 @@ export class UserDataStore {
 
     const eligible = rows.filter(
       (p) =>
+        p.deleted !== true &&
+        (opts.profileId === undefined || p.profileId === opts.profileId) &&
         p.durationMs > 0 &&
         !p.completed &&
         p.positionMs > p.durationMs * CONTINUE_MIN_POSITION_RATIO,
@@ -294,10 +321,15 @@ export class UserDataStore {
   /**
    * History newest-first. `page` is a startedAt cursor (exclusive; 0 = from
    * the newest); `nextCursor` continues the walk and is null on the last
-   * page. History is capped (historyMaxEvents), so an indexed scan is
-   * bounded and deterministic.
+   * page. `opts.profileId` scopes the selection to one profile. Tombstoned
+   * rows are excluded. History is capped (historyMaxEvents), so an indexed
+   * scan is bounded and deterministic.
    */
-  async listHistory(page: Cursor, limit: number): Promise<HistoryPage> {
+  async listHistory(
+    page: Cursor,
+    limit: number,
+    opts: { profileId?: string } = {},
+  ): Promise<HistoryPage> {
     const db = this.database;
     const tx = db.db.transaction('history', 'readonly');
     const request = tx.objectStore('history').index('startedAt').getAll();
@@ -307,7 +339,12 @@ export class UserDataStore {
     });
     await done(tx);
 
-    const sorted = [...rows].sort(
+    const visible = rows.filter(
+      (e) =>
+        e.deleted !== true &&
+        (opts.profileId === undefined || e.profileId === opts.profileId),
+    );
+    const sorted = [...visible].sort(
       (a, b) =>
         b.startedAt - a.startedAt ||
         (a.eventId < b.eventId ? 1 : a.eventId > b.eventId ? -1 : 0),
@@ -322,6 +359,27 @@ export class UserDataStore {
           ? slice[slice.length - 1]!.startedAt
           : null,
     };
+  }
+
+  // ---------- task 2.5: profile-scoped watchlist selection ----------
+
+  /**
+   * Watchlist items of one profile, newest first. Tombstoned rows (deleted
+   * profile) are excluded. Minimal per-profile query; family aggregation
+   * (familyWatchlist) builds on it in task 2.8.
+   */
+  async listWatchlist(profileId: string): Promise<WatchlistItem[]> {
+    const db = this.database;
+    const tx = db.db.transaction('watchlist', 'readonly');
+    const request = tx.objectStore('watchlist').index('byProfile').getAll(profileId);
+    const rows = await new Promise<WatchlistItem[]>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as WatchlistItem[]);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    return rows
+      .filter((w) => w.deleted !== true)
+      .sort((a, b) => b.addedAt - a.addedAt);
   }
 
   // ---------- task 2.4: export/import ----------

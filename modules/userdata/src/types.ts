@@ -21,6 +21,8 @@ export interface Progress {
   updatedAt: number;
   /** Write-epoch of the profile at write time (spec: profile data). */
   dataEpoch?: string;
+  /** Soft-delete marker (tombstoned with a deleted profile, plan 2.5). */
+  deleted?: boolean;
 }
 
 export type OutboxEntity =
@@ -65,6 +67,37 @@ export type OutboxOpInput = Omit<OutboxOp, 'opId' | 'createdAt'> & {
 /** Sync cursor: last applied server seq (device-local, never synced). */
 export type Cursor = number;
 
+/**
+ * Virtual family-screen profile (spec): aggregates personal profiles with
+ * familyVisible=true; never stored, never a data owner. Writes that target it
+ * are rejected locally (PROFILE_FAMILY_READONLY).
+ */
+export const FAMILY_PROFILE_ID = '00000000-0000-0000-0000-000000000001';
+
+export type ProfileKind = 'adult' | 'kids';
+
+/** A personal profile row (profiles store). The family screen has no row. */
+export interface Profile {
+  profileId: string;
+  kind: ProfileKind;
+  name: string;
+  /** Shown on the family screen (default: adult=true, kids=false). */
+  familyVisible: boolean;
+  /** Soft-delete marker; rows are purged after the 30-day retention (spec). */
+  deleted?: boolean;
+  createdAt: number;
+  updatedAt?: number;
+}
+
+/** Watchlist entry; key (profileId, mediaType, tmdbId). */
+export interface WatchlistItem {
+  profileId: string;
+  mediaType: MediaType;
+  tmdbId: number;
+  addedAt: number;
+  deleted?: boolean;
+}
+
 /** Playback history event; key = eventId (spec: history store). */
 export interface HistoryEvent {
   eventId: string;
@@ -81,6 +114,8 @@ export interface HistoryEvent {
   deviceId: string;
   /** Write-epoch of the profile (spec: history ops carry it). */
   dataEpoch?: string;
+  /** Soft-delete marker (tombstoned with a deleted profile, plan 2.5). */
+  deleted?: boolean;
 }
 
 /** One "Продолжить просмотр" card (a progress record). */
