@@ -110,7 +110,7 @@
 Правила безопасности:
 
 - TTL 2–5 минут, одноразовый `pairingId`, rate limit на start/approve, блокировка после N неудач.
-- TV-only `pollSecret`: backend генерирует его при `pairing/start` и отдаёт только TV; в QR его нет; polling без `pollSecret` (или с неверным) → 404, без раскрытия факта существования пейринга; после `approved`/`expired` секрет инвалидируется.
+- TV-only `pollSecret`: backend генерирует его при `pairing/start` и отдаёт только TV; в QR его нет; polling без `pollSecret` (или с неверным) → 404, без раскрытия факта существования пейринга. Секрет остаётся валиден весь срок жизни пейринга, включая терминальные состояния: polling с валидным секретом возвращает текущий статус (`pending|approved|expired|cancelled`), для `expired`/`cancelled` — только статус, без токена. После `approved` device token выдаётся идемпотентно (повторный polling с тем же секретом возвращает тот же токен — потерянный ответ восстанавливается повторным polling); секрет инвалидируется через grace-период после `approved` (например, 60 с), после чего polling → 404 и TV предлагает повторный пейринг.
 - В QR нет пароля, токена сессии или URL с credentials; `sourceUrl` передаётся только после подтверждения на телефоне.
 - Показывать на телефоне имя/платформу TV и запрашивать явное подтверждение.
 - Device token — отдельный, revocable; не переиспользовать refresh token пользователя.
@@ -328,7 +328,7 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
   body: `{ deviceName, platform, appVersion }`
   response: `{ pairingId, userCode, pollSecret, expiresAt, qrPayload }`; `pollSecret` — только для TV, в QR не входит
 - `GET /v1/pairing/{pairingId}` (TV polling, требуется `pollSecret` в заголовке `X-Pairing-Secret`)
-  response: `{ status: "pending"|"approved"|"expired"|"cancelled", deviceToken?, accountId?, profileId?, sourceUrl? }`; без `pollSecret` или с неверным → 404
+  response: `{ status: "pending"|"approved"|"expired"|"cancelled", deviceToken?, accountId?, profileId?, sourceUrl? }`; без `pollSecret` или с неверным → 404; для `expired`/`cancelled` — только статус, без токена; device token при `approved` идемпотентен (повторный polling с тем же секретом возвращает тот же токен)
 - `POST /v1/pairing/approve` (phone/desktop, авторизован)
   body: `{ pairingId, profileId, sourceUrl? }`
   response: `{ status, deviceId }`
@@ -342,7 +342,7 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
 3. `deviceToken` — отдельный, ограниченный, revocable; не равен refresh token пользователя.
 4. `approve` требует валидную сессию; профиль должен принадлежать аккаунту; `sourceUrl` проходит SSRF-валидацию (http/https, локальные адреса разрешены только как LAN-кандидат).
 5. Все попытки логируются без `userCode`/`pairingId` в связке с accountId; после N неудач — блокировка.
-6. `pollSecret` — TV-only, генерирует backend при `start`, отдаётся только TV; polling без него → 404; инвалидируется после `approved`/`expired`; в QR и в ответах для телефона не фигурирует.
+6. `pollSecret` — TV-only, генерирует backend при `start`, отдаётся только TV; polling без него → 404. Секрет валиден весь срок жизни пейринга, включая терминальные состояния: polling с валидным секретом возвращает статус `expired`/`cancelled` без токена. После `approved` токен выдаётся идемпотентно (тот же токен при повторном polling); секрет инвалидируется через grace-период после `approved` (например, 60 с), затем polling → 404. В QR и в ответах для телефона не фигурирует.
 
 ## План 0 — Решения и документация
 
@@ -452,9 +452,9 @@ export interface TorrServerClient {
 
 - [ ] Тесты `url.ts`: нормализация `http://host:8090/` → без хвостового слэша; запрет `file:`, `javascript:`, пустого host; поддержка IPv4/IPv6/hostname; порт по умолчанию 8090; путь `/stream` строится через `URL`/`URLSearchParams` с `encodeURIComponent`.
 - [ ] Тесты `auth.ts`: Basic-заголовок строится из пары, не логируется; 401 → `TorrServerAuthError`; повтор без кредов не выполняется.
-- [ ] TLS-only credentials: Basic-креды и токены передаются только по HTTPS; исключение — HTTP на loopback (`127.0.0.1`/`::1`) и, при явном подтверждении пользователем, на LAN-экземпляр с подтверждённым self-signed fingerprint. Попытка отправить креды по HTTP на не-loopback хост → `InsecureTransportError`, запрос не выполняется.
+- [ ] TLS-only credentials: Basic-креды и токены передаются только по HTTPS; единственное исключение — HTTP на loopback (`127.0.0.1`/`::1`). LAN-экземпляр — только по HTTPS, в том числе self-signed сертификат после явного подтверждения fingerprint пользователем (fingerprint гарантирует TLS, а не plaintext HTTP). Попытка отправить креды по HTTP на не-loopback хост (включая LAN-экземпляр без TLS) → `InsecureTransportError`, запрос не выполняется; UI предлагает включить TLS на экземпляре или подключиться без кредов.
 - [ ] Политика редиректов: на любом редиректе заголовок `Authorization` снимается; HTTPS→HTTP downgrade запрещён (исключение — loopback); цепочка редиректов ограничена (≤3) и каждый переход проходит ту же SSRF-валидацию, что и исходный URL.
-- [ ] Тесты: креды по `http://` на не-loopback хост не отправляются; `Authorization` снимается на редиректе; https→http редирект блокируется; цепочка >3 редиректов → ошибка.
+- [ ] Тесты: креды по `http://` на не-loopback хост не отправляются; HTTPS на LAN-хост с неподтверждённым self-signed сертификатом → креды не отправляются до подтверждения fingerprint; `Authorization` снимается на редиректе; https→http редирект блокируется; цепочка >3 редиректов → ошибка.
 - [ ] Реализовать; Run: `pnpm --filter @omp/torrserver test` → PASS.
 
 ### Task 1.2: Клиент API
@@ -747,9 +747,9 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 
 - [ ] `POST /v1/pairing/start`: без сессии, rate limit по IP; создаёт `pairingId`, `userCode`, `pollSecret`, TTL 2–5 мин; возвращает `qrPayload` и TV-only `pollSecret` (в QR не входит).
 - [ ] `GET /v1/pairing/{pairingId}`: TV polling с проверкой `pollSecret` (заголовок `X-Pairing-Secret`); без секрета или с неверным → 404 без раскрытия существования пейринга; `pending|approved|expired|cancelled`; при `approved` — device token, accountId, profileId, sourceUrl.
-- [ ] `POST /v1/pairing/approve`: только авторизованный; проверяет TTL/статус/принадлежность профиля; опционально `sourceUrl` с SSRF-валидацией; привязывает `deviceId`; инвалидирует `pollSecret`.
+- [ ] `POST /v1/pairing/approve`: только авторизованный; проверяет TTL/статус/принадлежность профиля; опционально `sourceUrl` с SSRF-валидацией; привязывает `deviceId`; `pollSecret` остаётся валиден для доставки токена и инвалидируется через grace-период (например, 60 с) после `approved`.
 - [ ] `POST /v1/pairing/{pairingId}/cancel`, `GET /v1/devices`, `DELETE /v1/devices/{deviceId}`; отзыв инвалидирует device token.
-- [ ] Тест: QR без секретов; polling без `pollSecret` и с неверным `pollSecret` → 404; `pollSecret` инвалидируется после `approved`; повторный approve → `pairing_not_pending`; истёкший код → `pairing_expired`; чужой `profileId` → `rejected`; `sourceUrl` с `file:`/`javascript:` → `rejected`; device token не равен пользовательскому refresh token.
+- [ ] Тест: QR без секретов; polling без `pollSecret` и с неверным `pollSecret` → 404; polling с валидным секретом в состоянии `expired` → статус `expired` без токена; device token идемпотентен — два polling с валидным секретом после `approved` возвращают один и тот же токен; после grace-периода polling с секретом → 404; повторный approve → `pairing_not_pending`; истёкший код → `pairing_expired`; чужой `profileId` → `rejected`; `sourceUrl` с `file:`/`javascript:` → `rejected`; device token не равен пользовательскому refresh token.
 - [ ] Тест: после approve TV получает токен и bootstrap; после revoke — 401.
 - [ ] Run: `go test ./internal/userdata` → PASS.
 
