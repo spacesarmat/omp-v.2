@@ -1,0 +1,75 @@
+/**
+ * User Data domain types (plan 2).
+ *
+ * Shapes follow docs/knowledge/06-Backend/User Data and Sync.md (ADR-016).
+ * `mediaType` is {movie, tv}; movies use season = episode = 0; `tmdbId` is
+ * the only media identifier.
+ */
+
+export type MediaType = 'movie' | 'tv';
+
+/** Playback progress; key (profileId, mediaType, tmdbId, season, episode). */
+export interface Progress {
+  profileId: string;
+  mediaType: MediaType;
+  tmdbId: number;
+  season: number;
+  episode: number;
+  positionMs: number;
+  durationMs: number;
+  completed: boolean;
+  updatedAt: number;
+  /** Write-epoch of the profile at write time (spec: profile data). */
+  dataEpoch?: string;
+}
+
+export type OutboxEntity =
+  | 'progress'
+  | 'history'
+  | 'watchlist'
+  | 'favorites'
+  | 'ratings'
+  | 'lists'
+  | 'listItems'
+  | 'prefs'
+  | 'torrent'
+  | 'torrentMediaLinks'
+  | 'profile';
+
+/**
+ * A durable, ordered unit for the sync push queue. `opId` is the dedupe
+ * key: re-putting the same opId replaces, never duplicates.
+ */
+export interface OutboxOp {
+  opId: string;
+  entity: OutboxEntity;
+  /** Canonical string form of the entity key (order-stable). */
+  entityKey: string;
+  /** Serialized entity payload pushed as `fields`. */
+  fields: Record<string, unknown>;
+  deleted?: boolean;
+  intent?: 'add' | 'update';
+  revive?: boolean;
+  /** Profile dataEpoch at enqueue time (required for progress/history ops). */
+  profileDataEpoch?: string;
+  createdAt: number;
+  clientTime?: number;
+}
+
+/** Input for enqueue(); opId/createdAt are filled by the store. */
+export type OutboxOpInput = Omit<OutboxOp, 'opId' | 'createdAt'> & {
+  opId?: string;
+  createdAt?: number;
+};
+
+/** Sync cursor: last applied server seq (device-local, never synced). */
+export type Cursor = number;
+
+/** Canonical, order-stable entity key for composite-keyed stores. */
+export function compositeKey(parts: readonly (string | number)[]): string {
+  return JSON.stringify(parts);
+}
+
+export function progressKey(p: Progress): string {
+  return compositeKey([p.profileId, p.mediaType, p.tmdbId, p.season, p.episode]);
+}
