@@ -17,7 +17,9 @@ export type TorrServerErrorCode =
   | 'BAD_RESPONSE'
   | 'NETWORK'
   | 'TIMEOUT'
-  | 'SERVER_ERROR';
+  | 'SERVER_ERROR'
+  | 'PORT_EXHAUSTED'
+  | 'CHECKSUM_MISMATCH';
 
 export class TorrServerError extends Error {
   readonly code: TorrServerErrorCode;
