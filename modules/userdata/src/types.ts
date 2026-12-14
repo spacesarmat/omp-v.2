@@ -92,6 +92,36 @@ export interface HistoryPage {
   nextCursor: number | null;
 }
 
+/** Format marker for export bundles. */
+export const EXPORT_FORMAT = 'omp-userdata-export';
+
+/**
+ * Syncable stores carried by export bundles (device-local stores excluded —
+ * spec lines 89-91: torrserverSources/torrentSources, meta (activeProfileId,
+ * cursor), outbox never leave the device).
+ */
+export const EXPORT_STORES: readonly string[] = Object.freeze([
+  'progress',
+  'history',
+  'watchlist',
+  'favorites',
+  'ratings',
+  'lists',
+  'listItems',
+  'prefs',
+  'torrents',
+  'torrentMediaLinks',
+  'profiles',
+]);
+
+/** Full export bundle: one entry per syncable store. */
+export interface ExportBundle {
+  format: typeof EXPORT_FORMAT;
+  schemaVersion: number;
+  exportedAt: number;
+  stores: Readonly<Record<string, readonly unknown[]>>;
+}
+
 /** Canonical, order-stable entity key for composite-keyed stores. */
 export function compositeKey(parts: readonly (string | number)[]): string {
   return JSON.stringify(parts);

@@ -14,9 +14,14 @@
 import { openUserDataDatabase, type UserDataDatabase } from './database.js';
 import { UserDataError } from './errors.js';
 import {
+  exportAll as exportAllFn,
+  importAll as importAllFn,
+} from './export.js';
+import {
   progressKey,
   type ContinueItem,
   type Cursor,
+  type ExportBundle,
   type HistoryEvent,
   type HistoryPage,
   type OutboxOp,
@@ -49,6 +54,11 @@ export interface UserDataStoreOptions {
   randomId?: () => string;
   /** History retention cap; default DEFAULT_HISTORY_MAX_EVENTS (5000). */
   historyMaxEvents?: number;
+  /**
+   * Pre-opened database (injected by the app layer or tests); when present,
+   * init() adopts it instead of opening a new connection.
+   */
+  database?: UserDataDatabase;
 }
 
 export class UserDataStore {
@@ -63,6 +73,7 @@ export class UserDataStore {
       throw new UserDataError('INVALID_INPUT', 'an IDBFactory is required');
     }
     this.#factory = opts.factory;
+    this.#database = opts.database;
     this.#now = opts.now ?? (() => Date.now());
     this.#historyMaxEvents =
       opts.historyMaxEvents ?? DEFAULT_HISTORY_MAX_EVENTS;
@@ -311,6 +322,24 @@ export class UserDataStore {
           ? slice[slice.length - 1]!.startedAt
           : null,
     };
+  }
+
+  // ---------- task 2.4: export/import ----------
+
+  /** Exports every syncable store (device-local stores excluded). */
+  async exportAll(): Promise<ExportBundle> {
+    return exportAllFn(this);
+  }
+
+  /**
+   * Imports a bundle additively into the syncable stores. Duplicate keys
+   * merge (last writer wins — bundles are full snapshots, and a duplicate
+   * infohash must not create two torrent records). Unknown stores or newer
+   * bundle versions are rejected BEFORE any write; quota failures surface as
+   * QUOTA_EXCEEDED with nothing half-written (single transaction).
+   */
+  async importAll(bundle: ExportBundle): Promise<void> {
+    await importAllFn(this, bundle);
   }
 }
 

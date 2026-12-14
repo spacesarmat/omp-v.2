@@ -9,7 +9,8 @@ export type UserDataErrorCode =
   | 'SCHEMA_VERSION_UNKNOWN'
   | 'SCHEMA_DOWNGRADE'
   | 'OPEN_FAILED'
-  | 'INVALID_INPUT';
+  | 'INVALID_INPUT'
+  | 'QUOTA_EXCEEDED';
 
 export class UserDataError extends Error {
   readonly code: UserDataErrorCode;
