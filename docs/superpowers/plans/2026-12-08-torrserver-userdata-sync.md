@@ -248,7 +248,7 @@ device_pairings(pairing_id uuid pk, user_code text, device_name text, platform t
                 unique index device_pairings_code on (user_code) where status = 'pending')
 ```
 
-Состояние пейринга персистентно в БД и переживает рестарт backend: `pairing/start` генерирует `pollSecret`, хранит только его хэш (`poll_secret_hash`; проверка constant-time) и отдаёт plaintext только TV один раз. При `approve` создаются строки `devices` и `device_tokens`; значение токена хранится в форме, позволяющей повторную выдачу в grace-период (`token_enc`, шифрование at-rest), плюс `token_hash` для проверки; `poll_secret_expires_at = approved_at + grace-период` (например, 60 с). Повторный polling с валидным секретом до истечения срока возвращает тот же токен (идемпотентная выдача); после истечения или отзыва — 404. `DELETE /v1/devices/{deviceId}` отзывает токен через ссылку `devices → device_tokens` (`status='revoked'`, `revoked_at`).
+Состояние пейринга персистентно в БД и переживает рестарт backend: `pairing/start` генерирует `pollSecret` криптографически стойким генератором случайных чисел (CSPRNG) с энтропией не менее 256 бит, хранит только его хэш (`poll_secret_hash`; проверка constant-time) и отдаёт plaintext только TV один раз. При `approve` создаются строки `devices` и `device_tokens`; значение токена хранится в форме, позволяющей повторную выдачу в grace-период (`token_enc`, шифрование at-rest), плюс `token_hash` для проверки; `poll_secret_expires_at = approved_at + grace-период` (например, 60 с). Повторный polling с валидным секретом до истечения срока возвращает тот же токен (идемпотентная выдача); после истечения или отзыва — 404. `DELETE /v1/devices/{deviceId}` отзывает токен через ссылку `devices → device_tokens` (`status='revoked'`, `revoked_at`).
 
 `seq` выдаётся в транзакции через `UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`. Индексы `(account_id, seq)` на каждой синхронизируемой таблице. Tombstones (`deleted=true`): профили и их каскадные данные - 30 дней, остальные сущности - 90 дней, затем purge job. `FAMILY_PROFILE_ID` - виртуальный семейный экран; в пользовательских таблицах `profile_id` - `not null` и указывает только на личные профили. Legacy-данные мигрируют в первый личный профиль (при необходимости создаётся «Мой профиль»).
 
@@ -752,7 +752,7 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 
 ### Task 4.8: QR pairing (backend)
 
-- [ ] `POST /v1/pairing/start`: без сессии, rate limit по IP; создаёт `pairingId`, `userCode`, `pollSecret`, TTL 2–5 мин; возвращает `qrPayload` и TV-only `pollSecret` (в QR не входит).
+- [ ] `POST /v1/pairing/start`: без сессии, rate limit по IP; создаёт `pairingId`, `userCode`, `pollSecret` (CSPRNG, энтропия ≥256 бит), TTL 2–5 мин; возвращает `qrPayload` и TV-only `pollSecret` (в QR не входит).
 - [ ] `GET /v1/pairing/{pairingId}`: TV polling с проверкой `pollSecret` (заголовок `X-Pairing-Secret`); без секрета или с неверным → 404 без раскрытия существования пейринга; `pending|approved|expired|cancelled`; при `approved` — device token, accountId, profileId, sourceUrl.
 - [ ] `POST /v1/pairing/approve`: только авторизованный; проверяет TTL/статус/принадлежность профиля; опционально `sourceUrl` с SSRF-валидацией; привязывает `deviceId`; `pollSecret` остаётся валиден для доставки токена и инвалидируется через grace-период (например, 60 с) после `approved`.
 - [ ] `POST /v1/pairing/{pairingId}/cancel`, `GET /v1/devices`, `DELETE /v1/devices/{deviceId}`; отзыв инвалидирует device token.
@@ -846,7 +846,7 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 - [ ] Профили: создание/переключение/удаление на всех платформах; виртуальный семейный экран (`kind=family`) и `familyVisible`; лимит 8 личных; поведение при конфликте имени; PIN (если включён); дети.
 - [ ] Торренты: дубликаты (exact/media/fuzzy) на desktop и TV; синхронизация библиотеки между двумя устройствами; «нет локальной копии»; удаление из библиотеки vs с TorrServer.
 - [ ] Экспорт/импорт данных (включая профили и торренты), удаление аккаунта, документация для пользователя (что синхронизируется, что нет; какие платформы поддерживают on-device).
-- [ ] Security review: креды, TLS fingerprint, TLS-only credentials (креды/токены только по HTTPS, минимум TLS 1.2, кроме loopback), политика пересылки credentials на редиректах (strip `Authorization`, запрет HTTPS→HTTP), TV-only `pollSecret` пейринга, `/stream` без auth, логи.
+- [ ] Security review: креды, TLS fingerprint, TLS-only credentials (креды/токены только по HTTPS, минимум TLS 1.2, кроме loopback), политика пересылки credentials на редиректах (strip `Authorization`, запрет HTTPS→HTTP), TV-only `pollSecret` пейринга (CSPRNG, энтропия ≥256 бит), `/stream` без auth, логи.
 - [ ] Обновить `docs/knowledge/`: Platform Strategy (TorrServer-матрица), Security Principles (LAN-сервисы), API Strategy (sync-контракт), Roadmap.
 
 ## Verification Matrix
