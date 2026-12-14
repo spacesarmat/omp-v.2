@@ -19,6 +19,11 @@
  *   recovery boundary (rule 16): a pre-recovery op against a confirmed
  *   local tombstone is dropped; everything else is held for the explicit
  *   keep/discard user choice;
+ * - progress/history ops WITHOUT `profileDataEpoch` are NEVER pushed: the
+ *   server stores them epoch-scoped and rejects an op without the epoch
+ *   (PROFILE_DATA_EPOCH_REQUIRED), and a plain rejection would drop the op
+ *   (data loss). They stay queued until the profile's epoch is locally
+ *   known, then get stamped and go out (spec «Прогресс/история»);
  * - other `rejected` -> op removed with a persisted reason log. Revival
  *   ops rejected with STALE_REVIVAL are dropped the same way: the server
  *   confirmed a NEWER tombstone, so the deletion stands;
@@ -128,7 +133,55 @@ function isPushable(op: OutboxOp, now: number): boolean {
   if (op.hold !== undefined) {
     return false; // durable hold: explicit resolution required first
   }
+  if (awaitingProfileEpoch(op)) {
+    return false; // epoch-scoped entity without an epoch: held in the outbox
+  }
   return op.nextAttemptAt === undefined || op.nextAttemptAt <= now;
+}
+
+/**
+ * Entities the server stores in a data-epoch-scoped table: it REJECTS an op
+ * without `profileDataEpoch` (PROFILE_DATA_EPOCH_REQUIRED), and a plain
+ * rejection drops the op — so such ops must never reach the wire until they
+ * carry the profile's current epoch (CodeRabbit Major, PR #41).
+ */
+const EPOCH_SCOPED_ENTITIES: ReadonlySet<string> = new Set(['progress', 'history']);
+
+/** True when an epoch-scoped op is not ready to go on the wire yet. */
+function awaitingProfileEpoch(op: OutboxOp): boolean {
+  return EPOCH_SCOPED_ENTITIES.has(op.entity) && op.profileDataEpoch === undefined;
+}
+
+/**
+ * Stamps the epoch-less progress/history ops with their profile's current
+ * data epoch before the batch is built (spec: «клиент выставляет epoch
+ * профиля до отправки»). The epoch is read from the local profile row,
+ * which is only known once the profile exists server-side (sync delivers
+ * it) or the profile-confirmation flow sets it; until then the op stays
+ * queued. Ops that already carry an epoch are NEVER re-stamped: the queued
+ * value is the one confirmed with the op.
+ */
+async function stampAwaitingProfileEpochs(store: UserDataStore, ops: OutboxOp[]): Promise<void> {
+  const waiting = ops.filter(awaitingProfileEpoch);
+  if (waiting.length === 0) {
+    return;
+  }
+  const epochs = new Map<string, string | undefined>();
+  for (const op of waiting) {
+    const profileId = op.fields['profileId'];
+    if (typeof profileId !== 'string' || profileId === '') {
+      continue; // rule-8 territory: cannot resolve the profile
+    }
+    if (!epochs.has(profileId)) {
+      epochs.set(profileId, await store.getProfileDataEpoch(profileId));
+    }
+    const epoch = epochs.get(profileId);
+    if (epoch === undefined) {
+      continue;
+    }
+    op.profileDataEpoch = epoch;
+    await store.updateOutboxOp(op.opId, { profileDataEpoch: epoch });
+  }
 }
 
 /** queueOrder (persistent counter) defines replay order; createdAt breaks ties. */
@@ -150,6 +203,10 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   const nowMs = now();
 
   const all = await store.pendingOps(PUSH_SCAN_LIMIT);
+  // Stamp epoch-less progress/history ops with the profile's now-known data
+  // epoch BEFORE filtering, so a released epoch does not wait for the next
+  // push round (spec: «клиент выставляет epoch профиля до отправки»).
+  await stampAwaitingProfileEpochs(store, all);
   const batch = all
     .filter((op) => isPushable(op, nowMs))
     .sort(byQueueOrder)

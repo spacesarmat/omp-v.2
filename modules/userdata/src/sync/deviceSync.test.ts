@@ -67,6 +67,10 @@ function progressRow(
     positionMs,
     durationMs: 7_200_000,
     completed: false,
+    // The profile data epoch: putProgress stamps it onto the op, and the
+    // push queue only sends progress ops that carry it (spec: the server
+    // rejects epoch-less progress/history ops).
+    dataEpoch: 'epoch-1',
     updatedAt,
   };
 }
@@ -248,17 +252,20 @@ describe('two-device sync simulations (task 3.3)', () => {
     const key = progressKeyFor('p1', 550);
 
     // A queues two edits of the SAME entity: the first with a clientTime
-    // far in the FUTURE, the second far in the PAST.
+    // far in the FUTURE, the second far in the PAST. Direct enqueues carry
+    // the profile epoch explicitly (progress ops are unpushable without it).
     await deviceA.store.enqueue({
       entity: 'progress',
       entityKey: key,
       fields: progressRow('p1', 550, 100, 10),
+      profileDataEpoch: 'epoch-1',
       clientTime: now + 10 * YEAR,
     });
     await deviceA.store.enqueue({
       entity: 'progress',
       entityKey: key,
       fields: progressRow('p1', 550, 200, 20),
+      profileDataEpoch: 'epoch-1',
       clientTime: now - 10 * YEAR,
     });
     // One push, queue order: seq 1 = 100, seq 2 = 200 (last commit wins).
@@ -270,6 +277,7 @@ describe('two-device sync simulations (task 3.3)', () => {
       entity: 'progress',
       entityKey: key,
       fields: progressRow('p1', 550, 300, 30),
+      profileDataEpoch: 'epoch-1',
       clientTime: now + 20 * YEAR,
     });
     expect((await pushB()).applied).toEqual(['op-b-1']);
@@ -277,6 +285,7 @@ describe('two-device sync simulations (task 3.3)', () => {
       entity: 'progress',
       entityKey: key,
       fields: progressRow('p1', 550, 400, 40),
+      profileDataEpoch: 'epoch-1',
       clientTime: now - 20 * YEAR,
     });
     expect((await pushA()).applied).toEqual(['op-a-3']);

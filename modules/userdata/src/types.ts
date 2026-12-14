@@ -206,6 +206,13 @@ export interface Profile {
   name: string;
   /** Shown on the family screen (default: adult=true, kids=false). */
   familyVisible: boolean;
+  /**
+   * Data epoch of the profile (spec: «профиль несёт dataEpoch»). Server-
+   * assigned and delivered by sync; locally set by the profile-confirmation
+   * flow. progress/history ops may only go on the wire once this epoch is
+   * known (the push queue holds epoch-less ops until then).
+   */
+  dataEpoch?: string;
   /** Soft-delete marker; rows are purged after the 30-day retention (spec). */
   deleted?: boolean;
   createdAt: number;

@@ -2,7 +2,9 @@
  * Task 3.2: pull application and full resync.
  *
  * Spec authority: docs/knowledge/06-Backend/User Data and Sync.md
- * («Контракт /v1/sync/*», правила 4, 6, 8, 12, 16).
+ * («Контракт /v1/sync/*», правила 4, 6, 8, 12, 16; «Дубликаты торрентов»:
+ * metadataConflict - локальный маркер подтверждения, pull/bootstrap его
+ * не сбрасывают).
  */
 
 import { IDBFactory } from 'fake-indexeddb';
@@ -16,6 +18,7 @@ import type {
   PullResponse,
   PushResponse,
   SyncApi,
+  Torrent,
   WatchlistItem,
 } from '../types.js';
 import { pullPending } from './pull.js';
@@ -85,6 +88,30 @@ function watchlistChange(tmdbId: number, addedAt: number, seq: number): PullChan
     entity: 'watchlist',
     entityKey: JSON.stringify(['p1', 'movie', tmdbId]),
     fields: watchlistRow(tmdbId, addedAt),
+    deleted: false,
+    seq,
+  };
+}
+
+const HEX_A = 'ab'.repeat(20);
+const HEX_B = 'cd'.repeat(20);
+
+/** Server-style torrent revision: the flag is false because the server
+ * never stores metadataConflict=true (the client adds it locally). */
+function torrentRow(infohash: string, title: string, sizeBytes: number): Torrent {
+  return { infohash, title, sizeBytes, addedAt: 1, lastUsedAt: 1, metadataConflict: false };
+}
+
+function torrentChange(
+  infohash: string,
+  title: string,
+  sizeBytes: number,
+  seq: number,
+): PullChange {
+  return {
+    entity: 'torrent',
+    entityKey: infohash,
+    fields: torrentRow(infohash, title, sizeBytes),
     deleted: false,
     seq,
   };
@@ -325,5 +352,74 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
 
     await expect(pullPending(api, store)).rejects.toThrow('network down');
     expect(api.bootstrapCalls).toBe(0);
+  });
+
+  // ---- metadataConflict marker preservation (CodeRabbit Minor, PR #41) ----
+  //
+  // The server never stores metadataConflict=true (the client flags the row
+  // locally on conflict and the UI confirms it later - spec «Дубликаты
+  // торрентов»), so server revisions always arrive with the flag false/
+  // absent. Applying them must NOT clear a locally pending marker.
+
+  it('a server torrent revision does not clear a locally pending metadataConflict marker', async () => {
+    await putRow(store, 'torrents', { ...torrentRow(HEX_A, 'Local title', 100), metadataConflict: true });
+    api.pullResponses = [
+      {
+        changes: [torrentChange(HEX_A, 'Server title', 200, 1)],
+        nextCursor: 1,
+        hasMore: false,
+      },
+    ];
+
+    await pullPending(api, store);
+
+    const row = (await readAll<Torrent>(store, 'torrents'))[0]!;
+    expect(row.title).toBe('Server title'); // the server revision is applied
+    expect(row.sizeBytes).toBe(200);
+    expect(row.metadataConflict).toBe(true); // marker preserved for the UI
+    expect(row.seq).toBe(1); // revival binding (rule 11) intact
+  });
+
+  it('a torrent without a local marker applies the server revision unchanged', async () => {
+    await putRow(store, 'torrents', torrentRow(HEX_A, 'Local title', 100));
+    api.pullResponses = [
+      {
+        changes: [torrentChange(HEX_A, 'Server title', 200, 1)],
+        nextCursor: 1,
+        hasMore: false,
+      },
+    ];
+
+    await pullPending(api, store);
+
+    const row = (await readAll<Torrent>(store, 'torrents'))[0]!;
+    expect(row.title).toBe('Server title');
+    expect(row.metadataConflict).toBe(false); // no marker invented
+  });
+
+  it('bootstrap replacement keeps locally pending metadataConflict markers', async () => {
+    await putRow(store, 'torrents', { ...torrentRow(HEX_A, 'Local title', 100), metadataConflict: true });
+    await putRow(store, 'torrents', torrentRow(HEX_B, 'Clean title', 50));
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'stale cursor');
+    api.bootstrapResponse = {
+      snapshot: {
+        torrents: [
+          torrentRow(HEX_A, 'Server title', 200),
+          torrentRow(HEX_B, 'Clean title', 50),
+        ],
+      },
+      cursor: 3,
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    const rows = await readAll<Torrent>(store, 'torrents');
+    expect(rows).toHaveLength(2);
+    const conflicted = rows.find((r) => r.infohash === HEX_A)!;
+    expect(conflicted.title).toBe('Server title');
+    expect(conflicted.metadataConflict).toBe(true); // marker survived the replacement
+    const clean = rows.find((r) => r.infohash === HEX_B)!;
+    expect(clean.metadataConflict).toBe(false); // no marker invented
   });
 });

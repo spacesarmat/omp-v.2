@@ -2,7 +2,8 @@
  * Task 3.1: push queue with idempotent result handling.
  *
  * Spec authority: docs/knowledge/06-Backend/User Data and Sync.md
- * («Контракт /v1/sync/*», правила 2, 3, 11, 15, 16).
+ * («Контракт /v1/sync/*», правила 2, 3, 11, 15, 16; «Прогресс/история»:
+ * progress/history ops carry the profile dataEpoch - fixtures below set it).
  */
 
 import { IDBFactory } from 'fake-indexeddb';
@@ -53,6 +54,15 @@ async function readAll<T>(store: UserDataStore, name: string): Promise<T[]> {
     request.onerror = () => reject(request.error);
   });
   return rows;
+}
+
+async function putRow(store: UserDataStore, name: string, record: unknown): Promise<void> {
+  const tx = store.database.db.transaction(name, 'readwrite');
+  tx.objectStore(name).put(record);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
 }
 
 function allApplied(req: PushRequest, seq = 1): PushResponse {
@@ -130,6 +140,7 @@ describe('push queue (task 3.1: idempotent push)', () => {
       positionMs: 100,
       durationMs: 1000,
       completed: false,
+      dataEpoch: 'epoch-1',
       updatedAt: 1,
     });
     api.respondWith = (req) => ({
@@ -208,6 +219,7 @@ describe('push queue (task 3.1: idempotent push)', () => {
         completed: false,
         updatedAt: 1,
       },
+      profileDataEpoch: 'epoch-1',
     });
     let phase = 0;
     api.respondWith = (req) => {
@@ -257,6 +269,7 @@ describe('push queue (task 3.1: idempotent push)', () => {
       positionMs: 100,
       durationMs: 1000,
       completed: false,
+      dataEpoch: 'epoch-1',
       updatedAt: 1,
     }); // queueOrder 1 -> written AFTER the boundary
     api.respondWith = (req) => ({
@@ -295,6 +308,7 @@ describe('push queue (task 3.1: idempotent push)', () => {
       positionMs: 100,
       durationMs: 1000,
       completed: false,
+      dataEpoch: 'epoch-1',
       updatedAt: 1,
     }); // queueOrder 1
     // The deletion was confirmed and observed locally (tombstone row).
@@ -346,6 +360,7 @@ describe('push queue (task 3.1: idempotent push)', () => {
       positionMs: 100,
       durationMs: 1000,
       completed: false,
+      dataEpoch: 'epoch-1',
       updatedAt: 1,
     });
     await store.recordRecoveryBoundary(); // boundary = 2 -> op queueOrder 1 is pre-recovery
@@ -500,6 +515,148 @@ describe('push queue (task 3.1: idempotent push)', () => {
     const ops = await restarted.pendingOps(10);
     expect(ops.map((o) => o.queueOrder).sort((a, b) => a - b)).toEqual([1, 2]);
     restarted.close();
+  });
+
+  // ---- progress/history ops require profileDataEpoch (CodeRabbit Major, PR #41) ----
+  //
+  // The server stores progress/history in an epoch-scoped table and rejects
+  // an op without `profileDataEpoch` (PROFILE_DATA_EPOCH_REQUIRED); a plain
+  // rejection DROPS the op, so epoch-less ops must never reach the wire.
+  // They are held in the outbox and stamped once the profile's epoch is
+  // locally known (sync delivery or the profile-confirmation flow).
+
+  it('progress/history ops without profileDataEpoch are held until the profile epoch is known', async () => {
+    // Profile row exists, but its dataEpoch has not arrived yet.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+    });
+    await store.enqueue({
+      entity: 'history',
+      entityKey: 'evt-1',
+      fields: {
+        eventId: 'evt-1',
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        startedAt: 1,
+        deviceId: 'dev-1',
+      },
+    });
+
+    // Nothing is sent: the ops stay queued instead of being rejected+dropped.
+    const held = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(held.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect(await readAll(store, 'outbox')).toHaveLength(2);
+
+    // The profile epoch arrives -> the next push stamps both ops and sends
+    // them with the epoch (the stamp is durable, not just in memory).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+    const pushed = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(pushed.pushed).toBe(2);
+    for (const wire of api.pushCalls[0]!.ops) {
+      expect(wire.profileDataEpoch).toBe('epoch-1');
+    }
+    expect(pushed.applied).toEqual(['op-1', 'op-2']);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('a queued op keeps its confirmed profileDataEpoch: never re-stamped from a newer profile epoch', async () => {
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+      profileDataEpoch: 'epoch-1', // confirmed with the op at write time
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.applied).toEqual(['op-1']);
+    expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-1');
+  });
+
+  it('ops of a deleted profile stay queued: no epoch is served for a tombstoned profile', async () => {
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+      deleted: true,
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
   });
 
   it('empty outbox -> no push call', async () => {

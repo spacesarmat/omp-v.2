@@ -231,6 +231,30 @@ function readWipeTargets(
 }
 
 /**
+ * Puts a server torrent revision while PRESERVING a locally pending
+ * metadataConflict marker (CodeRabbit Minor, PR #41): the server never
+ * stores metadataConflict=true (the client flags it on conflict and the UI
+ * confirms it later - spec «Дубликаты торрентов»), so every server revision
+ * arrives with the flag false/absent and must not clear a marker that is
+ * still awaiting user confirmation. The get->put runs in the SAME
+ * transaction as the rest of the page apply, so the merge is atomic with
+ * the cursor update. An errored get aborts the transaction loudly (the
+ * unhandled request error propagates to the transaction).
+ */
+function putTorrentRevision(tx: IDBTransaction, row: Record<string, unknown>): void {
+  const os = tx.objectStore('torrents');
+  const request = os.get(row['infohash'] as IDBValidKey);
+  request.onsuccess = () => {
+    const existing = request.result as { metadataConflict?: unknown } | undefined;
+    os.put(
+      existing?.metadataConflict === true && row['metadataConflict'] !== true
+        ? { ...row, metadataConflict: true }
+        : row,
+    );
+  };
+}
+
+/**
  * Applies one pull page atomically: every valid, not-yet-applied change is
  * written and the cursor advances to max(current, nextCursor) in ONE
  * transaction. Returns the per-round counters.
@@ -238,7 +262,11 @@ function readWipeTargets(
  * Task 3.5 additions:
  * - torrent/torrentMediaLinks rows are stamped with the server `seq` so a
  *   later revive op can bind baseSeq to the OBSERVED tombstone seq (rule 11;
- *   revivals never rebase).
+ *   revivals never rebase);
+ * - torrent rows keep a locally pending metadataConflict marker when the
+ *   server revision does not carry it (putTorrentRevision; the server never
+ *   stores the flag, so its revisions must not clear the UI-confirmation
+ *   marker - CodeRabbit Minor, PR #41);
  * - a profile tombstone triggers the rule-16 local cascade: the profile's
  *   progress/history rows are PHYSICALLY deleted (the server purged them -
  *   privacy) and activeProfileId is cleared when it points at the deleted
@@ -292,7 +320,11 @@ async function applyPullPage(
       change.entity === 'torrent' || change.entity === 'torrentMediaLinks'
         ? { ...change.fields, seq: change.seq }
         : change.fields;
-    tx.objectStore(storeName).put(fields);
+    if (change.entity === 'torrent') {
+      putTorrentRevision(tx, fields);
+    } else {
+      tx.objectStore(storeName).put(fields);
+    }
     if (change.seq > maxSeq) {
       maxSeq = change.seq;
     }
@@ -328,6 +360,13 @@ async function applyPullPage(
  * applies snapshot and cursor atomically; rule 16 recovery point).
  * The outbox is NOT touched (rule 12: bootstrap never acks ops) and
  * device-local stores/meta keys are never cleared.
+ *
+ * A locally pending metadataConflict marker SURVIVES the replacement
+ * (CodeRabbit Minor, PR #41): the server never stores the flag, so the
+ * snapshot cannot carry it; the current torrents are read inside the same
+ * transaction first and the marker is re-applied to the matching snapshot
+ * row. A torrent absent from the snapshot is cleared like everything else
+ * (no row left to confirm).
  */
 async function applyBootstrap(
   store: UserDataStore,
@@ -337,23 +376,43 @@ async function applyBootstrap(
   const stores = [...EXPORT_STORES, 'meta'];
   const tx = store.database.db.transaction(stores, 'readwrite');
 
-  // Replacement: clear every syncable store, then write the snapshot.
-  for (const name of EXPORT_STORES) {
-    tx.objectStore(name).clear();
-  }
-  for (const [name, rows] of Object.entries(response.snapshot)) {
-    if (!EXPORT_STORES.includes(name)) {
-      continue; // unknown store: schema drift, skip (never fail sync over it)
+  // Read the current torrents FIRST (same transaction), then clear + write
+  // the snapshot + cursor in the request's onsuccess. Every request is
+  // queued synchronously or from an earlier request's success callback, so
+  // the transaction stays alive until done(tx) resolves; an errored read
+  // aborts the transaction loudly (nothing is replaced).
+  const existingRequest = tx.objectStore('torrents').getAll();
+  existingRequest.onsuccess = () => {
+    const conflicted = new Set<string>();
+    for (const row of existingRequest.result as Array<Record<string, unknown>>) {
+      if (row['metadataConflict'] === true && typeof row['infohash'] === 'string') {
+        conflicted.add(row['infohash']);
+      }
     }
-    const os = tx.objectStore(name);
-    for (const row of rows) {
-      os.put(row);
+    // Replacement: clear every syncable store, then write the snapshot.
+    for (const name of EXPORT_STORES) {
+      tx.objectStore(name).clear();
     }
-  }
-
-  const cursor = Math.max(cursorBefore, response.cursor);
-  setCursorInTx(tx, cursor);
-  recordRecoveryBoundaryInTx(tx);
+    for (const [name, rows] of Object.entries(response.snapshot)) {
+      if (!EXPORT_STORES.includes(name)) {
+        continue; // unknown store: schema drift, skip (never fail sync over it)
+      }
+      const os = tx.objectStore(name);
+      for (const row of rows) {
+        os.put(
+          name === 'torrents' &&
+            row['metadataConflict'] !== true &&
+            typeof row['infohash'] === 'string' &&
+            conflicted.has(row['infohash'])
+            ? { ...row, metadataConflict: true }
+            : row,
+        );
+      }
+    }
+    const cursor = Math.max(cursorBefore, response.cursor);
+    setCursorInTx(tx, cursor);
+    recordRecoveryBoundaryInTx(tx);
+  };
   await done(tx);
 }
 

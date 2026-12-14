@@ -105,6 +105,10 @@ function progressRow(
     positionMs,
     durationMs: 7_200_000,
     completed: false,
+    // The profile data epoch: putProgress stamps it onto the op, and the
+    // push queue only sends progress ops that carry it (spec: the server
+    // rejects epoch-less progress/history ops).
+    dataEpoch: 'epoch-1',
     updatedAt,
   };
 }
@@ -218,6 +222,7 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
       entity: 'history',
       entityKey: 'evt-1',
       fields: historyRow(profile.profileId, 'evt-1'),
+      profileDataEpoch: 'epoch-1', // history ops are unpushable without the epoch
     });
     await deviceB.store.enqueue({
       entity: 'watchlist',
@@ -433,6 +438,14 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     await pullPending(deviceA.api, deviceA.store);
     const rowA = (await readAll<Torrent>(deviceA.store, 'torrents'))[0]!;
     expect(rowA.sizeBytes).toBe(100);
+
+    // B's conflict marker survives a later pull: the server never stores
+    // metadataConflict=true, so its revisions must not clear the pending
+    // UI-confirmation marker (CodeRabbit Minor, PR #41).
+    await pullPending(deviceB.api, deviceB.store);
+    const rowBAfterPull = (await readAll<Torrent>(deviceB.store, 'torrents'))[0]!;
+    expect(rowBAfterPull.metadataConflict).toBe(true);
+    expect(rowBAfterPull.sizeBytes).toBe(100);
   });
 
   // ---- 8. source refs device-local ----

@@ -27,6 +27,7 @@ import {
   type HistoryPage,
   type OutboxOp,
   type OutboxOpInput,
+  type Profile,
   type Progress,
   type RejectedLogEntry,
   type SyncState,
@@ -51,6 +52,7 @@ export type OutboxOpPatch = Partial<
     | 'userSaved'
     | 'baseSeq'
     | 'consentToken'
+    | 'profileDataEpoch'
   >
 >;
 
@@ -386,6 +388,29 @@ export class UserDataStore {
       return;
     }
     await this.updateOutboxOp(opId, { hold: undefined, userSaved: true });
+  }
+
+  /**
+   * The profile's data epoch, IF it is locally known: returned only for an
+   * existing, non-deleted profile row whose dataEpoch is a string.
+   * `undefined` means "epoch not confirmed yet" (the row is missing, a
+   * tombstone, or the epoch has not arrived) - the push queue uses this to
+   * hold progress/history ops instead of pushing them without the epoch the
+   * server requires (spec «Прогресс/история»: PROFILE_DATA_EPOCH_REQUIRED).
+   */
+  async getProfileDataEpoch(profileId: string): Promise<string | undefined> {
+    const db = this.database;
+    const tx = db.db.transaction('profiles', 'readonly');
+    const request = tx.objectStore('profiles').get(profileId);
+    const profile = await new Promise<Profile | undefined>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as Profile | undefined);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    if (profile === undefined || profile.deleted === true) {
+      return undefined;
+    }
+    return typeof profile.dataEpoch === 'string' ? profile.dataEpoch : undefined;
   }
 
   /** Appends an entry to the bounded persistent rejection log (newest first). */
