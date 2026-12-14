@@ -423,3 +423,133 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(clean.metadataConflict).toBe(false); // no marker invented
   });
 });
+
+// ---- rule-16 deletion observation (CodeRabbit Major, PR #41) ----
+//
+// A delivered profile tombstone or wipe marker (progressHistoryWiped) marks
+// the profile recovery-observed: pre-deletion epoch-less ops must NOT be
+// auto-stamped with a restored epoch (that would bypass the STALE_EPOCH
+// protection and auto-revive purged data). They stay held for the explicit
+// keep/discard choice (spec: «если удаление обнаружено ... op'и, созданные
+// до удаления, автоматически не штампуются»).
+
+function profileChange(
+  profileId: string,
+  seq: number,
+  over: Record<string, unknown> = {},
+): PullChange {
+  return {
+    entity: 'profile',
+    entityKey: profileId,
+    fields: {
+      profileId,
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      ...over,
+    },
+    deleted: over['deleted'] === true,
+    seq,
+  };
+}
+
+describe('pull deletion observation (rule 16 stamp guard)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+  let api: FakeSyncApi;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    store = new UserDataStore({ factory });
+    await store.init('acc1');
+    api = createFakeApi();
+  });
+
+  it('profile tombstone marks the profile recovery-observed', async () => {
+    api.pullResponses.push({
+      changes: [profileChange('p1', 1, { deleted: true })],
+      nextCursor: 1,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    expect(await store.listRecoveryObservedProfiles()).toEqual(new Set(['p1']));
+  });
+
+  it('a tombstone revived later on the same page cancels the row cascade but still records the observation', async () => {
+    await putRow(store, 'progress', {
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 100,
+      durationMs: 1000,
+      completed: false,
+      updatedAt: 1,
+    });
+    api.pullResponses.push({
+      changes: [
+        profileChange('p1', 1, { deleted: true }),
+        profileChange('p1', 2, { deleted: false, dataEpoch: 'epoch-2', progressHistoryWiped: true }),
+      ],
+      nextCursor: 2,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    // The revival on the same page cancels the rule-16 row cascade...
+    expect(await readAll(store, 'progress')).toHaveLength(1);
+    // ...but the device still observed the deletion: the profile stays
+    // recovery-observed for the stamp guard.
+    expect(await store.listRecoveryObservedProfiles()).toEqual(new Set(['p1']));
+  });
+
+  it('a wipe-marker profile row (progressHistoryWiped) marks the profile recovery-observed', async () => {
+    api.pullResponses.push({
+      changes: [profileChange('p1', 1, { dataEpoch: 'epoch-2', progressHistoryWiped: true })],
+      nextCursor: 1,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    expect(await store.listRecoveryObservedProfiles()).toEqual(new Set(['p1']));
+  });
+
+  it('bootstrap snapshot tombstones and wipe markers are recorded as recovery-observed', async () => {
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'cursor below retained_seq');
+    api.bootstrapResponse = {
+      snapshot: {
+        profiles: [
+          {
+            profileId: 'p1',
+            kind: 'adult',
+            name: 'P1',
+            familyVisible: true,
+            createdAt: 1,
+            deleted: true,
+          },
+          {
+            profileId: 'p2',
+            kind: 'adult',
+            name: 'P2',
+            familyVisible: true,
+            createdAt: 1,
+            dataEpoch: 'epoch-2',
+            progressHistoryWiped: true,
+          },
+        ],
+      },
+      cursor: 5,
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    expect(await store.listRecoveryObservedProfiles()).toEqual(new Set(['p1', 'p2']));
+  });
+});

@@ -258,3 +258,147 @@ describe('UserDataStore (task 2.3: continue watching and history)', () => {
     expect(await readAll(capped.database, 'progress')).toEqual([PROGRESS]);
   });
 });
+
+// ---- write-time profile epoch stamping (CodeRabbit Major, PR #41) ----
+//
+// Spec: «локальные записи progress и history несут epoch профиля, под которым
+// записаны (локальная запись - текущий известный epoch)». putProgress and
+// addHistory stamp the profile's locally known epoch at WRITE time when the
+// caller omits dataEpoch; an explicitly supplied epoch always wins. Delayed
+// stamping stays reserved for profiles whose epoch is not confirmed yet
+// (offline creation / mapping confirmation) - the push queue must never
+// rebase an activity onto a newer epoch later (recovery risk).
+
+function withoutEpoch<T extends { dataEpoch?: string }>(value: T): T {
+  const copy = { ...value };
+  delete copy.dataEpoch;
+  return copy;
+}
+
+describe('UserDataStore (write-time profile epoch stamping)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    let seq = 0;
+    store = new UserDataStore({ factory, now: () => (seq += 1000) });
+    await store.init('acc1');
+  });
+
+  async function putProfileRow(row: Record<string, unknown>): Promise<void> {
+    const tx = store.database.db.transaction('profiles', 'readwrite');
+    tx.objectStore('profiles').put(row);
+    await txDone(tx);
+  }
+
+  it('putProgress stamps the locally known profile epoch when dataEpoch is omitted', async () => {
+    await putProfileRow({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-9',
+    });
+
+    await store.putProgress(withoutEpoch(PROGRESS));
+
+    const rows = await readAll<Progress>(store.database, 'progress');
+    expect(rows[0]?.dataEpoch).toBe('epoch-9');
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops[0]?.profileDataEpoch).toBe('epoch-9');
+    expect(ops[0]?.fields).toEqual(rows[0]);
+  });
+
+  it('putProgress preserves an explicitly supplied dataEpoch over the profile row', async () => {
+    await putProfileRow({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-9',
+    });
+
+    await store.putProgress(PROGRESS); // explicit epoch-1 wins
+
+    const rows = await readAll<Progress>(store.database, 'progress');
+    expect(rows).toEqual([PROGRESS]);
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops[0]?.profileDataEpoch).toBe('epoch-1');
+  });
+
+  it('putProgress keeps the record and op epoch-less while the profile epoch is unconfirmed', async () => {
+    await putProfileRow({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      // dataEpoch has not arrived (offline-created profile)
+    });
+
+    await store.putProgress(withoutEpoch(PROGRESS));
+
+    const rows = await readAll<Progress>(store.database, 'progress');
+    expect(rows[0]?.dataEpoch).toBeUndefined();
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops[0]?.profileDataEpoch).toBeUndefined(); // delayed stamping owns it
+  });
+
+  it('addHistory stamps the locally known profile epoch when dataEpoch is omitted', async () => {
+    await putProfileRow({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-9',
+    });
+
+    await store.addHistory(withoutEpoch(histEvent(1)));
+
+    const rows = await readAll<HistoryEvent>(store.database, 'history');
+    expect(rows[0]?.dataEpoch).toBe('epoch-9');
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops[0]?.profileDataEpoch).toBe('epoch-9');
+    expect(ops[0]?.fields).toEqual(rows[0]);
+  });
+
+  it('addHistory preserves an explicitly supplied dataEpoch over the profile row', async () => {
+    await putProfileRow({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-9',
+    });
+
+    await store.addHistory(histEvent(1)); // explicit epoch-1 wins
+
+    const rows = await readAll<HistoryEvent>(store.database, 'history');
+    expect(rows).toEqual([histEvent(1)]);
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops[0]?.profileDataEpoch).toBe('epoch-1');
+  });
+
+  it('addHistory keeps the event and op epoch-less while the profile epoch is unconfirmed', async () => {
+    await putProfileRow({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      // dataEpoch has not arrived
+    });
+
+    await store.addHistory(withoutEpoch(histEvent(1)));
+
+    const rows = await readAll<HistoryEvent>(store.database, 'history');
+    expect(rows[0]?.dataEpoch).toBeUndefined();
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops[0]?.profileDataEpoch).toBeUndefined();
+  });
+});

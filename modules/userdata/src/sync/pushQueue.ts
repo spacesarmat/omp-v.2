@@ -160,6 +160,15 @@ function awaitingProfileEpoch(op: OutboxOp): boolean {
  * it) or the profile-confirmation flow sets it; until then the op stays
  * queued. Ops that already carry an epoch are NEVER re-stamped: the queued
  * value is the one confirmed with the op.
+ *
+ * Rule-16 guard (CodeRabbit Major, PR #41): a profile whose deletion (tombstone)
+ * or wipe marker (progressHistoryWiped) this device OBSERVED is never
+ * auto-stamped — a restored epoch would bypass the STALE_EPOCH protection and
+ * auto-revive data that predates the deletion (spec: «если удаление
+ * обнаружено ... op'и, созданные до удаления, автоматически не штампуются»).
+ * Their epoch-less ops stay held in the outbox for the explicit keep/discard
+ * choice; an explicitly saved op (`userSaved`, set by the resolution flow) is
+ * the user's own decision and is stamped normally.
  */
 async function stampAwaitingProfileEpochs(store: UserDataStore, ops: OutboxOp[]): Promise<void> {
   const waiting = ops.filter(awaitingProfileEpoch);
@@ -178,6 +187,9 @@ async function stampAwaitingProfileEpochs(store: UserDataStore, ops: OutboxOp[])
     const epoch = epochs.get(profileId);
     if (epoch === undefined) {
       continue;
+    }
+    if (op.userSaved !== true && (await store.isEpochStampBlocked(profileId))) {
+      continue; // deletion/wipe observed: hold for the explicit choice
     }
     op.profileDataEpoch = epoch;
     await store.updateOutboxOp(op.opId, { profileDataEpoch: epoch });

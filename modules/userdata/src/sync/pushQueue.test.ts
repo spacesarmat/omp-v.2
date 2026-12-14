@@ -659,6 +659,103 @@ describe('push queue (task 3.1: idempotent push)', () => {
     expect(await readAll(store, 'outbox')).toHaveLength(1);
   });
 
+  // ---- rule-16 stamp guard: observed deletions block auto-stamping (CodeRabbit Major, PR #41) ----
+  //
+  // A profile whose deletion (tombstone) or wipe marker (progressHistoryWiped)
+  // the device observed must never be auto-stamped with its restored epoch:
+  // that would bypass the STALE_EPOCH protection and silently re-push data
+  // that predates the deletion. Its epoch-less ops stay held for the explicit
+  // keep/discard choice; an explicitly saved op (userSaved) is the user's own
+  // decision and is stamped normally.
+
+  const PROGRESS_FIELDS = {
+    profileId: 'p1',
+    mediaType: 'movie',
+    tmdbId: 1,
+    season: 0,
+    episode: 0,
+    positionMs: 1,
+    durationMs: 10,
+    completed: false,
+    updatedAt: 1,
+  };
+
+  it('epoch-less ops of an observed-deleted profile stay held even when the restored epoch is known', async () => {
+    // Deleted + restored elsewhere; this device observed the tombstone and
+    // now holds the live restored row with a NEW epoch.
+    await store.markProfileRecoveryObserved('p1');
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]?.profileDataEpoch).toBeUndefined(); // never rebased to epoch-2
+  });
+
+  it('an explicitly saved (userSaved) op of an observed profile is stamped and pushed', async () => {
+    await store.markProfileRecoveryObserved('p1');
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+      userSaved: true, // explicit keep/discard resolution happened
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.applied).toEqual(['op-1']);
+    expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-2');
+  });
+
+  it('a restored profile row that still carries the wipe marker blocks auto-stamping', async () => {
+    // No observation marker (e.g. a database written before the marker
+    // existed): the live row's progressHistoryWiped flag blocks the stamp.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+      progressHistoryWiped: true,
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+
   it('empty outbox -> no push call', async () => {
     const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
     expect(outcome.pushed).toBe(0);

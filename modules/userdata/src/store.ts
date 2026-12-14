@@ -37,9 +37,55 @@ import {
 const CURSOR_META_KEY = 'syncCursor';
 const SYNC_STATE_META_KEY = 'syncState';
 const REJECTED_LOG_META_KEY = 'rejectedLog';
+/**
+ * Profile ids whose deletion (tombstone) or wipe marker (progressHistoryWiped)
+ * this device OBSERVED via pull/bootstrap (spec rule 16: «если удаление
+ * обнаружено ... op'и, созданные до удаления, автоматически не штампуются»).
+ * Persistent: the knowledge outlives the tombstone row once a recovery
+ * replaces it. Epoch-less progress/history ops of these profiles stay held
+ * for the explicit keep/discard choice instead of being auto-stamped with a
+ * restored epoch (CodeRabbit Major, PR #41).
+ */
+const RECOVERY_OBSERVED_META_KEY = 'recoveryObservedProfiles';
 
 /** Rejection log cap: newest entries push the oldest ones out. */
 const REJECTED_LOG_MAX = 50;
+
+/**
+ * The profile's locally known data epoch: an existing, non-deleted profile
+ * row whose dataEpoch is a string. `undefined` = "epoch not confirmed yet"
+ * (row missing, tombstone, or the epoch has not arrived).
+ */
+function knownProfileEpoch(profile: Profile | undefined): string | undefined {
+  if (profile === undefined || profile.deleted === true) {
+    return undefined;
+  }
+  return typeof profile.dataEpoch === 'string' ? profile.dataEpoch : undefined;
+}
+
+/**
+ * Records observed deletions/wipes inside the caller's transaction (the
+ * transaction MUST include the 'meta' store). Pull/bootstrap call this in
+ * the same atomic apply that writes the tombstone/wipe-marker row.
+ */
+export function markProfilesRecoveryObservedInTx(
+  tx: IDBTransaction,
+  profileIds: readonly string[],
+): void {
+  if (profileIds.length === 0) {
+    return;
+  }
+  const meta = tx.objectStore('meta');
+  const request = meta.get(RECOVERY_OBSERVED_META_KEY);
+  request.onsuccess = () => {
+    const row = request.result as { key: string; value?: unknown } | undefined;
+    const existing = Array.isArray(row?.value)
+      ? (row.value as unknown[]).filter((p): p is string => typeof p === 'string')
+      : [];
+    const merged = [...new Set([...existing, ...profileIds])];
+    meta.put({ key: RECOVERY_OBSERVED_META_KEY, value: merged });
+  };
+}
 
 /** Device-local outbox metadata patches (wire fields are not patchable here). */
 export type OutboxOpPatch = Partial<
@@ -231,6 +277,14 @@ export class UserDataStore {
    * Atomically writes progress and queues its sync op. `opts.opId` makes the
    * write idempotent: re-putting the same opId replaces the op instead of
    * creating a duplicate (retry safety).
+   *
+   * The op/record epoch is the EXPLICITLY supplied `value.dataEpoch` when
+   * present, otherwise the profile's locally known epoch read INSIDE this
+   * write transaction (spec: «локальная запись - текущий известный epoch»).
+   * Delayed stamping stays reserved for profiles whose epoch is not confirmed
+   * yet (offline creation / mapping confirmation); the push queue never
+   * rebases an activity written under an older epoch (CodeRabbit Major,
+   * PR #41).
    */
   async putProgress(value: Progress, opts: { opId?: string } = {}): Promise<void> {
     const db = this.database;
@@ -240,18 +294,29 @@ export class UserDataStore {
         'the family screen is virtual and never stores progress',
       );
     }
-    const op: OutboxOp = {
-      opId: opts.opId ?? this.#randomId(),
-      entity: 'progress',
-      entityKey: progressKey(value),
-      fields: { ...value },
-      ...(value.dataEpoch !== undefined ? { profileDataEpoch: value.dataEpoch } : {}),
-      createdAt: this.#now(),
-    };
-    const tx = db.db.transaction(['progress', 'outbox', 'meta'], 'readwrite');
+    const tx = db.db.transaction(['progress', 'outbox', 'meta', 'profiles'], 'readwrite');
     try {
-      tx.objectStore('progress').put(value);
-      putOpWithQueueOrder(tx, op);
+      // The profile read runs inside the write transaction; the row + op are
+      // put from its success callback so no await gap can auto-commit the tx.
+      const profileRequest = tx.objectStore('profiles').get(value.profileId);
+      profileRequest.onsuccess = () => {
+        const epoch =
+          value.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
+        const stamped: Progress = epoch !== undefined ? { ...value, dataEpoch: epoch } : value;
+        tx.objectStore('progress').put(stamped);
+        const op: OutboxOp = {
+          opId: opts.opId ?? this.#randomId(),
+          entity: 'progress',
+          entityKey: progressKey(stamped),
+          fields: { ...stamped },
+          ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
+          createdAt: this.#now(),
+        };
+        putOpWithQueueOrder(tx, op);
+      };
+      profileRequest.onerror = () => {
+        tx.abort();
+      };
     } catch (err) {
       // A request failed synchronously (e.g. invalid composite key): the
       // transaction aborts; drain it so the rejection surfaces cleanly.
@@ -407,10 +472,69 @@ export class UserDataStore {
       request.onerror = () => reject(request.error);
     });
     await done(tx);
-    if (profile === undefined || profile.deleted === true) {
-      return undefined;
+    return knownProfileEpoch(profile);
+  }
+
+  /** Records a deletion/wipe observation for one profile (persistent meta). */
+  async markProfileRecoveryObserved(profileId: string): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    markProfilesRecoveryObservedInTx(tx, [profileId]);
+    await done(tx);
+  }
+
+  /** Profile ids whose deletion/wipe this device observed (persistent). */
+  async listRecoveryObservedProfiles(): Promise<Set<string>> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(RECOVERY_OBSERVED_META_KEY);
+    const row = await new Promise<{ key: string; value?: unknown } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () => resolve(request.result as { key: string; value?: unknown } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    return this.#observedSet(row);
+  }
+
+  /**
+   * True when the push queue must NOT auto-stamp an epoch-less op for this
+   * profile (spec rule 16: «если удаление обнаружено ... op'и, созданные до
+   * удаления, автоматически не штампуются»): the deletion/wipe was observed
+   * (persistent marker), or the live profile row still carries the wipe
+   * marker `progressHistoryWiped`. Ops of blocked profiles stay held for the
+   * explicit keep/discard choice; an explicitly saved op (`userSaved`, set by
+   * the resolution flow) is the user's own decision and is exempt.
+   */
+  async isEpochStampBlocked(profileId: string): Promise<boolean> {
+    const db = this.database;
+    const tx = db.db.transaction(['meta', 'profiles'], 'readonly');
+    const metaRequest = tx.objectStore('meta').get(RECOVERY_OBSERVED_META_KEY);
+    const profileRequest = tx.objectStore('profiles').get(profileId);
+    const [row, profile] = await Promise.all([
+      new Promise<{ key: string; value?: unknown } | undefined>((resolve, reject) => {
+        metaRequest.onsuccess = () => resolve(metaRequest.result as { key: string; value?: unknown } | undefined);
+        metaRequest.onerror = () => reject(metaRequest.error);
+      }),
+      new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
+        profileRequest.onsuccess = () => resolve(profileRequest.result as Record<string, unknown> | undefined);
+        profileRequest.onerror = () => reject(profileRequest.error);
+      }),
+    ]);
+    await done(tx);
+    if (this.#observedSet(row).has(profileId)) {
+      return true;
     }
-    return typeof profile.dataEpoch === 'string' ? profile.dataEpoch : undefined;
+    return profile?.['progressHistoryWiped'] === true;
+  }
+
+  #observedSet(row: { key: string; value?: unknown } | undefined): Set<string> {
+    const value = row?.value;
+    if (!Array.isArray(value)) {
+      return new Set();
+    }
+    return new Set(value.filter((p): p is string => typeof p === 'string'));
   }
 
   /** Appends an entry to the bounded persistent rejection log (newest first). */
@@ -475,6 +599,10 @@ export class UserDataStore {
    * the store to `historyMaxEvents` (oldest first) IN THE SAME transaction —
    * a failed write leaves neither event nor op, and trimming never races the
    * append. Progress aggregates live in a separate store and are untouched.
+   *
+   * Epoch rule as in putProgress: the explicit `event.dataEpoch` wins,
+   * otherwise the profile's locally known epoch is read inside this write
+   * transaction and stamped on the event + op (CodeRabbit Major, PR #41).
    */
   async addHistory(event: HistoryEvent): Promise<void> {
     const db = this.database;
@@ -490,31 +618,42 @@ export class UserDataStore {
         'the family screen is virtual and never stores history',
       );
     }
-    const op: OutboxOp = {
-      opId: this.#randomId(),
-      entity: 'history',
-      entityKey: event.eventId,
-      fields: { ...event },
-      ...(event.dataEpoch !== undefined ? { profileDataEpoch: event.dataEpoch } : {}),
-      createdAt: this.#now(),
-    };
-    const tx = db.db.transaction(['history', 'outbox', 'meta'], 'readwrite');
+    const tx = db.db.transaction(['history', 'outbox', 'meta', 'profiles'], 'readwrite');
     const history = tx.objectStore('history');
-    history.put(event);
-    putOpWithQueueOrder(tx, op);
-    // Trim inside the transaction: getAll reflects this tx's own writes, and
-    // issuing deletes from the request callback keeps the tx active.
-    const listing = history.index('startedAt').getAll();
-    listing.onsuccess = () => {
-      const excess = listing.result.length - this.#historyMaxEvents;
-      if (excess > 0) {
-        const doomed = (listing.result as HistoryEvent[])
-          .slice(0, excess)
-          .map((e) => e.eventId);
-        for (const eventId of doomed) {
-          history.delete(eventId);
+    // The profile read runs inside the write transaction; the event + op are
+    // written from its success callback (no await gap can auto-commit the tx).
+    const profileRequest = tx.objectStore('profiles').get(event.profileId);
+    profileRequest.onsuccess = () => {
+      const epoch =
+        event.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
+      const stamped: HistoryEvent = epoch !== undefined ? { ...event, dataEpoch: epoch } : event;
+      history.put(stamped);
+      const op: OutboxOp = {
+        opId: this.#randomId(),
+        entity: 'history',
+        entityKey: event.eventId,
+        fields: { ...stamped },
+        ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
+        createdAt: this.#now(),
+      };
+      putOpWithQueueOrder(tx, op);
+      // Trim inside the transaction: getAll reflects this tx's own writes, and
+      // issuing deletes from the request callback keeps the tx active.
+      const listing = history.index('startedAt').getAll();
+      listing.onsuccess = () => {
+        const excess = listing.result.length - this.#historyMaxEvents;
+        if (excess > 0) {
+          const doomed = (listing.result as HistoryEvent[])
+            .slice(0, excess)
+            .map((e) => e.eventId);
+          for (const eventId of doomed) {
+            history.delete(eventId);
+          }
         }
-      }
+      };
+    };
+    profileRequest.onerror = () => {
+      tx.abort();
     };
     await done(tx);
   }

@@ -25,6 +25,7 @@
 
 import { UserDataError } from '../errors.js';
 import {
+  markProfilesRecoveryObservedInTx,
   recordRecoveryBoundaryInTx,
   setCursorInTx,
   type UserDataStore,
@@ -296,6 +297,25 @@ async function applyPullPage(
   if (profileWipe.size > 0) {
     wipe = await readWipeTargets(store, profileWipe);
   }
+  // Rule-16 observation: a profile tombstone or wipe marker (progressHistoryWiped)
+  // delivered by this page marks the profile recovery-observed EVEN IF a later
+  // change on the same page revives it — the device observed the deletion, so
+  // pre-deletion epoch-less ops stay held for the explicit keep/discard choice
+  // instead of being auto-stamped with a restored epoch (CodeRabbit Major,
+  // PR #41; spec: «если удаление обнаружено ... автоматически не штампуются»).
+  const recoveryObserved = new Set<string>();
+  for (const change of valid) {
+    if (change.entity !== 'profile') {
+      continue;
+    }
+    const profileId = profileIdOf(change);
+    if (profileId === undefined || profileId === FAMILY_PROFILE_ID) {
+      continue;
+    }
+    if (change.deleted === true || change.fields['progressHistoryWiped'] === true) {
+      recoveryObserved.add(profileId);
+    }
+  }
 
   // One transaction: meta (cursor) + every entity store touched below.
   const storeNames = new Set<string>(['meta']);
@@ -345,6 +365,9 @@ async function applyPullPage(
     if (wipe.activeProfileId !== undefined && profileWipe.has(wipe.activeProfileId)) {
       tx.objectStore('meta').delete(ACTIVE_PROFILE_META_KEY);
     }
+  }
+  if (recoveryObserved.size > 0) {
+    markProfilesRecoveryObservedInTx(tx, [...recoveryObserved]);
   }
   const cursor = Math.max(cursorBefore, nextCursor, maxSeq);
   setCursorInTx(tx, cursor);
@@ -410,6 +433,23 @@ async function applyBootstrap(
       }
     }
     const cursor = Math.max(cursorBefore, response.cursor);
+    // Rule-16 observation: tombstone / wipe-marker rows inside the snapshot
+    // mark the profile recovery-observed (the deletion was observed by this
+    // device): pre-deletion epoch-less ops stay held for explicit resolution.
+    const observed = new Set<string>();
+    const snapshotProfiles = response.snapshot['profiles'];
+    if (Array.isArray(snapshotProfiles)) {
+      for (const row of snapshotProfiles) {
+        const profileId = row['profileId'];
+        if (typeof profileId !== 'string' || profileId === '' || profileId === FAMILY_PROFILE_ID) {
+          continue;
+        }
+        if (row['deleted'] === true || row['progressHistoryWiped'] === true) {
+          observed.add(profileId);
+        }
+      }
+    }
+    markProfilesRecoveryObservedInTx(tx, [...observed]);
     setCursorInTx(tx, cursor);
     recordRecoveryBoundaryInTx(tx);
   };
