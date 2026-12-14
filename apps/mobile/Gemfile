@@ -6,6 +6,13 @@ ruby ">= 3.1.0"
 
 # Exclude problematic versions of cocoapods and activesupport that causes build failures.
 gem 'cocoapods', '>= 1.13', '!= 1.15.0', '!= 1.15.1'
+# activesupport: kept < 8 despite Dependabot alert #16 (GHSA-8474-xrp6-wh69 /
+# CVE-2026-126080, DoS via safe_constantize through Action Cable). cocoapods-core
+# (through 1.17.0) hard-caps activesupport < 8, so the patched 8.0.5.2 cannot be
+# installed without breaking the CocoaPods toolchain. activesupport is a build-time
+# dependency of CocoaPods only here: no Action Cable, no Rails server, and no
+# untrusted input to safe_constantize, so there is no exploitable path. Alert
+# dismissal is planned per this rationale (date to be added once performed).
 gem 'activesupport', '>= 7.2.3.1', '!= 7.1.0'
 gem 'xcodeproj', '< 1.26.0'
 # concurrent-ruby: relaxed from '< 1.3.4' to allow security patches (>= 1.3.7).
