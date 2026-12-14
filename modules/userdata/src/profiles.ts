@@ -31,7 +31,8 @@ export const MAX_PERSONAL_PROFILES = 8;
 export const PROFILE_NAME_MIN = 1;
 export const PROFILE_NAME_MAX = 40;
 
-const ACTIVE_PROFILE_META_KEY = 'activeProfileId';
+/** meta key holding the active profile id (device-local; exported for sync). */
+export const ACTIVE_PROFILE_META_KEY = 'activeProfileId';
 
 /** Per-profile stores tombstoned when a profile is deleted (plan 2.5). */
 const PROFILE_SCOPED_STORES = [

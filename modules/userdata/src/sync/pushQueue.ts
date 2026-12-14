@@ -7,6 +7,9 @@
  * Result handling per op:
  * - `applied`  -> ack (op removed from the outbox);
  * - `conflict` -> apply the server's winning revision locally, then ack.
+ *   Exception: a TORRENT_METADATA_MISMATCH conflict applies the server
+ *   state WITH `metadataConflict: true` (the server keeps its metadata;
+ *   the UI confirms the conflict later - spec «Дубликаты торрентов»).
  *   Exception (rule 16): ops the user explicitly saved during profile
  *   recovery are DEFERRED — they stay in the outbox for an explicit user
  *   resolution instead of being overwritten silently;
@@ -208,7 +211,14 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
         outcome.deferred.push(op.opId);
         continue;
       }
-      await applyServerState(store, op.entity, result.server);
+      // TORRENT_METADATA_MISMATCH (spec «Дубликаты торрентов»): the server
+      // preserves its metadata; the client applies it AND flags the local
+      // record as conflicted so the UI can ask the user to confirm.
+      const serverState =
+        result.code === 'TORRENT_METADATA_MISMATCH' && result.server !== undefined
+          ? { ...result.server, metadataConflict: true }
+          : result.server;
+      await applyServerState(store, op.entity, serverState);
       ackIds.push(op.opId);
       outcome.conflicts.push(op.opId);
       continue;

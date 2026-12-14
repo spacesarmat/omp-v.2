@@ -29,8 +29,10 @@ import {
   setCursorInTx,
   type UserDataStore,
 } from '../store.js';
+import { ACTIVE_PROFILE_META_KEY } from '../profiles.js';
 import {
   EXPORT_STORES,
+  FAMILY_PROFILE_ID,
   type BootstrapResponse,
   type OutboxEntity,
   type PullChange,
@@ -127,10 +129,120 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
+/** The profileId of a profile change (fields first, entityKey as fallback). */
+function profileIdOf(change: PullChange): string | undefined {
+  const fromFields = change.fields['profileId'];
+  if (typeof fromFields === 'string' && fromFields !== '') {
+    return fromFields;
+  }
+  return change.entityKey !== '' ? change.entityKey : undefined;
+}
+
+/**
+ * Profile ids whose local progress/history must be PHYSICALLY deleted (rule
+ * 16 cascade / task 3.5): a profile tombstone whose data the server purged
+ * (append-only logs get no tombstones - privacy), so no revision reaches the
+ * client. A later change on the same page that revives the profile cancels
+ * the wipe. The virtual family profile is never stored and never wiped.
+ */
+function collectProfileWipes(valid: readonly PullChange[]): Set<string> {
+  const wipe = new Set<string>();
+  for (let i = 0; i < valid.length; i += 1) {
+    const change = valid[i]!;
+    if (change.entity !== 'profile' || change.deleted !== true) {
+      continue;
+    }
+    const profileId = profileIdOf(change);
+    if (profileId === undefined || profileId === FAMILY_PROFILE_ID) {
+      continue;
+    }
+    const revivedLater = valid
+      .slice(i + 1)
+      .some(
+        (later) =>
+          later.entity === 'profile' &&
+          later.deleted !== true &&
+          profileIdOf(later) === profileId,
+      );
+    if (!revivedLater) {
+      wipe.add(profileId);
+    }
+  }
+  return wipe;
+}
+
+interface WipeTargets {
+  progressKeys: IDBValidKey[];
+  historyKeys: IDBValidKey[];
+  activeProfileId: string | undefined;
+}
+
+/**
+ * Reads, in ONE read-only transaction (before the write transaction opens),
+ * the local progress/history primary keys belonging to the wiped profiles and
+ * the current activeProfileId. Both progress and history index profileId (the
+ * `byProfile` index), so getAllKeys(profileId) yields exactly the keys to
+ * delete. Reading up front keeps the write transaction free of await gaps
+ * that could auto-commit it mid-wipe.
+ */
+function readWipeTargets(
+  store: UserDataStore,
+  profileIds: ReadonlySet<string>,
+): Promise<WipeTargets> {
+  const progressKeys: IDBValidKey[] = [];
+  const historyKeys: IDBValidKey[] = [];
+  let activeProfileId: string | undefined;
+  return new Promise<WipeTargets>((resolve, reject) => {
+    const tx = store.database.db.transaction(['progress', 'history', 'meta'], 'readonly');
+    let remaining = profileIds.size * 2 + 1;
+    const doneOne = (): void => {
+      remaining -= 1;
+      if (remaining === 0) {
+        resolve({ progressKeys, historyKeys, activeProfileId });
+      }
+    };
+    const fail = (err: unknown): void => {
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+    for (const profileId of profileIds) {
+      // Raw index-key query (equality), matching store.ts's index usage; the
+      // global IDBKeyRange is not available in every runtime.
+      const pReq = tx.objectStore('progress').index('byProfile').getAllKeys(profileId);
+      pReq.onsuccess = () => {
+        progressKeys.push(...(pReq.result as IDBValidKey[]));
+        doneOne();
+      };
+      pReq.onerror = () => fail(pReq.error);
+      const hReq = tx.objectStore('history').index('byProfile').getAllKeys(profileId);
+      hReq.onsuccess = () => {
+        historyKeys.push(...(hReq.result as IDBValidKey[]));
+        doneOne();
+      };
+      hReq.onerror = () => fail(hReq.error);
+    }
+    const mReq = tx.objectStore('meta').get(ACTIVE_PROFILE_META_KEY);
+    mReq.onsuccess = () => {
+      const row = mReq.result as { key: string; value?: unknown } | undefined;
+      activeProfileId = typeof row?.value === 'string' ? row.value : undefined;
+      doneOne();
+    };
+    mReq.onerror = () => fail(mReq.error);
+  });
+}
+
 /**
  * Applies one pull page atomically: every valid, not-yet-applied change is
  * written and the cursor advances to max(current, nextCursor) in ONE
  * transaction. Returns the per-round counters.
+ *
+ * Task 3.5 additions:
+ * - torrent/torrentMediaLinks rows are stamped with the server `seq` so a
+ *   later revive op can bind baseSeq to the OBSERVED tombstone seq (rule 11;
+ *   revivals never rebase).
+ * - a profile tombstone triggers the rule-16 local cascade: the profile's
+ *   progress/history rows are PHYSICALLY deleted (the server purged them -
+ *   privacy) and activeProfileId is cleared when it points at the deleted
+ *   profile. Cancelled if a later change on the same page revives it.
  */
 async function applyPullPage(
   store: UserDataStore,
@@ -151,10 +263,20 @@ async function applyPullPage(
     }
   }
 
+  const profileWipe = collectProfileWipes(valid);
+  let wipe: WipeTargets | undefined;
+  if (profileWipe.size > 0) {
+    wipe = await readWipeTargets(store, profileWipe);
+  }
+
   // One transaction: meta (cursor) + every entity store touched below.
   const storeNames = new Set<string>(['meta']);
   for (const change of valid) {
     storeNames.add(ENTITY_STORES[change.entity]!);
+  }
+  if (profileWipe.size > 0) {
+    storeNames.add('progress');
+    storeNames.add('history');
   }
   const tx = store.database.db.transaction([...storeNames], 'readwrite');
   let maxSeq = cursorBefore;
@@ -163,10 +285,33 @@ async function applyPullPage(
     // No explicit key: the store derives it from the row's keyPath (IDB
     // forbids explicit keys on keyPath stores). change.fields is the full
     // server revision, so the keyPath components are present; a malformed
-    // row aborts the whole transaction loudly (atomic apply).
-    tx.objectStore(storeName).put(change.fields);
+    // row aborts the whole transaction loudly (atomic apply). Torrent and
+    // torrentMediaLinks rows additionally carry the server seq (revival
+    // binding, rule 11).
+    const fields =
+      change.entity === 'torrent' || change.entity === 'torrentMediaLinks'
+        ? { ...change.fields, seq: change.seq }
+        : change.fields;
+    tx.objectStore(storeName).put(fields);
     if (change.seq > maxSeq) {
       maxSeq = change.seq;
+    }
+  }
+  // Rule-16 local cascade: delete the collected progress/history rows and
+  // clear activeProfileId when it points at a deleted profile. Every request
+  // is queued synchronously (no awaits in between), so the transaction stays
+  // alive until done(tx).
+  if (wipe !== undefined) {
+    const progressOs = tx.objectStore('progress');
+    for (const key of wipe.progressKeys) {
+      progressOs.delete(key);
+    }
+    const historyOs = tx.objectStore('history');
+    for (const key of wipe.historyKeys) {
+      historyOs.delete(key);
+    }
+    if (wipe.activeProfileId !== undefined && profileWipe.has(wipe.activeProfileId)) {
+      tx.objectStore('meta').delete(ACTIVE_PROFILE_META_KEY);
     }
   }
   const cursor = Math.max(cursorBefore, nextCursor, maxSeq);

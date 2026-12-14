@@ -141,6 +141,9 @@ export async function linkTorrent(
   const ts = now();
 
   const existing = await getLink(db, infohash, input.media);
+  // Re-linking a tombstoned row is a revival (rule 11): the op carries the
+  // OBSERVED tombstone seq in baseSeq (never rebased - rule 13 exception).
+  const linkRevive = existing !== undefined && existing.deleted === true;
   const link: TorrentMediaLink =
     existing !== undefined
       ? {
@@ -173,6 +176,10 @@ export async function linkTorrent(
     entityKey: linkKey(link),
     fields: { ...link },
     intent: 'add',
+    ...(linkRevive ? { revive: true } : {}),
+    ...(linkRevive && existing !== undefined && existing.seq !== undefined
+      ? { baseSeq: existing.seq }
+      : {}),
     createdAt: ts,
   } satisfies OutboxOp;
   putOpWithQueueOrder(tx, linkOp);

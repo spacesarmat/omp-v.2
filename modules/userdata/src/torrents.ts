@@ -357,6 +357,9 @@ export async function upsertTorrent(
   // ---- media link (optional) ----
   let link: TorrentMediaLink | undefined;
   let linkIntent: 'add' | 'update' | undefined;
+  // Re-linking a tombstoned row is a revival (rule 11): the op carries the
+  // OBSERVED tombstone seq in baseSeq (stampQueueOrders never rebases it).
+  const linkRevive = sameLink !== undefined && sameLink.deleted === true;
   if (media !== undefined) {
     if (sameLink !== undefined && sameLink.deleted !== true) {
       link = {
@@ -398,6 +401,10 @@ export async function upsertTorrent(
       : undefined;
 
   // ---- outbox ops ----
+  // Revival binding (rule 11): the revive op carries the seq of the
+  // OBSERVED tombstone in baseSeq; the server applies the revival only
+  // when that tombstone is still current (else STALE_REVIVAL). Revivals
+  // never rebase (rule 13 exception) - the binding is stamped once here.
   const ops: OutboxOp[] = [
     {
       opId: randomId(),
@@ -406,6 +413,9 @@ export async function upsertTorrent(
       fields: { ...torrent },
       intent,
       ...(revive ? { revive: true } : {}),
+      ...(revive && existing !== undefined && existing.seq !== undefined
+        ? { baseSeq: existing.seq }
+        : {}),
       createdAt: ts,
     },
   ];
@@ -416,6 +426,10 @@ export async function upsertTorrent(
       entityKey: linkKey(link),
       fields: { ...link },
       intent: linkIntent,
+      ...(linkRevive ? { revive: true } : {}),
+      ...(linkRevive && sameLink !== undefined && sameLink.seq !== undefined
+        ? { baseSeq: sameLink.seq }
+        : {}),
       createdAt: ts,
     });
   }
