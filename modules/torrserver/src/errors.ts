@@ -13,7 +13,9 @@ export type TorrServerErrorCode =
   | 'TOO_MANY_REDIRECTS'
   | 'AUTH_FAILED'
   | 'NOT_FOUND'
+  | 'BAD_REQUEST'
   | 'BAD_RESPONSE'
+  | 'NETWORK'
   | 'TIMEOUT'
   | 'SERVER_ERROR';
 
@@ -68,5 +70,21 @@ export class TorrServerAuthError extends TorrServerError {
   constructor(message = 'TorrServer authentication failed (401)') {
     super('AUTH_FAILED', message);
     this.name = 'TorrServerAuthError';
+  }
+}
+
+/** The request could not be dispatched or the connection failed. */
+export class TorrServerNetworkError extends TorrServerError {
+  constructor(message = 'TorrServer network failure', options?: { cause?: unknown }) {
+    super('NETWORK', message, options);
+    this.name = 'TorrServerNetworkError';
+  }
+}
+
+/** The request exceeded the configured timeout. */
+export class TorrServerTimeoutError extends TorrServerError {
+  constructor(message = 'TorrServer request timed out', options?: { cause?: unknown }) {
+    super('TIMEOUT', message, options);
+    this.name = 'TorrServerTimeoutError';
   }
 }
