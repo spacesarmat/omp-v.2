@@ -140,7 +140,11 @@ describe('SyncEngine (task 3.4: triggers)', () => {
     engine.stop();
     const at = server.pullCalls;
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(server.pullCalls).toBe(at); // no further ticks after stop()
+    // stop() stops the TIMER but leaves an in-flight round to finish (the
+    // engine's documented contract), so at most ONE more pull can land after
+    // the snapshot; a still-running timer would add ~5 rounds per 100 ms at
+    // intervalMs=20 and blow past the bound.
+    expect(server.pullCalls).toBeLessThanOrEqual(at + 1);
   });
 
   it('the online event triggers a sync while started', async () => {
