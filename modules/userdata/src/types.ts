@@ -98,6 +98,43 @@ export interface WatchlistItem {
   deleted?: boolean;
 }
 
+/**
+ * Torrent library record; key = canonical lowercase hex infohash (spec).
+ * Account-level: shared by all profiles. `seq` is assigned by the server.
+ */
+export interface Torrent {
+  infohash: string;
+  title: string;
+  sizeBytes: number;
+  category?: string;
+  /** Release year when known (fuzzy duplicate matching, plan 2.6). */
+  year?: number;
+  addedAt: number;
+  lastUsedAt: number;
+  /** Set when sync delivered different metadata (spec: TORRENT_METADATA_MISMATCH). */
+  metadataConflict: boolean;
+  deleted?: boolean;
+  seq?: number;
+}
+
+/**
+ * Torrent <-> media link; key (infohash, mediaType, tmdbId, season, episode).
+ * Several torrents may link the same media (allowed with a warning); the
+ * user picks `preferred` (resolved by seq on the server, ADR-019).
+ */
+export interface TorrentMediaLink {
+  infohash: string;
+  mediaType: MediaType;
+  tmdbId: number;
+  season: number;
+  episode: number;
+  fileIndex?: number;
+  preferred: boolean;
+  addedAt: number;
+  deleted?: boolean;
+  seq?: number;
+}
+
 /** Playback history event; key = eventId (spec: history store). */
 export interface HistoryEvent {
   eventId: string;
