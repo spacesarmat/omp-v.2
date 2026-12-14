@@ -35,5 +35,6 @@ tags: [adr]
 ## Открыто
 - Точная политика динамических расширений на каждой платформе (частично покрыто ADR-008).
 - Юрисдикция/рынок для платежей (предусловие реализации ADR-009).
+- Жизненный цикл движка на FFI-шве: ENC-3B (init rustls-platform-verifier) + teardown latency (drain при invalidate/stop) — открытые вопросы, см. [[11-ADR/Engine Lifecycle Open Decision|Engine Lifecycle Open Decision]]; ожидается ADR.
 
 Технологические ориентиры не заменяют техническую проверку и детальные ADR.
