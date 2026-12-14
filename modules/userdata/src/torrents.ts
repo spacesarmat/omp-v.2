@@ -386,14 +386,14 @@ export async function upsertTorrent(
   }
 
   // ---- device-local source reference (never synced) ----
+  // torrentSources keyPath is [sourceId, infohash, fileIndex]; fileIndex is
+  // part of the key, so it defaults to 0 when the caller does not provide one.
   const sourceRow =
     input.source !== undefined
       ? {
           sourceId: input.source.sourceId,
           infohash,
-          ...(input.fileIndex !== undefined
-            ? { fileIndex: input.fileIndex }
-            : {}),
+          fileIndex: input.fileIndex ?? 0,
         }
       : undefined;
 

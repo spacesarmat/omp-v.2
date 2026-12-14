@@ -7,3 +7,5 @@ export * from './store.js';
 export * from './profiles.js';
 export * from './dedupe.js';
 export * from './torrents.js';
+export * from './mediaLinks.js';
+export * from './sources.js';
