@@ -12,3 +12,4 @@ export * from './sources.js';
 export * from './family.js';
 export * from './sync/conflicts.js';
 export * from './sync/pushQueue.js';
+export * from './sync/pull.js';

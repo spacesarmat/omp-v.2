@@ -1,0 +1,263 @@
+/**
+ * Pull application and full resync (plan 3, task 3.2).
+ *
+ * Spec authority: docs/knowledge/06-Backend/User Data and Sync.md
+ * («Контракт /v1/sync/*», правила 4, 6, 8, 12, 16).
+ *
+ * - Pull changes are applied IN ONE TRANSACTION together with the cursor
+ *   update: a failed apply leaves neither rows nor cursor movement.
+ * - Duplicate/already-applied seq (<= current cursor) is idempotent: the
+ *   row is not re-written (rule 1/LWW; the cursor is the applied mark).
+ * - `hasMore` pages are drained in order, each page resuming from
+ *   nextCursor, until hasMore=false.
+ * - `full_resync_required` (rule 6, surfaced by the transport as a
+ *   FULL_RESYNC_REQUIRED error) triggers POST /v1/sync/bootstrap: the
+ *   snapshot replaces ALL local syncable data (EXCEPT the outbox, which
+ *   keeps every pending op and re-pushes it - rule 12) and the cursor from
+ *   the SAME transactional slice; device-local stores (torrentSources,
+ *   torrserverSources, meta.activeProfileId) are never touched. Bootstrap
+ *   also records a recovery boundary (rule 16): every op queued before the
+ *   resync is pre-recovery for the stale-epoch reconciliation.
+ * - Rule 8: rows with invalid infohash/profileId are dropped before apply
+ *   (only the code is logged, never the data); an invalid row never blocks
+ *   the cursor.
+ */
+
+import { UserDataError } from '../errors.js';
+import {
+  recordRecoveryBoundaryInTx,
+  setCursorInTx,
+  type UserDataStore,
+} from '../store.js';
+import {
+  EXPORT_STORES,
+  type BootstrapResponse,
+  type OutboxEntity,
+  type PullChange,
+  type PullResponse,
+  type SyncApi,
+} from '../types.js';
+import { ENTITY_STORES } from './conflicts.js';
+
+/** Default page size for one pull request. */
+export const DEFAULT_PULL_LIMIT = 200;
+
+/** Safety valve: bootstrap/pull pages beyond this are never requested. */
+const MAX_PULL_ROUNDS = 10_000;
+
+export interface PullPendingOptions {
+  /** Page size per pull request; default DEFAULT_PULL_LIMIT. */
+  limit?: number;
+}
+
+export interface PullOutcome {
+  /** Pull requests performed (bootstrap round counts as one). */
+  rounds: number;
+  /** Changes written to local stores. */
+  applied: number;
+  /** Changes skipped because their seq was already applied (<= cursor). */
+  skipped: number;
+  /** Changes dropped by the rule-8 validation (invalid infohash/profileId). */
+  invalidDropped: number;
+  /** Final cursor after all rounds (never regresses). */
+  cursor: number;
+  /** True when a full bootstrap replaced the local syncable data. */
+  resynced: boolean;
+}
+
+/**
+ * True when the sync transport signalled rule 6 (cursor below retained_seq).
+ * Accepts UserDataError and plain errors carrying the same code, so any
+ * transport (fetch wrapper, WS layer) can raise it.
+ */
+export function isFullResyncRequired(err: unknown): boolean {
+  if (err instanceof UserDataError) {
+    return err.code === 'FULL_RESYNC_REQUIRED';
+  }
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { code?: unknown }).code === 'FULL_RESYNC_REQUIRED'
+  );
+}
+
+/** Entities whose rows must carry a non-empty profileId (rule 8). */
+const PROFILE_SCOPED_PULL_ENTITIES: ReadonlySet<OutboxEntity> = new Set<OutboxEntity>([
+  'progress',
+  'history',
+  'watchlist',
+  'favorites',
+  'ratings',
+  'prefs',
+  'profile',
+]);
+
+/** Entities whose rows must carry a non-empty infohash (rule 8). */
+const TORRENT_PULL_ENTITIES: ReadonlySet<OutboxEntity> = new Set<OutboxEntity>([
+  'torrent',
+  'torrentMediaLinks',
+]);
+
+/**
+ * Rule 8 client-side validation: a pull row with an invalid infohash or
+ * profileId is dropped before it is applied. Only validity is checked -
+ * the row data itself is never logged or kept.
+ */
+function isPullChangeValid(change: PullChange): boolean {
+  if (!(change.entity in ENTITY_STORES)) {
+    return false; // unknown entity: cannot be applied, drop (code logged by caller)
+  }
+  if (TORRENT_PULL_ENTITIES.has(change.entity)) {
+    const infohash = change.fields['infohash'];
+    return typeof infohash === 'string' && infohash.trim() !== '';
+  }
+  if (PROFILE_SCOPED_PULL_ENTITIES.has(change.entity)) {
+    const profileId = change.fields['profileId'];
+    return typeof profileId === 'string' && profileId.trim() !== '';
+  }
+  // lists/listItems: no direct profileId/infohash field to validate.
+  return true;
+}
+
+function done(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
+    tx.onerror = () => reject(tx.error ?? new Error('transaction error'));
+  });
+}
+
+/**
+ * Applies one pull page atomically: every valid, not-yet-applied change is
+ * written and the cursor advances to max(current, nextCursor) in ONE
+ * transaction. Returns the per-round counters.
+ */
+async function applyPullPage(
+  store: UserDataStore,
+  changes: readonly PullChange[],
+  nextCursor: number,
+): Promise<{ applied: number; skipped: number; invalidDropped: number; cursor: number }> {
+  const cursorBefore = await store.getCursor();
+  const fresh = changes.filter((change) => change.seq > cursorBefore);
+  const skipped = changes.length - fresh.length;
+
+  const valid: PullChange[] = [];
+  let invalidDropped = 0;
+  for (const change of fresh) {
+    if (isPullChangeValid(change)) {
+      valid.push(change);
+    } else {
+      invalidDropped += 1;
+    }
+  }
+
+  // One transaction: meta (cursor) + every entity store touched below.
+  const storeNames = new Set<string>(['meta']);
+  for (const change of valid) {
+    storeNames.add(ENTITY_STORES[change.entity]!);
+  }
+  const tx = store.database.db.transaction([...storeNames], 'readwrite');
+  let maxSeq = cursorBefore;
+  for (const change of valid) {
+    const storeName = ENTITY_STORES[change.entity]!;
+    // No explicit key: the store derives it from the row's keyPath (IDB
+    // forbids explicit keys on keyPath stores). change.fields is the full
+    // server revision, so the keyPath components are present; a malformed
+    // row aborts the whole transaction loudly (atomic apply).
+    tx.objectStore(storeName).put(change.fields);
+    if (change.seq > maxSeq) {
+      maxSeq = change.seq;
+    }
+  }
+  const cursor = Math.max(cursorBefore, nextCursor, maxSeq);
+  setCursorInTx(tx, cursor);
+  await done(tx);
+
+  return { applied: valid.length, skipped, invalidDropped, cursor };
+}
+
+/**
+ * Applies a bootstrap snapshot atomically: the snapshot rows REPLACE every
+ * syncable store (stores missing from the snapshot are cleared), the cursor
+ * and a recovery boundary commit in the SAME transaction (spec: bootstrap
+ * applies snapshot and cursor atomically; rule 16 recovery point).
+ * The outbox is NOT touched (rule 12: bootstrap never acks ops) and
+ * device-local stores/meta keys are never cleared.
+ */
+async function applyBootstrap(
+  store: UserDataStore,
+  response: BootstrapResponse,
+): Promise<void> {
+  const cursorBefore = await store.getCursor();
+  const stores = [...EXPORT_STORES, 'meta'];
+  const tx = store.database.db.transaction(stores, 'readwrite');
+
+  // Replacement: clear every syncable store, then write the snapshot.
+  for (const name of EXPORT_STORES) {
+    tx.objectStore(name).clear();
+  }
+  for (const [name, rows] of Object.entries(response.snapshot)) {
+    if (!EXPORT_STORES.includes(name)) {
+      continue; // unknown store: schema drift, skip (never fail sync over it)
+    }
+    const os = tx.objectStore(name);
+    for (const row of rows) {
+      os.put(row);
+    }
+  }
+
+  const cursor = Math.max(cursorBefore, response.cursor);
+  setCursorInTx(tx, cursor);
+  recordRecoveryBoundaryInTx(tx);
+  await done(tx);
+}
+
+/**
+ * Drains the pull feed: one pull per round, resuming from nextCursor while
+ * hasMore. On a FULL_RESYNC_REQUIRED signal (rule 6) it performs a single
+ * bootstrap and stops; other transport errors propagate unchanged (a lost
+ * pull must never look like an empty one).
+ */
+export async function pullPending(
+  api: SyncApi,
+  store: UserDataStore,
+  options: PullPendingOptions = {},
+): Promise<PullOutcome> {
+  const limit = options.limit ?? DEFAULT_PULL_LIMIT;
+  const outcome: PullOutcome = {
+    rounds: 0,
+    applied: 0,
+    skipped: 0,
+    invalidDropped: 0,
+    cursor: await store.getCursor(),
+    resynced: false,
+  };
+
+  for (let round = 0; round < MAX_PULL_ROUNDS; round += 1) {
+    let response: PullResponse;
+    try {
+      response = await api.pull(outcome.cursor, limit);
+    } catch (err) {
+      if (!isFullResyncRequired(err)) {
+        throw err;
+      }
+      // Rule 6: the cursor is below retained_seq -> full bootstrap once.
+      const snapshot = await api.bootstrap();
+      await applyBootstrap(store, snapshot);
+      outcome.rounds += 1;
+      outcome.resynced = true;
+      outcome.cursor = await store.getCursor();
+      return outcome;
+    }
+    outcome.rounds += 1;
+    const page = await applyPullPage(store, response.changes, response.nextCursor);
+    outcome.applied += page.applied;
+    outcome.skipped += page.skipped;
+    outcome.invalidDropped += page.invalidDropped;
+    outcome.cursor = page.cursor;
+    if (!response.hasMore || response.changes.length === 0) {
+      return outcome;
+    }
+  }
+  return outcome;
+}

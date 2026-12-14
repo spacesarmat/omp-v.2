@@ -110,6 +110,33 @@ export function stampQueueOrders(
   };
 }
 
+/**
+ * Writes the sync cursor inside the caller's transaction (the transaction
+ * MUST include the 'meta' store). Used by the pull/bootstrap application,
+ * which advances the cursor atomically together with the data it applies
+ * (spec: pull/bootstrap responses move the cursor; push cursors do not).
+ */
+export function setCursorInTx(tx: IDBTransaction, seq: number): void {
+  tx.objectStore('meta').put({ key: CURSOR_META_KEY, value: seq });
+}
+
+/**
+ * Records a recovery boundary inside the caller's transaction (the
+ * transaction MUST include the 'meta' store). Bootstrap uses this so the
+ * boundary, the replaced snapshot and the cursor commit together.
+ */
+export function recordRecoveryBoundaryInTx(tx: IDBTransaction): void {
+  const meta = tx.objectStore('meta');
+  const request = meta.get(SYNC_STATE_META_KEY);
+  request.onsuccess = () => {
+    const state = normalizeSyncState(
+      request.result as { key: string; value: unknown } | undefined,
+    );
+    state.recoveryBoundaries = [...state.recoveryBoundaries, state.queueCounter + 1];
+    meta.put({ key: SYNC_STATE_META_KEY, value: state });
+  };
+}
+
 /** Continue-watching threshold: strictly more than 2% watched (plan 2.3). */
 export const CONTINUE_MIN_POSITION_RATIO = 0.02;
 
@@ -307,15 +334,7 @@ export class UserDataStore {
   async recordRecoveryBoundary(): Promise<void> {
     const db = this.database;
     const tx = db.db.transaction('meta', 'readwrite');
-    const meta = tx.objectStore('meta');
-    const request = meta.get(SYNC_STATE_META_KEY);
-    request.onsuccess = () => {
-      const state = normalizeSyncState(
-        request.result as { key: string; value: unknown } | undefined,
-      );
-      state.recoveryBoundaries = [...state.recoveryBoundaries, state.queueCounter + 1];
-      meta.put({ key: SYNC_STATE_META_KEY, value: state });
-    };
+    recordRecoveryBoundaryInTx(tx);
     await done(tx);
   }
 

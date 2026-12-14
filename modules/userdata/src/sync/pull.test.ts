@@ -1,0 +1,329 @@
+/**
+ * Task 3.2: pull application and full resync.
+ *
+ * Spec authority: docs/knowledge/06-Backend/User Data and Sync.md
+ * («Контракт /v1/sync/*», правила 4, 6, 8, 12, 16).
+ */
+
+import { IDBFactory } from 'fake-indexeddb';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { UserDataError } from '../errors.js';
+import { UserDataStore } from '../store.js';
+import type {
+  BootstrapResponse,
+  OutboxOp,
+  PullChange,
+  PullResponse,
+  PushResponse,
+  SyncApi,
+  WatchlistItem,
+} from '../types.js';
+import { pullPending } from './pull.js';
+
+interface FakeSyncApi extends SyncApi {
+  pullCalls: Array<{ cursor: number; limit: number }>;
+  pullResponses: PullResponse[];
+  pullError: Error | null;
+  bootstrapCalls: number;
+  bootstrapResponse: BootstrapResponse;
+}
+
+function createFakeApi(): FakeSyncApi {
+  const api: FakeSyncApi = {
+    pullCalls: [],
+    pullResponses: [],
+    pullError: null,
+    bootstrapCalls: 0,
+    bootstrapResponse: { snapshot: {}, cursor: 0 },
+    async push(): Promise<PushResponse> {
+      throw new Error('push is not used by task 3.2');
+    },
+    async pull(cursor: number, limit: number): Promise<PullResponse> {
+      api.pullCalls.push({ cursor, limit });
+      if (api.pullError !== null) {
+        throw api.pullError;
+      }
+      const next = api.pullResponses.shift();
+      if (next === undefined) {
+        throw new Error('no more pull responses queued');
+      }
+      return next;
+    },
+    async bootstrap(): Promise<BootstrapResponse> {
+      api.bootstrapCalls += 1;
+      return api.bootstrapResponse;
+    },
+  };
+  return api;
+}
+
+async function readAll<T>(store: UserDataStore, name: string): Promise<T[]> {
+  const tx = store.database.db.transaction(name, 'readonly');
+  const request = tx.objectStore(name).getAll();
+  const rows = await new Promise<T[]>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result as T[]);
+    request.onerror = () => reject(request.error);
+  });
+  return rows;
+}
+
+async function putRow(store: UserDataStore, name: string, record: unknown): Promise<void> {
+  const tx = store.database.db.transaction(name, 'readwrite');
+  tx.objectStore(name).put(record);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function watchlistRow(tmdbId: number, addedAt: number): WatchlistItem {
+  return { profileId: 'p1', mediaType: 'movie', tmdbId, addedAt, deleted: false };
+}
+
+function watchlistChange(tmdbId: number, addedAt: number, seq: number): PullChange {
+  return {
+    entity: 'watchlist',
+    entityKey: JSON.stringify(['p1', 'movie', tmdbId]),
+    fields: watchlistRow(tmdbId, addedAt),
+    deleted: false,
+    seq,
+  };
+}
+
+describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+  let api: FakeSyncApi;
+  let now: number;
+  let idCounter: number;
+  const nowFn = (): number => now;
+  const randomId = (): string => `op-${(idCounter += 1)}`;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    now = 1000;
+    idCounter = 0;
+    store = new UserDataStore({ factory, now: nowFn, randomId });
+    await store.init('acc1');
+    api = createFakeApi();
+  });
+
+  it('applies changes and advances the cursor; empty pull still advances to nextCursor', async () => {
+    api.pullResponses = [
+      {
+        changes: [watchlistChange(1, 10, 1), watchlistChange(2, 11, 2)],
+        nextCursor: 2,
+        hasMore: false,
+      },
+    ];
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.applied).toBe(2);
+    expect(outcome.skipped).toBe(0);
+    expect(outcome.cursor).toBe(2);
+    expect(outcome.resynced).toBe(false);
+    const rows = await readAll<WatchlistItem>(store, 'watchlist');
+    expect(rows.map((r) => r.tmdbId)).toEqual([1, 2]);
+    expect(await store.getCursor()).toBe(2);
+    expect(api.pullCalls).toEqual([{ cursor: 0, limit: 200 }]);
+  });
+
+  it('duplicate seq is idempotent: re-applying the same page changes nothing', async () => {
+    const page: PullResponse = {
+      changes: [watchlistChange(1, 10, 1), watchlistChange(2, 11, 2)],
+      nextCursor: 2,
+      hasMore: false,
+    };
+    api.pullResponses = [page, { ...page }];
+
+    const first = await pullPending(api, store);
+    const second = await pullPending(api, store);
+
+    expect(first.applied).toBe(2);
+    expect(second.applied).toBe(0);
+    expect(second.skipped).toBe(2);
+    expect(second.cursor).toBe(2); // never regresses, never double-applies
+    const rows = await readAll<WatchlistItem>(store, 'watchlist');
+    expect(rows).toHaveLength(2);
+  });
+
+  it('mixed page: changes at/below the cursor are skipped, newer ones applied', async () => {
+    await putRow(store, 'watchlist', watchlistRow(1, 10));
+    api.pullResponses = [
+      {
+        changes: [
+          watchlistChange(1, 99, 1), // seq <= cursor: already applied
+          watchlistChange(3, 12, 5), // newer: applied
+        ],
+        nextCursor: 5,
+        hasMore: false,
+      },
+    ];
+    await store.setCursor(2); // cursor already past seq 1-2
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.applied).toBe(1);
+    expect(outcome.skipped).toBe(1);
+    expect(outcome.cursor).toBe(5);
+    const rows = await readAll<WatchlistItem>(store, 'watchlist');
+    expect(rows.map((r) => r.tmdbId)).toEqual([1, 3]);
+    // The stale duplicate did NOT overwrite the applied row.
+    expect(rows.find((r) => r.tmdbId === 1)!.addedAt).toBe(10);
+  });
+
+  it('hasMore -> next pull continues from nextCursor until hasMore=false', async () => {
+    api.pullResponses = [
+      { changes: [watchlistChange(1, 10, 1)], nextCursor: 1, hasMore: true },
+      { changes: [watchlistChange(2, 11, 2)], nextCursor: 2, hasMore: true },
+      { changes: [watchlistChange(3, 12, 3)], nextCursor: 3, hasMore: false },
+    ];
+
+    const outcome = await pullPending(api, store, { limit: 50 });
+
+    expect(outcome.rounds).toBe(3);
+    expect(outcome.applied).toBe(3);
+    expect(outcome.cursor).toBe(3);
+    expect(api.pullCalls).toEqual([
+      { cursor: 0, limit: 50 },
+      { cursor: 1, limit: 50 },
+      { cursor: 2, limit: 50 },
+    ]);
+    expect(await readAll(store, 'watchlist')).toHaveLength(3);
+  });
+
+  it('rule 8: changes with invalid infohash/profileId are dropped, cursor still advances', async () => {
+    api.pullResponses = [
+      {
+        changes: [
+          {
+            entity: 'watchlist',
+            entityKey: JSON.stringify(['', 'movie', 9]),
+            fields: { profileId: '', mediaType: 'movie', tmdbId: 9, addedAt: 1 },
+            deleted: false,
+            seq: 1,
+          },
+          {
+            entity: 'torrent',
+            entityKey: '',
+            fields: { infohash: '', name: 'x' },
+            deleted: false,
+            seq: 2,
+          },
+          watchlistChange(4, 13, 3),
+        ],
+        nextCursor: 3,
+        hasMore: false,
+      },
+    ];
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.invalidDropped).toBe(2);
+    expect(outcome.applied).toBe(1);
+    expect(outcome.cursor).toBe(3); // an invalid row never blocks the cursor
+    expect(await readAll(store, 'watchlist')).toHaveLength(1);
+    expect(await readAll(store, 'torrents')).toHaveLength(0);
+  });
+
+  it('full_resync_required -> bootstrap replaces syncable data, keeps outbox/device-local state', async () => {
+    // Local state: a watchlist row, a progress row, a pending outbox op,
+    // a device-local torrentSources row and the active profile pointer.
+    await putRow(store, 'watchlist', watchlistRow(7, 10));
+    await putRow(store, 'progress', {
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 100,
+      durationMs: 1000,
+      completed: false,
+      updatedAt: 1,
+    });
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: watchlistRow(8, 11),
+    });
+    await putRow(store, 'torrentSources', {
+      sourceId: 'src1',
+      infohash: 'abc',
+      fileIndex: 0,
+    });
+    const metaTx = store.database.db.transaction('meta', 'readwrite');
+    metaTx.objectStore('meta').put({ key: 'activeProfileId', value: 'p1' });
+    await new Promise<void>((resolve, reject) => {
+      metaTx.oncomplete = () => resolve();
+      metaTx.onerror = () => reject(metaTx.error);
+    });
+
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'cursor below retained_seq');
+    api.bootstrapResponse = {
+      snapshot: {
+        watchlist: [watchlistRow(42, 5)],
+        profiles: [
+          {
+            profileId: 'p1',
+            kind: 'adult',
+            name: 'Мой профиль',
+            familyVisible: true,
+            deleted: false,
+            createdAt: 1,
+          },
+        ],
+      },
+      cursor: 10,
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    expect(outcome.cursor).toBe(10);
+    expect(api.bootstrapCalls).toBe(1);
+    expect(api.pullCalls).toHaveLength(1); // pull failed once; no retry loop
+
+    // Replaced: the snapshot is the full truth for syncable stores.
+    const watchlist = await readAll<WatchlistItem>(store, 'watchlist');
+    expect(watchlist.map((r) => r.tmdbId)).toEqual([42]); // old row 7 replaced
+    // Stores absent from the snapshot were cleared (progress gone).
+    expect(await readAll(store, 'progress')).toHaveLength(0);
+    // Device-local state survives.
+    expect(await readAll(store, 'torrentSources')).toHaveLength(1);
+    const metaRows = await readAll<{ key: string; value: unknown }>(store, 'meta');
+    expect(metaRows.find((r) => r.key === 'activeProfileId')?.value).toBe('p1');
+    // Rule 12: bootstrap never acks pending ops.
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.entity).toBe('watchlist');
+    // Rule 16: bootstrap is a recovery point -> boundary recorded.
+    const state = await store.getSyncState();
+    expect(state.queueCounter).toBe(1);
+    expect(state.recoveryBoundaries).toEqual([2]);
+    expect(await store.getCursor()).toBe(10);
+  });
+
+  it('bootstrap is atomic: snapshot rows, cursor and recovery boundary commit together', async () => {
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'stale cursor');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [watchlistRow(5, 1)] },
+      cursor: 7,
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    expect(await store.getCursor()).toBe(7);
+    expect(await readAll(store, 'watchlist')).toHaveLength(1);
+    const state = await store.getSyncState();
+    expect(state.recoveryBoundaries).toEqual([1]); // queueCounter 0 + 1
+  });
+
+  it('pull error without resync code propagates (no silent data loss)', async () => {
+    api.pullError = new Error('network down');
+
+    await expect(pullPending(api, store)).rejects.toThrow('network down');
+    expect(api.bootstrapCalls).toBe(0);
+  });
+});

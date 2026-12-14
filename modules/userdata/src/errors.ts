@@ -14,7 +14,14 @@ export type UserDataErrorCode =
   | 'PROFILE_NAME_TAKEN'
   | 'PROFILE_LIMIT_REACHED'
   | 'PROFILE_FAMILY_READONLY'
-  | 'PROFILE_NOT_FOUND';
+  | 'PROFILE_NOT_FOUND'
+  /**
+   * Server signal (spec rule 6): the client cursor is below retained_seq,
+   * so incremental sync cannot replay missed changes -> full bootstrap.
+   * Raised by the sync transport on pull/push; the engine answers it with
+   * POST /v1/sync/bootstrap.
+   */
+  | 'FULL_RESYNC_REQUIRED';
 
 export class UserDataError extends Error {
   readonly code: UserDataErrorCode;
