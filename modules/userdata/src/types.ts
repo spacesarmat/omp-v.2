@@ -54,8 +54,131 @@ export interface OutboxOp {
   revive?: boolean;
   /** Profile dataEpoch at enqueue time (required for progress/history ops). */
   profileDataEpoch?: string;
+  /** Observed tombstone seq a revival is bound to (rules 11-13); sent as baseSeq. */
+  baseSeq?: number;
   createdAt: number;
   clientTime?: number;
+  // ---- device-local push-queue metadata (never sent as entity fields) ----
+  /** Monotonic queue position (spec: counter, not clocks; survives restart). */
+  queueOrder?: number;
+  /** Push attempts after network failures (drives exponential backoff). */
+  attempts?: number;
+  /** Epoch-ms before which the op is not retried (backoff window). */
+  nextAttemptAt?: number;
+  /** Durable hold: op stays in the outbox until an explicit resolution. */
+  hold?: OpHold;
+  /** User explicitly kept this offline value during profile recovery (rule 16). */
+  userSaved?: boolean;
+  /** Last rejection code (logged reason; never user data). */
+  lastError?: string;
+  /**
+   * Fresh user consent token for a PROFILE_VISIBLE_REQUIRES_CONSENT hold
+   * (issued by POST /v1/sync/consent after an explicit user confirmation).
+   * Device-local until the op is pushed, then sent as `consentToken`.
+   */
+  consentToken?: string;
+}
+
+/** Bounded persistent log of rejected ops (reason codes; never user data). */
+export interface RejectedLogEntry {
+  opId: string;
+  entity: OutboxEntity;
+  entityKey: string;
+  code: string;
+  /** Epoch-ms when the rejection was recorded. */
+  at: number;
+}
+
+/** Why an op is durably held in the outbox (task 3.1, spec rules 15-16). */
+export type OpHold =
+  | 'consent' // PROFILE_VISIBLE_REQUIRES_CONSENT: waits for a consent token
+  | 'staleEpoch' // PROFILE_DATA_STALE_EPOCH: waits for the user's keep/discard choice
+  | 'revivalConflict'; // revival could not bind to a confirmed tombstone seq
+
+/** Durable device sync state (meta store; device-local, never synced). */
+export interface SyncState {
+  /** Monotonic counter feeding OutboxOp.queueOrder. */
+  queueCounter: number;
+  /**
+   * queueOrder values recorded at recovery pulls/bootstrap (first pull after
+   * account binding or a profile recovery). Ops written BEFORE a boundary are
+   * pre-recovery offline edits; ops at/after it are post-recovery (spec rule
+   * 16; the boundary is a counter, not a clock, and survives restart).
+   */
+  recoveryBoundaries: number[];
+}
+
+// ---------- /v1/sync/* wire contract (spec «Контракт /v1/sync/*») ----------
+
+/** One op in the push body (wire shape; local metadata is stripped). */
+export interface PushOp {
+  opId: string;
+  entity: OutboxEntity;
+  entityKey: string;
+  fields: Record<string, unknown>;
+  deleted?: boolean;
+  intent?: 'add' | 'update';
+  revive?: boolean;
+  /** Fresh user consent token (POST /v1/sync/consent), when required. */
+  consentToken?: string;
+  profileDataEpoch?: string;
+  clientTime?: number;
+  baseSeq?: number;
+}
+
+export interface PushRequest {
+  deviceId: string;
+  /** Last applied client seq; push with a stale cursor -> full_resync_required. */
+  cursor: number;
+  ops: PushOp[];
+}
+
+export type PushResultStatus = 'applied' | 'conflict' | 'rejected';
+
+export interface PushResultItem {
+  opId: string;
+  status: PushResultStatus;
+  /** Server-assigned seq (applied). */
+  seq?: number;
+  /** Server state to apply locally on conflict (LWW winner). */
+  server?: Record<string, unknown>;
+  /** Rejection code (rejected). */
+  code?: string;
+}
+
+export interface PushResponse {
+  results: PushResultItem[];
+  /**
+   * Informational server seq at commit time. NOT a safe pull cursor: the
+   * client cursor only advances via pull/bootstrap responses (spec).
+   */
+  cursor: number;
+}
+
+export interface PullChange {
+  entity: OutboxEntity;
+  entityKey: string;
+  fields: Record<string, unknown>;
+  deleted: boolean;
+  seq: number;
+}
+
+export interface PullResponse {
+  changes: PullChange[];
+  nextCursor: number;
+  hasMore: boolean;
+}
+
+export interface BootstrapResponse {
+  snapshot: Record<string, Record<string, unknown>[]>;
+  cursor: number;
+}
+
+/** Transport interface the SyncEngine drives (tests inject fakes). */
+export interface SyncApi {
+  push(req: PushRequest): Promise<PushResponse>;
+  pull(cursor: number, limit: number): Promise<PullResponse>;
+  bootstrap(): Promise<BootstrapResponse>;
 }
 
 /** Input for enqueue(); opId/createdAt are filled by the store. */

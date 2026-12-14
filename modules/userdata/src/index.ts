@@ -10,3 +10,5 @@ export * from './torrents.js';
 export * from './mediaLinks.js';
 export * from './sources.js';
 export * from './family.js';
+export * from './sync/conflicts.js';
+export * from './sync/pushQueue.js';

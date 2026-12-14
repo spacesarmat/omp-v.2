@@ -18,7 +18,7 @@
 
 import type { UserDataDatabase } from './database.js';
 import { UserDataError } from './errors.js';
-import type { UserDataStore } from './store.js';
+import { putOpWithQueueOrder, type UserDataStore } from './store.js';
 import { FAMILY_PROFILE_ID, type OutboxOp, type Profile } from './types.js';
 
 /** Name of the first personal profile created on first open (spec). */
@@ -238,12 +238,10 @@ async function createProfileInternal(
   };
   const op = profileOp(profile, now, false);
 
-  const stores = opts.setActive
-    ? (['profiles', 'outbox', 'meta'] as const)
-    : (['profiles', 'outbox'] as const);
+  const stores = ['profiles', 'outbox', 'meta'] as const;
   const tx = db.db.transaction([...stores], 'readwrite');
   tx.objectStore('profiles').put(profile);
-  tx.objectStore('outbox').put(op);
+  putOpWithQueueOrder(tx, op);
   if (opts.setActive) {
     tx.objectStore('meta').put({
       key: ACTIVE_PROFILE_META_KEY,
@@ -281,9 +279,9 @@ export async function renameProfile(
   const now = Date.now();
   const updated: Profile = { ...profile, name: trimmed, updatedAt: now };
   const op = profileOp(updated, now, false);
-  const tx = db.db.transaction(['profiles', 'outbox'], 'readwrite');
+  const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
   tx.objectStore('profiles').put(updated);
-  tx.objectStore('outbox').put(op);
+  putOpWithQueueOrder(tx, op);
   await txDone(tx);
   return updated;
 }
@@ -333,6 +331,7 @@ export async function deleteProfile(
     [
       'profiles',
       'outbox',
+      'meta',
       ...PROFILE_SCOPED_STORES,
       'lists',
       'listItems',
@@ -340,7 +339,7 @@ export async function deleteProfile(
     'readwrite',
   );
   tx.objectStore('profiles').put(tombstoned);
-  tx.objectStore('outbox').put(op);
+  putOpWithQueueOrder(tx, op);
   for (const { name, rows } of scoped) {
     const os = tx.objectStore(name);
     for (const row of rows) {
@@ -383,9 +382,9 @@ export async function setFamilyVisible(
     updatedAt: now,
   };
   const op = profileOp(updated, now, false);
-  const tx = db.db.transaction(['profiles', 'outbox'], 'readwrite');
+  const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
   tx.objectStore('profiles').put(updated);
-  tx.objectStore('outbox').put(op);
+  putOpWithQueueOrder(tx, op);
   await txDone(tx);
   return updated;
 }

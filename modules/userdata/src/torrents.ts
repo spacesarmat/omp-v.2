@@ -23,7 +23,7 @@ import {
   normalizeInfohash,
 } from './dedupe.js';
 import { UserDataError } from './errors.js';
-import type { UserDataStore } from './store.js';
+import { stampQueueOrders, type UserDataStore } from './store.js';
 import {
   compositeKey,
   type MediaType,
@@ -421,7 +421,7 @@ export async function upsertTorrent(
   }
 
   const tx = db.db.transaction(
-    ['torrents', 'torrentMediaLinks', 'torrentSources', 'outbox'],
+    ['torrents', 'torrentMediaLinks', 'torrentSources', 'outbox', 'meta'],
     'readwrite',
   );
   tx.objectStore('torrents').put(torrent);
@@ -431,9 +431,7 @@ export async function upsertTorrent(
   if (sourceRow !== undefined) {
     tx.objectStore('torrentSources').put(sourceRow);
   }
-  for (const op of ops) {
-    tx.objectStore('outbox').put(op);
-  }
+  stampQueueOrders(tx, ops);
   await txDone(tx);
 
   return { status, torrent, existingLinks: conflictLinks, candidates };
@@ -491,7 +489,7 @@ export async function removeTorrent(
   }
 
   const tx = db.db.transaction(
-    ['torrents', 'torrentMediaLinks', 'outbox'],
+    ['torrents', 'torrentMediaLinks', 'outbox', 'meta'],
     'readwrite',
   );
   tx.objectStore('torrents').put(tombstoned);
@@ -499,8 +497,6 @@ export async function removeTorrent(
   for (const l of links) {
     linksStore.put({ ...l, deleted: true });
   }
-  for (const op of ops) {
-    tx.objectStore('outbox').put(op);
-  }
+  stampQueueOrders(tx, ops);
   await txDone(tx);
 }

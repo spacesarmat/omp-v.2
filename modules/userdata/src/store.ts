@@ -28,10 +28,87 @@ import {
   type OutboxOp,
   type OutboxOpInput,
   type Progress,
+  type RejectedLogEntry,
+  type SyncState,
   type WatchlistItem,
 } from './types.js';
 
 const CURSOR_META_KEY = 'syncCursor';
+const SYNC_STATE_META_KEY = 'syncState';
+const REJECTED_LOG_META_KEY = 'rejectedLog';
+
+/** Rejection log cap: newest entries push the oldest ones out. */
+const REJECTED_LOG_MAX = 50;
+
+/** Device-local outbox metadata patches (wire fields are not patchable here). */
+export type OutboxOpPatch = Partial<
+  Pick<
+    OutboxOp,
+    | 'attempts'
+    | 'nextAttemptAt'
+    | 'hold'
+    | 'lastError'
+    | 'userSaved'
+    | 'baseSeq'
+    | 'consentToken'
+  >
+>;
+
+function normalizeSyncState(
+  record: { key: string; value: unknown } | undefined,
+): SyncState {
+  const value = record?.value;
+  if (typeof value === 'object' && value !== null) {
+    const v = value as { queueCounter?: unknown; recoveryBoundaries?: unknown };
+    return {
+      queueCounter: typeof v.queueCounter === 'number' ? v.queueCounter : 0,
+      recoveryBoundaries: Array.isArray(v.recoveryBoundaries)
+        ? v.recoveryBoundaries.filter((n): n is number => typeof n === 'number')
+        : [],
+    };
+  }
+  return { queueCounter: 0, recoveryBoundaries: [] };
+}
+
+/**
+ * Stamps op.queueOrder from the persistent monotonic counter and puts the op
+ * into the outbox. The meta read/write happens inside the caller's
+ * transaction, so counter values are never skipped or reused, and the order
+ * survives app restarts (spec: counter, not clocks). Every op-writing path
+ * (store + profile/torrent/mediaLink modules) MUST use this so the replay
+ * order is total and monotonic (task 3.1).
+ */
+export function putOpWithQueueOrder(tx: IDBTransaction, op: OutboxOp): void {
+  stampQueueOrders(tx, [op]);
+}
+
+/**
+ * Batch variant for transactions that queue several ops at once (e.g.
+ * torrent upsert queues a torrent op plus an optional media-link op): the
+ * counter is read once and every op receives the next value in array order.
+ */
+export function stampQueueOrders(
+  tx: IDBTransaction,
+  ops: readonly OutboxOp[],
+): void {
+  if (ops.length === 0) {
+    return;
+  }
+  const meta = tx.objectStore('meta');
+  const outbox = tx.objectStore('outbox');
+  const request = meta.get(SYNC_STATE_META_KEY);
+  request.onsuccess = () => {
+    const state = normalizeSyncState(
+      request.result as { key: string; value: unknown } | undefined,
+    );
+    for (const op of ops) {
+      state.queueCounter += 1;
+      op.queueOrder = state.queueCounter;
+      outbox.put(op);
+    }
+    meta.put({ key: SYNC_STATE_META_KEY, value: state });
+  };
+}
 
 /** Continue-watching threshold: strictly more than 2% watched (plan 2.3). */
 export const CONTINUE_MIN_POSITION_RATIO = 0.02;
@@ -142,10 +219,10 @@ export class UserDataStore {
       ...(value.dataEpoch !== undefined ? { profileDataEpoch: value.dataEpoch } : {}),
       createdAt: this.#now(),
     };
-    const tx = db.db.transaction(['progress', 'outbox'], 'readwrite');
+    const tx = db.db.transaction(['progress', 'outbox', 'meta'], 'readwrite');
     try {
       tx.objectStore('progress').put(value);
-      tx.objectStore('outbox').put(op);
+      putOpWithQueueOrder(tx, op);
     } catch (err) {
       // A request failed synchronously (e.g. invalid composite key): the
       // transaction aborts; drain it so the rejection surfaces cleanly.
@@ -171,8 +248,8 @@ export class UserDataStore {
       opId: input.opId ?? this.#randomId(),
       createdAt: input.createdAt ?? this.#now(),
     };
-    const tx = db.db.transaction('outbox', 'readwrite');
-    tx.objectStore('outbox').put(op);
+    const tx = db.db.transaction(['outbox', 'meta'], 'readwrite');
+    putOpWithQueueOrder(tx, op);
     await done(tx);
   }
 
@@ -201,6 +278,128 @@ export class UserDataStore {
       store.delete(opId);
     }
     await done(tx);
+  }
+
+  // ---------- task 3.1: sync state and outbox op metadata ----------
+
+  /** Device sync state (queue counter + recovery boundaries; persistent). */
+  async getSyncState(): Promise<SyncState> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(SYNC_STATE_META_KEY);
+    const record = await new Promise<{ key: string; value: unknown } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () => resolve(request.result as { key: string; value: unknown } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    return normalizeSyncState(record);
+  }
+
+  /**
+   * Records a recovery boundary at the recovery pull/bootstrap (spec rule
+   * 16): the boundary is the NEXT queue position, so ops with queueOrder
+   * below it were written BEFORE the recovery (pre-recovery offline edits)
+   * and ops at/after it were written after. The boundary is a persistent
+   * counter value, not a clock, and survives app restarts.
+   */
+  async recordRecoveryBoundary(): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    const meta = tx.objectStore('meta');
+    const request = meta.get(SYNC_STATE_META_KEY);
+    request.onsuccess = () => {
+      const state = normalizeSyncState(
+        request.result as { key: string; value: unknown } | undefined,
+      );
+      state.recoveryBoundaries = [...state.recoveryBoundaries, state.queueCounter + 1];
+      meta.put({ key: SYNC_STATE_META_KEY, value: state });
+    };
+    await done(tx);
+  }
+
+  /**
+   * Merges a device-local metadata patch into an outbox op. An explicit
+   * `undefined` value clears the field (e.g. releasing a hold). A missing
+   * op is a no-op (it may already have been acked).
+   */
+  async updateOutboxOp(opId: string, patch: OutboxOpPatch): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readwrite');
+    const store = tx.objectStore('outbox');
+    const request = store.get(opId);
+    request.onsuccess = () => {
+      const op = request.result as OutboxOp | undefined;
+      if (op === undefined) {
+        return;
+      }
+      const target = op as unknown as Record<string, unknown>;
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === undefined) {
+          delete target[key];
+        } else {
+          target[key] = value;
+        }
+      }
+      store.put(op);
+    };
+    await done(tx);
+  }
+
+  /**
+   * Attaches a fresh user consent token (POST /v1/sync/consent) to a held op
+   * and releases the PROFILE_VISIBLE_REQUIRES_CONSENT hold (rule 15).
+   */
+  async attachConsentToken(opId: string, token: string): Promise<void> {
+    await this.updateOutboxOp(opId, { consentToken: token, hold: undefined });
+  }
+
+  /**
+   * Explicit user resolution of a durable hold (rule 16): 'discard' removes
+   * the op; 'keep' releases the hold and marks the offline value as
+   * user-saved so later conflicts are deferred to explicit resolution
+   * instead of being overwritten silently.
+   */
+  async resolveHeldOp(opId: string, resolution: 'keep' | 'discard'): Promise<void> {
+    if (resolution === 'discard') {
+      await this.ackOps([opId]);
+      return;
+    }
+    await this.updateOutboxOp(opId, { hold: undefined, userSaved: true });
+  }
+
+  /** Appends an entry to the bounded persistent rejection log (newest first). */
+  async logRejection(entry: RejectedLogEntry): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    const meta = tx.objectStore('meta');
+    const request = meta.get(REJECTED_LOG_META_KEY);
+    request.onsuccess = () => {
+      const value = (request.result as { key: string; value: unknown } | undefined)?.value;
+      const previous = Array.isArray(value) ? (value as RejectedLogEntry[]) : [];
+      meta.put({
+        key: REJECTED_LOG_META_KEY,
+        value: [entry, ...previous].slice(0, REJECTED_LOG_MAX),
+      });
+    };
+    await done(tx);
+  }
+
+  /** The persistent rejection log, newest first (capped). */
+  async listRejectedLog(): Promise<RejectedLogEntry[]> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(REJECTED_LOG_META_KEY);
+    const record = await new Promise<{ key: string; value: unknown } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () => resolve(request.result as { key: string; value: unknown } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    const value = record?.value;
+    return Array.isArray(value) ? (value as RejectedLogEntry[]) : [];
   }
 
   /** Last applied server seq (device-local). */
@@ -255,10 +454,10 @@ export class UserDataStore {
       ...(event.dataEpoch !== undefined ? { profileDataEpoch: event.dataEpoch } : {}),
       createdAt: this.#now(),
     };
-    const tx = db.db.transaction(['history', 'outbox'], 'readwrite');
+    const tx = db.db.transaction(['history', 'outbox', 'meta'], 'readwrite');
     const history = tx.objectStore('history');
     history.put(event);
-    tx.objectStore('outbox').put(op);
+    putOpWithQueueOrder(tx, op);
     // Trim inside the transaction: getAll reflects this tx's own writes, and
     // issuing deletes from the request callback keeps the tx active.
     const listing = history.index('startedAt').getAll();

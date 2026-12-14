@@ -12,7 +12,7 @@
 import type { UserDataDatabase } from './database.js';
 import { normalizeInfohash } from './dedupe.js';
 import { UserDataError } from './errors.js';
-import type { UserDataStore } from './store.js';
+import { putOpWithQueueOrder, type UserDataStore } from './store.js';
 import { compositeKey } from './types.js';
 import type { OutboxOp, TorrentMediaLink } from './types.js';
 import type { TorrentMediaRef } from './torrents.js';
@@ -165,16 +165,17 @@ export async function linkTorrent(
           deleted: false,
         };
 
-  const tx = db.db.transaction(['torrentMediaLinks', 'outbox'], 'readwrite');
+  const tx = db.db.transaction(['torrentMediaLinks', 'outbox', 'meta'], 'readwrite');
   tx.objectStore('torrentMediaLinks').put(link);
-  tx.objectStore('outbox').put({
+  const linkOp = {
     opId: randomId(),
     entity: 'torrentMediaLinks',
     entityKey: linkKey(link),
     fields: { ...link },
     intent: 'add',
     createdAt: ts,
-  } satisfies OutboxOp);
+  } satisfies OutboxOp;
+  putOpWithQueueOrder(tx, linkOp);
   await txDone(tx);
 
   return link;
@@ -239,15 +240,16 @@ export async function unlinkTorrent(
   }
   const tombstoned: TorrentMediaLink = { ...existing, deleted: true };
 
-  const tx = db.db.transaction(['torrentMediaLinks', 'outbox'], 'readwrite');
+  const tx = db.db.transaction(['torrentMediaLinks', 'outbox', 'meta'], 'readwrite');
   tx.objectStore('torrentMediaLinks').put(tombstoned);
-  tx.objectStore('outbox').put({
+  const unlinkOp = {
     opId: randomId(),
     entity: 'torrentMediaLinks',
     entityKey: linkKey(tombstoned),
     fields: { ...tombstoned },
     deleted: true,
     createdAt: ts,
-  } satisfies OutboxOp);
+  } satisfies OutboxOp;
+  putOpWithQueueOrder(tx, unlinkOp);
   await txDone(tx);
 }
