@@ -113,10 +113,14 @@ android {
             // module's build.gradle (apps/mobile/android/app): four levels up
             // reaches the repo root, then core/rust/bindings/kotlin.
             java.srcDirs += "../../../../core/rust/bindings/kotlin"
-            // jniLibs: AGP's default source dir is already src/main/jniLibs, which
-            // is where the libomp_ffi.so artifact is copied (see
-            // core/rust/build-android-ffi.ps1); no extra srcDir is needed. The
-            // directory is gitignored (binary .so artifacts are not committed).
+            // jniLibs: AGP's default source dir is already src/main/jniLibs; no
+            // extra srcDir is needed. NOTE: core/rust/build-android-ffi.ps1 only
+            // BUILDS libomp_ffi.so (into core/rust/target/<abi>/<profile>/) and
+            // checks that it exists — it does NOT copy the artifact. Copy
+            // libomp_ffi.so manually to src/main/jniLibs/arm64-v8a/ before
+            // assembling the APK, or the first engine call fails at runtime (the
+            // generated bindings load the library through JNA Native.register).
+            // The directory is gitignored (binary .so artifacts are not committed).
         }
     }
 }

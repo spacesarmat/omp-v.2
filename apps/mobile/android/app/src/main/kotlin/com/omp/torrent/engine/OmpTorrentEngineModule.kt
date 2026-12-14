@@ -83,7 +83,45 @@ class OmpTorrentEngineModule(reactContext: ReactApplicationContext) :
      */
     private val engine: RustEngine by lazy {
         ensureNativeLibraryLoaded()
-        RustEngine()
+        RustEngine().also { engineCreated = true }
+    }
+
+    /**
+     * Whether [engine] has been constructed. Guards [invalidate] so module
+     * invalidation never forces the lazy engine into existence (CodeRabbit
+     * PR #28): teardown releases an already-created engine, it does not create
+     * one.
+     */
+    @Volatile private var engineCreated = false
+
+    /**
+     * Releases the native engine when React Native invalidates this module
+     * (e.g. a JS reload), so a replacement module cannot allocate a second
+     * runtime before the first is cleaned up. The generated UniFFI bindings
+     * otherwise fall back to JNA's GC-driven cleaner, which does not run at
+     * invalidation (CodeRabbit PR #28). The lazy [engine] is only touched when
+     * it was already constructed; stop is best-effort (the engine may be
+     * stopped or never initialized) and close always runs to release the
+     * native resources.
+     */
+    override fun invalidate() {
+        if (engineCreated) {
+            try {
+                engine.stop()
+            } catch (_: FfiException) {
+                // Best-effort: engine already stopped or never initialized.
+            } catch (_: RuntimeException) {
+                // Best-effort teardown.
+            }
+            try {
+                engine.close()
+            } catch (_: FfiException) {
+                // Best-effort release.
+            } catch (_: RuntimeException) {
+                // Best-effort release.
+            }
+        }
+        super.invalidate()
     }
 
     // --- TurboModule surface (1:1 with the TS Codegen spec) -----------------
