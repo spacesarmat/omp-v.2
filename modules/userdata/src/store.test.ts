@@ -402,3 +402,77 @@ describe('UserDataStore (write-time profile epoch stamping)', () => {
     expect(ops[0]?.profileDataEpoch).toBeUndefined();
   });
 });
+
+// ---- rule-16 tombstone cleanup (CodeRabbit Minor, PR #41) ----
+//
+// After a pull run CONFIRMS a profile is terminally deleted, its pre-pull
+// progress/history ops are removed from the outbox (the profile is gone; its
+// unsynced data is never revived). Ops written after the pull started and
+// ops of other entities/profiles stay; a restored (revived / wipe-marker)
+// profile keeps everything for the explicit keep/discard choice.
+
+describe('UserDataStore (rule-16 tombstone cleanup)', () => {
+  let store: UserDataStore;
+
+  beforeEach(async () => {
+    store = new UserDataStore({ factory: new IDBFactory(), now: () => 1 });
+    await store.init('acc1');
+  });
+
+  async function putOutboxOp(row: Record<string, unknown>): Promise<void> {
+    const tx = store.database.db.transaction('outbox', 'readwrite');
+    tx.objectStore('outbox').put(row);
+    await txDone(tx);
+  }
+
+  async function putProfile(row: Record<string, unknown>): Promise<void> {
+    const tx = store.database.db.transaction('profiles', 'readwrite');
+    tx.objectStore('profiles').put(row);
+    await txDone(tx);
+  }
+
+  it('deleteProfileOpsForConfirmedDeletion removes only pre-threshold progress/history ops of the profile', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: { profileId: 'p1' } }); // queueOrder 1
+    await store.enqueue({ entity: 'history', entityKey: 'ev-1', fields: { profileId: 'p1' } }); // queueOrder 2
+    await store.enqueue({ entity: 'progress', entityKey: 'k2', fields: { profileId: 'p2' } }); // queueOrder 3
+    await store.enqueue({ entity: 'watchlist', entityKey: 'w1', fields: { profileId: 'p1' } }); // queueOrder 4
+    await putOutboxOp({
+      opId: 'op-late',
+      entity: 'progress',
+      entityKey: 'k3',
+      fields: { profileId: 'p1' },
+      queueOrder: 99, // written after the pull started: kept
+      createdAt: 1,
+    });
+
+    const removed = await store.deleteProfileOpsForConfirmedDeletion('p1', 5);
+
+    expect(removed).toBe(2);
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops.map((op) => op.queueOrder)).toEqual([3, 4, 99]);
+  });
+
+  it('isProfileDeleted distinguishes missing, tombstone, and live rows', async () => {
+    expect(await store.isProfileDeleted('p-missing')).toBe(true); // never seen locally
+
+    await putProfile({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      deleted: true,
+    });
+    expect(await store.isProfileDeleted('p1')).toBe(true); // tombstone
+
+    await putProfile({
+      profileId: 'p2',
+      kind: 'adult',
+      name: 'P2',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    expect(await store.isProfileDeleted('p2')).toBe(false); // live (restore flow keeps ops)
+  });
+});

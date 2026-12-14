@@ -553,3 +553,160 @@ describe('pull deletion observation (rule 16 stamp guard)', () => {
     expect(await store.listRecoveryObservedProfiles()).toEqual(new Set(['p1', 'p2']));
   });
 });
+
+// ---- stale bootstrap rejection + rule-16 tombstone cleanup (CodeRabbit PR #41) ----
+//
+// Major: a bootstrap snapshot whose cursor is behind the committed cursor is
+// stale (another sync consumer already committed newer pages); applying it
+// would pair old rows with the newer cursor and the next pull would skip the
+// newer revisions (including deletions). It is rejected untouched.
+// Minor: after full pagination, a profile that STILL reads as deleted gets its
+// pre-pull progress/history ops removed from the outbox (the profile is gone;
+// its unsynced data is never revived); ops written during/after the pull and
+// revived/wipe-marker profiles keep theirs for the explicit keep/discard choice.
+
+function activityOp(profileId: string): Record<string, unknown> {
+  return {
+    profileId,
+    mediaType: 'movie',
+    tmdbId: 550,
+    season: 0,
+    episode: 0,
+    positionMs: 1,
+    durationMs: 10,
+    completed: false,
+    updatedAt: 1,
+  };
+}
+
+describe('pull stale-bootstrap rejection and tombstone cleanup', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+  let api: FakeSyncApi;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    store = new UserDataStore({ factory });
+    await store.init('acc1');
+    api = createFakeApi();
+  });
+
+  it('a stale bootstrap snapshot (cursor behind the committed one) is rejected untouched', async () => {
+    api.pullResponses.push({
+      changes: [watchlistChange(550, 10, 7)],
+      nextCursor: 10,
+      hasMore: false,
+    });
+    await pullPending(api, store);
+    expect(await store.getCursor()).toBe(10);
+
+    // Server demands resync but delivers an OLDER snapshot (delayed request).
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'cursor below retained_seq');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [watchlistRow(999, 1)] }, // stale rows, older cursor
+      cursor: 4,
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(false);
+    expect(await store.getCursor()).toBe(10); // cursor untouched
+    expect(await readAll<WatchlistItem>(store, 'watchlist')).toEqual([watchlistRow(550, 10)]);
+  });
+
+  it('confirmed tombstone: pre-pull progress/history ops are removed from the outbox', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') });
+    await store.enqueue({
+      entity: 'history',
+      entityKey: 'ev-1',
+      fields: { eventId: 'ev-1', ...activityOp('p1'), startedAt: 1, deviceId: 'dev-1' },
+    });
+
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('cleanup is profile-scoped: another profile pending op survives', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'k2', fields: activityOp('p2') });
+
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]?.fields['profileId']).toBe('p2');
+  });
+
+  it('ops written after the pull started survive the tombstone cleanup', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') });
+    // An op queued during/after the pull (higher queueOrder) stays held.
+    await putRow(store, 'outbox', {
+      opId: 'op-late',
+      entity: 'progress',
+      entityKey: 'k-late',
+      fields: activityOp('p1'),
+      queueOrder: 99,
+      createdAt: 1,
+    });
+
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]?.opId).toBe('op-late');
+  });
+
+  it('a revived profile keeps its pending ops (restore flow, no deletion)', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') });
+
+    api.pullResponses.push({
+      changes: [
+        profileChange('p1', 1, { deleted: true }),
+        profileChange('p1', 2, { deleted: false, dataEpoch: 'epoch-2' }),
+      ],
+      nextCursor: 2,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1); // kept for the explicit keep/discard choice
+  });
+
+  it('a wipe-marker (restored) profile keeps its pending ops', async () => {
+    await store.enqueue({
+      entity: 'history',
+      entityKey: 'ev-1',
+      fields: { eventId: 'ev-1', ...activityOp('p1'), startedAt: 1, deviceId: 'dev-1' },
+    });
+
+    api.pullResponses.push({
+      changes: [profileChange('p1', 1, { dataEpoch: 'epoch-2', progressHistoryWiped: true })],
+      nextCursor: 1,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+});

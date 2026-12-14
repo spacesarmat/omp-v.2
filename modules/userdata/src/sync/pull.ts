@@ -26,6 +26,7 @@
 import { UserDataError } from '../errors.js';
 import {
   markProfilesRecoveryObservedInTx,
+  readCursorInTx,
   recordRecoveryBoundaryInTx,
   setCursorInTx,
   type UserDataStore,
@@ -272,12 +273,22 @@ function putTorrentRevision(tx: IDBTransaction, row: Record<string, unknown>): v
  *   progress/history rows are PHYSICALLY deleted (the server purged them -
  *   privacy) and activeProfileId is cleared when it points at the deleted
  *   profile. Cancelled if a later change on the same page revives it.
+ * - `deletedProfiles` lists the profiles this page delivered as tombstones;
+ *   pullPending confirms them after full pagination and runs the rule-16
+ *   outbox cleanup for profiles that are STILL deleted (CodeRabbit Minor,
+ *   PR #41).
  */
 async function applyPullPage(
   store: UserDataStore,
   changes: readonly PullChange[],
   nextCursor: number,
-): Promise<{ applied: number; skipped: number; invalidDropped: number; cursor: number }> {
+): Promise<{
+  applied: number;
+  skipped: number;
+  invalidDropped: number;
+  cursor: number;
+  deletedProfiles: string[];
+}> {
   const cursorBefore = await store.getCursor();
   const fresh = changes.filter((change) => change.seq > cursorBefore);
   const skipped = changes.length - fresh.length;
@@ -304,6 +315,7 @@ async function applyPullPage(
   // instead of being auto-stamped with a restored epoch (CodeRabbit Major,
   // PR #41; spec: «если удаление обнаружено ... автоматически не штампуются»).
   const recoveryObserved = new Set<string>();
+  const deletedProfiles: string[] = [];
   for (const change of valid) {
     if (change.entity !== 'profile') {
       continue;
@@ -311,6 +323,9 @@ async function applyPullPage(
     const profileId = profileIdOf(change);
     if (profileId === undefined || profileId === FAMILY_PROFILE_ID) {
       continue;
+    }
+    if (change.deleted === true) {
+      deletedProfiles.push(profileId);
     }
     if (change.deleted === true || change.fields['progressHistoryWiped'] === true) {
       recoveryObserved.add(profileId);
@@ -373,7 +388,7 @@ async function applyPullPage(
   setCursorInTx(tx, cursor);
   await done(tx);
 
-  return { applied: valid.length, skipped, invalidDropped, cursor };
+  return { applied: valid.length, skipped, invalidDropped, cursor, deletedProfiles };
 }
 
 /**
@@ -390,70 +405,89 @@ async function applyPullPage(
  * transaction first and the marker is re-applied to the matching snapshot
  * row. A torrent absent from the snapshot is cleared like everything else
  * (no row left to confirm).
+ *
+ * Stale-snapshot guard (CodeRabbit Major, PR #41): the committed cursor is
+ * read INSIDE the replacement transaction and compared with the snapshot's
+ * cursor. A snapshot older than the committed cursor is stale - another sync
+ * consumer already committed newer pages - and replacing the rows with it
+ * would pair old rows with the newer cursor, so the next pull would skip the
+ * newer revisions (including deletions). A stale snapshot is REJECTED
+ * untouched (the transaction commits with reads only) and the caller keeps
+ * the current cursor; the device re-pulls from it.
+ *
+ * Returns true when the snapshot was applied, false when rejected as stale.
  */
 async function applyBootstrap(
   store: UserDataStore,
   response: BootstrapResponse,
-): Promise<void> {
-  const cursorBefore = await store.getCursor();
+): Promise<boolean> {
   const stores = [...EXPORT_STORES, 'meta'];
   const tx = store.database.db.transaction(stores, 'readwrite');
+  let applied = false;
 
-  // Read the current torrents FIRST (same transaction), then clear + write
-  // the snapshot + cursor in the request's onsuccess. Every request is
-  // queued synchronously or from an earlier request's success callback, so
-  // the transaction stays alive until done(tx) resolves; an errored read
-  // aborts the transaction loudly (nothing is replaced).
-  const existingRequest = tx.objectStore('torrents').getAll();
-  existingRequest.onsuccess = () => {
-    const conflicted = new Set<string>();
-    for (const row of existingRequest.result as Array<Record<string, unknown>>) {
-      if (row['metadataConflict'] === true && typeof row['infohash'] === 'string') {
-        conflicted.add(row['infohash']);
-      }
+  // The cursor read runs first, inside the transaction; every later request
+  // is issued from its success callback, so the transaction stays alive until
+  // done(tx) resolves; an errored read aborts the transaction loudly
+  // (nothing is replaced).
+  readCursorInTx(tx, (cursorBefore) => {
+    if (response.cursor < cursorBefore) {
+      return; // stale snapshot: no further requests -> tx commits empty
     }
-    // Replacement: clear every syncable store, then write the snapshot.
-    for (const name of EXPORT_STORES) {
-      tx.objectStore(name).clear();
-    }
-    for (const [name, rows] of Object.entries(response.snapshot)) {
-      if (!EXPORT_STORES.includes(name)) {
-        continue; // unknown store: schema drift, skip (never fail sync over it)
-      }
-      const os = tx.objectStore(name);
-      for (const row of rows) {
-        os.put(
-          name === 'torrents' &&
-            row['metadataConflict'] !== true &&
-            typeof row['infohash'] === 'string' &&
-            conflicted.has(row['infohash'])
-            ? { ...row, metadataConflict: true }
-            : row,
-        );
-      }
-    }
-    const cursor = Math.max(cursorBefore, response.cursor);
-    // Rule-16 observation: tombstone / wipe-marker rows inside the snapshot
-    // mark the profile recovery-observed (the deletion was observed by this
-    // device): pre-deletion epoch-less ops stay held for explicit resolution.
-    const observed = new Set<string>();
-    const snapshotProfiles = response.snapshot['profiles'];
-    if (Array.isArray(snapshotProfiles)) {
-      for (const row of snapshotProfiles) {
-        const profileId = row['profileId'];
-        if (typeof profileId !== 'string' || profileId === '' || profileId === FAMILY_PROFILE_ID) {
-          continue;
-        }
-        if (row['deleted'] === true || row['progressHistoryWiped'] === true) {
-          observed.add(profileId);
+    // Read the current torrents FIRST (same transaction), then clear + write
+    // the snapshot + cursor in the request's onsuccess.
+    const existingRequest = tx.objectStore('torrents').getAll();
+    existingRequest.onsuccess = () => {
+      const conflicted = new Set<string>();
+      for (const row of existingRequest.result as Array<Record<string, unknown>>) {
+        if (row['metadataConflict'] === true && typeof row['infohash'] === 'string') {
+          conflicted.add(row['infohash']);
         }
       }
-    }
-    markProfilesRecoveryObservedInTx(tx, [...observed]);
-    setCursorInTx(tx, cursor);
-    recordRecoveryBoundaryInTx(tx);
-  };
+      // Replacement: clear every syncable store, then write the snapshot.
+      for (const name of EXPORT_STORES) {
+        tx.objectStore(name).clear();
+      }
+      for (const [name, rows] of Object.entries(response.snapshot)) {
+        if (!EXPORT_STORES.includes(name)) {
+          continue; // unknown store: schema drift, skip (never fail sync over it)
+        }
+        const os = tx.objectStore(name);
+        for (const row of rows) {
+          os.put(
+            name === 'torrents' &&
+              row['metadataConflict'] !== true &&
+              typeof row['infohash'] === 'string' &&
+              conflicted.has(row['infohash'])
+              ? { ...row, metadataConflict: true }
+              : row,
+          );
+        }
+      }
+      const cursor = Math.max(cursorBefore, response.cursor);
+      // Rule-16 observation: tombstone / wipe-marker rows inside the snapshot
+      // mark the profile recovery-observed (the deletion was observed by this
+      // device): pre-deletion epoch-less ops stay held for explicit resolution.
+      const observed = new Set<string>();
+      const snapshotProfiles = response.snapshot['profiles'];
+      if (Array.isArray(snapshotProfiles)) {
+        for (const row of snapshotProfiles) {
+          const profileId = row['profileId'];
+          if (typeof profileId !== 'string' || profileId === '' || profileId === FAMILY_PROFILE_ID) {
+            continue;
+          }
+          if (row['deleted'] === true || row['progressHistoryWiped'] === true) {
+            observed.add(profileId);
+          }
+        }
+      }
+      markProfilesRecoveryObservedInTx(tx, [...observed]);
+      setCursorInTx(tx, cursor);
+      recordRecoveryBoundaryInTx(tx);
+      applied = true;
+    };
+  });
   await done(tx);
+  return applied;
 }
 
 /**
@@ -468,6 +502,15 @@ export async function pullPending(
   options: PullPendingOptions = {},
 ): Promise<PullOutcome> {
   const limit = options.limit ?? DEFAULT_PULL_LIMIT;
+  // Rule-16 tombstone-cleanup threshold (CodeRabbit Minor, PR #41): the queue
+  // counter at the START of this run. Progress/history ops of profiles whose
+  // deletion is confirmed after full pagination are removed from the outbox
+  // only when they were queued at or before this counter (written before the
+  // pull); ops written during/after the run stay for the explicit keep/discard
+  // choice (spec: «op'и, записанные после начала первого pull ... очисткой не
+  // удаляются»).
+  const queueOrderBefore = (await store.getSyncState()).queueCounter;
+  const deletedProfiles = new Set<string>();
   const outcome: PullOutcome = {
     rounds: 0,
     applied: 0,
@@ -487,9 +530,8 @@ export async function pullPending(
       }
       // Rule 6: the cursor is below retained_seq -> full bootstrap once.
       const snapshot = await api.bootstrap();
-      await applyBootstrap(store, snapshot);
+      outcome.resynced = await applyBootstrap(store, snapshot);
       outcome.rounds += 1;
-      outcome.resynced = true;
       outcome.cursor = await store.getCursor();
       return outcome;
     }
@@ -499,9 +541,35 @@ export async function pullPending(
     outcome.skipped += page.skipped;
     outcome.invalidDropped += page.invalidDropped;
     outcome.cursor = page.cursor;
+    for (const profileId of page.deletedProfiles) {
+      deletedProfiles.add(profileId);
+    }
     if (!response.hasMore || response.changes.length === 0) {
+      // Pagination complete: run the rule-16 tombstone cleanup (only profiles
+      // that are STILL deleted after the full pagination are cleaned).
+      await cleanConfirmedDeletions(store, deletedProfiles, queueOrderBefore);
       return outcome;
     }
   }
   return outcome;
+}
+
+/**
+ * Rule-16 tombstone cleanup after pagination completes (CodeRabbit Minor,
+ * PR #41): for each profile delivered as a tombstone during this run, the
+ * local row state is the confirmation - a revival delivered on any page (or
+ * the wipe-marker restore flow) leaves the row alive, so the profile's
+ * pending ops are KEPT for the explicit keep/discard choice; a profile that
+ * still reads as deleted gets its pre-pull progress/history ops removed.
+ */
+async function cleanConfirmedDeletions(
+  store: UserDataStore,
+  deletedProfiles: ReadonlySet<string>,
+  queueOrderBefore: number,
+): Promise<void> {
+  for (const profileId of deletedProfiles) {
+    if (await store.isProfileDeleted(profileId)) {
+      await store.deleteProfileOpsForConfirmedDeletion(profileId, queueOrderBefore);
+    }
+  }
 }

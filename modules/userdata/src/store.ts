@@ -169,6 +169,26 @@ export function setCursorInTx(tx: IDBTransaction, seq: number): void {
 }
 
 /**
+ * Reads the sync cursor INSIDE the caller's transaction and hands it to
+ * `onValue` from the request callback (chain further requests from that
+ * callback to keep the transaction alive; an errored read propagates to the
+ * transaction and aborts it loudly). Used to compare a bootstrap snapshot's
+ * cursor against the committed cursor atomically with the replacement, so a
+ * stale snapshot can be rejected instead of pairing old rows with a newer
+ * cursor (CodeRabbit Major, PR #41).
+ */
+export function readCursorInTx(
+  tx: IDBTransaction,
+  onValue: (cursor: number) => void,
+): void {
+  const request = tx.objectStore('meta').get(CURSOR_META_KEY);
+  request.onsuccess = () => {
+    const row = request.result as { key: string; value?: unknown } | undefined;
+    onValue(typeof row?.value === 'number' ? row.value : 0);
+  };
+}
+
+/**
  * Records a recovery boundary inside the caller's transaction (the
  * transaction MUST include the 'meta' store). Bootstrap uses this so the
  * boundary, the replaced snapshot and the cursor commit together.
@@ -527,6 +547,61 @@ export class UserDataStore {
       return true;
     }
     return profile?.['progressHistoryWiped'] === true;
+  }
+
+  /**
+   * True when the profile is terminally deleted: the row is missing or a
+   * tombstone. A restored (revived) row - including one carrying the wipe
+   * marker `progressHistoryWiped` - returns false: its pending ops go through
+   * the explicit keep/discard (STALE_EPOCH) flow instead of the tombstone
+   * cleanup (spec rule 16: «если профиль восстановлен (wipe-маркер) -
+   * pending progress/history op'и профиля удерживаются и не удаляются»).
+   */
+  async isProfileDeleted(profileId: string): Promise<boolean> {
+    const db = this.database;
+    const tx = db.db.transaction('profiles', 'readonly');
+    const request = tx.objectStore('profiles').get(profileId);
+    const profile = await new Promise<Profile | undefined>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as Profile | undefined);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    return profile === undefined || profile.deleted === true;
+  }
+
+  /**
+   * Rule-16 tombstone cleanup (CodeRabbit Minor, PR #41): after a pull run
+   * CONFIRMS a profile is terminally deleted (still a tombstone after full
+   * pagination), removes its pending progress/history ops that were queued at
+   * or before `maxQueueOrder` - the ops written BEFORE the confirming pull
+   * started (the profile is deleted; its unsynced data is never revived).
+   * Ops written during/after the pull stay in the outbox for the explicit
+   * keep/discard choice (spec: «op'и, записанные после начала первого pull
+   * ... очисткой не удаляются»). Returns the number of removed ops.
+   */
+  async deleteProfileOpsForConfirmedDeletion(
+    profileId: string,
+    maxQueueOrder: number,
+  ): Promise<number> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readwrite');
+    const os = tx.objectStore('outbox');
+    let removed = 0;
+    const request = os.getAll();
+    request.onsuccess = () => {
+      for (const op of request.result as OutboxOp[]) {
+        if (
+          (op.entity === 'progress' || op.entity === 'history') &&
+          op.fields['profileId'] === profileId &&
+          (op.queueOrder ?? Number.POSITIVE_INFINITY) <= maxQueueOrder
+        ) {
+          os.delete(op.opId);
+          removed += 1;
+        }
+      }
+    };
+    await done(tx);
+    return removed;
   }
 
   #observedSet(row: { key: string; value?: unknown } | undefined): Set<string> {
