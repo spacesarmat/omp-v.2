@@ -191,9 +191,15 @@ jobs:
       # cache (~/.gradle/caches), which a fresh runner otherwise fetches from
       # scratch on every run — the baseline log of run 49216046713 shows the
       # gradle-9.4.1-bin.zip download inside the 203 s "Build debug APK"
-      # step (96% of the job's 211 s). Compilation itself still runs; a
-      # Gradle build cache (--build-cache) is a separate follow-up pending
-      # correctness checks against the git-ignored codegen artifacts.
+      # step (96% of the job's 211 s). That entry also persists the Gradle
+      # build cache (~/.gradle/caches/build-cache-1), so `--build-cache`
+      # below reuses compiled task outputs across runs. Safe vs the
+      # git-ignored src/generated codegen: assembleDebug builds the debug
+      # (debuggable) variant, for which the RN gradle plugin does not
+      # register the metro bundle task, so no gradle task consumes those
+      # artifacts; the cached tasks fingerprint tracked inputs only
+      # (verified locally: warm run 24 tasks FROM-CACHE, and perturbing a
+      # git-ignored generated file changed no cache key).
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -220,4 +226,4 @@ jobs:
 
       - name: Build debug APK
         working-directory: apps/mobile/android
-        run: ./gradlew assembleDebug --console=plain
+        run: ./gradlew assembleDebug --console=plain --build-cache
