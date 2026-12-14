@@ -13,9 +13,24 @@
 
 import { openUserDataDatabase, type UserDataDatabase } from './database.js';
 import { UserDataError } from './errors.js';
-import { progressKey, type Cursor, type OutboxOp, type OutboxOpInput, type Progress } from './types.js';
+import {
+  progressKey,
+  type ContinueItem,
+  type Cursor,
+  type HistoryEvent,
+  type HistoryPage,
+  type OutboxOp,
+  type OutboxOpInput,
+  type Progress,
+} from './types.js';
 
 const CURSOR_META_KEY = 'syncCursor';
+
+/** Continue-watching threshold: strictly more than 2% watched (plan 2.3). */
+export const CONTINUE_MIN_POSITION_RATIO = 0.02;
+
+/** History retention cap; oldest events are trimmed first (plan 2.3). */
+export const DEFAULT_HISTORY_MAX_EVENTS = 5000;
 
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -32,12 +47,15 @@ export interface UserDataStoreOptions {
   now?: () => number;
   /** Op id generator; injectable for deterministic tests. */
   randomId?: () => string;
+  /** History retention cap; default DEFAULT_HISTORY_MAX_EVENTS (5000). */
+  historyMaxEvents?: number;
 }
 
 export class UserDataStore {
   readonly #factory: IDBFactory;
   readonly #now: () => number;
   readonly #randomId: () => string;
+  readonly #historyMaxEvents: number;
   #database?: UserDataDatabase;
 
   constructor(opts: UserDataStoreOptions) {
@@ -46,6 +64,8 @@ export class UserDataStore {
     }
     this.#factory = opts.factory;
     this.#now = opts.now ?? (() => Date.now());
+    this.#historyMaxEvents =
+      opts.historyMaxEvents ?? DEFAULT_HISTORY_MAX_EVENTS;
     this.#randomId =
       opts.randomId ??
       (() => {
@@ -179,4 +199,128 @@ export class UserDataStore {
     tx.objectStore('meta').put({ key: CURSOR_META_KEY, value: seq });
     await done(tx);
   }
+
+  // ---------- task 2.3: continue watching and history ----------
+
+  /**
+   * Appends a history event and queues its sync op atomically, then trims
+   * the store to `historyMaxEvents` (oldest first) IN THE SAME transaction —
+   * a failed write leaves neither event nor op, and trimming never races the
+   * append. Progress aggregates live in a separate store and are untouched.
+   */
+  async addHistory(event: HistoryEvent): Promise<void> {
+    const db = this.database;
+    if (typeof event?.eventId !== 'string' || event.eventId.trim() === '') {
+      throw new UserDataError('INVALID_INPUT', 'history event requires an eventId');
+    }
+    if (typeof event?.profileId !== 'string' || event.profileId.trim() === '') {
+      throw new UserDataError('INVALID_INPUT', 'history event requires a profileId');
+    }
+    const op: OutboxOp = {
+      opId: this.#randomId(),
+      entity: 'history',
+      entityKey: event.eventId,
+      fields: { ...event },
+      ...(event.dataEpoch !== undefined ? { profileDataEpoch: event.dataEpoch } : {}),
+      createdAt: this.#now(),
+    };
+    const tx = db.db.transaction(['history', 'outbox'], 'readwrite');
+    const history = tx.objectStore('history');
+    history.put(event);
+    tx.objectStore('outbox').put(op);
+    // Trim inside the transaction: getAll reflects this tx's own writes, and
+    // issuing deletes from the request callback keeps the tx active.
+    const listing = history.index('startedAt').getAll();
+    listing.onsuccess = () => {
+      const excess = listing.result.length - this.#historyMaxEvents;
+      if (excess > 0) {
+        const doomed = (listing.result as HistoryEvent[])
+          .slice(0, excess)
+          .map((e) => e.eventId);
+        for (const eventId of doomed) {
+          history.delete(eventId);
+        }
+      }
+    };
+    await done(tx);
+  }
+
+  /**
+   * "Продолжить просмотр": progress records with positionMs > 2% of
+   * durationMs and completed = false. Series collapse to their latest
+   * eligible episode; results sort by updatedAt desc.
+   */
+  async listContinueWatching(limit: number): Promise<ContinueItem[]> {
+    const db = this.database;
+    const tx = db.db.transaction('progress', 'readonly');
+    const request = tx.objectStore('progress').getAll();
+    const rows = await new Promise<Progress[]>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as Progress[]);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+
+    const eligible = rows.filter(
+      (p) =>
+        p.durationMs > 0 &&
+        !p.completed &&
+        p.positionMs > p.durationMs * CONTINUE_MIN_POSITION_RATIO,
+    );
+    const best = new Map<string, Progress>();
+    for (const p of eligible) {
+      const key = `${p.profileId}|${p.mediaType}|${String(p.tmdbId)}`;
+      const current = best.get(key);
+      if (current === undefined || isLaterEpisode(p, current)) {
+        best.set(key, p);
+      }
+    }
+    return [...best.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, limit)
+      .map((p) => ({ ...p }));
+  }
+
+  /**
+   * History newest-first. `page` is a startedAt cursor (exclusive; 0 = from
+   * the newest); `nextCursor` continues the walk and is null on the last
+   * page. History is capped (historyMaxEvents), so an indexed scan is
+   * bounded and deterministic.
+   */
+  async listHistory(page: Cursor, limit: number): Promise<HistoryPage> {
+    const db = this.database;
+    const tx = db.db.transaction('history', 'readonly');
+    const request = tx.objectStore('history').index('startedAt').getAll();
+    const rows = await new Promise<HistoryEvent[]>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as HistoryEvent[]);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+
+    const sorted = [...rows].sort(
+      (a, b) =>
+        b.startedAt - a.startedAt ||
+        (a.eventId < b.eventId ? 1 : a.eventId > b.eventId ? -1 : 0),
+    );
+    const filtered = page > 0 ? sorted.filter((e) => e.startedAt < page) : sorted;
+    const slice = filtered.slice(0, limit);
+    const hasMore = filtered.length > slice.length;
+    return {
+      events: slice.map((e) => ({ ...e })),
+      nextCursor:
+        hasMore && slice.length > 0
+          ? slice[slice.length - 1]!.startedAt
+          : null,
+    };
+  }
+}
+
+/** Latest episode wins for series; ties fall back to updatedAt. */
+function isLaterEpisode(candidate: Progress, current: Progress): boolean {
+  if (candidate.season !== current.season) {
+    return candidate.season > current.season;
+  }
+  if (candidate.episode !== current.episode) {
+    return candidate.episode > current.episode;
+  }
+  return candidate.updatedAt > current.updatedAt;
 }

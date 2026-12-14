@@ -2,7 +2,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { UserDataStore } from './store.js';
 import type { UserDataDatabase } from './database.js';
-import type { OutboxOp, Progress } from './types.js';
+import type { HistoryEvent, OutboxOp, Progress } from './types.js';
 
 const PROGRESS: Progress = {
   profileId: 'p1',
@@ -141,5 +141,120 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
   it('putProgress before init() is rejected with a clear error', async () => {
     const fresh = new UserDataStore({ factory, now: () => 1 });
     await expect(fresh.putProgress(PROGRESS)).rejects.toThrow(/init/i);
+  });
+});
+
+// ---------- task 2.3: continue watching and history ----------
+
+function histEvent(n: number, over: Partial<HistoryEvent> = {}): HistoryEvent {
+  return {
+    eventId: `ev-${String(n)}`,
+    profileId: 'p1',
+    mediaType: 'movie',
+    tmdbId: 550,
+    season: 0,
+    episode: 0,
+    positionMs: 1000,
+    durationMs: 100000,
+    completed: false,
+    startedAt: 1733900000000 + n,
+    deviceId: 'dev-1',
+    dataEpoch: 'epoch-1',
+    ...over,
+  };
+}
+
+function progressOver(over: Partial<Progress>): Progress {
+  return { ...PROGRESS, ...over };
+}
+
+describe('UserDataStore (task 2.3: continue watching and history)', () => {
+  let store: UserDataStore;
+
+  beforeEach(async () => {
+    const factory = new IDBFactory();
+    let seq = 0;
+    store = new UserDataStore({ factory, now: () => (seq += 1000) });
+    await store.init('acc1');
+  });
+
+  it('continue watching includes movies past 2% and excludes completed or tiny positions', async () => {
+    await store.putProgress(progressOver({ tmdbId: 1, durationMs: 100000, positionMs: 5000 })); // 5% -> in
+    await store.putProgress(progressOver({ tmdbId: 2, durationMs: 100000, completed: true, positionMs: 5000 })); // completed -> out
+    await store.putProgress(progressOver({ tmdbId: 3, durationMs: 100000, positionMs: 1000 })); // 1% -> out
+    const items = await store.listContinueWatching(10);
+    expect(items.map((i) => i.tmdbId)).toEqual([1]);
+  });
+
+  it('continue watching treats exactly 2% as not started enough (strict >)', async () => {
+    await store.putProgress(progressOver({ tmdbId: 4, positionMs: 2000, durationMs: 100000 })); // exactly 2% -> out
+    expect(await store.listContinueWatching(10)).toEqual([]);
+  });
+
+  it('series continue watching returns the latest eligible episode', async () => {
+    const tv = { mediaType: 'tv' as const, tmdbId: 1399, profileId: 'p1', durationMs: 100000 };
+    await store.putProgress(progressOver({ ...tv, season: 1, episode: 1, positionMs: 5000, updatedAt: 100 }));
+    await store.putProgress(progressOver({ ...tv, season: 1, episode: 2, positionMs: 5000, updatedAt: 200 }));
+    await store.putProgress(progressOver({ ...tv, season: 1, episode: 3, completed: true, updatedAt: 300 })); // completed -> skipped
+    await store.putProgress(progressOver({ ...tv, season: 2, episode: 1, positionMs: 500, updatedAt: 400 })); // 0.5% -> not eligible
+    const items = await store.listContinueWatching(10);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.season).toBe(1);
+    expect(items[0]?.episode).toBe(2);
+  });
+
+  it('continue watching is sorted by updatedAt desc and respects the limit', async () => {
+    await store.putProgress(progressOver({ tmdbId: 1, durationMs: 100000, positionMs: 5000, updatedAt: 100 }));
+    await store.putProgress(progressOver({ tmdbId: 2, durationMs: 100000, positionMs: 5000, updatedAt: 300 }));
+    await store.putProgress(progressOver({ tmdbId: 3, durationMs: 100000, positionMs: 5000, updatedAt: 200 }));
+    const items = await store.listContinueWatching(2);
+    expect(items.map((i) => i.tmdbId)).toEqual([2, 3]);
+  });
+
+  it('addHistory writes the event and its outbox op atomically', async () => {
+    const event = histEvent(1);
+    await store.addHistory(event);
+    expect(await readAll(store.database, 'history')).toEqual([event]);
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]?.entity).toBe('history');
+    expect(ops[0]?.entityKey).toBe('ev-1');
+    expect(ops[0]?.fields).toEqual(event);
+    expect(ops[0]?.profileDataEpoch).toBe('epoch-1');
+  });
+
+  it('addHistory rejects malformed events', async () => {
+    await expect(store.addHistory(histEvent(1, { eventId: '' }))).rejects.toThrow();
+    await expect(store.addHistory(histEvent(1, { profileId: '' }))).rejects.toThrow();
+  });
+
+  it('listHistory returns newest first with cursor pagination', async () => {
+    for (const n of [1, 2, 3, 4]) {
+      await store.addHistory(histEvent(n, { startedAt: 1000 * n }));
+    }
+    const page1 = await store.listHistory(0, 2);
+    expect(page1.events.map((e) => e.eventId)).toEqual(['ev-4', 'ev-3']);
+    expect(page1.nextCursor).toBe(3000);
+    const page2 = await store.listHistory(page1.nextCursor ?? 0, 2);
+    expect(page2.events.map((e) => e.eventId)).toEqual(['ev-2', 'ev-1']);
+    expect(page2.nextCursor).toBeNull();
+  });
+
+  it('history trims beyond the cap, oldest first, keeping progress intact', async () => {
+    const factory = new IDBFactory();
+    const capped = new UserDataStore({ factory, now: () => Date.now(), historyMaxEvents: 20 });
+    await capped.init('acc1');
+    await capped.putProgress(PROGRESS);
+    for (let n = 1; n <= 25; n += 1) {
+      await capped.addHistory(histEvent(n, { startedAt: 1000 * n }));
+    }
+    const events = await readAll<HistoryEvent>(capped.database, 'history');
+    expect(events).toHaveLength(20);
+    // Oldest dropped, newest kept.
+    expect(events.some((e) => e.eventId === 'ev-1')).toBe(false);
+    expect(events.some((e) => e.eventId === 'ev-5')).toBe(false);
+    expect(events.some((e) => e.eventId === 'ev-25')).toBe(true);
+    // Aggregates (progress) survive the trim.
+    expect(await readAll(capped.database, 'progress')).toEqual([PROGRESS]);
   });
 });

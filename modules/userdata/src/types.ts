@@ -65,6 +65,33 @@ export type OutboxOpInput = Omit<OutboxOp, 'opId' | 'createdAt'> & {
 /** Sync cursor: last applied server seq (device-local, never synced). */
 export type Cursor = number;
 
+/** Playback history event; key = eventId (spec: history store). */
+export interface HistoryEvent {
+  eventId: string;
+  profileId: string;
+  mediaType: MediaType;
+  tmdbId: number;
+  season: number;
+  episode: number;
+  positionMs: number;
+  durationMs: number;
+  completed: boolean;
+  startedAt: number;
+  endedAt?: number;
+  deviceId: string;
+  /** Write-epoch of the profile (spec: history ops carry it). */
+  dataEpoch?: string;
+}
+
+/** One "Продолжить просмотр" card (a progress record). */
+export type ContinueItem = Progress;
+
+/** Cursor-paginated history page; cursor = startedAt threshold (exclusive). */
+export interface HistoryPage {
+  events: HistoryEvent[];
+  nextCursor: number | null;
+}
+
 /** Canonical, order-stable entity key for composite-keyed stores. */
 export function compositeKey(parts: readonly (string | number)[]): string {
   return JSON.stringify(parts);
