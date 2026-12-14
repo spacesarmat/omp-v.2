@@ -362,7 +362,11 @@ importers:
         specifier: ^7.5.8
         version: 7.8.0
 
-  modules/torrserver: {}
+  modules/torrserver:
+    dependencies:
+      '@omp/diagnostics':
+        specifier: workspace:*
+        version: link:../../core/diagnostics
 
   tests/integration:
     dependencies:
