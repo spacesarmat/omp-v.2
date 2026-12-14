@@ -5,3 +5,6 @@ export * from './transport.js';
 export * from './types.js';
 export * from './client.js';
 export * from './discovery/store.js';
+export * from './discovery/candidates.js';
+export * from './discovery/probe.js';
+export * from './discovery/service.js';

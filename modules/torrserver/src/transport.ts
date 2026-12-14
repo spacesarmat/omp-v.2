@@ -58,6 +58,12 @@ export interface TransportResponse {
   status: number;
   headers: Record<string, string>;
   body: string;
+  /**
+   * Negotiated TLS info for this response, reported by the platform transport.
+   * Discovery probes use it to report `self_signed` for unauthenticated
+   * requests to self-hosted HTTPS instances (task 1.5).
+   */
+  tls?: TlsInfo;
 }
 
 /**
