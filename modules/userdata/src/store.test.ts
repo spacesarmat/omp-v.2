@@ -449,7 +449,28 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
 
     expect(removed).toBe(2);
     const ops = await readAll<OutboxOp>(store.database, 'outbox');
-    expect(ops.map((op) => op.queueOrder)).toEqual([3, 4, 99]);
+    // readAll returns primary-key (UUID opId) order - not queue order; sort
+    // before comparing (CodeRabbit Major, PR #41).
+    expect(ops.map((op) => op.queueOrder).sort((a, b) => a - b)).toEqual([3, 4, 99]);
+  });
+
+  it('deleteProfileOpsForConfirmedDeletion keeps every op when the profile is alive', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: { profileId: 'p1' } });
+    await putProfile({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+
+    // The liveness recheck runs INSIDE the cleanup transaction: a profile
+    // revived between an earlier check and the cleanup keeps its ops.
+    const removed = await store.deleteProfileOpsForConfirmedDeletion('p1', 5);
+
+    expect(removed).toBe(0);
+    expect(await readAll<OutboxOp>(store.database, 'outbox')).toHaveLength(1);
   });
 
   it('isProfileDeleted distinguishes missing, tombstone, and live rows', async () => {

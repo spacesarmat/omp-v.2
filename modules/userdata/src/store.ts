@@ -48,6 +48,24 @@ const REJECTED_LOG_META_KEY = 'rejectedLog';
  */
 const RECOVERY_OBSERVED_META_KEY = 'recoveryObservedProfiles';
 
+/**
+ * Rule-16 pending tombstone cleanup candidate (CodeRabbit Minor, PR #41):
+ * the profiles a pull run observed as tombstones plus the ORIGINAL pre-pull
+ * queue-order cutoff. Persisted atomically with each page cursor, so a
+ * transport failure between pages cannot lose the candidate set or the
+ * cutoff - a retry resumes with the original boundary. Cleared when the
+ * confirmed cleanup commits or every candidate is revived.
+ */
+const PENDING_TOMBSTONE_CLEANUP_META_KEY = 'pendingTombstoneCleanup';
+
+/** A persisted rule-16 cleanup candidate (see PENDING_TOMBSTONE_CLEANUP_META_KEY). */
+export interface PendingTombstoneCleanup {
+  /** Original pre-pull queue counter: ops at or below this cutoff are eligible. */
+  cutoff: number;
+  /** Profiles observed as tombstones and not yet confirmed/revived. */
+  profiles: string[];
+}
+
 /** Rejection log cap: newest entries push the oldest ones out. */
 const REJECTED_LOG_MAX = 50;
 
@@ -84,6 +102,56 @@ export function markProfilesRecoveryObservedInTx(
       : [];
     const merged = [...new Set([...existing, ...profileIds])];
     meta.put({ key: RECOVERY_OBSERVED_META_KEY, value: merged });
+  };
+}
+
+/**
+ * Merges the rule-16 pending tombstone cleanup candidate inside the caller's
+ * transaction (the transaction MUST include the 'meta' store): adds `add`,
+ * removes `remove` (revivals cancel a candidate), keeps the ORIGINAL cutoff
+ * (the first one wins; `cutoff` supplies it on the first write). An empty
+ * candidate set deletes the persisted row. Used by applyPullPage so the
+ * candidate commits atomically with the page cursor (CodeRabbit Minor, PR #41).
+ */
+export function mergePendingTombstoneCleanupInTx(
+  tx: IDBTransaction,
+  add: readonly string[],
+  remove: readonly string[],
+  cutoff: number | undefined,
+): void {
+  const meta = tx.objectStore('meta');
+  const request = meta.get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
+  request.onsuccess = () => {
+    const row = request.result as { key: string; value?: unknown } | undefined;
+    const value = row?.value;
+    const existing: PendingTombstoneCleanup | undefined =
+      typeof value === 'object' && value !== null
+        ? {
+            cutoff:
+              typeof (value as PendingTombstoneCleanup).cutoff === 'number'
+                ? (value as PendingTombstoneCleanup).cutoff
+                : 0,
+            profiles: Array.isArray((value as PendingTombstoneCleanup).profiles)
+              ? (value as PendingTombstoneCleanup).profiles.filter(
+                  (p): p is string => typeof p === 'string',
+                )
+              : [],
+          }
+        : undefined;
+    const merged = new Set([...(existing?.profiles ?? []), ...add]);
+    for (const profileId of remove) {
+      merged.delete(profileId);
+    }
+    if (merged.size === 0) {
+      if (existing !== undefined) {
+        meta.delete(PENDING_TOMBSTONE_CLEANUP_META_KEY);
+      }
+      return;
+    }
+    meta.put({
+      key: PENDING_TOMBSTONE_CLEANUP_META_KEY,
+      value: { cutoff: cutoff ?? existing?.cutoff ?? 0, profiles: [...merged] },
+    });
   };
 }
 
@@ -572,36 +640,87 @@ export class UserDataStore {
   /**
    * Rule-16 tombstone cleanup (CodeRabbit Minor, PR #41): after a pull run
    * CONFIRMS a profile is terminally deleted (still a tombstone after full
-   * pagination), removes its pending progress/history ops that were queued at
-   * or before `maxQueueOrder` - the ops written BEFORE the confirming pull
-   * started (the profile is deleted; its unsynced data is never revived).
-   * Ops written during/after the pull stay in the outbox for the explicit
-   * keep/discard choice (spec: «op'и, записанные после начала первого pull
-   * ... очисткой не удаляются»). Returns the number of removed ops.
+   * pagination AND a confirming pull), removes its pending progress/history
+   * ops that were queued at or before `maxQueueOrder` - the ops written
+   * BEFORE the confirming pull started (the profile is deleted; its
+   * unsynced data is never revived). Ops written during/after the pull stay
+   * in the outbox for the explicit keep/discard choice (spec: «op'и,
+   * записанные после начала первого pull ... очисткой не удаляются»).
+   *
+   * The profile liveness check runs INSIDE the same transaction as the outbox
+   * cleanup (CodeRabbit Major, PR #41): a concurrent importAll between a
+   * separate check and this transaction could revive the profile, and the
+   * cleanup would then delete the revived profile's pending activity.
+   * Returns the number of removed ops (0 when the profile is alive).
    */
   async deleteProfileOpsForConfirmedDeletion(
     profileId: string,
     maxQueueOrder: number,
   ): Promise<number> {
     const db = this.database;
-    const tx = db.db.transaction('outbox', 'readwrite');
-    const os = tx.objectStore('outbox');
+    const tx = db.db.transaction(['profiles', 'outbox'], 'readwrite');
+    const profileRequest = tx.objectStore('profiles').get(profileId);
     let removed = 0;
-    const request = os.getAll();
-    request.onsuccess = () => {
-      for (const op of request.result as OutboxOp[]) {
-        if (
-          (op.entity === 'progress' || op.entity === 'history') &&
-          op.fields['profileId'] === profileId &&
-          (op.queueOrder ?? Number.POSITIVE_INFINITY) <= maxQueueOrder
-        ) {
-          os.delete(op.opId);
-          removed += 1;
-        }
+    profileRequest.onsuccess = () => {
+      const profile = profileRequest.result as Profile | undefined;
+      if (profile !== undefined && profile.deleted !== true) {
+        return; // alive/revived: keep every op (explicit keep/discard choice)
       }
+      const os = tx.objectStore('outbox');
+      const request = os.getAll();
+      request.onsuccess = () => {
+        for (const op of request.result as OutboxOp[]) {
+          if (
+            (op.entity === 'progress' || op.entity === 'history') &&
+            op.fields['profileId'] === profileId &&
+            (op.queueOrder ?? Number.POSITIVE_INFINITY) <= maxQueueOrder
+          ) {
+            os.delete(op.opId);
+            removed += 1;
+          }
+        }
+      };
     };
     await done(tx);
     return removed;
+  }
+
+  /**
+   * Reads the persisted rule-16 pending tombstone cleanup candidate (the
+   * original cutoff + observed tombstone profiles), or undefined when no
+   * cleanup is pending. A pull retry resumes with the persisted candidate so
+   * a transport failure between pages cannot lose the original boundary
+   * (CodeRabbit Minor, PR #41).
+   */
+  async getPendingTombstoneCleanup(): Promise<PendingTombstoneCleanup | undefined> {
+    const tx = this.database.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
+    const row = await new Promise<{ key: string; value?: unknown } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () => resolve(request.result as { key: string; value?: unknown } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    const value = row?.value;
+    if (typeof value !== 'object' || value === null) {
+      return undefined;
+    }
+    const v = value as { cutoff?: unknown; profiles?: unknown };
+    if (typeof v.cutoff !== 'number' || !Array.isArray(v.profiles)) {
+      return undefined;
+    }
+    return {
+      cutoff: v.cutoff,
+      profiles: v.profiles.filter((p): p is string => typeof p === 'string'),
+    };
+  }
+
+  /** Clears the persisted rule-16 pending tombstone cleanup candidate. */
+  async clearPendingTombstoneCleanup(): Promise<void> {
+    const tx = this.database.db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').delete(PENDING_TOMBSTONE_CLEANUP_META_KEY);
+    await done(tx);
   }
 
   #observedSet(row: { key: string; value?: unknown } | undefined): Set<string> {

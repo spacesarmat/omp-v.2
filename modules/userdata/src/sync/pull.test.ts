@@ -48,7 +48,9 @@ function createFakeApi(): FakeSyncApi {
       }
       const next = api.pullResponses.shift();
       if (next === undefined) {
-        throw new Error('no more pull responses queued');
+        // The server AT the current cursor answers with an empty terminal
+        // page - this is where the rule-16 confirming pull lands.
+        return { changes: [], nextCursor: cursor, hasMore: false };
       }
       return next;
     },
@@ -631,6 +633,9 @@ describe('pull stale-bootstrap rejection and tombstone cleanup', () => {
     await pullPending(api, store);
 
     expect(await readAll(store, 'outbox')).toHaveLength(0);
+    // The terminal page did NOT authorize the deletion by itself: one extra
+    // (confirming) pull ran from the terminal cursor first (rule 16).
+    expect(api.pullCalls).toHaveLength(2);
   });
 
   it('cleanup is profile-scoped: another profile pending op survives', async () => {
@@ -651,15 +656,23 @@ describe('pull stale-bootstrap rejection and tombstone cleanup', () => {
 
   it('ops written after the pull started survive the tombstone cleanup', async () => {
     await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') });
-    // An op queued during/after the pull (higher queueOrder) stays held.
-    await putRow(store, 'outbox', {
-      opId: 'op-late',
-      entity: 'progress',
-      entityKey: 'k-late',
-      fields: activityOp('p1'),
-      queueOrder: 99,
-      createdAt: 1,
-    });
+    // The late op is enqueued DURING the in-flight pull request through the
+    // real enqueue path (a real enqueue advances the queue counter, so a
+    // cutoff captured only after the response would wrongly delete it -
+    // CodeRabbit Minor, PR #41).
+    const basePull = api.pull.bind(api);
+    let enqueued = false;
+    api.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      if (!enqueued) {
+        enqueued = true;
+        await store.enqueue({
+          entity: 'progress',
+          entityKey: 'k-late',
+          fields: activityOp('p1'),
+        });
+      }
+      return basePull(cursor, limit);
+    };
 
     api.pullResponses.push({
       changes: [profileChange('p1', 5, { deleted: true })],
@@ -671,7 +684,64 @@ describe('pull stale-bootstrap rejection and tombstone cleanup', () => {
 
     const ops = await readAll<OutboxOp>(store, 'outbox');
     expect(ops).toHaveLength(1);
-    expect(ops[0]?.opId).toBe('op-late');
+    expect(ops[0]?.entityKey).toBe('k-late');
+  });
+
+  it('a revival delivered by the confirming pull cancels the cleanup (ops kept)', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') });
+
+    // Terminal tombstone page ...
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: false,
+    });
+    // ... then the server commits the revival (higher seq). It is NOT in the
+    // terminal response, so the confirming pull from cursor 5 delivers it and
+    // the deletion is never confirmed (rule 16; CodeRabbit Major, PR #41).
+    api.pullResponses.push({
+      changes: [profileChange('p1', 6, { deleted: false, dataEpoch: 'epoch-2' })],
+      nextCursor: 6,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    expect(await readAll(store, 'outbox')).toHaveLength(1); // kept for keep/discard
+  });
+
+  it('a transport failure between pages keeps the candidate; the retry reuses the original cutoff', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') }); // queueOrder 1
+
+    const basePull = api.pull.bind(api);
+    let calls = 0;
+    api.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      calls += 1;
+      if (calls === 2) {
+        throw new Error('transient network failure');
+      }
+      return basePull(cursor, limit);
+    };
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: true,
+    });
+
+    // Run 1: the tombstone page commits (cursor 5 + persisted candidate), the
+    // next request fails -> the run rejects, the candidate SURVIVES.
+    await expect(pullPending(api, store)).rejects.toThrow('transient network failure');
+
+    // An op written between the runs (higher queueOrder) must survive.
+    await store.enqueue({ entity: 'progress', entityKey: 'k2', fields: activityOp('p1') }); // queueOrder 2
+
+    // Run 2: empty terminal pages (fake api default) -> confirm -> cleanup
+    // with the ORIGINAL cutoff (1): k1 removed, k2 kept.
+    await pullPending(api, store);
+
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]?.entityKey).toBe('k2');
   });
 
   it('a revived profile keeps its pending ops (restore flow, no deletion)', async () => {

@@ -10,6 +10,10 @@
  *   row is not re-written (rule 1/LWW; the cursor is the applied mark).
  * - `hasMore` pages are drained in order, each page resuming from
  *   nextCursor, until hasMore=false.
+ * - Rule 16: tombstone cleanup candidates (profiles + the original pre-pull
+ *   cutoff) persist with each page cursor and are confirmed by one extra pull
+ *   from the terminal cursor before any outbox deletion (CodeRabbit
+ *   Major+Minor, PR #41; spec rule 16 «подтверждающий pull»).
  * - `full_resync_required` (rule 6, surfaced by the transport as a
  *   FULL_RESYNC_REQUIRED error) triggers POST /v1/sync/bootstrap: the
  *   snapshot replaces ALL local syncable data (EXCEPT the outbox, which
@@ -26,6 +30,7 @@
 import { UserDataError } from '../errors.js';
 import {
   markProfilesRecoveryObservedInTx,
+  mergePendingTombstoneCleanupInTx,
   readCursorInTx,
   recordRecoveryBoundaryInTx,
   setCursorInTx,
@@ -180,59 +185,6 @@ interface WipeTargets {
 }
 
 /**
- * Reads, in ONE read-only transaction (before the write transaction opens),
- * the local progress/history primary keys belonging to the wiped profiles and
- * the current activeProfileId. Both progress and history index profileId (the
- * `byProfile` index), so getAllKeys(profileId) yields exactly the keys to
- * delete. Reading up front keeps the write transaction free of await gaps
- * that could auto-commit it mid-wipe.
- */
-function readWipeTargets(
-  store: UserDataStore,
-  profileIds: ReadonlySet<string>,
-): Promise<WipeTargets> {
-  const progressKeys: IDBValidKey[] = [];
-  const historyKeys: IDBValidKey[] = [];
-  let activeProfileId: string | undefined;
-  return new Promise<WipeTargets>((resolve, reject) => {
-    const tx = store.database.db.transaction(['progress', 'history', 'meta'], 'readonly');
-    let remaining = profileIds.size * 2 + 1;
-    const doneOne = (): void => {
-      remaining -= 1;
-      if (remaining === 0) {
-        resolve({ progressKeys, historyKeys, activeProfileId });
-      }
-    };
-    const fail = (err: unknown): void => {
-      reject(err instanceof Error ? err : new Error(String(err)));
-    };
-    for (const profileId of profileIds) {
-      // Raw index-key query (equality), matching store.ts's index usage; the
-      // global IDBKeyRange is not available in every runtime.
-      const pReq = tx.objectStore('progress').index('byProfile').getAllKeys(profileId);
-      pReq.onsuccess = () => {
-        progressKeys.push(...(pReq.result as IDBValidKey[]));
-        doneOne();
-      };
-      pReq.onerror = () => fail(pReq.error);
-      const hReq = tx.objectStore('history').index('byProfile').getAllKeys(profileId);
-      hReq.onsuccess = () => {
-        historyKeys.push(...(hReq.result as IDBValidKey[]));
-        doneOne();
-      };
-      hReq.onerror = () => fail(hReq.error);
-    }
-    const mReq = tx.objectStore('meta').get(ACTIVE_PROFILE_META_KEY);
-    mReq.onsuccess = () => {
-      const row = mReq.result as { key: string; value?: unknown } | undefined;
-      activeProfileId = typeof row?.value === 'string' ? row.value : undefined;
-      doneOne();
-    };
-    mReq.onerror = () => fail(mReq.error);
-  });
-}
-
-/**
  * Puts a server torrent revision while PRESERVING a locally pending
  * metadataConflict marker (CodeRabbit Minor, PR #41): the server never
  * stores metadataConflict=true (the client flags it on conflict and the UI
@@ -256,6 +208,18 @@ function putTorrentRevision(tx: IDBTransaction, row: Record<string, unknown>): v
   };
 }
 
+/** Options for one page apply (rule-16 pending cleanup candidate). */
+export interface ApplyPullPageOptions {
+  /**
+   * The rule-16 pending tombstone cleanup candidate of the running pull:
+   * the ORIGINAL pre-pull cutoff plus the profiles observed so far. It is
+   * persisted atomically with the page cursor, so a transport failure between
+   * pages cannot lose the candidate set or the original boundary (CodeRabbit
+   * Minor, PR #41).
+   */
+  pendingCleanup?: { cutoff: number; profiles: ReadonlySet<string> };
+}
+
 /**
  * Applies one pull page atomically: every valid, not-yet-applied change is
  * written and the cursor advances to max(current, nextCursor) in ONE
@@ -274,121 +238,191 @@ function putTorrentRevision(tx: IDBTransaction, row: Record<string, unknown>): v
  *   privacy) and activeProfileId is cleared when it points at the deleted
  *   profile. Cancelled if a later change on the same page revives it.
  * - `deletedProfiles` lists the profiles this page delivered as tombstones;
- *   pullPending confirms them after full pagination and runs the rule-16
- *   outbox cleanup for profiles that are STILL deleted (CodeRabbit Minor,
- *   PR #41).
+ *   `revivedProfiles` the ones it delivered alive (they cancel a pending
+ *   cleanup candidate). pullPending confirms candidates after full pagination
+ *   and a confirming pull, then runs the rule-16 outbox cleanup.
+ *
+ * Atomic cursor guard (CodeRabbit Major, PR #41): the committed cursor is
+ * read INSIDE the write transaction (readCursorInTx) and the page is filtered
+ * and its new cursor computed from that value before any row change - a
+ * bootstrap committing between a pre-transaction read and this transaction
+ * can no longer be overwritten by older rows with a regressed cursor. The
+ * wipe-target reads run in the SAME transaction (chained from the cursor
+ * read; every request is issued synchronously, so no await gap can
+ * auto-commit the transaction mid-apply).
  */
 async function applyPullPage(
   store: UserDataStore,
   changes: readonly PullChange[],
   nextCursor: number,
+  options: ApplyPullPageOptions = {},
 ): Promise<{
   applied: number;
   skipped: number;
   invalidDropped: number;
   cursor: number;
   deletedProfiles: string[];
+  revivedProfiles: string[];
 }> {
-  const cursorBefore = await store.getCursor();
-  const fresh = changes.filter((change) => change.seq > cursorBefore);
-  const skipped = changes.length - fresh.length;
-
-  const valid: PullChange[] = [];
-  let invalidDropped = 0;
-  for (const change of fresh) {
-    if (isPullChangeValid(change)) {
-      valid.push(change);
-    } else {
-      invalidDropped += 1;
-    }
-  }
-
-  const profileWipe = collectProfileWipes(valid);
-  let wipe: WipeTargets | undefined;
-  if (profileWipe.size > 0) {
-    wipe = await readWipeTargets(store, profileWipe);
-  }
-  // Rule-16 observation: a profile tombstone or wipe marker (progressHistoryWiped)
-  // delivered by this page marks the profile recovery-observed EVEN IF a later
-  // change on the same page revives it — the device observed the deletion, so
-  // pre-deletion epoch-less ops stay held for the explicit keep/discard choice
-  // instead of being auto-stamped with a restored epoch (CodeRabbit Major,
-  // PR #41; spec: «если удаление обнаружено ... автоматически не штампуются»).
-  const recoveryObserved = new Set<string>();
-  const deletedProfiles: string[] = [];
-  for (const change of valid) {
-    if (change.entity !== 'profile') {
-      continue;
-    }
-    const profileId = profileIdOf(change);
-    if (profileId === undefined || profileId === FAMILY_PROFILE_ID) {
-      continue;
-    }
-    if (change.deleted === true) {
-      deletedProfiles.push(profileId);
-    }
-    if (change.deleted === true || change.fields['progressHistoryWiped'] === true) {
-      recoveryObserved.add(profileId);
-    }
-  }
-
-  // One transaction: meta (cursor) + every entity store touched below.
+  // Store superset: every entity store a change could touch (computed from the
+  // UNFILTERED changes - filtering happens inside the transaction), plus
+  // progress/history when a profile tombstone can trigger the rule-16 cascade.
   const storeNames = new Set<string>(['meta']);
-  for (const change of valid) {
-    storeNames.add(ENTITY_STORES[change.entity]!);
-  }
-  if (profileWipe.size > 0) {
-    storeNames.add('progress');
-    storeNames.add('history');
+  for (const change of changes) {
+    if (change.entity in ENTITY_STORES) {
+      storeNames.add(ENTITY_STORES[change.entity]!);
+    }
+    if (change.entity === 'profile' && change.deleted === true) {
+      storeNames.add('progress');
+      storeNames.add('history');
+    }
   }
   const tx = store.database.db.transaction([...storeNames], 'readwrite');
-  let maxSeq = cursorBefore;
-  for (const change of valid) {
-    const storeName = ENTITY_STORES[change.entity]!;
-    // No explicit key: the store derives it from the row's keyPath (IDB
-    // forbids explicit keys on keyPath stores). change.fields is the full
-    // server revision, so the keyPath components are present; a malformed
-    // row aborts the whole transaction loudly (atomic apply). Torrent and
-    // torrentMediaLinks rows additionally carry the server seq (revival
-    // binding, rule 11).
-    const fields =
-      change.entity === 'torrent' || change.entity === 'torrentMediaLinks'
-        ? { ...change.fields, seq: change.seq }
-        : change.fields;
-    if (change.entity === 'torrent') {
-      putTorrentRevision(tx, fields);
-    } else {
-      tx.objectStore(storeName).put(fields);
+
+  let applied = 0;
+  let skipped = 0;
+  let invalidDropped = 0;
+  let cursor = 0;
+  const deletedProfiles: string[] = [];
+  const revivedProfiles: string[] = [];
+
+  readCursorInTx(tx, (cursorBefore) => {
+    const fresh = changes.filter((change) => change.seq > cursorBefore);
+    skipped = changes.length - fresh.length;
+
+    const valid: PullChange[] = [];
+    for (const change of fresh) {
+      if (isPullChangeValid(change)) {
+        valid.push(change);
+      } else {
+        invalidDropped += 1;
+      }
     }
-    if (change.seq > maxSeq) {
-      maxSeq = change.seq;
+
+    const profileWipe = collectProfileWipes(valid);
+    // Rule-16 observation: a profile tombstone or wipe marker (progressHistoryWiped)
+    // delivered by this page marks the profile recovery-observed EVEN IF a later
+    // change on the same page revives it — the device observed the deletion, so
+    // pre-deletion epoch-less ops stay held for the explicit keep/discard choice
+    // instead of being auto-stamped with a restored epoch (CodeRabbit Major,
+    // PR #41; spec: «если удаление обнаружено ... автоматически не штампуются»).
+    const recoveryObserved = new Set<string>();
+    for (const change of valid) {
+      if (change.entity !== 'profile') {
+        continue;
+      }
+      const profileId = profileIdOf(change);
+      if (profileId === undefined || profileId === FAMILY_PROFILE_ID) {
+        continue;
+      }
+      if (change.deleted === true) {
+        deletedProfiles.push(profileId);
+      } else {
+        revivedProfiles.push(profileId);
+      }
+      if (change.deleted === true || change.fields['progressHistoryWiped'] === true) {
+        recoveryObserved.add(profileId);
+      }
     }
-  }
-  // Rule-16 local cascade: delete the collected progress/history rows and
-  // clear activeProfileId when it points at a deleted profile. Every request
-  // is queued synchronously (no awaits in between), so the transaction stays
-  // alive until done(tx).
-  if (wipe !== undefined) {
-    const progressOs = tx.objectStore('progress');
-    for (const key of wipe.progressKeys) {
-      progressOs.delete(key);
+
+    /** Writes every valid row, the wipe cascade, the observation markers, the
+     * pending cleanup candidate and the cursor - all in this transaction. */
+    const applyAll = (wipe: WipeTargets | undefined): void => {
+      let maxSeq = cursorBefore;
+      for (const change of valid) {
+        const storeName = ENTITY_STORES[change.entity]!;
+        // No explicit key: the store derives it from the row's keyPath (IDB
+        // forbids explicit keys on keyPath stores). change.fields is the full
+        // server revision, so the keyPath components are present; a malformed
+        // row aborts the whole transaction loudly (atomic apply). Torrent and
+        // torrentMediaLinks rows additionally carry the server seq (revival
+        // binding, rule 11).
+        const fields =
+          change.entity === 'torrent' || change.entity === 'torrentMediaLinks'
+            ? { ...change.fields, seq: change.seq }
+            : change.fields;
+        if (change.entity === 'torrent') {
+          putTorrentRevision(tx, fields);
+        } else {
+          tx.objectStore(storeName).put(fields);
+        }
+        if (change.seq > maxSeq) {
+          maxSeq = change.seq;
+        }
+      }
+      // Rule-16 local cascade: delete the collected progress/history rows and
+      // clear activeProfileId when it points at a deleted profile.
+      if (wipe !== undefined) {
+        const progressOs = tx.objectStore('progress');
+        for (const key of wipe.progressKeys) {
+          progressOs.delete(key);
+        }
+        const historyOs = tx.objectStore('history');
+        for (const key of wipe.historyKeys) {
+          historyOs.delete(key);
+        }
+        if (wipe.activeProfileId !== undefined && profileWipe.has(wipe.activeProfileId)) {
+          tx.objectStore('meta').delete(ACTIVE_PROFILE_META_KEY);
+        }
+      }
+      if (recoveryObserved.size > 0) {
+        markProfilesRecoveryObservedInTx(tx, [...recoveryObserved]);
+      }
+      // Persist the rule-16 pending cleanup candidate atomically with the
+      // page cursor (CodeRabbit Minor, PR #41).
+      mergePendingTombstoneCleanupInTx(
+        tx,
+        deletedProfiles,
+        revivedProfiles,
+        options.pendingCleanup?.cutoff,
+      );
+      cursor = Math.max(cursorBefore, nextCursor, maxSeq);
+      setCursorInTx(tx, cursor);
+      applied = valid.length;
+    };
+
+    if (profileWipe.size === 0) {
+      applyAll(undefined);
+      return;
     }
-    const historyOs = tx.objectStore('history');
-    for (const key of wipe.historyKeys) {
-      historyOs.delete(key);
+
+    // Wipe-target reads INSIDE the same transaction (CodeRabbit Major, PR #41):
+    // both progress and history index profileId (`byProfile`), so
+    // getAllKeys(profileId) yields exactly the keys to delete. All requests are
+    // issued synchronously from the cursor-read callback; an errored request
+    // aborts the transaction loudly.
+    const progressKeys: IDBValidKey[] = [];
+    const historyKeys: IDBValidKey[] = [];
+    let activeProfileId: string | undefined;
+    let remaining = profileWipe.size * 2 + 1;
+    const doneOne = (): void => {
+      remaining -= 1;
+      if (remaining === 0) {
+        applyAll({ progressKeys, historyKeys, activeProfileId });
+      }
+    };
+    for (const profileId of profileWipe) {
+      const pReq = tx.objectStore('progress').index('byProfile').getAllKeys(profileId);
+      pReq.onsuccess = () => {
+        progressKeys.push(...(pReq.result as IDBValidKey[]));
+        doneOne();
+      };
+      const hReq = tx.objectStore('history').index('byProfile').getAllKeys(profileId);
+      hReq.onsuccess = () => {
+        historyKeys.push(...(hReq.result as IDBValidKey[]));
+        doneOne();
+      };
     }
-    if (wipe.activeProfileId !== undefined && profileWipe.has(wipe.activeProfileId)) {
-      tx.objectStore('meta').delete(ACTIVE_PROFILE_META_KEY);
-    }
-  }
-  if (recoveryObserved.size > 0) {
-    markProfilesRecoveryObservedInTx(tx, [...recoveryObserved]);
-  }
-  const cursor = Math.max(cursorBefore, nextCursor, maxSeq);
-  setCursorInTx(tx, cursor);
+    const mReq = tx.objectStore('meta').get(ACTIVE_PROFILE_META_KEY);
+    mReq.onsuccess = () => {
+      const row = mReq.result as { key: string; value?: unknown } | undefined;
+      activeProfileId = typeof row?.value === 'string' ? row.value : undefined;
+      doneOne();
+    };
+  });
   await done(tx);
 
-  return { applied: valid.length, skipped, invalidDropped, cursor, deletedProfiles };
+  return { applied, skipped, invalidDropped, cursor, deletedProfiles, revivedProfiles };
 }
 
 /**
@@ -495,6 +529,19 @@ async function applyBootstrap(
  * hasMore. On a FULL_RESYNC_REQUIRED signal (rule 6) it performs a single
  * bootstrap and stops; other transport errors propagate unchanged (a lost
  * pull must never look like an empty one).
+ *
+ * Rule-16 tombstone cleanup (CodeRabbit Major+Minor, PR #41):
+ * - the candidate set (tombstoned profiles) and the ORIGINAL pre-pull cutoff
+ *   are persisted atomically with each page cursor, so a transport failure
+ *   between pages cannot lose them; a retry resumes with the persisted
+ *   candidate and its original boundary;
+ * - the first terminal response does NOT authorize deletion: a revival
+ *   committed after the server read the tombstone response has a higher seq
+ *   and is not in it, so a CONFIRMING pull runs from the terminal cursor
+ *   (pull until hasMore=false); revivals delivered there cancel the
+ *   candidate;
+ * - only then are the still-deleted profiles' pre-cutoff progress/history
+ *   ops removed (cleanConfirmedDeletions) and the candidate cleared.
  */
 export async function pullPending(
   api: SyncApi,
@@ -503,14 +550,18 @@ export async function pullPending(
 ): Promise<PullOutcome> {
   const limit = options.limit ?? DEFAULT_PULL_LIMIT;
   // Rule-16 tombstone-cleanup threshold (CodeRabbit Minor, PR #41): the queue
-  // counter at the START of this run. Progress/history ops of profiles whose
-  // deletion is confirmed after full pagination are removed from the outbox
-  // only when they were queued at or before this counter (written before the
-  // pull); ops written during/after the run stay for the explicit keep/discard
-  // choice (spec: «op'и, записанные после начала первого pull ... очисткой не
-  // удаляются»).
+  // counter at the START of this run - or the persisted cutoff of an
+  // interrupted earlier run (the original boundary wins). Progress/history ops
+  // of confirmed-deleted profiles are removed from the outbox only when they
+  // were queued at or before this cutoff; ops written during/after the run
+  // stay for the explicit keep/discard choice (spec: «op'и, записанные после
+  // начала первого pull ... очисткой не удаляются»).
   const queueOrderBefore = (await store.getSyncState()).queueCounter;
-  const deletedProfiles = new Set<string>();
+  const persisted = await store.getPendingTombstoneCleanup();
+  const cutoff = persisted?.cutoff ?? queueOrderBefore;
+  const deletedProfiles = new Set<string>(persisted?.profiles ?? []);
+  const pendingCleanup = { cutoff, profiles: deletedProfiles };
+  let confirming = false;
   const outcome: PullOutcome = {
     rounds: 0,
     applied: 0,
@@ -536,7 +587,9 @@ export async function pullPending(
       return outcome;
     }
     outcome.rounds += 1;
-    const page = await applyPullPage(store, response.changes, response.nextCursor);
+    const page = await applyPullPage(store, response.changes, response.nextCursor, {
+      pendingCleanup,
+    });
     outcome.applied += page.applied;
     outcome.skipped += page.skipped;
     outcome.invalidDropped += page.invalidDropped;
@@ -544,32 +597,45 @@ export async function pullPending(
     for (const profileId of page.deletedProfiles) {
       deletedProfiles.add(profileId);
     }
+    for (const profileId of page.revivedProfiles) {
+      deletedProfiles.delete(profileId); // revival cancels the candidate
+    }
     if (!response.hasMore || response.changes.length === 0) {
-      // Pagination complete: run the rule-16 tombstone cleanup (only profiles
-      // that are STILL deleted after the full pagination are cleaned).
-      await cleanConfirmedDeletions(store, deletedProfiles, queueOrderBefore);
-      return outcome;
+      if (deletedProfiles.size === 0 || confirming) {
+        // Pagination complete and (when candidates exist) confirmed by the
+        // confirming pull: run the rule-16 cleanup and clear the candidate.
+        await cleanConfirmedDeletions(store, deletedProfiles, cutoff);
+        await store.clearPendingTombstoneCleanup();
+        return outcome;
+      }
+      // Rule 16 confirmation (CodeRabbit Major, PR #41): pull once more from
+      // the terminal cursor - a revival committed after the server read the
+      // terminal response has a higher seq and only arrives here. The next
+      // round IS the confirming pull; a terminal result now authorizes the
+      // cleanup.
+      confirming = true;
     }
   }
   return outcome;
 }
 
 /**
- * Rule-16 tombstone cleanup after pagination completes (CodeRabbit Minor,
- * PR #41): for each profile delivered as a tombstone during this run, the
- * local row state is the confirmation - a revival delivered on any page (or
+ * Rule-16 tombstone cleanup after pagination AND the confirming pull
+ * completed (CodeRabbit Major+Minor, PR #41): for each candidate profile the
+ * local row state is the confirmation - a revival (delivered by any page or
  * the wipe-marker restore flow) leaves the row alive, so the profile's
  * pending ops are KEPT for the explicit keep/discard choice; a profile that
- * still reads as deleted gets its pre-pull progress/history ops removed.
+ * still reads as deleted gets its pre-cutoff progress/history ops removed
+ * (the store re-checks liveness inside the cleanup transaction).
  */
 async function cleanConfirmedDeletions(
   store: UserDataStore,
   deletedProfiles: ReadonlySet<string>,
-  queueOrderBefore: number,
+  cutoff: number,
 ): Promise<void> {
   for (const profileId of deletedProfiles) {
     if (await store.isProfileDeleted(profileId)) {
-      await store.deleteProfileOpsForConfirmedDeletion(profileId, queueOrderBefore);
+      await store.deleteProfileOpsForConfirmedDeletion(profileId, cutoff);
     }
   }
 }
