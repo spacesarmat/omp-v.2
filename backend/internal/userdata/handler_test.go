@@ -29,10 +29,10 @@ type testServer struct {
 }
 
 func newTestServer(t *testing.T, pushLimit int) *testServer {
-	return newTestServerLimits(t, pushLimit, DefaultBootstrapLimitPerMin)
+	return newTestServerLimits(t, pushLimit, DefaultBootstrapLimitPerMin, DefaultWipeLimitPerMin)
 }
 
-func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit int) *testServer {
+func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit, wipeLimit int) *testServer {
 	t.Helper()
 	svc := NewService(testPool)
 	auditor := NewMemoryDeletionAuditor()
@@ -46,6 +46,7 @@ func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit int) *testServe
 	h := NewHandler(svc, ts.sessions,
 		NewPushLimiter(pushLimit, time.Minute),
 		NewPushLimiter(bootstrapLimit, time.Minute),
+		NewPushLimiter(wipeLimit, time.Minute),
 		ts.hub)
 	ts.handler = h
 	ts.srv = httptest.NewServer(h)
@@ -618,7 +619,7 @@ func TestPushOversizedBodyIs413(t *testing.T) {
 // (stricter budget) - over the window the server answers 429 + Retry-After
 // (Greptile PR #43 P2).
 func TestBootstrapRateLimitReturns429(t *testing.T) {
-	ts := newTestServerLimits(t, DefaultPushLimitPerMin, 2)
+	ts := newTestServerLimits(t, DefaultPushLimitPerMin, 2, DefaultWipeLimitPerMin)
 	account := newUUID()
 	token := ts.token(t, account)
 

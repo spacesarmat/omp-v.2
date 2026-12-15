@@ -131,7 +131,9 @@ QR (ADR-021).
   body: `{ deviceId, cursor, ops: [{ opId, entity, entityKey, fields, deleted?, intent?, revive?, consentToken?, profileDataEpoch?, clientTime, baseSeq? }] }`
   - `cursor` - последний применённый клиентом seq; push с `cursor <
     retained_seq` не применяется целиком -> `full_resync_required`
-    (гейт CodeRabbit PR #8 round 3, симметрично правилу 6 для pull);
+    (гейт CodeRabbit PR #8 round 3, симметрично правилу 6 для pull); push
+    с `cursor > last_seq` также отклоняется целиком (сигнал после privacy
+    wipe - Greptile PR #46 P1, см. правило 6);
   - `intent: 'add' | 'update'` (по умолчанию `'update'`) - намерение op'а:
     `add` намеренно создаёт сущность, не являющуюся tombstone (запись в
     tombstone требует revival - правило 11); на момент коммита add
@@ -227,7 +229,14 @@ QR (ADR-021).
 5. Удаление = tombstone `deleted=true` с новым seq; pull доставляет.
 6. `cursor < retained_seq` -> `full_resync_required` -> bootstrap;
     гейт действует и для pull, и для push: push с устаревшим `cursor` не
-    применяется целиком (CodeRabbit PR #8 round 3). Транспортная форма
+    применяется целиком (CodeRabbit PR #8 round 3). Верхняя граница (сигнал
+    после privacy wipe, Greptile PR #46 P1 / CodeRabbit PR #46 Major):
+    `cursor > last_seq` -> тот же `full_resync_required` и для pull, и для
+    push - серверные курсоры никогда не превышают `last_seq` (seq монотонно
+    возрастает на аккаунт и уменьшается только privacy wipe), поэтому
+    опережающий курсор означает устройство до wipe или сломанный клиент;
+    `cursor == last_seq` проходит гейт (pull получает пустую страницу).
+    Транспортная форма
     сигнала: HTTP 409 + код `FULL_RESYNC_REQUIRED` (клиентский
     `isFullResyncRequired` принимает любую ошибку с этим кодом);
     `cursor == retained_seq` проходит гейт. Go-сервис (пакет
@@ -656,6 +665,57 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
      unintended устройство (принятое ограничение с митигациями, owner
      подтвердил).
 
+## Контракт `DELETE /v1/userdata` (privacy wipe, task 4.4)
+
+- Авторизация: Bearer-сессия; account берётся ТОЛЬКО из сессии (ADR-005),
+  тела запроса нет - smuggle `accountId` структурно невозможен.
+- Ответы: 200 `{"deleted": true, "cursorReset": true}`; 401 `unauthorized`
+  без сессии; 429 `rate_limited` + `Retry-After` при превышении per-account
+  лимита wipe (`DefaultWipeLimitPerMin = 3` - строжайший бюджет на
+  sync-поверхности): идемпотентность предотвращает урон данным, но НЕ
+  исчерпание pgx-пула - каждый запрос держит соединение на всё время
+  транзакции (Greptile PR #46 P2);
+  500 `internal` при ошибке; 405 для прочих методов.
+- Семантика: в ОДНОЙ транзакции (advisory-lock аккаунта, сериализуется с
+  push) сервер удаляет все строки аккаунта из 11 data-таблиц схемы
+  userdata (`profiles`, `user_progress`, `user_history`, `user_watchlist`,
+  `user_favorites`, `user_ratings`, `user_lists`, `user_list_items`,
+  `user_prefs`, `torrent_media_links`, `torrents` - дети раньше родителя,
+  FK) и из `sync_ops`, сбрасывает `sync_seq` в `(0,0)` и пишет запись в
+  `deletion_audit` В ТОЙ ЖЕ транзакции (`entity='userdata'`, `seq` =
+  `last_seq` до wipe). Запись аудита ставится последней: её сбой
+  откатывает весь wipe - `deletion_audit` не может описать несостоявшийся
+  wipe.
+- Идемпотентность: повторный вызов -> 200, состояние не меняется
+  (строки уже удалены, seq уже 0), вторая запись аудита НЕ создаётся.
+- `cursorReset=true` (решение владельца, план 4.4 п.1): клиент после 200
+  сбрасывает курсор и выполняет полный bootstrap. После wipe pull с курсором
+  0 (= `last_seq`) пуст; pull и push с курсором выше `last_seq` (любой
+  до-wipe курсор) отклоняются 409 `FULL_RESYNC_REQUIRED` - верхняя граница
+  правила 6, сигнал для остальных устройств.
+- Устройства НЕ удаляются (решение владельца, план 4.4 п.8): `devices` /
+  `device_tokens` / `device_pairings` переживают wipe - зачистка данных ≠
+  отзыв устройств; отзыв живёт в отдельном flow (4.8).
+- `deletion_audit` (миграция 0003) - append-only, wipe его не трогает;
+  записи несут account/entity/seq/timestamp и НИКОГДА персональные данные
+  (privacy rule). Durable-аудит push-пути: `PGDeletionAuditor` пишет
+  tombstone-записи в той же транзакции, что и push (закрытие residual gap
+  PR #43: сбой sink откатывает push, а не оставляет неполный аудит;
+  `PostCommitAuditError` остаётся только для post-commit sink'ов).
+- Production: wipe необратим - требование отдельного подтверждения
+  (feature flag / dry-run) на уровне deploy вынесено за scope 4.4 и
+  фиксируется здесь как обязательство развёртывания.
+- Открытый вопрос (владелец): wipe НЕ публикует `userdata.changed` -
+  семантика seq события после сброса курсора требует клиентского решения.
+  Остальные устройства узнают о wipe при следующем pull/push: курсор выше
+  `last_seq` получает 409 `FULL_RESYNC_REQUIRED` и забутстрапится (гейт
+  Greptile PR #46 P1 / CodeRabbit PR #46 Major), но до этого держат
+  локальные копии удалённых данных. Остаточное окно (открытый вопрос
+  владельца): если до следующего pull устройства пост-wipe push'и поднимут
+  `last_seq` не ниже его курсора, гейт молча пройдёт - полный сигнал
+  требует generation-счётчика wipe (изменение wire-контракта + клиент,
+  отдельное решение).
+
 ## Retention и privacy
 
 - Tombstones: профили - 30 дней, прочие сущности - 90 дней; tombstones,
@@ -663,6 +723,9 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
   приоритетно над правилом сущности, CodeRabbit PR #8); затем purge
   job; `retained_seq` поднимается purge'ом (см. правило 10 выше).
 - Удаление аккаунта каскадно удаляет все сущности, устройства и привязки.
+- Privacy wipe `DELETE /v1/userdata` (task 4.4): транзакционное удаление
+  всех данных аккаунта с записью в `deletion_audit`; устройства не
+  трогаются; контракты и идемпотентность - см. секцию выше.
 - Запрет логов с историей, infohash, данными kids-профилей, PIN,
   `userCode`/`pairingId` в связке с accountId.
 - Минимизация: magnet/трекеры не синхронизируются по умолчанию; PIN -
@@ -685,7 +748,8 @@ Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`,
 Таблицы: `profiles`, `user_progress`, `user_history`, `user_watchlist`,
 `user_favorites`, `user_ratings`, `user_lists`, `user_list_items`,
 `user_prefs`, `torrents`, `torrent_media_links`, `sync_seq`, `sync_ops`,
-`devices`, `device_pairings`. `seq` выдаётся в транзакции
+`devices`, `device_pairings`, `deletion_audit` (0003, append-only аудит
+удалений). `seq` выдаётся в транзакции
 (`UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`);
 индексы `(account_id, seq)` на каждой синхронизируемой таблице;
 unique-индекс имён профилей case-insensitive среди неудалённых.

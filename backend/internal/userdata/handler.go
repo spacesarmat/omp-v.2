@@ -152,6 +152,16 @@ const DefaultPushLimitPerMin = 60
 // PR #43 P2). Over budget: 429 + Retry-After, like push.
 const DefaultBootstrapLimitPerMin = 10
 
+// DefaultWipeLimitPerMin is the default per-account budget for
+// DELETE /v1/userdata - the strictest on the sync surface. A wipe is the
+// most expensive state-changing op (one transaction, the account advisory
+// lock, 13 DELETEs + the audit INSERT) and a legitimate client triggers it
+// rarely (a user privacy action), so a handful per minute is generous.
+// Idempotence does NOT make the endpoint flood-safe: every request holds a
+// pool connection for the transaction's lifetime (Greptile PR #46 P2).
+// Over budget: 429 + Retry-After, like push/bootstrap.
+const DefaultWipeLimitPerMin = 3
+
 // pushWindow is one fixed-window counter.
 type pushWindow struct {
 	count   int
@@ -338,10 +348,11 @@ func (h *Hub) Publish(accountID uuid.UUID, ev Event) {
 
 // Handler serves the authenticated sync surface:
 //
-//	POST /v1/sync/push      (session + rate limit)
-//	GET  /v1/sync/pull      (session)
-//	POST /v1/sync/bootstrap (session)
-//	GET  /v1/events         (WS, session on the handshake)
+//	POST   /v1/sync/push      (session + rate limit)
+//	GET    /v1/sync/pull      (session)
+//	POST   /v1/sync/bootstrap (session)
+//	DELETE /v1/userdata       (session; task 4.4 privacy wipe)
+//	GET    /v1/events         (WS, session on the handshake)
 //
 // The account is resolved ONLY from the bearer session (ADR-005): any
 // accountId/account_id key in a request body is ignored (PushRequest has no
@@ -351,6 +362,7 @@ type Handler struct {
 	sessions         *SessionStore
 	pushLimiter      *PushLimiter
 	bootstrapLimiter *PushLimiter
+	wipeLimiter      *PushLimiter
 	hub              *Hub
 	mux              *http.ServeMux
 	// wsKeepaliveInterval / wsPongTimeout drive the /v1/events keepalive:
@@ -363,12 +375,13 @@ type Handler struct {
 }
 
 // NewHandler wires the sync HTTP surface.
-func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, hub *Hub) *Handler {
+func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub) *Handler {
 	h := &Handler{
 		svc:                 svc,
 		sessions:            sessions,
 		pushLimiter:         pushLimiter,
 		bootstrapLimiter:    bootstrapLimiter,
+		wipeLimiter:         wipeLimiter,
 		hub:                 hub,
 		wsKeepaliveInterval: wsKeepaliveIntervalDefault,
 		wsPongTimeout:       wsPongTimeoutDefault,
@@ -377,6 +390,7 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	mux.HandleFunc("POST /v1/sync/push", h.handlePush)
 	mux.HandleFunc("GET /v1/sync/pull", h.handlePull)
 	mux.HandleFunc("POST /v1/sync/bootstrap", h.handleBootstrap)
+	mux.HandleFunc("DELETE /v1/userdata", h.handleWipeUserData)
 	mux.HandleFunc("GET /v1/events", h.handleEvents)
 	h.mux = mux
 	return h
@@ -479,11 +493,14 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrBodyTooLarge):
 			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large")
 		case errors.Is(err, ErrFullResyncRequired):
-			// Rule 6: the request cursor sits below retained_seq - the whole
-			// batch was rejected. The code is the CLIENT contract string
-			// (UserDataErrorCode 'FULL_RESYNC_REQUIRED'; the client accepts
-			// any error carrying it - modules/userdata/src/sync/pull.ts
-			// isFullResyncRequired) and triggers the bootstrap path.
+			// Rule 6 / wipe signal: the request cursor sits outside the
+			// deliverable range (below retained_seq, or above last_seq -
+			// the latter means a pre-wipe device or a broken client,
+			// Greptile PR #46 P1) - the whole batch was rejected. The code
+			// is the CLIENT contract string (UserDataErrorCode
+			// 'FULL_RESYNC_REQUIRED'; the client accepts any error carrying
+			// it - modules/userdata/src/sync/pull.ts isFullResyncRequired)
+			// and triggers the bootstrap path.
 			writeError(w, http.StatusConflict, "FULL_RESYNC_REQUIRED")
 		default:
 			writeError(w, http.StatusInternalServerError, "internal")
@@ -566,6 +583,34 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleWipeUserData serves DELETE /v1/userdata (task 4.4 privacy wipe):
+// clears every account-scoped userdata row in one transaction, resets the
+// seq cursor and records the wipe in the durable audit. Idempotent: a
+// repeat call returns the same 200 without changing anything. The account
+// is resolved ONLY from the bearer session (ADR-005) - there is no body to
+// smuggle an accountId through. Rate limited (strictest budget on the sync
+// surface): idempotence prevents data damage but NOT pool exhaustion -
+// every request holds a connection for the transaction's lifetime, so one
+// stolen session must not be able to flood the endpoint (Greptile PR #46).
+func (h *Handler) handleWipeUserData(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if allowed, retry := h.wipeLimiter.Allow(accountID); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	res, err := h.svc.WipeUserData(r.Context(), accountID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 const wsWriteTimeout = 10 * time.Second

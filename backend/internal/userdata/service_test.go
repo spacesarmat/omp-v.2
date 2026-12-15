@@ -11,6 +11,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -47,16 +49,31 @@ func TestMain(m *testing.M) {
 		_ = container.Terminate(ctx)
 		panic("pool: " + err.Error())
 	}
-	sql, err := os.ReadFile(filepath.Join("..", "..", "migrations", "0002_userdata.sql"))
+	// Apply every migration in order (0002 schema, 0003 deletion audit,
+	// future ones included): sorted filenames, *.sql only (README excluded).
+	migDir := filepath.Join("..", "..", "migrations")
+	entries, err := os.ReadDir(migDir)
 	if err != nil {
 		testPool.Close()
 		_ = container.Terminate(ctx)
-		panic("migration: " + err.Error())
+		panic("migrations dir: " + err.Error())
 	}
-	if _, err := testPool.Exec(ctx, string(sql)); err != nil {
-		testPool.Close()
-		_ = container.Terminate(ctx)
-		panic("apply migration: " + err.Error())
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		sql, err := os.ReadFile(filepath.Join(migDir, entry.Name()))
+		if err != nil {
+			testPool.Close()
+			_ = container.Terminate(ctx)
+			panic("migration: " + err.Error())
+		}
+		if _, err := testPool.Exec(ctx, string(sql)); err != nil {
+			testPool.Close()
+			_ = container.Terminate(ctx)
+			panic("apply migration " + entry.Name() + ": " + err.Error())
+		}
 	}
 	code := m.Run()
 	testPool.Close()
