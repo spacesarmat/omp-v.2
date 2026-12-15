@@ -21,9 +21,9 @@ import (
 
 // PushRequest is the POST /v1/sync/push body.
 type PushRequest struct {
-	DeviceID string    `json:"deviceId"`
-	Cursor   int64     `json:"cursor"`
-	Ops      []PushOp  `json:"ops"`
+	DeviceID string   `json:"deviceId"`
+	Cursor   int64    `json:"cursor"`
+	Ops      []PushOp `json:"ops"`
 }
 
 // PushOp is one op in the push body (wire shape; device-local metadata is
@@ -83,18 +83,18 @@ type BootstrapResponse struct {
 
 // Service limits (plan task 4.2: batch limit 200, body limit 256 KiB).
 const (
-	MaxPushOps        = 200
-	MaxPushBodyBytes  = 256 * 1024
+	MaxPushOps       = 200
+	MaxPushBodyBytes = 256 * 1024
 )
 
 // Rejection codes (spec rules; the client drops plain rejections with a
 // persisted reason log).
 const (
-	CodeEntityUnknown        = "ENTITY_UNKNOWN"
-	CodeFamilyReadOnly       = "PROFILE_FAMILY_READONLY"
-	CodeEpochRequired        = "PROFILE_DATA_EPOCH_REQUIRED"
-	CodeTombstoned           = "TOMBSTONED"
-	CodeStaleRevival         = "STALE_REVIVAL"
+	CodeEntityUnknown  = "ENTITY_UNKNOWN"
+	CodeFamilyReadOnly = "PROFILE_FAMILY_READONLY"
+	CodeEpochRequired  = "PROFILE_DATA_EPOCH_REQUIRED"
+	CodeTombstoned     = "TOMBSTONED"
+	CodeStaleRevival   = "STALE_REVIVAL"
 )
 
 var (
@@ -119,17 +119,17 @@ func NewService(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
 type fieldKind int
 
 const (
-	kindStr fieldKind = iota // text (nullable on wire: omitted when NULL)
-	kindInt                  // integer
-	kindBool                 // boolean
-	kindTS                   // timestamptz <-> epoch-ms number
-	kindEpoch                // bigint <-> decimal string (profile data epoch)
-	kindJSON                 // jsonb <-> arbitrary JSON value
+	kindStr   fieldKind = iota // text (nullable on wire: omitted when NULL)
+	kindInt                    // integer
+	kindBool                   // boolean
+	kindTS                     // timestamptz <-> epoch-ms number
+	kindEpoch                  // bigint <-> decimal string (profile data epoch)
+	kindJSON                   // jsonb <-> arbitrary JSON value
 )
 
 type wireField struct {
-	wire string   // camelCase key in fields
-	col  string   // column name
+	wire string // camelCase key in fields
+	col  string // column name
 	kind fieldKind
 }
 
@@ -141,14 +141,14 @@ type keyPart struct {
 }
 
 type entitySpec struct {
-	entity    string         // wire entity name
-	store     string         // client store name (bootstrap snapshot key)
-	table     string         // typed table
-	keys      []keyPart      // ordered key columns after account_id
-	keyJSON   bool           // entityKey is a JSON array of key parts (else bare string)
-	hasDelete bool           // table has a deleted column (tombstones)
-	fields    []wireField    // payload columns (account_id/key/seq/deleted excluded)
-	appendOK  bool           // append-only (history): insert-only, conflict on existing
+	entity    string      // wire entity name
+	store     string      // client store name (bootstrap snapshot key)
+	table     string      // typed table
+	keys      []keyPart   // ordered key columns after account_id
+	keyJSON   bool        // entityKey is a JSON array of key parts (else bare string)
+	hasDelete bool        // table has a deleted column (tombstones)
+	fields    []wireField // payload columns (account_id/key/seq/deleted excluded)
+	appendOK  bool        // append-only (history): insert-only, conflict on existing
 }
 
 var entitySpecs = map[string]entitySpec{
@@ -188,7 +188,7 @@ var entitySpecs = map[string]entitySpec{
 	},
 	"history": {
 		entity: "history", store: "history", table: "user_history",
-		keys:     []keyPart{{wire: "", col: "id", str: true}},
+		keys: []keyPart{{wire: "", col: "id", str: true}},
 		fields: []wireField{
 			{"profileId", "profile_id", kindStr},
 			{"mediaType", "media_type", kindStr},
@@ -616,12 +616,12 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s",
 		strings.Join(selCols, ", "), spec.table, strings.Join(where, " AND "))
 	var (
-		curSeq    int64
-		curDel    bool
-		hasRow    bool
-		keyVals   = make([]any, len(spec.keys))
-		payload   = make([]any, len(spec.fields))
-		scanArgs  []any
+		curSeq   int64
+		curDel   bool
+		hasRow   bool
+		keyVals  = make([]any, len(spec.keys))
+		payload  = make([]any, len(spec.fields))
+		scanArgs []any
 	)
 	scanArgs = append(scanArgs, &curSeq)
 	keyPtrs := make([]any, len(keyVals))
