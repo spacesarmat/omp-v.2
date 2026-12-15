@@ -158,7 +158,7 @@ func TestPushIgnoresForeignAccountIdInBody(t *testing.T) {
 	}
 
 	// The row lives under account A...
-	pullA, err := ts.svc.Pull(ctx, accountA, 0, 100)
+	pullA, err := ts.svc.Pull(ctx, accountA, 0, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestPushIgnoresForeignAccountIdInBody(t *testing.T) {
 		t.Fatalf("account A changes = %d, want 1", len(pullA.Changes))
 	}
 	// ...and account B sees nothing.
-	pullB, err := ts.svc.Pull(ctx, accountB, 0, 100)
+	pullB, err := ts.svc.Pull(ctx, accountB, 0, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

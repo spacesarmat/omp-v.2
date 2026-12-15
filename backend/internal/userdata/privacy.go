@@ -9,6 +9,9 @@ package userdata
 // re-bootstrap; device entities are NOT wiped (data wipe != device
 // revocation); deletion_audit is append-only and survives the wipe.
 // Personal data never enters the audit (account/entity/seq/timestamp only).
+// Follow-up (ADR-029): a real wipe also raises the per-account
+// wipe_generation counter; sync requests carrying a stale generation get
+// FULL_RESYNC_REQUIRED (closes the PR #46 residual window).
 
 import (
 	"context"
@@ -68,19 +71,25 @@ func insertDeletionAudit(ctx context.Context, exec execer, e DeletionAuditEntry)
 // WipeResult is the DELETE /v1/userdata response. CursorReset reports that
 // the account sits at the zero horizon (sync_seq was reset to (0,0)):
 // clients MUST drop their cursor and run a full bootstrap after a 200.
+// Generation is the account's wipe_generation AFTER this call (ADR-029):
+// raised by this wipe when it changed state, unchanged on an idempotent
+// repeat. Clients store it next to their cursor and send it with every
+// sync request; a mismatch triggers FULL_RESYNC_REQUIRED.
 type WipeResult struct {
-	Deleted     bool `json:"deleted"`
-	CursorReset bool `json:"cursorReset"`
+	Deleted     bool  `json:"deleted"`
+	CursorReset bool  `json:"cursorReset"`
+	Generation  int64 `json:"generation"`
 }
 
 // WipeUserData deletes every account-scoped row of the userdata schema
-// (wipeTables) in ONE transaction, resets sync_seq to (0,0) and records
-// one deletion_audit row (entity AuditEntityUserData, seq = the last_seq
-// horizon at wipe time) in the SAME transaction - the audit insert lands
-// last, so its failure rolls the whole wipe back. Idempotent: a repeat
-// call changes nothing (no state change, no audit row) and still reports
-// success. Device entities are not touched (owner decision). Personal data
-// never enters the audit row.
+// (wipeTables) in ONE transaction, resets sync_seq to (0,0) and raises
+// wipe_generation (ADR-029), and records one deletion_audit row (entity
+// AuditEntityUserData, seq = the last_seq horizon at wipe time) in the SAME
+// transaction - the audit insert lands last, so its failure rolls the whole
+// wipe back. Idempotent: a repeat call changes nothing (no state change, no
+// audit row, no generation bump) and still reports success, returning the
+// account's current generation. Device entities are not touched (owner
+// decision). Personal data never enters the audit row.
 func (s *Service) WipeUserData(ctx context.Context, accountID uuid.UUID) (WipeResult, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -127,11 +136,27 @@ func (s *Service) WipeUserData(ctx context.Context, accountID uuid.UUID) (WipeRe
 	// account changes nothing and records no audit row.
 	changed := deletedRows > 0 || (hasSeqRow && (lastSeq > 0 || retainedSeq > 0))
 
-	if hasSeqRow {
-		if _, err := tx.Exec(ctx,
-			`UPDATE sync_seq SET last_seq = 0, retained_seq = 0 WHERE account_id = $1`, accountID); err != nil {
+	// Generation counter (ADR-029): the upsert resets the seq horizon AND
+	// raises wipe_generation - but ONLY on a real wipe, which keeps the 4.4
+	// invariants: an idempotent repeat bumps nothing, and an empty account
+	// gets no sync_seq row at all. On a repeat the current generation is
+	// reported back unchanged (wipeGenerationFor: 0 when no row exists).
+	generation := int64(0)
+	if changed {
+		var gen int64
+		err = tx.QueryRow(ctx,
+			`INSERT INTO sync_seq (account_id, last_seq, retained_seq, wipe_generation)
+			 VALUES ($1, 0, 0, 1)
+			 ON CONFLICT (account_id)
+			 DO UPDATE SET last_seq = 0, retained_seq = 0,
+			               wipe_generation = sync_seq.wipe_generation + 1
+			 RETURNING wipe_generation`, accountID).Scan(&gen)
+		if err != nil {
 			return WipeResult{}, err
 		}
+		generation = gen
+	} else if generation, err = wipeGenerationFor(ctx, tx, accountID); err != nil {
+		return WipeResult{}, err
 	}
 
 	// The audit row lands LAST, inside the same transaction: a failure here
@@ -152,7 +177,7 @@ func (s *Service) WipeUserData(ctx context.Context, accountID uuid.UUID) (WipeRe
 	if err := tx.Commit(ctx); err != nil {
 		return WipeResult{}, err
 	}
-	return WipeResult{Deleted: true, CursorReset: true}, nil
+	return WipeResult{Deleted: true, CursorReset: true, Generation: generation}, nil
 }
 
 // TxDeletionAuditor is the optional in-transaction capability of a

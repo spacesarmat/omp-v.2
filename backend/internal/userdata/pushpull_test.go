@@ -206,7 +206,7 @@ func TestTombstoneDeliveredInPull(t *testing.T) {
 	// Typed tables store the CURRENT state per key: pull delivers the latest
 	// revision (the tombstone), collapsing the intermediate add - equivalent
 	// for the LWW client (rule 12: the highest seq wins either way).
-	pull, err := svc.Pull(ctx, account, 0, 10)
+	pull, err := svc.Pull(ctx, account, 0, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +231,7 @@ func TestTombstoneDeliveredInPull(t *testing.T) {
 		t.Fatalf("tombstone fields.deleted = %v, want true", pull.Changes[0].Fields["deleted"])
 	}
 	// A cursor before the tombstone does not redeliver it.
-	pull2, err := svc.Pull(ctx, account, 2, 10)
+	pull2, err := svc.Pull(ctx, account, 2, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,11 +338,11 @@ func TestPullCursorBeyondLastSeqFullResync(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Pull(ctx, account, 999, 10); !errors.Is(err, ErrFullResyncRequired) {
+	if _, err := svc.Pull(ctx, account, 999, 10, 0); !errors.Is(err, ErrFullResyncRequired) {
 		t.Fatalf("pull beyond last_seq = %v, want ErrFullResyncRequired", err)
 	}
 	// Boundary: cursor == last_seq proceeds with an empty page.
-	pull, err := svc.Pull(ctx, account, 1, 10)
+	pull, err := svc.Pull(ctx, account, 1, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func TestPullWireFieldsEventIdAndPrefsKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pull, err := svc.Pull(ctx, account, 0, 10)
+	pull, err := svc.Pull(ctx, account, 0, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +473,7 @@ func TestNullablesOmittedFromWire(t *testing.T) {
 	if _, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{profOp}}); err != nil {
 		t.Fatal(err)
 	}
-	pull, err := svc.Pull(ctx, account, 0, 10)
+	pull, err := svc.Pull(ctx, account, 0, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestNullableHistoryAndTorrentColumnsAbsentFromWire(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pull, err := svc.Pull(ctx, account, 0, 10)
+	pull, err := svc.Pull(ctx, account, 0, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1138,7 +1138,7 @@ func TestPullPagingAscending(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	page1, err := svc.Pull(ctx, account, 0, 2)
+	page1, err := svc.Pull(ctx, account, 0, 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1148,7 +1148,7 @@ func TestPullPagingAscending(t *testing.T) {
 	if page1.Changes[0].Seq != 1 || page1.Changes[1].Seq != 2 {
 		t.Fatalf("page1 seqs = %d,%d, want 1,2", page1.Changes[0].Seq, page1.Changes[1].Seq)
 	}
-	page2, err := svc.Pull(ctx, account, page1.NextCursor, 2)
+	page2, err := svc.Pull(ctx, account, page1.NextCursor, 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1477,7 +1477,7 @@ func TestProfileDeletionWipesProgressHistory(t *testing.T) {
 	// A device that pulls after BOTH commits gets the live profile with
 	// the marker (LWW by seq: the revival revision is the latest), so it
 	// still schedules the local wipe.
-	pull, err := svc.Pull(ctx, account, 0, 20)
+	pull, err := svc.Pull(ctx, account, 0, 20, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1579,7 +1579,7 @@ func TestHistoryAndListsOwnerUrnUuid(t *testing.T) {
 	}
 
 	// Pull round-trip: the canonical owner reaches the wire.
-	pull, err := svc.Pull(ctx, account, 0, 100)
+	pull, err := svc.Pull(ctx, account, 0, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1663,10 +1663,10 @@ func TestRetentionCursorGate(t *testing.T) {
 	}
 
 	// Pull below the horizon -> full resync; at the horizon -> normal page.
-	if _, err := svc.Pull(ctx, account, 0, 100); !errors.Is(err, ErrFullResyncRequired) {
+	if _, err := svc.Pull(ctx, account, 0, 100, 0); !errors.Is(err, ErrFullResyncRequired) {
 		t.Fatalf("stale-cursor pull err = %v, want ErrFullResyncRequired", err)
 	}
-	pull, err := svc.Pull(ctx, account, 1, 100)
+	pull, err := svc.Pull(ctx, account, 1, 100, 0)
 	if err != nil {
 		t.Fatalf("cursor == retained_seq pull must proceed: %v", err)
 	}
@@ -1712,7 +1712,7 @@ func TestPullLimitCappedAtMaxPushOps(t *testing.T) {
 
 	// A deliberately absurd limit is capped: the page holds exactly
 	// MaxPushOps rows and flags hasMore for the remaining 50.
-	page, err := svc.Pull(ctx, account, 0, MaxPushOps*5000)
+	page, err := svc.Pull(ctx, account, 0, MaxPushOps*5000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1724,7 +1724,7 @@ func TestPullLimitCappedAtMaxPushOps(t *testing.T) {
 	}
 
 	// The backlog completes through nextCursor (limit 0 -> the default page).
-	rest, err := svc.Pull(ctx, account, page.NextCursor, 0)
+	rest, err := svc.Pull(ctx, account, page.NextCursor, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1843,7 +1843,7 @@ func TestMissingTimestampsStoredAsNull(t *testing.T) {
 	}
 
 	// And the wire omits the NULLs while delivering the present timestamps.
-	pull, err := svc.Pull(ctx, account, 0, 10)
+	pull, err := svc.Pull(ctx, account, 0, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
