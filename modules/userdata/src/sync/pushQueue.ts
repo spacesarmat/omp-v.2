@@ -257,7 +257,12 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
   const nowMs = now();
 
-  const all = await store.pendingOps(PUSH_SCAN_LIMIT);
+  // Batch, cursor and wipe generation are read in ONE transaction
+  // (Greptile P1, PR #48): a wipe committed by another sync consumer between
+  // the reads must never pair pre-wipe ops with the post-wipe generation -
+  // the server gate would accept the mixed batch and resurrect wiped rows.
+  const snapshot = await store.readPushSnapshot(PUSH_SCAN_LIMIT);
+  const all = snapshot.ops;
   // Stamp epoch-less progress/history ops with the profile's now-known data
   // epoch BEFORE filtering, so a released epoch does not wait for the next
   // push round (spec: «клиент выставляет epoch профиля до отправки»). Holds
@@ -274,10 +279,11 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
     return outcome;
   }
 
-  const cursor = await store.getCursor();
-  // Wipe generation (ADR-029): the server gate rejects a mismatch with
-  // 409 FULL_RESYNC_REQUIRED, so a push never applies to a wiped account.
-  const generation = await store.getGeneration();
+  // Cursor + generation from the SAME snapshot transaction as the batch: the
+  // server gate (ADR-029) rejects a generation mismatch with
+  // 409 FULL_RESYNC_REQUIRED, so a mixed batch is rejected instead of ever
+  // applying to a wiped account.
+  const { cursor, generation } = snapshot;
   const ops = batch.map(toWireOp);
 
   let response: PushResponse;

@@ -63,6 +63,9 @@ export const DEFAULT_PULL_LIMIT = 200;
 
 /** Safety valve: bootstrap/pull pages beyond this are never requested. */
 const MAX_PULL_ROUNDS = 10_000;
+/** Bounded bootstrap retries while a concurrent consumer keeps superseding
+ * the run's generation (Greptile P1, PR #48); the engine's next round retries. */
+const MAX_BOOTSTRAP_ATTEMPTS = 3;
 
 export interface PullPendingOptions {
   /** Page size per pull request; default DEFAULT_PULL_LIMIT. */
@@ -332,6 +335,17 @@ export interface ApplyPullPageOptions {
    * atomically with the page cursor (tolerant read: missing == 0).
    */
   generation?: number;
+  /**
+   * The wipe generation this run SENT with the pull (ADR-029; Greptile P1 +
+   * CodeRabbit Major, PR #48): the page is valid only for the generation it
+   * was requested under. applyPullPage re-reads the stored generation inside
+   * the write transaction FIRST; a mismatch (a wipe committed by another sync
+   * consumer while the request was in flight) SUPERSEDES the page - it is
+   * rejected untouched and reported via `superseded`, so the caller restarts
+   * the drain under the fresh generation instead of rolling the recovery
+   * back. Ordinary same-generation pages apply exactly as before.
+   */
+  requestGeneration: number;
 }
 
 /** Stale rows + wipe epoch for one profile's wipe-marker wipe (applyPullPage). */
@@ -382,7 +396,7 @@ async function applyPullPage(
   store: UserDataStore,
   changes: readonly PullChange[],
   nextCursor: number,
-  options: ApplyPullPageOptions = {},
+  options: ApplyPullPageOptions,
 ): Promise<{
   applied: number;
   skipped: number;
@@ -390,6 +404,9 @@ async function applyPullPage(
   cursor: number;
   deletedProfiles: Array<{ profileId: string; tombstoneSeq: number }>;
   revivedProfiles: string[];
+  /** True when the stored generation moved past `requestGeneration` mid-flight
+   * (Greptile P1, PR #48): the page was rejected untouched, nothing applied. */
+  superseded: boolean;
 }> {
   // Store superset: every entity store a change could touch (computed from the
   // UNFILTERED changes - filtering happens inside the transaction), plus
@@ -414,10 +431,11 @@ async function applyPullPage(
   let skipped = 0;
   let invalidDropped = 0;
   let cursor = 0;
+  let superseded = false;
   const deletedProfiles: Array<{ profileId: string; tombstoneSeq: number }> = [];
   const revivedProfiles: string[] = [];
 
-  readCursorInTx(tx, (cursorBefore) => {
+  const pageFrom = (cursorBefore: number): void => {
     const fresh = changes.filter((change) => change.seq > cursorBefore);
     skipped = changes.length - fresh.length;
 
@@ -651,10 +669,36 @@ async function applyPullPage(
       activeProfileId = typeof row?.value === 'string' ? row.value : undefined;
       doneOne();
     };
+  };
+
+  // Generation binding (Greptile P1 + CodeRabbit Major, PR #48): the stored
+  // generation is re-read INSIDE the write transaction first - the page is
+  // only valid for the generation the run sent. A wipe committed by another
+  // sync consumer while the pull was in flight supersedes the page: it is
+  // rejected untouched (the transaction commits with reads only - no rows,
+  // no cursor/generation writes) and the caller restarts under the fresh
+  // generation. Ordinary same-generation pages apply exactly as before.
+  readGenerationInTx(tx, (storedGeneration) => {
+    if (storedGeneration !== options.requestGeneration) {
+      superseded = true;
+      readCursorInTx(tx, (currentCursor) => {
+        cursor = currentCursor; // unchanged: report the stored cursor
+      });
+      return;
+    }
+    readCursorInTx(tx, pageFrom);
   });
   await done(tx);
 
-  return { applied, skipped, invalidDropped, cursor, deletedProfiles, revivedProfiles };
+  return {
+    applied,
+    skipped,
+    invalidDropped,
+    cursor,
+    deletedProfiles,
+    revivedProfiles,
+    superseded,
+  };
 }
 
 /**
@@ -692,6 +736,15 @@ async function applyPullPage(
  * only). The generation commits atomically with the snapshot, cursor and
  * outbox clear in ONE transaction.
  *
+ * Generation binding (Greptile P1 + CodeRabbit Major, PR #48):
+ * `requestGeneration` is the stored generation this recovery run started
+ * under. The transaction re-reads the stored generation FIRST: a mismatch
+ * means another consumer already moved the account on, and THIS response is
+ * superseded - it is rejected untouched (no replacement, no outbox clear)
+ * and the caller retries under the fresh generation. Genuine generation
+ * changes within one uncontended run - wipe AND server-backup restore -
+ * still take the wipe branch.
+ *
  * Returns the applied flag AND the cursor committed INSIDE the transaction
  * (CodeRabbit Minor, PR #41 round 9): re-resolving the store's cursor after
  * the transaction could pair this run's flag with ANOTHER account's cursor if
@@ -701,13 +754,15 @@ async function applyPullPage(
 async function applyBootstrap(
   store: UserDataStore,
   response: BootstrapResponse,
-): Promise<{ applied: boolean; cursor: number }> {
+  requestGeneration: number,
+): Promise<{ applied: boolean; cursor: number; superseded: boolean }> {
   // 'outbox' is in the scope so the wipe branch can clear it in THIS
   // transaction (a concurrent enqueue serializes on the shared stores).
   const stores = [...EXPORT_STORES, 'meta', 'outbox'];
   const tx = store.database.db.transaction(stores, 'readwrite');
   let applied = false;
   let appliedCursor = 0;
+  let superseded = false;
 
   // The cursor and generation reads run first, inside the transaction; every
   // later request is issued from the previous success callback, so the
@@ -715,6 +770,24 @@ async function applyBootstrap(
   // the transaction loudly (nothing is replaced).
   readCursorInTx(tx, (cursorBefore) => {
     readGenerationInTx(tx, (generationBefore) => {
+      // Generation binding (Greptile P1 + CodeRabbit Major, PR #48): this
+      // recovery run started under `requestGeneration`. If the STORED
+      // generation changed in the meantime, another consumer already moved
+      // the account on (a newer wipe or a restore) and THIS response is
+      // superseded: reject it untouched (the transaction commits with reads
+      // only - no replacement, no outbox clear) and let the caller retry
+      // under the fresh generation. Without the binding, a delayed PRE-wipe
+      // snapshot takes the wipe branch (the stored generation differs),
+      // bypasses the stale-cursor guard, replaces the recovered rows and
+      // CLEARS the post-wipe outbox. Genuine generation changes within one
+      // uncontended run - wipe AND server-backup restore - still apply:
+      // stored === requestGeneration and the wipe branch below accepts ANY
+      // response generation.
+      if (generationBefore !== requestGeneration) {
+        superseded = true;
+        appliedCursor = cursorBefore;
+        return;
+      }
       const responseGeneration = response.generation ?? 0;
       // A DIFFERENT generation is a wipe (ADR-029): the stale-snapshot guard
       // does not apply - the post-wipe snapshot legitimately carries a lower
@@ -795,14 +868,17 @@ async function applyBootstrap(
     });
   });
   await done(tx);
-  return { applied, cursor: appliedCursor };
+  return { applied, cursor: appliedCursor, superseded };
 }
 
 /**
  * Drains the pull feed: one pull per round, resuming from nextCursor while
- * hasMore. On a FULL_RESYNC_REQUIRED signal (rule 6) it performs a single
- * bootstrap and stops; other transport errors propagate unchanged (a lost
- * pull must never look like an empty one).
+ * hasMore. On a FULL_RESYNC_REQUIRED signal (rule 6) it performs a bootstrap
+ * (bounded retries while a concurrent consumer supersedes the generation)
+ * and stops; other transport errors propagate unchanged (a lost pull must
+ * never look like an empty one). A page or bootstrap SUPERSEDED by a
+ * concurrent generation change (Greptile P1 + CodeRabbit Major, PR #48) is
+ * rejected untouched and the drain restarts under the fresh generation.
  *
  * Rule-16 tombstone cleanup (CodeRabbit Major+Minor, PR #41 rounds 7-9):
  * - per-profile recovery boundaries are persisted atomically with each page
@@ -867,9 +943,12 @@ export async function pullPending(
   // pending with its original boundary until a subsequent pass confirms it.
   let passCandidates: Map<string, TombstoneCandidateIdentity> | null = null;
   let confirming = false;
-  // Wipe generation (ADR-029): read ONCE per run - it can only change via a
-  // bootstrap, which returns from this function (the 409 branch below).
-  const generation = await store.getGeneration();
+  // Wipe generation (ADR-029): the generation this run pulls under. A
+  // concurrent sync consumer CAN change it mid-run: the page/bootstrap
+  // applies bind their response to this value and a superseded response
+  // restarts the run with the fresh value (Greptile P1 + CodeRabbit Major,
+  // PR #48) instead of rolling the recovery back.
+  let generation = await store.getGeneration();
   const outcome: PullOutcome = {
     rounds: 0,
     applied: 0,
@@ -888,17 +967,31 @@ export async function pullPending(
       if (!isFullResyncRequired(err)) {
         throw err;
       }
-      // Rule 6: the cursor is below retained_seq -> full bootstrap once.
-      const snapshot = await api.bootstrap();
-      assertRunBound(store, boundDatabase); // before the bootstrap writes
-      const bootstrap = await applyBootstrap(store, snapshot);
-      // CodeRabbit Minor, PR #41 round 9: the cursor comes from the bound
-      // transaction, not a re-resolved store read - and the binding is
-      // re-checked before publishing the result.
-      assertRunBound(store, boundDatabase);
-      outcome.resynced = bootstrap.applied;
-      outcome.rounds += 1;
-      outcome.cursor = bootstrap.cursor;
+      // Rule 6 / ADR-029: the cursor is below retained_seq or the generation
+      // mismatched -> full bootstrap. A bootstrap response SUPERSEDED by a
+      // concurrent generation change (another consumer committed a wipe or a
+      // restore while the request was in flight) is rejected untouched: retry
+      // under the freshly read generation, bounded - a still-contended run
+      // gives up and the engine's next round retries.
+      for (let attempt = 0; attempt < MAX_BOOTSTRAP_ATTEMPTS; attempt += 1) {
+        generation = await store.getGeneration();
+        const snapshot = await api.bootstrap();
+        assertRunBound(store, boundDatabase); // before the bootstrap writes
+        const bootstrap = await applyBootstrap(store, snapshot, generation);
+        // CodeRabbit Minor, PR #41 round 9: the cursor comes from the bound
+        // transaction, not a re-resolved store read - and the binding is
+        // re-checked before publishing the result.
+        assertRunBound(store, boundDatabase);
+        if (bootstrap.superseded) {
+          continue;
+        }
+        outcome.resynced = bootstrap.applied;
+        outcome.rounds += 1;
+        outcome.cursor = bootstrap.cursor;
+        return outcome;
+      }
+      // Still superseded after the bounded attempts: no progress this round.
+      outcome.cursor = await store.getCursor();
       return outcome;
     }
     outcome.rounds += 1;
@@ -906,7 +999,17 @@ export async function pullPending(
     const page = await applyPullPage(store, response.changes, response.nextCursor, {
       boundaryCounter: queueOrderBefore,
       generation: response.generation ?? 0,
+      requestGeneration: generation,
     });
+    if (page.superseded) {
+      // Another consumer committed a generation change while this pull was in
+      // flight: the page is stale and was rejected untouched. Re-read the
+      // generation and restart the drain under it (the loop bound caps the
+      // retries; the engine's next round retries a still-contended run).
+      generation = await store.getGeneration();
+      outcome.cursor = page.cursor;
+      continue;
+    }
     outcome.applied += page.applied;
     outcome.skipped += page.skipped;
     outcome.invalidDropped += page.invalidDropped;

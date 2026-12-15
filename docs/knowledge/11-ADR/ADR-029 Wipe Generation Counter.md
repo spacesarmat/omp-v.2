@@ -111,6 +111,13 @@ query-параметр `generation` в `GET /v1/sync/pull`).
    правила 12 только для wipe-ветки; обычный bootstrap outbox не трогает).
    Push 409 - resync-сигнал, не сетевая ошибка: op'ы не получают
    attempts/backoff-инфляцию (`resyncRequired` в outcome).
+   Привязка generation на клиенте (Greptile P1 + CodeRabbit Major,
+   PR #48): apply pull-страницы и bootstrap перечитывает сохранённую
+   generation первой и отклоняет ответ нетронутым, если она сместилась,
+   пока запрос был в полёте (superseded -> повтор под свежей
+   generation); подлинный wipe И server-backup restore внутри одного
+   неконкурирующего раунда применяются как прежде. Push читает batch,
+   cursor и generation одной store-транзакцией (`readPushSnapshot`).
 
 ## Consequences
 

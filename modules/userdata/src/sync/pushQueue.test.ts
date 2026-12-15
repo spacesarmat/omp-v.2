@@ -23,6 +23,8 @@ interface FakeSyncApi extends SyncApi {
   pushCalls: PushRequest[];
   respondWith: (req: PushRequest) => PushResponse;
   failWith: Error | null;
+  /** Runs INSIDE the push request, before the response/throw. */
+  onPushCall: (() => Promise<void>) | null;
 }
 
 function createFakeApi(): FakeSyncApi {
@@ -30,8 +32,12 @@ function createFakeApi(): FakeSyncApi {
     pushCalls: [],
     respondWith: () => ({ results: [], cursor: 0 }),
     failWith: null,
+    onPushCall: null,
     async push(req) {
       api.pushCalls.push(req);
+      // Concurrent-commit simulation: the hook runs while the request is in
+      // flight, before the response (or the throw) is delivered.
+      await api.onPushCall?.();
       if (api.failWith !== null) {
         throw api.failWith;
       }
@@ -521,6 +527,65 @@ describe('push queue (task 3.1: idempotent push)', () => {
     expect(ops).toHaveLength(1);
     expect(ops[0]!.attempts).toBeUndefined();
     expect(ops[0]!.nextAttemptAt).toBeUndefined();
+  });
+
+  // Atomic push snapshot (Greptile P1, PR #48): the batch, cursor and wipe
+  // generation of one push round must describe ONE moment. A wipe committed
+  // by another sync consumer between the batch read and the cursor/generation
+  // reads used to pair PRE-wipe ops with the POST-wipe generation - the
+  // server gate (which only compares generations) would accept the mixed
+  // batch and resurrect wiped rows.
+
+  it('a wipe landing between the batch and the cursor/generation reads cannot produce a mixed batch', async () => {
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 8, addedAt: 11 },
+    });
+    // Split-read simulation: the wipe commits AFTER the batch read but BEFORE
+    // the cursor/generation reads. The round reads all three atomically, so
+    // the batch still travels with its PRE-wipe generation (the server would
+    // 409 it) instead of the post-wipe one.
+    const originalPendingOps = store.pendingOps.bind(store);
+    store.pendingOps = async (limit: number): Promise<OutboxOp[]> => {
+      const ops = await originalPendingOps(limit);
+      await store.setGeneration(1);
+      await store.setCursor(0);
+      return ops;
+    };
+    api.respondWith = (req) => allApplied(req);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.applied).toEqual(['op-1']);
+    expect(api.pushCalls).toHaveLength(1);
+    expect(api.pushCalls[0]!.generation).toBe(0); // the batch's own generation
+    expect(api.pushCalls[0]!.cursor).toBe(0);
+  });
+
+  it('a wipe landing while the push is in flight: the request carries the snapshot generation and 409s without touching the ops', async () => {
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 8, addedAt: 11 },
+    });
+    // The wipe commits while the push request is in flight; the server (now
+    // post-wipe) rejects the pre-wipe batch with 409.
+    api.onPushCall = async () => {
+      await store.setGeneration(1);
+      await store.setCursor(0);
+    };
+    api.failWith = new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.resyncRequired).toBe(true);
+    expect(outcome.networkError).toBe(false);
+    expect(api.pushCalls[0]!.generation).toBe(0); // snapshot generation, not 1
+    // The ops stay for the post-bootstrap round: no backoff inflation.
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.attempts).toBeUndefined();
   });
 
   it('batchSize caps one push; the remainder waits for the next push', async () => {

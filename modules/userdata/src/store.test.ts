@@ -155,6 +155,30 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
     expect(await store.getGeneration()).toBe(0);
   });
 
+  // Atomic push snapshot (Greptile P1, PR #48): the outbox, cursor and wipe
+  // generation of ONE push round are read in a SINGLE transaction, so a wipe
+  // committed by another sync consumer can never interleave with the batch.
+  it('readPushSnapshot returns the ops, cursor and generation together', async () => {
+    const empty = await store.readPushSnapshot(10);
+    expect(empty.ops).toEqual([]);
+    expect(empty.cursor).toBe(0);
+    expect(empty.generation).toBe(0);
+
+    await store.setCursor(5);
+    await store.setGeneration(2);
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 8, addedAt: 11 },
+    });
+
+    const snap = await store.readPushSnapshot(10);
+    expect(snap.cursor).toBe(5);
+    expect(snap.generation).toBe(2);
+    expect(snap.ops).toHaveLength(1);
+    expect(snap.ops[0]!.entityKey).toBe('["p1","movie",8]');
+  });
+
   it('setGenerationInTx/readGenerationInTx commit atomically with the cursor', async () => {
     // The pull/bootstrap apply writes cursor AND generation in ONE transaction:
     // an interrupted apply must never leave the generation of an unapplied

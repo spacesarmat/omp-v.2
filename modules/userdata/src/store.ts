@@ -100,6 +100,18 @@ export interface PendingTombstoneCleanup {
   candidates: Record<string, TombstoneCandidateIdentity>;
 }
 
+/**
+ * One push round's view of the device state: the pending ops, the cursor and
+ * the wipe generation read IN ONE transaction (Greptile P1, PR #48). The
+ * three values a push request is built from must describe the SAME moment -
+ * see UserDataStore.readPushSnapshot.
+ */
+export interface PushSnapshot {
+  ops: OutboxOp[];
+  cursor: number;
+  generation: number;
+}
+
 function parseCandidates(value: unknown): Record<string, TombstoneCandidateIdentity> {
   const out: Record<string, TombstoneCandidateIdentity> = {};
   if (typeof value !== 'object' || value === null) {
@@ -617,6 +629,54 @@ export class UserDataStore {
     const tx = db.db.transaction(['outbox', 'meta'], 'readwrite');
     putOpWithQueueOrder(tx, op);
     await done(tx);
+  }
+
+  /**
+   * Reads the pending ops, the cursor and the wipe generation IN ONE
+   * transaction (Greptile P1, PR #48): the three values a push request is
+   * built from must describe the SAME moment. Separate reads would let a wipe
+   * committed by another sync consumer between them pair PRE-wipe ops with
+   * the POST-wipe cursor/generation - the server gate only compares
+   * generations, so it would accept the mixed batch and resurrect wiped rows.
+   * With one transaction the snapshot is pre-wipe OR post-wipe, never mixed:
+   * a wipe landing after the snapshot makes the server reject the batch (409
+   * FULL_RESYNC_REQUIRED) instead of applying it to the wiped account.
+   */
+  async readPushSnapshot(limit: number): Promise<PushSnapshot> {
+    const db = this.database;
+    const tx = db.db.transaction(['outbox', 'meta'], 'readonly');
+    const opsRequest = tx.objectStore('outbox').index('createdAt').getAll(null, limit);
+    const cursorRequest = tx.objectStore('meta').get(CURSOR_META_KEY);
+    const generationRequest = tx.objectStore('meta').get(GENERATION_META_KEY);
+    const snapshot = await new Promise<PushSnapshot>((resolve, reject) => {
+      let ops: OutboxOp[] | undefined;
+      let cursor: number | undefined;
+      let generation: number | undefined;
+      const settle = (): void => {
+        if (ops !== undefined && cursor !== undefined && generation !== undefined) {
+          resolve({ ops, cursor, generation });
+        }
+      };
+      opsRequest.onsuccess = () => {
+        ops = opsRequest.result as OutboxOp[];
+        settle();
+      };
+      cursorRequest.onsuccess = () => {
+        const row = cursorRequest.result as { key: string; value?: unknown } | undefined;
+        cursor = typeof row?.value === 'number' ? row.value : 0;
+        settle();
+      };
+      generationRequest.onsuccess = () => {
+        const row = generationRequest.result as { key: string; value?: unknown } | undefined;
+        generation = typeof row?.value === 'number' ? row.value : 0;
+        settle();
+      };
+      opsRequest.onerror = () => reject(opsRequest.error);
+      cursorRequest.onerror = () => reject(cursorRequest.error);
+      generationRequest.onerror = () => reject(generationRequest.error);
+    });
+    await done(tx);
+    return snapshot;
   }
 
   /** Pending ops in creation order, at most `limit`. */
