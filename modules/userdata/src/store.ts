@@ -50,39 +50,64 @@ const RECOVERY_OBSERVED_META_KEY = 'recoveryObservedProfiles';
 
 /**
  * Rule-16 pending tombstone cleanup candidates (CodeRabbit Minor+Major, PR #41
- * rounds 7-8): per-profile recovery boundaries (the queue counter at the start
- * of the pull run that FIRST delivered each profile's tombstone). Persisted
- * atomically with each page cursor, so a transport failure between pages
- * cannot lose the candidates or their boundaries; a retry resumes with the
- * persisted boundaries and assigns newly observed profiles its own start
- * counter. Only the profiles a completing run PROCESSED are removed from the
- * record (targeted acknowledgement - candidates committed by another
- * overlapping run survive, keeping their cleanup retryable).
+ * rounds 7-9): per-profile identities {boundary, tombstoneSeq} (the boundary is
+ * the queue counter at the start of the pull run that FIRST delivered each
+ * profile's tombstone). Persisted atomically with each page cursor, so a
+ * transport failure between pages cannot lose the candidates; a retry resumes
+ * with the persisted boundaries and assigns newly observed profiles its own
+ * start counter. A completing run acknowledges ONLY the candidate identities
+ * it processed (boundary + tombstone seq must BOTH match, verified in the
+ * transaction before any op deletion) - candidates committed by another
+ * overlapping run survive, keeping their cleanup retryable.
  */
 const PENDING_TOMBSTONE_CLEANUP_META_KEY = 'pendingTombstoneCleanup';
+
+/**
+ * Identity of ONE rule-16 cleanup candidate (CodeRabbit follow-up, PR #41
+ * round 9): the boundary alone is NOT unique - two tombstones for the same
+ * profile can share a boundary when no op was enqueued between them (a
+ * revival + re-tombstone during an overlapping pull). `tombstoneSeq` (the
+ * tombstone revision's server seq) distinguishes them: a run acknowledges only
+ * the candidate whose identity it PROCESSED, verified in the transaction
+ * BEFORE any op deletion.
+ */
+export interface TombstoneCandidateIdentity {
+  /** Per-profile recovery boundary (plan: `recoveryBoundaries[profileId]`):
+   * the queue counter at the START of the pull run that FIRST delivered this
+   * profile's tombstone - the op cleanup cutoff (round 8 Major/Minor). */
+  boundary: number;
+  /** Server seq of the tombstone revision this candidate tracks. */
+  tombstoneSeq: number;
+}
 
 /** A persisted rule-16 cleanup candidate (see PENDING_TOMBSTONE_CLEANUP_META_KEY). */
 export interface PendingTombstoneCleanup {
   /**
-   * Per-profile recovery boundaries (plan: `recoveryBoundaries[profileId]`):
-   * profileId -> the queue counter at the START of the pull run that FIRST
-   * delivered this profile's tombstone, fixed at tombstone delivery. A profile
-   * is a cleanup candidate exactly while it has an entry here; the confirmed
-   * cleanup removes only its ops queued at or below ITS OWN boundary
-   * (CodeRabbit Minor, PR #41 round 8: one shared cutoff would leave a
-   * later-profile op queued after an earlier profile's boundary uncleaned).
+   * Per-profile candidates (plan: `recoveryBoundaries[profileId]`):
+   * profileId -> identity {boundary, tombstoneSeq}. A profile is a cleanup
+   * candidate exactly while it has an entry here; the confirmed cleanup
+   * removes only its ops queued at or below ITS OWN boundary.
    */
-  boundaries: Record<string, number>;
+  candidates: Record<string, TombstoneCandidateIdentity>;
 }
 
-function parseBoundaries(value: unknown): Record<string, number> {
-  const out: Record<string, number> = {};
+function parseCandidates(value: unknown): Record<string, TombstoneCandidateIdentity> {
+  const out: Record<string, TombstoneCandidateIdentity> = {};
   if (typeof value !== 'object' || value === null) {
     return out;
   }
-  for (const [profileId, boundary] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof boundary === 'number' && Number.isFinite(boundary)) {
-      out[profileId] = boundary;
+  for (const [profileId, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof raw !== 'object' || raw === null) {
+      continue;
+    }
+    const c = raw as { boundary?: unknown; tombstoneSeq?: unknown };
+    if (
+      typeof c.boundary === 'number' &&
+      Number.isFinite(c.boundary) &&
+      typeof c.tombstoneSeq === 'number' &&
+      Number.isFinite(c.tombstoneSeq)
+    ) {
+      out[profileId] = { boundary: c.boundary, tombstoneSeq: c.tombstoneSeq };
     }
   }
   return out;
@@ -128,18 +153,21 @@ export function markProfilesRecoveryObservedInTx(
 }
 
 /**
- * Merges the rule-16 pending tombstone cleanup candidate inside the caller's
- * transaction (the transaction MUST include the 'meta' store): adds `add` with
- * `boundary` as their recovery boundary, removes `remove` (revivals cancel a
- * candidate). An EXISTING boundary is NEVER replaced (first wins: the boundary
+ * Merges the rule-16 pending tombstone cleanup candidates inside the caller's
+ * transaction (the transaction MUST include the 'meta' store): adds `add`
+ * (profileId + tombstone seq) with `boundary` as their recovery boundary,
+ * removes `remove` (revivals cancel a candidate). For an EXISTING candidate:
+ * the SAME tombstone seq keeps the stored boundary (first wins - the boundary
  * is fixed by the pull that FIRST delivered the tombstone, and an overlapping
- * run must not widen it - CodeRabbit Major, PR #41 round 8). An empty candidate
- * set deletes the persisted row. Used by applyPullPage so the candidate
- * commits atomically with the page cursor (CodeRabbit Minor, PR #41).
+ * run must not widen it - CodeRabbit Major, PR #41 round 8); a DIFFERENT seq
+ * is a NEW tombstone (revive -> re-tombstone) and replaces the identity.
+ * An empty candidate set deletes the persisted row. Used by applyPullPage so
+ * the candidates commit atomically with the page cursor (CodeRabbit Minor,
+ * PR #41).
  */
 export function mergePendingTombstoneCleanupInTx(
   tx: IDBTransaction,
-  add: readonly string[],
+  add: ReadonlyArray<{ profileId: string; tombstoneSeq: number }>,
   remove: readonly string[],
   boundary: number | undefined,
 ): void {
@@ -147,17 +175,18 @@ export function mergePendingTombstoneCleanupInTx(
   const request = meta.get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
   request.onsuccess = () => {
     const row = request.result as { key: string; value?: unknown } | undefined;
-    const existing = parseBoundaries(
-      (row?.value as PendingTombstoneCleanup | undefined)?.boundaries,
+    const existing = parseCandidates(
+      (row?.value as PendingTombstoneCleanup | undefined)?.candidates,
     );
     for (const profileId of remove) {
       delete existing[profileId];
     }
-    for (const profileId of add) {
-      if (profileId in existing) {
-        continue; // first wins: keep the boundary fixed by the earlier delivery
+    for (const { profileId, tombstoneSeq } of add) {
+      const current = existing[profileId];
+      if (current !== undefined && current.tombstoneSeq === tombstoneSeq) {
+        continue; // same tombstone re-delivered: keep the first boundary
       }
-      existing[profileId] = boundary ?? 0;
+      existing[profileId] = { boundary: boundary ?? 0, tombstoneSeq };
     }
     if (Object.keys(existing).length === 0) {
       if (row !== undefined) {
@@ -165,7 +194,7 @@ export function mergePendingTombstoneCleanupInTx(
       }
       return;
     }
-    meta.put({ key: PENDING_TOMBSTONE_CLEANUP_META_KEY, value: { boundaries: existing } });
+    meta.put({ key: PENDING_TOMBSTONE_CLEANUP_META_KEY, value: { candidates: existing } });
   };
 }
 
@@ -260,18 +289,18 @@ export function recordAppliedWipeEpochsInTx(
 }
 
 /**
- * Boundary-verified acknowledgement of ONE persisted rule-16 cleanup candidate
- * (CodeRabbit Minor, PR #41 round 9): removes the candidate ONLY when its
- * stored boundary still equals the boundary this run processed - a NEWER
- * candidate for the same profile (committed by another overlapping run after
- * this run read it) survives, so an interrupted cleanup stays retryable.
- * The row is deleted when no candidate remains. Chain-safe inside any
- * transaction that includes the 'meta' store.
+ * Identity-verified acknowledgement of ONE persisted rule-16 cleanup candidate
+ * (CodeRabbit Minor + follow-up, PR #41 round 9): removes the candidate ONLY
+ * when its stored identity (boundary AND tombstone seq) still equals the one
+ * this run processed - a NEWER candidate for the same profile (committed by
+ * another overlapping run after this run read it) survives, so an interrupted
+ * cleanup stays retryable. The row is deleted when no candidate remains.
+ * Chain-safe inside any transaction that includes the 'meta' store.
  */
 function acknowledgeCandidateInTx(
   tx: IDBTransaction,
   profileId: string,
-  boundary: number,
+  identity: TombstoneCandidateIdentity,
 ): void {
   const meta = tx.objectStore('meta');
   const request = meta.get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
@@ -280,18 +309,23 @@ function acknowledgeCandidateInTx(
     if (row === undefined) {
       return;
     }
-    const boundaries = parseBoundaries(
-      (row.value as PendingTombstoneCleanup | undefined)?.boundaries,
+    const candidates = parseCandidates(
+      (row.value as PendingTombstoneCleanup | undefined)?.candidates,
     );
-    if (boundaries[profileId] !== boundary) {
+    const current = candidates[profileId];
+    if (
+      current === undefined ||
+      current.boundary !== identity.boundary ||
+      current.tombstoneSeq !== identity.tombstoneSeq
+    ) {
       return; // a newer candidate owns this profile now: leave it untouched
     }
-    delete boundaries[profileId];
-    if (Object.keys(boundaries).length === 0) {
+    delete candidates[profileId];
+    if (Object.keys(candidates).length === 0) {
       meta.delete(PENDING_TOMBSTONE_CLEANUP_META_KEY);
       return;
     }
-    meta.put({ key: PENDING_TOMBSTONE_CLEANUP_META_KEY, value: { boundaries } });
+    meta.put({ key: PENDING_TOMBSTONE_CLEANUP_META_KEY, value: { candidates } });
   };
 }
 
@@ -763,16 +797,17 @@ export class UserDataStore {
    * cleanup would then delete the revived profile's pending activity.
    * Returns the number of removed ops (0 when the profile is alive).
    *
-   * `acknowledgeBoundary` (CodeRabbit Minor, PR #41 round 9): when supplied,
-   * the candidate is acknowledged IN THE SAME TRANSACTION as the cleanup, and
-   * only when its stored boundary still matches (acknowledgeCandidateInTx) -
-   * a bulk ID-based acknowledgement after the cleanup could remove a NEWER
-   * candidate committed by another overlapping run in between.
+   * `identity` (CodeRabbit Minor + follow-up, PR #41 round 9): the candidate's
+   * {boundary, tombstoneSeq}. When supplied, the stored identity is verified
+   * BEFORE any op deletion - a mismatch (a NEWER candidate committed by another
+   * overlapping run in between) removes NOTHING and acknowledges NOTHING - and
+   * the matching candidate is acknowledged IN THE SAME TRANSACTION as the
+   * cleanup.
    */
   async deleteProfileOpsForConfirmedDeletion(
     profileId: string,
     maxQueueOrder: number,
-    acknowledgeBoundary?: number,
+    identity?: TombstoneCandidateIdentity,
   ): Promise<number> {
     const db = this.database;
     const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
@@ -783,22 +818,46 @@ export class UserDataStore {
       if (profile !== undefined && profile.deleted !== true) {
         return; // alive/revived: keep every op (explicit keep/discard choice)
       }
-      const os = tx.objectStore('outbox');
-      const request = os.getAll();
-      request.onsuccess = () => {
-        for (const op of request.result as OutboxOp[]) {
-          if (
-            (op.entity === 'progress' || op.entity === 'history') &&
-            op.fields['profileId'] === profileId &&
-            (op.queueOrder ?? Number.POSITIVE_INFINITY) <= maxQueueOrder
-          ) {
-            os.delete(op.opId);
-            removed += 1;
+      const cleanOps = (): void => {
+        const os = tx.objectStore('outbox');
+        const request = os.getAll();
+        request.onsuccess = () => {
+          for (const op of request.result as OutboxOp[]) {
+            if (
+              (op.entity === 'progress' || op.entity === 'history') &&
+              op.fields['profileId'] === profileId &&
+              (op.queueOrder ?? Number.POSITIVE_INFINITY) <= maxQueueOrder
+            ) {
+              os.delete(op.opId);
+              removed += 1;
+            }
           }
+          if (identity !== undefined) {
+            acknowledgeCandidateInTx(tx, profileId, identity);
+          }
+        };
+      };
+      if (identity === undefined) {
+        cleanOps();
+        return;
+      }
+      // Identity verification FIRST (CodeRabbit follow-up, PR #41 round 9):
+      // a stale run must not delete ops that a newer candidate still owns.
+      const metaRequest = tx.objectStore('meta').get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
+      metaRequest.onsuccess = () => {
+        const row = metaRequest.result as { key: string; value?: unknown } | undefined;
+        const candidates = parseCandidates(
+          (row?.value as PendingTombstoneCleanup | undefined)?.candidates,
+        );
+        const current = candidates[profileId];
+        if (
+          current === undefined ||
+          current.boundary !== identity.boundary ||
+          current.tombstoneSeq !== identity.tombstoneSeq
+        ) {
+          return; // a newer candidate owns this profile: nothing touched
         }
-        if (acknowledgeBoundary !== undefined) {
-          acknowledgeCandidateInTx(tx, profileId, acknowledgeBoundary);
-        }
+        cleanOps();
       };
     };
     await done(tx);
@@ -807,9 +866,9 @@ export class UserDataStore {
 
   /**
    * Reads the persisted rule-16 pending tombstone cleanup candidates
-   * (per-profile recovery boundaries), or undefined when none are pending. A
-   * pull retry resumes with the persisted boundaries so a transport failure
-   * between pages cannot lose them (CodeRabbit Minor, PR #41).
+   * (per-profile {boundary, tombstoneSeq} identities), or undefined when none
+   * are pending. A pull retry resumes with the persisted boundaries so a
+   * transport failure between pages cannot lose them (CodeRabbit Minor, PR #41).
    */
   async getPendingTombstoneCleanup(): Promise<PendingTombstoneCleanup | undefined> {
     const tx = this.database.db.transaction('meta', 'readonly');
@@ -821,25 +880,29 @@ export class UserDataStore {
       },
     );
     await done(tx);
-    const boundaries = parseBoundaries(
-      (row?.value as PendingTombstoneCleanup | undefined)?.boundaries,
+    const candidates = parseCandidates(
+      (row?.value as PendingTombstoneCleanup | undefined)?.candidates,
     );
-    if (Object.keys(boundaries).length === 0) {
+    if (Object.keys(candidates).length === 0) {
       return undefined;
     }
-    return { boundaries };
+    return { candidates };
   }
 
   /**
-   * Boundary-verified acknowledgement of ONE rule-16 cleanup candidate
-   * (CodeRabbit Minor, PR #41 round 9): used for a candidate confirmed ALIVE
-   * (no ops to clean). Removes the candidate only when its stored boundary
-   * still equals the processed one - a newer candidate committed by another
-   * overlapping run survives (acknowledgeCandidateInTx).
+   * Identity-verified acknowledgement of ONE rule-16 cleanup candidate
+   * (CodeRabbit Minor + follow-up, PR #41 round 9): used for a candidate
+   * confirmed ALIVE (no ops to clean). Removes the candidate only when its
+   * stored identity (boundary AND tombstone seq) still equals the processed
+   * one - a newer candidate committed by another overlapping run survives
+   * (acknowledgeCandidateInTx).
    */
-  async removePendingTombstoneCandidate(profileId: string, boundary: number): Promise<void> {
+  async removePendingTombstoneCandidate(
+    profileId: string,
+    identity: TombstoneCandidateIdentity,
+  ): Promise<void> {
     const tx = this.database.db.transaction('meta', 'readwrite');
-    acknowledgeCandidateInTx(tx, profileId, boundary);
+    acknowledgeCandidateInTx(tx, profileId, identity);
     await done(tx);
   }
 

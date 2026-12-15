@@ -988,7 +988,10 @@ describe('pull round-8 fixes', () => {
     await pullPending(api, store);
 
     // B's interrupted candidate survives (targeted acknowledgement only).
-    expect((await store.getPendingTombstoneCleanup())?.boundaries['p1']).toBe(0);
+    expect((await store.getPendingTombstoneCleanup())?.candidates['p1']).toEqual({
+      boundary: 0,
+      tombstoneSeq: 5,
+    });
   });
 
   it('tombstones first delivered DURING the confirming pass stay pending', async () => {
@@ -1025,7 +1028,99 @@ describe('pull round-8 fixes', () => {
     // p1 (pending at the confirming pass start) was confirmed and acked;
     // p2 (first delivered DURING that pass) stays pending with its original
     // boundary - a retry confirms it from the new terminal cursor.
-    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 0 });
+    expect((await store.getPendingTombstoneCleanup())?.candidates).toEqual({
+      p2: { boundary: 0, tombstoneSeq: 2 },
+    });
+  });
+
+  it('a tombstone delivered on a MID-PAGE of the confirming pass stays pending (snapshot at pass start)', async () => {
+    // CodeRabbit follow-up, PR #41 round 9: the pass snapshot is taken ONCE
+    // when confirming flips - a tombstone first delivered on a page with
+    // hasMore=true (NOT the terminal page) of the confirming pull also stays
+    // pending, and its queued ops are NOT cleaned by this pass.
+    await store.enqueue({ entity: 'progress', entityKey: 'k-q', fields: activityOp('p2') }); // queueOrder 1 == run-start counter
+
+    // Round 1: tombstone p1, terminal.
+    api.pullResponses.push({
+      changes: [profileChange('p1', 1, { deleted: true })],
+      nextCursor: 1,
+      hasMore: false,
+    });
+    // Round 2 (confirming pass, MID-PAGE): tombstone p2 delivered with
+    // hasMore=true - NOT in the pass-start snapshot.
+    api.pullResponses.push({
+      changes: [profileChange('p2', 2, { deleted: true })],
+      nextCursor: 2,
+      hasMore: true,
+    });
+    // Round 3 (terminal of the pass): p1 confirmed+acked; p2 deferred.
+    api.pullResponses.push({ changes: [], nextCursor: 2, hasMore: false });
+    // Round 4 (next pass for p2): interrupted before any further write.
+    const basePull = api.pull.bind(api);
+    let calls = 0;
+    api.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      calls += 1;
+      if (calls === 4) {
+        throw new Error('transient network failure');
+      }
+      return basePull(cursor, limit);
+    };
+    await expect(pullPending(api, store)).rejects.toThrow('transient network failure');
+
+    // p2 stays pending with its original identity; its queued op is KEPT
+    // (the deferring pass must not clean it - a confirmation would have
+    // removed it: queueOrder 1 <= boundary 1).
+    expect((await store.getPendingTombstoneCleanup())?.candidates).toEqual({
+      p2: { boundary: 1, tombstoneSeq: 2 },
+    });
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+
+  it('overlapping pulls delivering the same tombstone keep the FIRST boundary (seq identity)', async () => {
+    // CodeRabbit follow-up, PR #41 round 9: two tombstones of one profile can
+    // share a boundary - the tombstone seq is the candidate's identity. Run A
+    // commits p1's tombstone (seq 5, boundary 0) and fails; the op is queued
+    // AFTER run A, then the retry re-delivers the SAME tombstone (seq 5) with
+    // a LATER run-start counter: the persisted boundary (0) must NOT widen,
+    // so the op (queueOrder 1) survives the cleanup.
+
+    // Run A: tombstone delivered (start counter 0), then a transient failure.
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: true,
+    });
+    const aBase = api.pull.bind(api);
+    let aCalls = 0;
+    api.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      aCalls += 1;
+      if (aCalls === 2) {
+        throw new Error('transient network failure');
+      }
+      return aBase(cursor, limit);
+    };
+    await expect(pullPending(api, store)).rejects.toThrow('transient network failure');
+    expect((await store.getPendingTombstoneCleanup())?.candidates).toEqual({
+      p1: { boundary: 0, tombstoneSeq: 5 },
+    });
+
+    // The op is queued between the runs (queueOrder 1).
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') });
+
+    // Retry: the SAME tombstone (seq 5) re-delivered; the retry's start
+    // counter is 1, but the same-seq identity keeps boundary 0 (first wins).
+    api.pull = aBase;
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: false,
+    });
+    await pullPending(api, store);
+
+    // Cleanup cutoff = 0 (NOT the retry's 1): the op (queueOrder 1) survives;
+    // the candidate is acknowledged with its exact identity.
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+    expect(await store.getPendingTombstoneCleanup()).toBeUndefined();
   });
 
   it('huge wipe epochs (above 2^53) compare numerically with BigInt', async () => {
@@ -1063,8 +1158,10 @@ describe('pull round-8 fixes', () => {
 
     // Round 2: marker epoch 2^53+1 is NEWER than the applied 2^53 numerically
     // (under Number both round to 2^53 and the wipe would be skipped): ev-c
-    // (2^53-1) is removed.
-    await putRow(store, 'history', historyRow('ev-c', '9007199254740991'));
+    // sits EXACTLY at 2^53 - the precision boundary CodeRabbit asked for -
+    // and ev-d is older still; both must be removed.
+    await putRow(store, 'history', historyRow('ev-c', '9007199254740992')); // 2^53
+    await putRow(store, 'history', historyRow('ev-d', '9007199254740991')); // 2^53-1
     api.pullResponses.push({
       changes: [profileChange('p1', 2, { dataEpoch: '9007199254740993', progressHistoryWiped: true })],
       nextCursor: 2,

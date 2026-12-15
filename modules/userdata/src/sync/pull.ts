@@ -41,6 +41,7 @@ import {
   recordAppliedWipeEpochsInTx,
   recordRecoveryBoundaryInTx,
   setCursorInTx,
+  type TombstoneCandidateIdentity,
   type UserDataStore,
 } from '../store.js';
 import { ACTIVE_PROFILE_META_KEY } from '../profiles.js';
@@ -380,7 +381,7 @@ async function applyPullPage(
   skipped: number;
   invalidDropped: number;
   cursor: number;
-  deletedProfiles: string[];
+  deletedProfiles: Array<{ profileId: string; tombstoneSeq: number }>;
   revivedProfiles: string[];
 }> {
   // Store superset: every entity store a change could touch (computed from the
@@ -406,7 +407,7 @@ async function applyPullPage(
   let skipped = 0;
   let invalidDropped = 0;
   let cursor = 0;
-  const deletedProfiles: string[] = [];
+  const deletedProfiles: Array<{ profileId: string; tombstoneSeq: number }> = [];
   const revivedProfiles: string[] = [];
 
   readCursorInTx(tx, (cursorBefore) => {
@@ -437,7 +438,7 @@ async function applyPullPage(
     // a candidate lost to an intermediate revision. Observation still marks
     // EVERY tombstone/wipe marker delivered on the page.
     const recoveryObserved = new Set<string>();
-    const finalStates = new Map<string, boolean>(); // true = deleted
+    const finalStates = new Map<string, { deleted: boolean; seq: number }>();
     const markerEpochs = new Map<string, string>(); // last alive revision with the marker
     for (const change of valid) {
       if (change.entity !== 'profile') {
@@ -447,7 +448,7 @@ async function applyPullPage(
       if (profileId === undefined || profileId === FAMILY_PROFILE_ID) {
         continue;
       }
-      finalStates.set(profileId, change.deleted === true);
+      finalStates.set(profileId, { deleted: change.deleted === true, seq: change.seq });
       if (change.deleted === true || change.fields['progressHistoryWiped'] === true) {
         recoveryObserved.add(profileId);
       }
@@ -465,13 +466,13 @@ async function applyPullPage(
     // tombstone already gets the full cascade.
     const markerWipes = new Map<string, string>();
     for (const [profileId, epoch] of markerEpochs) {
-      if (finalStates.get(profileId) === false) {
+      if (finalStates.get(profileId)?.deleted === false) {
         markerWipes.set(profileId, epoch);
       }
     }
-    for (const [profileId, deleted] of finalStates) {
-      if (deleted) {
-        deletedProfiles.push(profileId);
+    for (const [profileId, state] of finalStates) {
+      if (state.deleted) {
+        deletedProfiles.push({ profileId, tombstoneSeq: state.seq });
       } else {
         revivedProfiles.push(profileId);
       }
@@ -542,9 +543,11 @@ async function applyPullPage(
       if (recoveryObserved.size > 0) {
         markProfilesRecoveryObservedInTx(tx, [...recoveryObserved]);
       }
-      // Persist the rule-16 pending cleanup candidate atomically with the
-      // page cursor (CodeRabbit Minor, PR #41): existing boundaries are never
-      // replaced (round 8 Major - an overlapping run must not widen them).
+      // Persist the rule-16 pending cleanup candidates atomically with the
+      // page cursor (CodeRabbit Minor, PR #41): the same tombstone seq keeps
+      // its stored boundary (round 8 Major - an overlapping run must not
+      // widen it); a NEW seq is a new tombstone and replaces the identity
+      // (round 9 follow-up - boundary alone is not unique).
       mergePendingTombstoneCleanupInTx(
         tx,
         deletedProfiles,
@@ -765,15 +768,18 @@ async function applyBootstrap(
  *   revivals delivered anywhere cancel the candidate (the page transaction
  *   already acknowledges it);
  * - a confirmation pass confirms ONLY the tombstones that were pending when
- *   the pass BEGAN (CodeRabbit Major, PR #41 round 9): a tombstone first
- *   delivered DURING the confirming pull stays pending with its original
- *   boundary until a subsequent pass confirms it - rule 16 needs a follow-up
- *   read for every tombstone;
+ *   the pass BEGAN (CodeRabbit Major + follow-up, PR #41 round 9): the pass
+ *   snapshot is taken ONCE when confirming flips, so a tombstone first
+ *   delivered on ANY page of the confirming pull (hasMore=true included) stays
+ *   pending with its original boundary until a subsequent pass confirms it -
+ *   rule 16 needs a follow-up read for every tombstone;
  * - only then are the still-deleted profiles' progress/history ops queued at
  *   or below THEIR OWN boundary removed, and each candidate is acknowledged
- *   boundary-verified IN THE SAME TRANSACTION as its cleanup (CodeRabbit
- *   Minor, PR #41 round 9) - a bulk ID-based acknowledgement could remove a
- *   NEWER candidate committed by another overlapping run in between.
+ *   identity-verified (boundary AND tombstone seq, CodeRabbit follow-up round 9)
+ *   IN THE SAME TRANSACTION as its cleanup, checked BEFORE any op deletion - a
+ *   bulk or boundary-only acknowledgement could remove a NEWER candidate
+ *   committed by another overlapping run in between (two tombstones of one
+ *   profile can share a boundary when no op was enqueued between them).
  *
  * Account binding (CodeRabbit Major security, PR #41 rounds 8-9): the run is
  * bound to the account database active at start and EVERY await-to-write gap
@@ -789,20 +795,30 @@ export async function pullPending(
 ): Promise<PullOutcome> {
   const limit = options.limit ?? DEFAULT_PULL_LIMIT;
   const boundDatabase = store.database;
-  // Rule-16 per-profile recovery boundaries (plan: `recoveryBoundaries[profileId]`):
-  // the queue counter at the START of this run is the boundary assigned to
-  // profiles whose tombstone this run delivers for the FIRST time; profiles
-  // persisted by an interrupted earlier run keep their stored boundary (an
-  // existing boundary is never replaced - CodeRabbit Major, PR #41 round 8).
-  // Progress/history ops of confirmed-deleted profiles are removed only when
-  // queued at or below the profile's OWN boundary; ops written after it stay
-  // for the explicit keep/discard choice (spec: «op'и, записанные после
-  // начала первого pull ... очисткой не удаляются»).
+  // Rule-16 per-profile cleanup candidates (plan: `recoveryBoundaries[profileId]`):
+  // each candidate carries {boundary, tombstoneSeq}. The boundary is the queue
+  // counter at the START of the run that FIRST delivered the profile's tombstone
+  // (op cleanup cutoff; the same tombstone re-delivered never replaces it -
+  // CodeRabbit Major, PR #41 round 8); the tombstone seq is the candidate's
+  // identity - two tombstones of one profile can share a boundary when no op
+  // was enqueued between them, and a run acknowledges ONLY the identity it
+  // processed (CodeRabbit follow-up, PR #41 round 9). Progress/history ops of
+  // confirmed-deleted profiles are removed only when queued at or below the
+  // profile's OWN boundary; ops written after it stay for the explicit
+  // keep/discard choice (spec: «op'и, записанные после начала первого pull
+  // ... очисткой не удаляются»).
   const queueOrderBefore = (await store.getSyncState()).queueCounter;
   const persisted = await store.getPendingTombstoneCleanup();
-  const candidates = new Map<string, number>(
-    Object.entries(persisted?.boundaries ?? {}),
+  const candidates = new Map<string, TombstoneCandidateIdentity>(
+    Object.entries(persisted?.candidates ?? {}),
   );
+  // Tombstones this confirming pass can confirm: those pending when the pass
+  // BEGAN (CodeRabbit Major + follow-up, PR #41 round 9). The snapshot is taken
+  // ONCE at the pass start (when `confirming` flips), NOT per page: a tombstone
+  // first delivered on ANY page of the confirming pull (hasMore=true included)
+  // needs its own follow-up pull from the NEXT terminal cursor, so it stays
+  // pending with its original boundary until a subsequent pass confirms it.
+  let passCandidates: Set<string> | null = null;
   let confirming = false;
   const outcome: PullOutcome = {
     rounds: 0,
@@ -815,10 +831,6 @@ export async function pullPending(
 
   for (let round = 0; round < MAX_PULL_ROUNDS; round += 1) {
     assertRunBound(store, boundDatabase); // re-init during the previous await
-    // Tombstones this pass can confirm: those pending when the pass BEGAN
-    // (CodeRabbit Major, PR #41 round 9 - a tombstone first delivered during
-    // the confirming pull needs its own follow-up from the new cursor).
-    const passCandidates = new Set(candidates.keys());
     let response: PullResponse;
     try {
       response = await api.pull(outcome.cursor, limit);
@@ -848,9 +860,9 @@ export async function pullPending(
     outcome.skipped += page.skipped;
     outcome.invalidDropped += page.invalidDropped;
     outcome.cursor = page.cursor;
-    for (const profileId of page.deletedProfiles) {
+    for (const { profileId, tombstoneSeq } of page.deletedProfiles) {
       if (!candidates.has(profileId)) {
-        candidates.set(profileId, queueOrderBefore); // first delivery: run-start counter
+        candidates.set(profileId, { boundary: queueOrderBefore, tombstoneSeq });
       }
     }
     for (const profileId of page.revivedProfiles) {
@@ -866,36 +878,39 @@ export async function pullPending(
         // Rule 16 confirmation (CodeRabbit Major, PR #41): pull once more from
         // the terminal cursor - a revival committed after the server read the
         // terminal response has a higher seq and only arrives here. The next
-        // round IS the confirming pull; a terminal result now authorizes the
-        // cleanup of the candidates pending at ITS start.
+        // round IS the confirming pull; its terminal result authorizes the
+        // cleanup of the candidates pending at the PASS start (snapshot now).
         confirming = true;
+        passCandidates = new Set(candidates.keys());
         continue;
       }
-      // Confirming pass: confirm ONLY the candidates pending when this pass
+      // Confirming pass: confirm ONLY the candidates pending when the pass
       // began; each write re-asserts the account binding after its await
       // (CodeRabbit Major, PR #41 round 9 - a rebind during isProfileDeleted
       // must not let this stale run delete the NEW account's ops).
       let deferred = false;
-      for (const [profileId, boundary] of candidates) {
-        if (!passCandidates.has(profileId)) {
+      for (const [profileId, identity] of candidates) {
+        if (!passCandidates?.has(profileId)) {
           deferred = true; // first delivered during this pass: keep pending
           continue;
         }
         assertRunBound(store, boundDatabase);
         if (await store.isProfileDeleted(profileId)) {
           assertRunBound(store, boundDatabase); // after the await, before the write
-          // Cleanup + boundary-verified acknowledgement in ONE transaction.
-          await store.deleteProfileOpsForConfirmedDeletion(profileId, boundary, boundary);
+          // Cleanup + identity-verified acknowledgement in ONE transaction.
+          await store.deleteProfileOpsForConfirmedDeletion(profileId, identity.boundary, identity);
         } else {
           assertRunBound(store, boundDatabase);
-          await store.removePendingTombstoneCandidate(profileId, boundary);
+          await store.removePendingTombstoneCandidate(profileId, identity);
         }
       }
       if (!deferred) {
         return outcome;
       }
       // Deferred tombstones stay pending with their original boundaries; the
-      // next round pulls from the new terminal cursor and confirms them there.
+      // NEXT round starts a new pass - its own start snapshot - and confirms
+      // them from the new terminal cursor.
+      passCandidates = new Set(candidates.keys());
     }
   }
   return outcome;

@@ -497,41 +497,73 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
     expect(await store.isProfileDeleted('p2')).toBe(false); // live (restore flow keeps ops)
   });
 
-  it('merge keeps existing per-profile boundaries; only new profiles take the supplied one', async () => {
+  it('merge: the same tombstone seq keeps the first boundary; a new seq is a new candidate', async () => {
     const tx1 = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(tx1, ['p1'], [], 1);
+    mergePendingTombstoneCleanupInTx(tx1, [{ profileId: 'p1', tombstoneSeq: 7 }], [], 1);
     await txDone(tx1);
 
-    // An overlapping run supplies a LATER boundary: the persisted one wins -
-    // the boundary is fixed by the pull that FIRST delivered the tombstone
-    // (CodeRabbit Major, PR #41 round 8).
+    // An overlapping run re-delivers the SAME tombstone (seq 7) with a LATER
+    // counter: the persisted boundary wins (CodeRabbit Major, PR #41 round 8);
+    // p2 is new and takes the supplied counter.
     const tx2 = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(tx2, ['p1', 'p2'], [], 5);
+    mergePendingTombstoneCleanupInTx(
+      tx2,
+      [{ profileId: 'p1', tombstoneSeq: 7 }, { profileId: 'p2', tombstoneSeq: 9 }],
+      [],
+      5,
+    );
     await txDone(tx2);
 
-    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p1: 1, p2: 5 });
+    expect((await store.getPendingTombstoneCleanup())?.candidates).toEqual({
+      p1: { boundary: 1, tombstoneSeq: 7 },
+      p2: { boundary: 5, tombstoneSeq: 9 },
+    });
+
+    // A DIFFERENT seq for p1 (revive -> re-tombstone) is a NEW candidate and
+    // replaces the identity with the new delivery's boundary (CodeRabbit
+    // follow-up, PR #41 round 9).
+    const tx3 = store.database.db.transaction('meta', 'readwrite');
+    mergePendingTombstoneCleanupInTx(tx3, [{ profileId: 'p1', tombstoneSeq: 12 }], [], 6);
+    await txDone(tx3);
+
+    expect((await store.getPendingTombstoneCleanup())?.candidates['p1']).toEqual({
+      boundary: 6,
+      tombstoneSeq: 12,
+    });
   });
 
-  it('boundary-verified acknowledgement removes only the exact candidate', async () => {
+  it('identity-verified acknowledgement removes only the exact candidate', async () => {
     const tx = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(tx, ['p1', 'p2'], [], 1);
+    mergePendingTombstoneCleanupInTx(
+      tx,
+      [{ profileId: 'p1', tombstoneSeq: 7 }, { profileId: 'p2', tombstoneSeq: 8 }],
+      [],
+      1,
+    );
     await txDone(tx);
 
-    // A completing run acknowledges ONLY the candidate it processed, and only
-    // while its stored boundary still matches (CodeRabbit Minor, PR #41 round 9):
-    // another run's candidate survives, staying retryable.
-    await store.removePendingTombstoneCandidate('p1', 1);
-    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 1 });
+    // A completing run acknowledges ONLY the identity it processed (CodeRabbit
+    // Minor + follow-up, PR #41 round 9): another run's candidate survives,
+    // staying retryable.
+    await store.removePendingTombstoneCandidate('p1', { boundary: 1, tombstoneSeq: 7 });
+    expect((await store.getPendingTombstoneCleanup())?.candidates).toEqual({
+      p2: { boundary: 1, tombstoneSeq: 8 },
+    });
 
-    // A stale run's acknowledgement (older boundary) removes nothing.
-    await store.removePendingTombstoneCandidate('p2', 0);
-    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 1 });
+    // Same boundary but a DIFFERENT tombstone seq: two tombstones of one
+    // profile can share a boundary - equality alone is NOT identity.
+    await store.removePendingTombstoneCandidate('p2', { boundary: 1, tombstoneSeq: 7 });
+    expect((await store.getPendingTombstoneCleanup())?.candidates).toEqual({
+      p2: { boundary: 1, tombstoneSeq: 8 },
+    });
 
-    await store.removePendingTombstoneCandidate('p2', 1);
+    await store.removePendingTombstoneCandidate('p2', { boundary: 1, tombstoneSeq: 8 });
     expect(await store.getPendingTombstoneCleanup()).toBeUndefined(); // row deleted when empty
   });
 
-  it('confirmed-deletion cleanup acknowledges the candidate in the SAME transaction', async () => {
+  it('confirmed-deletion cleanup verifies identity BEFORE deleting ops and acks in the SAME transaction', async () => {
+    // Matching identity: cleanup + acknowledgement are ONE transaction
+    // (CodeRabbit Minor + follow-up, PR #41 round 9).
     await putProfile({
       profileId: 'p1',
       kind: 'adult',
@@ -542,15 +574,17 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
     });
     await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: { profileId: 'p1' } }); // queueOrder 1
     const tx = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(tx, ['p1'], [], 1);
+    mergePendingTombstoneCleanupInTx(tx, [{ profileId: 'p1', tombstoneSeq: 7 }], [], 1);
     await txDone(tx);
 
-    // Cleanup + acknowledgement are ONE transaction (CodeRabbit Minor, PR #41
-    // round 9): the candidate row is gone together with the ops removal.
-    expect(await store.deleteProfileOpsForConfirmedDeletion('p1', 1, 1)).toBe(1);
+    expect(
+      await store.deleteProfileOpsForConfirmedDeletion('p1', 1, { boundary: 1, tombstoneSeq: 7 }),
+    ).toBe(1);
     expect(await store.getPendingTombstoneCleanup()).toBeUndefined();
 
-    // A mismatched boundary leaves the candidate untouched.
+    // Mismatched identity (same boundary, NEWER stored seq): the stale run
+    // deletes NOTHING and acknowledges NOTHING - the newer candidate keeps its
+    // ops and stays retryable (boundary equality alone is not identity).
     await putProfile({
       profileId: 'p2',
       kind: 'adult',
@@ -559,11 +593,18 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
       createdAt: 1,
       deleted: true,
     });
+    await store.enqueue({ entity: 'progress', entityKey: 'k2', fields: { profileId: 'p2' } }); // queueOrder 2
     const tx2 = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(tx2, ['p2'], [], 2);
+    mergePendingTombstoneCleanupInTx(tx2, [{ profileId: 'p2', tombstoneSeq: 9 }], [], 2);
     await txDone(tx2);
-    expect(await store.deleteProfileOpsForConfirmedDeletion('p2', 5, 9)).toBe(0); // no ops for p2
-    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 2 });
+
+    expect(
+      await store.deleteProfileOpsForConfirmedDeletion('p2', 2, { boundary: 2, tombstoneSeq: 8 }),
+    ).toBe(0);
+    expect((await store.getPendingTombstoneCleanup())?.candidates).toEqual({
+      p2: { boundary: 2, tombstoneSeq: 9 },
+    });
+    expect(await readAll<OutboxOp>(store.database, 'outbox')).toHaveLength(1); // p2's op untouched
   });
 
   it('recordAppliedWipeEpochsInTx records every profile of one page in one write', async () => {
