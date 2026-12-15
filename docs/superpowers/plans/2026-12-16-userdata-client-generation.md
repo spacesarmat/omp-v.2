@@ -17,7 +17,8 @@ tags: [plan, frontend, userdata, phase-4, privacy, sync, follow-up, client]
 | Task 4: Push 409 → `resyncRequired` (не network error) | ✅ сделано | коммит `859cab6`, +3 теста |
 | Task 5: Спека + ADR-029 | ✅ сделано | спека: контракт `/v1/sync/*`, правила 6, 12, wipe-секция; ADR-029: Decision п.7, Consequences, Implementation |
 | Финал: полный прогон, окончания строк, отчёт | ✅ сделано | 173/173 тестов, typecheck/build/lint чистые, окончания строк проверены |
-| push/PR | 🔄 в процессе | разрешение владельца получено (клиентский PR) |
+| push/PR | ✅ сделано | PR #48 (OPEN, MERGEABLE); ветка `feat/phase4-followup-client-generation`, head `bbcea9d` + этот коммит |
+| Ожидание CI + CodeRabbit/Greptile | 🔄 в процессе | 6 checks pending; PR-watch автоматика сообщит об изменениях |
 
 Прогон после Task 4: 173/173 тестов зелёные, typecheck/build/lint чистые.
 Чекбоксы шагов ниже — внутренняя разметка плана; авторитетный статус — эта таблица.
