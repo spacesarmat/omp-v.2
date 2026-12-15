@@ -3,6 +3,7 @@ module github.com/spacesarmat/omp-v.2/backend
 go 1.27.1
 
 require (
+	github.com/coder/websocket v1.8.16
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/testcontainers/testcontainers-go v0.45.0

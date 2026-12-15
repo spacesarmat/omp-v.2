@@ -122,11 +122,20 @@ var (
 // Service is the server-side sync engine: seq allocation, op commit with
 // LWW/tombstone/revival gating, pull delivery and bootstrap snapshots.
 type Service struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	auditor DeletionAuditor
 }
 
 // NewService builds the sync service over a pgx pool.
 func NewService(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
+
+// SetDeletionAuditor installs the deletion audit sink (task 4.3). The sink is
+// called inside the push transaction for every op that applies a deletion and
+// is FAIL-CLOSED: a sink error aborts the whole push (tx rollback), so no data
+// deletion is ever committed without an audit record. Entries carry account /
+// entity / seq / timestamp ONLY - never personal data (privacy rule). The
+// durable sink wiring lands with task 4.4 (DELETE /v1/userdata).
+func (s *Service) SetDeletionAuditor(a DeletionAuditor) { s.auditor = a }
 
 // ---- entity registry: wire entity <-> typed table mapping ----
 
@@ -700,9 +709,22 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 
 	results := make([]PushResultItem, 0, len(req.Ops))
 	for _, op := range req.Ops {
-		result, err := commitOp(ctx, tx, accountID, op)
+		result, wasDeletion, err := commitOp(ctx, tx, accountID, op)
 		if err != nil {
 			return PushResponse{}, err
+		}
+		// Task 4.3: deletion audit, fail-closed inside the push transaction -
+		// a sink failure rolls the whole push back (no deletion without a
+		// record; entries carry account/entity/seq only, never personal data).
+		if wasDeletion && s.auditor != nil {
+			if err := s.auditor.Record(DeletionAuditEntry{
+				AccountID: accountID,
+				Entity:    op.Entity,
+				Seq:       result.Seq,
+				At:        time.Now().UTC(),
+			}); err != nil {
+				return PushResponse{}, err
+			}
 		}
 		results = append(results, result)
 	}
@@ -823,15 +845,18 @@ func ownerProfileID(spec entitySpec, op PushOp, keyValues []any) (uuid.UUID, err
 // opId idempotence -> tombstone/revival -> intent -> baseSeq LWW -> write.
 // The epoch checks run BEFORE the cached-result return (rule 2 exception:
 // a stale-epoch progress/history replay is rejected, not acknowledged).
-func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (PushResultItem, error) {
+// wasDeletion reports whether THIS call committed a deletion (fresh commit
+// only - a cached idempotent replay was already audited at its original
+// commit); revival ops are not deletions.
+func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (PushResultItem, bool, error) {
 	spec, ok := entitySpecs[op.Entity]
 	if !ok {
-		return rejected(op.OpID, CodeEntityUnknown), nil
+		return rejected(op.OpID, CodeEntityUnknown), false, nil
 	}
 
 	// The virtual family screen never stores data (spec «Профили»).
 	if asString(op.Fields["profileId"]) == FamilyProfileID.String() {
-		return rejected(op.OpID, CodeFamilyReadOnly), nil
+		return rejected(op.OpID, CodeFamilyReadOnly), false, nil
 	}
 
 	// Rule 16: progress/history ops REQUIRE a valid profile data epoch.
@@ -842,18 +867,18 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	var opEpoch int64
 	if epochScoped {
 		if op.ProfileDataEpoch == nil {
-			return rejected(op.OpID, CodeEpochRequired), nil
+			return rejected(op.OpID, CodeEpochRequired), false, nil
 		}
 		n, err := strconv.ParseInt(*op.ProfileDataEpoch, 10, 64)
 		if err != nil || n < 1 {
-			return rejected(op.OpID, CodeEpochRequired), nil
+			return rejected(op.OpID, CodeEpochRequired), false, nil
 		}
 		opEpoch = n
 	}
 
 	keyValues, err := pushKey(spec, op.EntityKey)
 	if err != nil {
-		return rejected(op.OpID, CodeEntityUnknown), nil
+		return rejected(op.OpID, CodeEntityUnknown), false, nil
 	}
 
 	// Rule 8: the stored owner must be a real personal profile - validate
@@ -861,15 +886,15 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	// rejected even when fields.profileId is omitted.
 	owner, err := ownerProfileID(spec, op, keyValues)
 	if err != nil {
-		return rejected(op.OpID, CodeEntityUnknown), nil
+		return rejected(op.OpID, CodeEntityUnknown), false, nil
 	}
 	if err := ValidateDataProfileID(owner); err != nil {
-		return rejected(op.OpID, CodeFamilyReadOnly), nil
+		return rejected(op.OpID, CodeFamilyReadOnly), false, nil
 	}
 
 	st, err := readRow(ctx, tx, spec, accountID, keyValues)
 	if err != nil {
-		return PushResultItem{}, err
+		return PushResultItem{}, false, err
 	}
 
 	// Rule 16 staleness: an op whose epoch predates the profile's current
@@ -885,12 +910,12 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		switch {
 		case err == nil:
 			if opEpoch < curEpoch {
-				return rejected(op.OpID, CodeStaleEpoch), nil
+				return rejected(op.OpID, CodeStaleEpoch), false, nil
 			}
 		case errors.Is(err, pgx.ErrNoRows):
 			// no profile row: nothing to compare
 		default:
-			return PushResultItem{}, err
+			return PushResultItem{}, false, err
 		}
 	}
 
@@ -902,10 +927,10 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		`SELECT applied_seq FROM sync_ops WHERE account_id = $1 AND op_id = $2`,
 		accountID, op.OpID).Scan(&cachedSeq)
 	if err == nil {
-		return PushResultItem{OpID: op.OpID, Status: "applied", Seq: cachedSeq}, nil
+		return PushResultItem{OpID: op.OpID, Status: "applied", Seq: cachedSeq}, false, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return PushResultItem{}, err
+		return PushResultItem{}, false, err
 	}
 
 	isDelete := (op.Deleted != nil && *op.Deleted) || asString(op.Fields["deleted"]) == "true"
@@ -917,7 +942,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	if op.Revive != nil && *op.Revive {
 		if !st.hasRow || !spec.hasDelete || !st.deleted ||
 			op.BaseSeq == nil || *op.BaseSeq != st.seq {
-			return rejected(op.OpID, CodeStaleRevival), nil
+			return rejected(op.OpID, CodeStaleRevival), false, nil
 		}
 		// Wire contract (spec: revival is an explicit re-add WITHIN
 		// intent "add"): an update (or defaulted) intent writing into a
@@ -925,12 +950,12 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		// baseSeq or not. The shipped clients always send intent "add"
 		// with revive.
 		if op.Intent != "add" {
-			return rejected(op.OpID, CodeTombstoned), nil
+			return rejected(op.OpID, CodeTombstoned), false, nil
 		}
 		// Revival falls through to the upsert below (deleted=false).
 		isDelete = false
 	} else if st.hasRow && spec.hasDelete && st.deleted {
-		return rejected(op.OpID, CodeTombstoned), nil
+		return rejected(op.OpID, CodeTombstoned), false, nil
 	}
 
 	// Rule 7: intent gates against the state at commit time. An add is an
@@ -942,11 +967,11 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		switch op.Intent {
 		case "add":
 			if st.hasRow && !st.deleted {
-				return conflictResult(op.OpID, spec, st.keys, st.payload), nil
+				return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
 			}
 		case "update":
 			if !st.hasRow {
-				return rejected(op.OpID, CodeEntityNotFound), nil
+				return rejected(op.OpID, CodeEntityNotFound), false, nil
 			}
 		}
 		// No intent: the shipped clients (except the torrent entities) do not
@@ -956,17 +981,17 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 
 	// Append-only (history): an existing event row is never overwritten.
 	if st.hasRow && spec.appendOK {
-		return conflictResult(op.OpID, spec, st.keys, st.payload), nil
+		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
 	}
 
 	// Rule 3: stale baseSeq -> conflict with the server winner (LWW).
 	if op.BaseSeq != nil && st.hasRow && *op.BaseSeq != st.seq {
-		return conflictResult(op.OpID, spec, st.keys, st.payload), nil
+		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
 	}
 
 	seq, err := nextSeqInTx(ctx, tx, accountID)
 	if err != nil {
-		return PushResultItem{}, err
+		return PushResultItem{}, false, err
 	}
 
 	// Insert the typed row (key columns are added by the key loop below).
@@ -1042,18 +1067,18 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 			spec.table, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
 		tag, err := tx.Exec(ctx, insertOnly, valArgs...)
 		if err != nil {
-			return PushResultItem{}, err
+			return PushResultItem{}, false, err
 		}
 		if tag.RowsAffected() == 0 {
 			winner, err := readRow(ctx, tx, spec, accountID, keyValues)
 			if err != nil {
-				return PushResultItem{}, err
+				return PushResultItem{}, false, err
 			}
 			if !winner.hasRow {
-				return PushResultItem{}, fmt.Errorf(
+				return PushResultItem{}, false, fmt.Errorf(
 					"userdata: history insert %s lost to a conflicting row that is gone", op.OpID)
 			}
-			return conflictResult(op.OpID, spec, winner.keys, winner.payload), nil
+			return conflictResult(op.OpID, spec, winner.keys, winner.payload), false, nil
 		}
 	} else {
 		upsert := fmt.Sprintf(
@@ -1061,7 +1086,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 			spec.table, strings.Join(cols, ", "), strings.Join(placeholders, ", "),
 			strings.Join(conflictKeys, ", "), strings.Join(updates, ", "))
 		if _, err := tx.Exec(ctx, upsert, valArgs...); err != nil {
-			return PushResultItem{}, err
+			return PushResultItem{}, false, err
 		}
 	}
 
@@ -1082,28 +1107,30 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM user_progress WHERE account_id = $1 AND profile_id = $2`,
 			accountID, owner); err != nil {
-			return PushResultItem{}, err
+			return PushResultItem{}, false, err
 		}
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM user_history WHERE account_id = $1 AND profile_id = $2`,
 			accountID, owner); err != nil {
-			return PushResultItem{}, err
+			return PushResultItem{}, false, err
 		}
 		if _, err := tx.Exec(ctx,
 			`UPDATE profiles SET data_epoch = data_epoch + 1,
 			 progress_history_wiped = true
 			 WHERE account_id = $1 AND profile_id = $2`,
 			accountID, owner); err != nil {
-			return PushResultItem{}, err
+			return PushResultItem{}, false, err
 		}
 	}
 
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO sync_ops (account_id, op_id, applied_seq) VALUES ($1, $2, $3)`,
 		accountID, op.OpID, seq); err != nil {
-		return PushResultItem{}, err
+		return PushResultItem{}, false, err
 	}
-	return PushResultItem{OpID: op.OpID, Status: "applied", Seq: seq}, nil
+	// wasDeletion: this op committed a deletion (fresh, non-revival; tables
+	// without a deleted column never tombstone).
+	return PushResultItem{OpID: op.OpID, Status: "applied", Seq: seq}, spec.hasDelete && isDelete, nil
 }
 
 func keyArg(kp keyPart, v any) any {
