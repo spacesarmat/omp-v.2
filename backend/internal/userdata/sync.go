@@ -1525,6 +1525,24 @@ func toNum(v any) int64 {
 	return 0
 }
 
+// ---- Sync state ----
+
+// CurrentSeq returns the account's current sync cursor (sync_seq.last_seq):
+// the highest seq allocated so far. It backs GET /v1/sync/state. A missing
+// sync_seq row means nothing was ever allocated for the account, so the
+// cursor is 0 (same convention as lastSeqFor). Informational only: clients
+// must NOT use it for sync decisions - pull/push/bootstrap remain the
+// source of truth (spec).
+func (s *Service) CurrentSeq(ctx context.Context, accountID uuid.UUID) (int64, error) {
+	var last int64
+	err := s.pool.QueryRow(ctx,
+		`SELECT last_seq FROM sync_seq WHERE account_id = $1`, accountID).Scan(&last)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return last, err
+}
+
 // ---- Bootstrap ----
 
 // Bootstrap returns the latest revision per entity key from ONE

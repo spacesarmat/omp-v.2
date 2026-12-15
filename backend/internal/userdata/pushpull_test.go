@@ -1875,3 +1875,33 @@ func TestMissingTimestampsStoredAsNull(t *testing.T) {
 		t.Fatalf("pull changes = %+v, want history and torrent rows", pull.Changes)
 	}
 }
+
+func TestServiceCurrentSeq(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	// Fresh account: no sync_seq row yet -> the cursor is 0.
+	got, err := svc.CurrentSeq(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 0 {
+		t.Fatalf("CurrentSeq fresh account = %d, want 0", got)
+	}
+
+	// After a push batch the cursor equals the committed last_seq.
+	profile := newUUID()
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 11), 11, 1000)
+	pushResp, err := svc.Push(ctx, account, PushRequest{DeviceID: "dev", Cursor: 0, Ops: []PushOp{op}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.CurrentSeq(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != pushResp.Cursor || got <= 0 {
+		t.Fatalf("CurrentSeq after push = %d, want push cursor %d (> 0)", got, pushResp.Cursor)
+	}
+}
