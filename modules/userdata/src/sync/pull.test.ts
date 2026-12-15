@@ -529,6 +529,58 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(outcome.applied).toBe(0);
   });
 
+  it('superseded restart pulls under the transaction pair, not a later generation re-read', async () => {
+    await store.setCursor(4);
+    let firstCall = true;
+    api.onPullCall = async () => {
+      if (!firstCall) {
+        return;
+      }
+      firstCall = false;
+      // Another consumer commits the wipe while the first pull is in flight.
+      await store.setGeneration(1);
+      await store.setCursor(0);
+    };
+    api.pullResponses = [
+      // Stale PRE-wipe page: built before the wipe, delivered after it.
+      { changes: [watchlistChange(1, 10, 5)], nextCursor: 5, hasMore: false, generation: 0 },
+      // Terminal page under generation 2 (server contract: a response carries
+      // the generation of the request it answers).
+      { changes: [], nextCursor: 0, hasMore: false, generation: 2 },
+    ];
+    // Greptile P1 (PR #48 round 2): a SECOND generation change lands exactly
+    // when the restart re-reads the generation. The restart must reuse the
+    // (cursor, generation) pair read by the SAME transaction that rejected the
+    // page - re-reading the generation separately pairs the transaction's
+    // stale cursor with the newer generation, and once other devices raise the
+    // server cursor past it, both server gates pass and the changes in between
+    // are skipped permanently.
+    const originalGetGeneration = store.getGeneration.bind(store);
+    let generationReads = 0;
+    store.getGeneration = async (): Promise<number> => {
+      generationReads += 1;
+      if (generationReads === 2) {
+        await store.setGeneration(2); // the second change commits HERE
+        return 2;
+      }
+      return originalGetGeneration();
+    };
+
+    const outcome = await pullPending(api, store);
+
+    // Round 2 pulls under the transaction pair (cursor 0, generation 1) - NOT
+    // the separately re-read generation 2; the terminal response persists
+    // generation 2 atomically with the cursor.
+    expect(api.pullCalls).toEqual([
+      { cursor: 4, limit: 200, generation: 0 },
+      { cursor: 0, limit: 200, generation: 1 },
+    ]);
+    expect(await readAll<WatchlistItem>(store, 'watchlist')).toHaveLength(0);
+    expect(await store.getGeneration()).toBe(2);
+    expect(await store.getCursor()).toBe(0);
+    expect(outcome.applied).toBe(0);
+  });
+
   it('bootstrap superseded by a concurrent wipe: rejected untouched, the retry applies the post-wipe state and keeps post-wipe ops', async () => {
     await store.setCursor(4);
     api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');

@@ -19,10 +19,12 @@ tags: [plan, frontend, userdata, phase-4, privacy, sync, follow-up, client]
 | Финал: полный прогон, окончания строк, отчёт | ✅ сделано | 173/173 тестов, typecheck/build/lint чистые, окончания строк проверены |
 | push/PR | ✅ сделано | PR #48 (OPEN, MERGEABLE); ветка `feat/phase4-followup-client-generation`, head `6b3a434` |
 | Ожидание CI + CodeRabbit/Greptile | ✅ сделано | 6/6 CI зелёные; CodeRabbit review neutral; Greptile success; 4 findings (2×Greptile P1, 2×CodeRabbit Major) |
-| Фиксинг findings (generation binding + atomic push snapshot) | 🔄 в процессе | TDD: 6 новых тестов RED→GREEN; 179/179; typecheck/build/lint чистые; спека + ADR-029 обновлены; коммит+push + ответы в треды |
+| Фиксинг findings раунд 1 (generation binding + atomic push snapshot) | ✅ сделано | коммит `5c54f6a`; 4/4 findings исправлены, все 4 треда resolved (CodeRabbit ×2 + Greptile ×2 подтвердили); 179/179 |
+| Фиксинг findings раунд 2 (restart-pair + dead wipe test) | 🔄 в процессе | Greptile P1 (restart перечитывал generation отдельным чтением вне транзакции) + P2 (dead test override `pendingOps`); TDD RED→GREEN; 180/180; typecheck/build/lint чистые; коммит+push + ответы в 2 новых треда |
 
 Прогон после Task 4: 173/173 тестов зелёные, typecheck/build/lint чистые.
-Прогон после фиксинга findings: 179/179 (173 baseline + 6 новых race-тестов), typecheck/build/lint чистые.
+Прогон после фиксинга findings раунд 1: 179/179 (173 baseline + 6 race-тестов), typecheck/build/lint чистые.
+Прогон после фиксинга findings раунд 2: 180/180 (179 + 1 restart-pair тест; dead wipe-тест починен через `readPushSnapshot`), typecheck/build/lint чистые.
 Чекбоксы шагов ниже — внутренняя разметка плана; авторитетный статус — эта таблица.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

@@ -10,6 +10,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { UserDataError } from '../errors.js';
 import { UserDataStore } from '../store.js';
+import type { PushSnapshot } from '../store.js';
 import type {
   OutboxOp,
   Progress,
@@ -531,35 +532,39 @@ describe('push queue (task 3.1: idempotent push)', () => {
 
   // Atomic push snapshot (Greptile P1, PR #48): the batch, cursor and wipe
   // generation of one push round must describe ONE moment. A wipe committed
-  // by another sync consumer between the batch read and the cursor/generation
-  // reads used to pair PRE-wipe ops with the POST-wipe generation - the
-  // server gate (which only compares generations) would accept the mixed
-  // batch and resurrect wiped rows.
+  // by another sync consumer after the snapshot read used to be able to pair
+  // PRE-wipe ops with the POST-wipe generation once the round read the three
+  // values separately - the server gate (which only compares generations)
+  // would accept the mixed batch and resurrect wiped rows.
 
-  it('a wipe landing between the batch and the cursor/generation reads cannot produce a mixed batch', async () => {
+  it('a wipe landing after the snapshot read cannot produce a mixed batch', async () => {
     await store.enqueue({
       entity: 'watchlist',
       entityKey: '["p1","movie",8]',
       fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 8, addedAt: 11 },
     });
-    // Split-read simulation: the wipe commits AFTER the batch read but BEFORE
-    // the cursor/generation reads. The round reads all three atomically, so
-    // the batch still travels with its PRE-wipe generation (the server would
-    // 409 it) instead of the post-wipe one.
-    const originalPendingOps = store.pendingOps.bind(store);
-    store.pendingOps = async (limit: number): Promise<OutboxOp[]> => {
-      const ops = await originalPendingOps(limit);
+    // The snapshot read completes with the PRE-wipe state, THEN the wipe
+    // commits: the round still travels with the snapshot's OWN generation and
+    // cursor (the server would 409 the pre-wipe batch), never a torn mix.
+    // Greptile P2 (PR #48 round 2): the hook overrides the method the round
+    // ACTUALLY calls (readPushSnapshot), and the wipe is asserted committed
+    // before the request is checked - a dead override would pass vacuously.
+    const originalSnapshot = store.readPushSnapshot.bind(store);
+    store.readPushSnapshot = async (limit: number): Promise<PushSnapshot> => {
+      const snapshot = await originalSnapshot(limit);
       await store.setGeneration(1);
       await store.setCursor(0);
-      return ops;
+      return snapshot;
     };
     api.respondWith = (req) => allApplied(req);
 
     const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
 
+    // The simulated wipe actually committed before the request went out.
+    expect(await store.getGeneration()).toBe(1);
     expect(outcome.applied).toEqual(['op-1']);
     expect(api.pushCalls).toHaveLength(1);
-    expect(api.pushCalls[0]!.generation).toBe(0); // the batch's own generation
+    expect(api.pushCalls[0]!.generation).toBe(0); // the snapshot's own generation
     expect(api.pushCalls[0]!.cursor).toBe(0);
   });
 

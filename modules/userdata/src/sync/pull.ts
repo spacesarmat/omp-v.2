@@ -407,6 +407,12 @@ async function applyPullPage(
   /** True when the stored generation moved past `requestGeneration` mid-flight
    * (Greptile P1, PR #48): the page was rejected untouched, nothing applied. */
   superseded: boolean;
+  /** The stored generation read by the SAME transaction that produced this
+   * result (Greptile P1, PR #48 round 2): the restart cursor and generation
+   * form ONE transaction snapshot - the caller must pair them, never re-read
+   * the generation separately (a later read could pair this transaction's
+   * stale cursor with a newer generation and skip changes). */
+  storedGeneration: number;
 }> {
   // Store superset: every entity store a change could touch (computed from the
   // UNFILTERED changes - filtering happens inside the transaction), plus
@@ -432,6 +438,7 @@ async function applyPullPage(
   let invalidDropped = 0;
   let cursor = 0;
   let superseded = false;
+  let observedGeneration = 0;
   const deletedProfiles: Array<{ profileId: string; tombstoneSeq: number }> = [];
   const revivedProfiles: string[] = [];
 
@@ -676,9 +683,11 @@ async function applyPullPage(
   // only valid for the generation the run sent. A wipe committed by another
   // sync consumer while the pull was in flight supersedes the page: it is
   // rejected untouched (the transaction commits with reads only - no rows,
-  // no cursor/generation writes) and the caller restarts under the fresh
-  // generation. Ordinary same-generation pages apply exactly as before.
+  // no cursor/generation writes); the transaction's (cursor, generation) pair
+  // is returned so the caller restarts under ONE snapshot (Greptile P1 round
+  // 2). Ordinary same-generation pages apply exactly as before.
   readGenerationInTx(tx, (storedGeneration) => {
+    observedGeneration = storedGeneration;
     if (storedGeneration !== options.requestGeneration) {
       superseded = true;
       readCursorInTx(tx, (currentCursor) => {
@@ -698,6 +707,7 @@ async function applyPullPage(
     deletedProfiles,
     revivedProfiles,
     superseded,
+    storedGeneration: observedGeneration,
   };
 }
 
@@ -1003,10 +1013,15 @@ export async function pullPending(
     });
     if (page.superseded) {
       // Another consumer committed a generation change while this pull was in
-      // flight: the page is stale and was rejected untouched. Re-read the
-      // generation and restart the drain under it (the loop bound caps the
-      // retries; the engine's next round retries a still-contended run).
-      generation = await store.getGeneration();
+      // flight: the page is stale and was rejected untouched. Restart under
+      // the (cursor, generation) pair read by the SAME transaction that
+      // rejected the page - re-reading the generation separately would pair
+      // the transaction's stale cursor with a newer generation, and once other
+      // devices raise the server cursor past it, both server gates pass and
+      // the changes in between are skipped permanently (Greptile P1, PR #48
+      // round 2). The loop bound caps the retries; the engine's next round
+      // retries a still-contended run.
+      generation = page.storedGeneration;
       outcome.cursor = page.cursor;
       continue;
     }
