@@ -110,10 +110,12 @@ var (
 	ErrBodyTooLarge = errors.New("userdata: push body too large")
 	// ErrFullResyncRequired: rule 6 - the client cursor sits below
 	// retained_seq, so purged revisions can no longer be delivered by pull.
-	// Push applies nothing; the transport surfaces the sentinel as the
-	// full-resync signal (HTTP 409 + code FULL_RESYNC_REQUIRED; the client
-	// accepts any error carrying that code - modules/userdata/src/sync/
-	// pull.ts isFullResyncRequired).
+	// Push applies nothing and Push/Pull return this sentinel as-is: this
+	// package does NOT wire it to any status code. The HTTP transport owns
+	// that mapping - it must surface the sentinel as HTTP 409 + code
+	// FULL_RESYNC_REQUIRED (handler wiring is a separate task); the client
+	// checks the code, not the status, and accepts any error carrying it
+	// (modules/userdata/src/sync/pull.ts isFullResyncRequired).
 	ErrFullResyncRequired = errors.New("userdata: client cursor below retained_seq; full resync required")
 )
 
@@ -1063,16 +1065,33 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		}
 	}
 
-	// Spec «Профили» / rule 16: committing a profile deletion advances the
-	// server data generation IN THE SAME transaction as the tombstone. The
-	// shipped client sends its own (stale) dataEpoch with the delete, so
-	// the stored generation would otherwise stay behind and queued epoch-1
-	// progress/history ops from other devices would pass the stale check.
-	// Idempotent replays never reach here (the sync_ops cache returns
-	// first), so the bump happens exactly once per deletion.
+	// Spec «Профили» / rule 16: committing a profile deletion, in the SAME
+	// transaction as the tombstone and before the op is cached as applied:
+	// (a) privacy wipe - delete the profile's progress and history rows so
+	// later pull/bootstrap never redeliver pre-deletion data; (b) bump the
+	// server data generation - the shipped client sends its own (stale)
+	// dataEpoch with the delete, so the stored generation would otherwise
+	// stay behind and queued epoch-1 progress/history ops from other
+	// devices would pass the stale check; (c) persist the wipe marker on
+	// the profile record - it is server-owned (edits and revival never
+	// clear it), so a device that pulls only AFTER a revival still sees
+	// progressHistoryWiped=true and schedules the local wipe. Idempotent
+	// replays never reach here (the sync_ops cache returns first), so
+	// wipe/bump/marker happen exactly once per deletion.
 	if spec.entity == "profile" && isDelete {
 		if _, err := tx.Exec(ctx,
-			`UPDATE profiles SET data_epoch = data_epoch + 1
+			`DELETE FROM user_progress WHERE account_id = $1 AND profile_id = $2`,
+			accountID, owner); err != nil {
+			return PushResultItem{}, err
+		}
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM user_history WHERE account_id = $1 AND profile_id = $2`,
+			accountID, owner); err != nil {
+			return PushResultItem{}, err
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE profiles SET data_epoch = data_epoch + 1,
+			 progress_history_wiped = true
 			 WHERE account_id = $1 AND profile_id = $2`,
 			accountID, owner); err != nil {
 			return PushResultItem{}, err

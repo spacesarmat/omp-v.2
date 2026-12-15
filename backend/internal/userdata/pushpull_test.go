@@ -1287,6 +1287,212 @@ func TestProfileEditKeepsServerEpoch(t *testing.T) {
 	}
 }
 
+// CodeRabbit EaUYn/EaUYt: committing a profile deletion must, in the SAME
+// transaction, (a) wipe the profile's progress and history rows so later
+// pull/bootstrap never redeliver pre-deletion data, (b) bump the data
+// epoch, and (c) persist the wipe marker. The marker is server-owned, so a
+// later revival keeps it: a device that pulls only after the revival still
+// sees progressHistoryWiped=true and schedules the local wipe.
+func TestProfileDeletionWipesProgressHistory(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	// A profile at epoch 1 with committed progress and history.
+	profOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: profile.String(),
+		Fields: map[string]any{
+			"name": "Main", "kind": "adult", "dataEpoch": "1",
+		},
+	}
+	progOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "progress",
+		EntityKey: composite(profile.String(), "movie", 550, 0, 0),
+		Fields: map[string]any{
+			"positionMs": float64(5000), "durationMs": float64(60000),
+			"completed": false,
+		},
+		ProfileDataEpoch: ptr("1"),
+	}
+	histOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "history",
+		EntityKey: newUUID().String(),
+		Fields: map[string]any{
+			"profileId":  profile.String(),
+			"mediaType":  "movie",
+			"tmdbId":     float64(550),
+			"season":     float64(0),
+			"episode":    float64(0),
+			"positionMs": float64(1000),
+			"durationMs": float64(60000),
+			"completed":  false,
+			"startedAt":  float64(1),
+		},
+		ProfileDataEpoch: ptr("1"),
+	}
+	if _, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{profOp, progOp, histOp}}); err != nil {
+		t.Fatal(err)
+	}
+	countRows := func(table string) int {
+		var n int
+		if err := testPool.QueryRow(ctx,
+			"SELECT count(*) FROM "+table+" WHERE account_id = $1 AND profile_id = $2",
+			account, profile).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := countRows("user_progress"); n != 1 {
+		t.Fatalf("user_progress rows before deletion = %d, want 1", n)
+	}
+	if n := countRows("user_history"); n != 1 {
+		t.Fatalf("user_history rows before deletion = %d, want 1", n)
+	}
+
+	// Commit the profile tombstone (the shipped client sends its own
+	// stale dataEpoch with the delete).
+	del := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: profile.String(),
+		Deleted:   ptr(true),
+		Fields: map[string]any{
+			"name": "Main", "kind": "adult", "dataEpoch": "1",
+		},
+	}
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{del}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("profile deletion = %+v, want applied", resp.Results[0])
+	}
+	tombSeq := resp.Results[0].Seq
+
+	// The wipe happened in the same transaction: no rows survive.
+	if n := countRows("user_progress"); n != 0 {
+		t.Fatalf("user_progress rows after deletion = %d, want 0 (wiped)", n)
+	}
+	if n := countRows("user_history"); n != 0 {
+		t.Fatalf("user_history rows after deletion = %d, want 0 (wiped)", n)
+	}
+	// The epoch bumped and the wipe marker persisted on the tombstone.
+	var epoch int64
+	var wiped, deleted bool
+	if err := testPool.QueryRow(ctx,
+		`SELECT data_epoch, progress_history_wiped, deleted
+		 FROM profiles WHERE account_id = $1 AND profile_id = $2`,
+		account, profile).Scan(&epoch, &wiped, &deleted); err != nil {
+		t.Fatal(err)
+	}
+	if epoch != 2 {
+		t.Fatalf("data_epoch = %d, want 2 (bumped by the deletion)", epoch)
+	}
+	if !wiped {
+		t.Fatal("progress_history_wiped = false, want true (wipe marker persisted)")
+	}
+	if !deleted {
+		t.Fatal("deleted = false, want true (tombstone)")
+	}
+
+	// Bootstrap never redelivers the wiped rows; the profile tombstone
+	// carries the marker.
+	bs, err := svc.Bootstrap(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bs.Snapshot["progress"]) != 0 {
+		t.Fatalf("bootstrap progress rows = %d, want 0 (wiped)", len(bs.Snapshot["progress"]))
+	}
+	if len(bs.Snapshot["history"]) != 0 {
+		t.Fatalf("bootstrap history rows = %d, want 0 (wiped)", len(bs.Snapshot["history"]))
+	}
+	profRows := bs.Snapshot["profiles"]
+	if len(profRows) != 1 {
+		t.Fatalf("bootstrap profile rows = %d, want 1 (tombstone)", len(profRows))
+	}
+	if profRows[0]["progressHistoryWiped"] != true {
+		t.Fatalf("bootstrap profile progressHistoryWiped = %v, want true",
+			profRows[0]["progressHistoryWiped"])
+	}
+
+	// Revival: an explicit re-add WITHIN intent "add" bound to the
+	// tombstone seq. The revived profile keeps the bumped epoch and the
+	// wipe marker (server-owned); the wiped rows stay gone.
+	revive := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: profile.String(),
+		Intent:    "add",
+		Revive:    ptr(true),
+		BaseSeq:   ptr(tombSeq),
+		Fields: map[string]any{
+			"name": "Main", "kind": "adult", "dataEpoch": "1",
+		},
+	}
+	resp2, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{revive}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp2.Results[0].Status != "applied" {
+		t.Fatalf("revival = %+v, want applied", resp2.Results[0])
+	}
+	if err := testPool.QueryRow(ctx,
+		`SELECT data_epoch, progress_history_wiped, deleted
+		 FROM profiles WHERE account_id = $1 AND profile_id = $2`,
+		account, profile).Scan(&epoch, &wiped, &deleted); err != nil {
+		t.Fatal(err)
+	}
+	if deleted {
+		t.Fatal("revived profile still deleted")
+	}
+	if epoch != 2 {
+		t.Fatalf("data_epoch after revival = %d, want 2 (server-owned, the deletion bump survives)", epoch)
+	}
+	if !wiped {
+		t.Fatal("progress_history_wiped cleared by the revival; want true (server-owned)")
+	}
+	if n := countRows("user_progress"); n != 0 {
+		t.Fatalf("user_progress rows after revival = %d, want 0 (stays wiped)", n)
+	}
+	if n := countRows("user_history"); n != 0 {
+		t.Fatalf("user_history rows after revival = %d, want 0 (stays wiped)", n)
+	}
+
+	// A device that pulls after BOTH commits gets the live profile with
+	// the marker (LWW by seq: the revival revision is the latest), so it
+	// still schedules the local wipe.
+	pull, err := svc.Pull(ctx, account, 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var latest *PullChange
+	for i := range pull.Changes {
+		c := &pull.Changes[i]
+		if c.Entity != "profile" {
+			continue
+		}
+		if latest == nil || c.Seq > latest.Seq {
+			latest = c
+		}
+	}
+	if latest == nil {
+		t.Fatal("pull delivered no profile change")
+	}
+	if latest.Deleted {
+		t.Fatal("latest profile change is still the tombstone after revival")
+	}
+	if latest.Fields["progressHistoryWiped"] != true {
+		t.Fatalf("pulled profile progressHistoryWiped = %v, want true (device learns about the wipe)",
+			latest.Fields["progressHistoryWiped"])
+	}
+}
+
 // Re-review (YRCW-A): history/lists store the PARSED owner UUID - a
 // urn:uuid: spelling must not fail the uuid column write (which would roll
 // back the whole batch); the stored owner is the canonical UUID and pull
@@ -1580,7 +1786,9 @@ func TestMissingTimestampsStoredAsNull(t *testing.T) {
 		},
 		ProfileDataEpoch: ptr("1"),
 	}
+	pushStart := time.Now().UTC()
 	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{histOp, torrentOp, noStartOp}})
+	pushEnd := time.Now().UTC()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1609,16 +1817,19 @@ func TestMissingTimestampsStoredAsNull(t *testing.T) {
 	if !lastUsedNull {
 		t.Fatal("torrent last_used_at NULL = false, want true")
 	}
-	// The required startedAt of the third op got the server-clock default:
-	// the NOT NULL write succeeded instead of storing NULL.
-	var startedNotNull bool
+	// The required startedAt of the third op got the SERVER-CLOCK default:
+	// read the stored timestamp and require it inside a window around the
+	// Push call. IS NOT NULL alone would also accept a fabricated
+	// Unix-epoch-zero value (CodeRabbit EaUYl).
+	var started time.Time
 	if err := testPool.QueryRow(ctx,
-		`SELECT started_at IS NOT NULL FROM user_history WHERE account_id = $1 AND tmdb_id = 551`,
-		account).Scan(&startedNotNull); err != nil {
+		`SELECT started_at FROM user_history WHERE account_id = $1 AND tmdb_id = 551`,
+		account).Scan(&started); err != nil {
 		t.Fatal(err)
 	}
-	if !startedNotNull {
-		t.Fatal("required history.startedAt stored as NULL, want the server-clock default")
+	if started.Before(pushStart.Add(-10*time.Second)) || started.After(pushEnd.Add(10*time.Second)) {
+		t.Fatalf("history.startedAt = %v, want the server clock inside the Push window [%v, %v]",
+			started, pushStart, pushEnd)
 	}
 
 	// And the wire omits the NULLs while delivering the present timestamps.

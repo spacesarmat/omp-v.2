@@ -219,7 +219,11 @@ QR (ADR-021).
     применяется целиком (CodeRabbit PR #8 round 3). Транспортная форма
     сигнала: HTTP 409 + код `FULL_RESYNC_REQUIRED` (клиентский
     `isFullResyncRequired` принимает любую ошибку с этим кодом);
-    `cursor == retained_seq` проходит гейт.
+    `cursor == retained_seq` проходит гейт. Go-сервис (пакет
+    `internal/userdata`) возвращает sentinel `ErrFullResyncRequired` как
+    есть и не привязывает его к коду ответа: сопоставление с HTTP 409 +
+    код `FULL_RESYNC_REQUIRED` - обязанность HTTP-транспорта (handler,
+    отдельная задача); клиент проверяет код, а не статус.
 7. Невидомая сущность или неканонический ключ -> `rejected` с кодом.
     Update-op (`intent: 'update'`, в т.ч. по умолчанию и без `baseSeq`) к
     сущности, которой нет на сервере (purged или никогда не было), ->
