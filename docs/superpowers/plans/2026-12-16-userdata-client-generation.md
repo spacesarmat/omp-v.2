@@ -17,10 +17,10 @@ tags: [plan, frontend, userdata, phase-4, privacy, sync, follow-up, client]
 | Task 4: Push 409 → `resyncRequired` (не network error) | ✅ сделано | коммит `859cab6`, +3 теста |
 | Task 5: Спека + ADR-029 | ✅ сделано | спека: контракт `/v1/sync/*`, правила 6, 12, wipe-секция; ADR-029: Decision п.7, Consequences, Implementation |
 | Финал: полный прогон, окончания строк, отчёт | ✅ сделано | 173/173 тестов, typecheck/build/lint чистые, окончания строк проверены |
-| push/PR | ✅ сделано | PR #48 (OPEN, MERGEABLE); ветка `feat/phase4-followup-client-generation`, head `6b3a434` |
+| push/PR | ✅ сделано | PR #48 вмержен (merge `3fa6753`); ветка `feat/phase4-followup-client-generation`, final head `89a2d3c` |
 | Ожидание CI + CodeRabbit/Greptile | ✅ сделано | 6/6 CI зелёные; CodeRabbit review neutral; Greptile success; 4 findings (2×Greptile P1, 2×CodeRabbit Major) |
 | Фиксинг findings раунд 1 (generation binding + atomic push snapshot) | ✅ сделано | коммит `5c54f6a`; 4/4 findings исправлены, все 4 треда resolved (CodeRabbit ×2 + Greptile ×2 подтвердили); 179/179 |
-| Фиксинг findings раунд 2 (restart-pair + dead wipe test) | ✅ сделано | коммит `89a2d3c`; Greptile P1 (restart-пара (cursor, generation) из одной транзакции) + P2 (тест гонки через `readPushSnapshot`, wipe утверждён закоммиченным); TDD RED→GREEN; 180/180; typecheck/build/lint чистые; все 6 тредов resolved; Greptile Review pass; PR #48 готов к merge — ждёт явного разрешения владельца |
+| Фиксинг findings раунд 2 (restart-pair + dead wipe test) | ✅ сделано | коммит `89a2d3c`; Greptile P1 (restart-пара (cursor, generation) из одной транзакции) + P2 (тест гонки через `readPushSnapshot`, wipe утверждён закоммиченным); TDD RED→GREEN; 180/180; typecheck/build/lint чистые; все 6 тредов resolved; Greptile Review pass; PR #48 вмержен (merge `3fa6753`) |
 
 Прогон после Task 4: 173/173 тестов зелёные, typecheck/build/lint чистые.
 Прогон после фиксинга findings раунд 1: 179/179 (173 baseline + 6 race-тестов), typecheck/build/lint чистые.
