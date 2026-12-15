@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 
 type testServer struct {
 	srv      *httptest.Server
+	handler  *Handler
 	sessions *SessionStore
 	auditor  *MemoryDeletionAuditor
 	svc      *Service
@@ -25,6 +28,10 @@ type testServer struct {
 }
 
 func newTestServer(t *testing.T, pushLimit int) *testServer {
+	return newTestServerLimits(t, pushLimit, DefaultBootstrapLimitPerMin)
+}
+
+func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit int) *testServer {
 	t.Helper()
 	svc := NewService(testPool)
 	auditor := NewMemoryDeletionAuditor()
@@ -35,7 +42,11 @@ func newTestServer(t *testing.T, pushLimit int) *testServer {
 		svc:      svc,
 		hub:      NewHub(),
 	}
-	h := NewHandler(svc, ts.sessions, NewPushLimiter(pushLimit, time.Minute), ts.hub)
+	h := NewHandler(svc, ts.sessions,
+		NewPushLimiter(pushLimit, time.Minute),
+		NewPushLimiter(bootstrapLimit, time.Minute),
+		ts.hub)
+	ts.handler = h
 	ts.srv = httptest.NewServer(h)
 	t.Cleanup(ts.srv.Close)
 	return ts
@@ -393,5 +404,369 @@ func TestFullResyncRequiredMapsTo409(t *testing.T) {
 	r2.Body.Close()
 	if r2.StatusCode != http.StatusOK {
 		t.Fatalf("cursor == retained_seq pull = %d, want 200", r2.StatusCode)
+	}
+}
+
+// ---- Greptile PR #43 follow-ups: audit rollback safety, WS lifecycle,
+// push body validation, bootstrap rate limit ----
+
+// failingAuditor fails the failAt-th Record call (1-based) and keeps the
+// entries it accepted.
+type failingAuditor struct {
+	mu      sync.Mutex
+	calls   int
+	failAt  int
+	entries []DeletionAuditEntry
+}
+
+func (f *failingAuditor) Record(e DeletionAuditEntry) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.calls == f.failAt {
+		return errors.New("audit sink down")
+	}
+	f.entries = append(f.entries, e)
+	return nil
+}
+
+func (f *failingAuditor) recorded() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.entries)
+}
+
+// The deletion audit must NEVER claim a deletion that was not committed
+// (Greptile PR #43 P2): entries are buffered inside the push transaction and
+// flushed only after the commit. A sink failing mid-flush cannot leave
+// records of rolled-back deletions - every recorded entry corresponds to a
+// committed deletion.
+func TestDeletionAuditNeverRecordsUncommittedDeletions(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	sink := &failingAuditor{failAt: 2}
+	ts.svc.SetDeletionAuditor(sink)
+	ctx := context.Background()
+	account := newUUID()
+	profile := newUUID()
+	token := ts.token(t, account)
+
+	add1 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 11), 11, 100)
+	add2 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 12), 12, 200)
+	for _, op := range []PushOp{add1, add2} {
+		resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("add push = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	del1 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 11), 11, 300)
+	del1.Deleted = ptr(true)
+	del2 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 12), 12, 400)
+	del2.Deleted = ptr(true)
+	resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{del1, del2}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("push with failing audit sink = %d, want 500", resp.StatusCode)
+	}
+
+	// Both deletions ARE committed: the flush runs AFTER the commit, so the
+	// sink failure cannot roll them back.
+	var deletedCount int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1 AND deleted`,
+		account).Scan(&deletedCount); err != nil {
+		t.Fatal(err)
+	}
+	if deletedCount != 2 {
+		t.Fatalf("deleted tombstones = %d, want 2 (commit precedes the audit flush)", deletedCount)
+	}
+	// The audit holds exactly the entry recorded before the sink failed -
+	// never a record of a rollback.
+	if n := sink.recorded(); n != 1 {
+		t.Fatalf("audit entries = %d, want 1 (only committed deletions are recorded)", n)
+	}
+}
+
+// A sink failing on its FIRST call: the commit still succeeded (the flush is
+// post-commit), the push reports the error, and NO audit entry is recorded -
+// the audit stays incomplete, never false. The transactional durable sink
+// closes this gap (task 4.4).
+func TestDeletionAuditSinkDownLeavesNoFalseRecords(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	sink := &failingAuditor{failAt: 1}
+	ts.svc.SetDeletionAuditor(sink)
+	ctx := context.Background()
+	account := newUUID()
+	profile := newUUID()
+	token := ts.token(t, account)
+
+	add := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 21), 21, 100)
+	resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{add}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("add push = %d, want 200", resp.StatusCode)
+	}
+
+	del := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 21), 21, 200)
+	del.Deleted = ptr(true)
+	resp = ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{del}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("delete push with down sink = %d, want 500", resp.StatusCode)
+	}
+
+	var deletedCount int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1 AND deleted`,
+		account).Scan(&deletedCount); err != nil {
+		t.Fatal(err)
+	}
+	if deletedCount != 1 {
+		t.Fatalf("deleted tombstones = %d, want 1 (the commit stands)", deletedCount)
+	}
+	if n := sink.recorded(); n != 0 {
+		t.Fatalf("audit entries = %d, want 0 (no false records)", n)
+	}
+}
+
+func rawPost(t *testing.T, ts *testServer, path, token, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, ts.srv.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+// The push body must be exactly ONE JSON object: trailing bytes (garbage or
+// a second object) are rejected instead of silently ignored - they would
+// escape the size cap and slip past validation (Greptile PR #43 P2).
+func TestPushRejectsTrailingBody(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	ctx := context.Background()
+	account := newUUID()
+	profile := newUUID()
+	token := ts.token(t, account)
+
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 31), 31, 100)
+	valid, err := json.Marshal(map[string]any{"ops": []PushOp{op}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{string(valid) + "garbage", string(valid) + `{"ops":[]}`} {
+		resp := rawPost(t, ts, "/v1/sync/push", token, bad)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("push with trailing content = %d, want 400", resp.StatusCode)
+		}
+	}
+	// Nothing was applied by the rejected bodies.
+	var rows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1`, account).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("watchlist rows = %d, want 0 (trailing-body pushes must apply nothing)", rows)
+	}
+
+	// Trailing whitespace is still exactly one object: accepted.
+	resp := rawPost(t, ts, "/v1/sync/push", token, string(valid)+"  ")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push with trailing whitespace = %d, want 200", resp.StatusCode)
+	}
+}
+
+// A wire body over the 256 KiB cap fails in Decode with *http.MaxBytesError:
+// the handler must answer 413 body_too_large, not 400 invalid_body (Greptile
+// PR #43 P2).
+func TestPushOversizedBodyIs413(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	account := newUUID()
+	profile := newUUID()
+	token := ts.token(t, account)
+
+	big := strings.Repeat("a", MaxPushBodyBytes+64*1024)
+	body := `{"ops":[{"opId":"ov1","entity":"profile","entityKey":"` + profile.String() + `","fields":{"avatar":"` + big + `"}}]}`
+	resp := rawPost(t, ts, "/v1/sync/push", token, body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized push = %d, want 413", resp.StatusCode)
+	}
+	var errBody map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&errBody); err != nil {
+		t.Fatal(err)
+	}
+	if errBody["error"] != "body_too_large" {
+		t.Fatalf("oversized push error = %v, want body_too_large", errBody)
+	}
+}
+
+// Bootstrap is a full-account snapshot read: it is rate limited like push
+// (stricter budget) - over the window the server answers 429 + Retry-After
+// (Greptile PR #43 P2).
+func TestBootstrapRateLimitReturns429(t *testing.T) {
+	ts := newTestServerLimits(t, DefaultPushLimitPerMin, 2)
+	account := newUUID()
+	token := ts.token(t, account)
+
+	for i := 0; i < 2; i++ {
+		resp := ts.post(t, "/v1/sync/bootstrap", token, map[string]any{})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("bootstrap %d = %d, want 200", i+1, resp.StatusCode)
+		}
+	}
+	resp := ts.post(t, "/v1/sync/bootstrap", token, map[string]any{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("bootstrap over limit = %d, want 429", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("bootstrap 429 without Retry-After header")
+	}
+}
+
+// Session revocation must end the LIVE socket (Greptile PR #43 P1/P2):
+// logout / token rotation closes the events channel, not just future
+// handshakes. The revoked client's subscription must disappear from the hub
+// and its connection must end.
+func TestWSEventsSocketClosesOnSessionRevoke(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	account := newUUID()
+	token := ts.token(t, account)
+	wsURL := "ws://" + strings.TrimPrefix(ts.srv.URL, "http://") + "/v1/events"
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	ts.sessions.Revoke(token)
+
+	// Wait for the server to tear the socket down (watcher -> cancel ->
+	// handler return -> defer unsub): the account must lose its hub slot.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ts.hub.mu.Lock()
+		n := len(ts.hub.subs[account])
+		ts.hub.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("revoked socket still subscribed in the hub after 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The client connection ends: the next read must fail.
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelRead()
+	if _, _, err := conn.Read(readCtx); err == nil {
+		t.Fatal("ws read after revoke must fail (socket closed), got a frame")
+	}
+}
+
+// The hub caps live WS sockets per account (and server-wide) BEFORE the
+// upgrade (Greptile PR #43 P2): one token cannot exhaust the server with
+// sockets. The over-cap handshake is rejected with 503.
+func TestWSEventsConnectionCap(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	account := newUUID()
+	token := ts.token(t, account)
+	wsURL := "ws://" + strings.TrimPrefix(ts.srv.URL, "http://") + "/v1/events"
+
+	dial := func() (*websocket.Conn, *http.Response, error) {
+		dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+		})
+	}
+
+	conns := make([]*websocket.Conn, 0, hubMaxConnsPerAccount)
+	defer func() {
+		for _, c := range conns {
+			c.CloseNow()
+		}
+	}()
+	for i := 0; i < hubMaxConnsPerAccount; i++ {
+		conn, _, err := dial()
+		if err != nil {
+			t.Fatalf("dial %d within cap: %v", i+1, err)
+		}
+		conns = append(conns, conn)
+	}
+
+	_, resp, err := dial()
+	if err == nil {
+		t.Fatal("connection over the per-account cap must fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("over-cap dial status = %v, want 503", resp)
+	}
+}
+
+// The keepalive ping must not drop a HEALTHY connection (and exercises the
+// ping/pong path): a client answering pings stays connected across many
+// keepalive intervals and still receives events.
+func TestWSKeepaliveKeepsHealthyConnectionAlive(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	ts.handler.wsKeepaliveInterval = 20 * time.Millisecond
+	ts.handler.wsPongTimeout = 5 * time.Second
+	account := newUUID()
+	profile := newUUID()
+	token := ts.token(t, account)
+	wsURL := "ws://" + strings.TrimPrefix(ts.srv.URL, "http://") + "/v1/events"
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	// Let several keepalive intervals pass (pings answered by the client).
+	time.Sleep(150 * time.Millisecond)
+
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 88), 88, 8000)
+	resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push = %d, want 200", resp.StatusCode)
+	}
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelRead()
+	typ, data, err := conn.Read(readCtx)
+	if err != nil {
+		t.Fatalf("ws read after keepalive intervals: %v", err)
+	}
+	if typ != websocket.MessageText {
+		t.Fatalf("ws message type = %v, want text", typ)
+	}
+	var ev Event
+	if err := json.Unmarshal(data, &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Event != EventUserDataChanged || ev.Seq != 1 {
+		t.Fatalf("ws event = %+v, want userdata.changed seq 1", ev)
 	}
 }

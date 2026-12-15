@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -52,11 +53,21 @@ type sessionEntry struct {
 type SessionStore struct {
 	mu       sync.Mutex
 	sessions map[string]sessionEntry
+	watchers map[string][]*revokeWatcher
+}
+
+// revokeWatcher wraps one revocation callback (a live WS socket) so the
+// store can unregister it by identity.
+type revokeWatcher struct {
+	fn func()
 }
 
 // NewSessionStore builds an empty session store.
 func NewSessionStore() *SessionStore {
-	return &SessionStore{sessions: make(map[string]sessionEntry)}
+	return &SessionStore{
+		sessions: make(map[string]sessionEntry),
+		watchers: make(map[string][]*revokeWatcher),
+	}
 }
 
 // Issue creates a session for the account and returns the bearer token.
@@ -83,11 +94,49 @@ func (s *SessionStore) Lookup(token string) (uuid.UUID, bool) {
 	return e.accountID, true
 }
 
-// Revoke drops a session (logout / token rotation).
+// Revoke drops a session (logout / token rotation) and fires its revocation
+// watchers, so live sockets (WS /v1/events) end their session instead of
+// keeping a revoked account's notifications (Greptile PR #43 P1).
 func (s *SessionStore) Revoke(token string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.sessions, token)
+	ws := s.watchers[token]
+	delete(s.watchers, token)
+	s.mu.Unlock()
+	for _, w := range ws {
+		w.fn() // outside the lock: fn cancels a socket context
+	}
+}
+
+// OnRevoke registers fn to run when the token is revoked. If the token is
+// already gone, fn runs IMMEDIATELY - this closes the race between auth and
+// registration (a socket authenticated just before a revoke must not
+// survive it). The returned func unregisters fn; call it when the socket
+// closes. Double-unregister is a no-op.
+func (s *SessionStore) OnRevoke(token string, fn func()) func() {
+	s.mu.Lock()
+	if _, alive := s.sessions[token]; !alive {
+		s.mu.Unlock()
+		fn()
+		return func() {}
+	}
+	w := &revokeWatcher{fn: fn}
+	s.watchers[token] = append(s.watchers[token], w)
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		ws := s.watchers[token]
+		for i, cur := range ws {
+			if cur == w {
+				s.watchers[token] = append(ws[:i], ws[i+1:]...)
+				break
+			}
+		}
+		if len(s.watchers[token]) == 0 {
+			delete(s.watchers, token)
+		}
+	}
 }
 
 // ---- push rate limit ----
@@ -95,6 +144,13 @@ func (s *SessionStore) Revoke(token string) {
 // DefaultPushLimitPerMin is the default per-account push budget (plan 4.3:
 // «например, 60/мин»). Over budget the server answers 429 + Retry-After.
 const DefaultPushLimitPerMin = 60
+
+// DefaultBootstrapLimitPerMin is the default per-account bootstrap budget.
+// Bootstrap reads the account's WHOLE snapshot (one repeatable-read scan +
+// full marshal), so it gets a deliberately stricter budget than push: one
+// session must not be able to loop full scans of its own data (Greptile
+// PR #43 P2). Over budget: 429 + Retry-After, like push.
+const DefaultBootstrapLimitPerMin = 10
 
 // pushWindow is one fixed-window counter.
 type pushWindow struct {
@@ -153,8 +209,11 @@ type DeletionAuditEntry struct {
 	At        time.Time `json:"at"`
 }
 
-// DeletionAuditor is the deletion audit sink. Record is called inside the
-// push transaction and is fail-closed: a non-nil error aborts the push.
+// DeletionAuditor is the deletion audit sink. Record is called AFTER the
+// push commit: entries are buffered inside the transaction and discarded on
+// rollback, so the sink never sees a deletion that was not committed. A
+// non-nil error after the commit surfaces as a push error - the committed
+// deletions stand and an opId retry is idempotent.
 type DeletionAuditor interface {
 	Record(entry DeletionAuditEntry) error
 }
@@ -195,28 +254,51 @@ type hubSubscriber struct {
 
 const hubQueueDepth = 16
 
+// Connection caps for the WS event hub (Greptile PR #43 P2: without a cap,
+// one valid token can pile up sockets - goroutines, hub slots and buffers -
+// until the server is exhausted). The caps are checked BEFORE the upgrade,
+// so an over-cap client never gets a connection. Per account: phones, TVs
+// and desktops of one account stay far below the limit; the global cap
+// bounds the whole process. Task 4.3 defaults - tune with load tests.
+const (
+	hubMaxConnsPerAccount = 8
+	hubMaxTotalConns      = 1024
+)
+
+// ErrTooManyConnections reports that a hub connection cap (per account or
+// server-wide) is reached. The WS handshake maps it to 503.
+var ErrTooManyConnections = errors.New("userdata: too many connections")
+
 // Hub fans out per-account WS notifications. Publish is non-blocking: a slow
 // subscriber's event is DROPPED - notifications are advisory (spec: the
 // periodic pull is the backstop and the source of truth).
 type Hub struct {
-	mu   sync.Mutex
-	subs map[uuid.UUID]map[*hubSubscriber]struct{}
+	mu    sync.Mutex
+	subs  map[uuid.UUID]map[*hubSubscriber]struct{}
+	total int // live subscribers across all accounts
 }
 
 // NewHub builds an empty hub.
 func NewHub() *Hub { return &Hub{subs: make(map[uuid.UUID]map[*hubSubscriber]struct{})} }
 
 // Subscribe registers a notification subscriber; the returned cancel func
-// unregisters it and closes the channel.
-func (h *Hub) Subscribe(accountID uuid.UUID) (<-chan Event, func()) {
+// unregisters it and closes the channel. It fails with
+// ErrTooManyConnections when the per-account or the server-wide cap is
+// reached - the caller must reject the handshake BEFORE the upgrade.
+func (h *Hub) Subscribe(accountID uuid.UUID) (<-chan Event, func(), error) {
 	sub := &hubSubscriber{ch: make(chan Event, hubQueueDepth)}
 	h.mu.Lock()
 	set := h.subs[accountID]
+	if len(set) >= hubMaxConnsPerAccount || h.total >= hubMaxTotalConns {
+		h.mu.Unlock()
+		return nil, nil, ErrTooManyConnections
+	}
 	if set == nil {
 		set = make(map[*hubSubscriber]struct{})
 		h.subs[accountID] = set
 	}
 	set[sub] = struct{}{}
+	h.total++
 	h.mu.Unlock()
 	return sub.ch, func() {
 		h.mu.Lock()
@@ -226,9 +308,10 @@ func (h *Hub) Subscribe(accountID uuid.UUID) (<-chan Event, func()) {
 				delete(h.subs, accountID)
 			}
 		}
+		h.total--
 		h.mu.Unlock()
 		close(sub.ch)
-	}
+	}, nil
 }
 
 // Publish delivers ev to every subscriber of the account (drop-on-full).
@@ -256,16 +339,32 @@ func (h *Hub) Publish(accountID uuid.UUID, ev Event) {
 // accountId/account_id key in a request body is ignored (PushRequest has no
 // such field, so smuggling is structurally impossible).
 type Handler struct {
-	svc      *Service
-	sessions *SessionStore
-	limiter  *PushLimiter
-	hub      *Hub
-	mux      *http.ServeMux
+	svc              *Service
+	sessions         *SessionStore
+	pushLimiter      *PushLimiter
+	bootstrapLimiter *PushLimiter
+	hub              *Hub
+	mux              *http.ServeMux
+	// wsKeepaliveInterval / wsPongTimeout drive the /v1/events keepalive:
+	// one ping per interval, and a peer that misses the pong window (dead or
+	// silently gone) has its socket closed (Greptile PR #43 P2: without an
+	// idle timeout a silent client holds goroutines, a hub slot and buffers
+	// forever). Fields, not params, so tests can shorten them.
+	wsKeepaliveInterval time.Duration
+	wsPongTimeout       time.Duration
 }
 
 // NewHandler wires the sync HTTP surface.
-func NewHandler(svc *Service, sessions *SessionStore, limiter *PushLimiter, hub *Hub) *Handler {
-	h := &Handler{svc: svc, sessions: sessions, limiter: limiter, hub: hub}
+func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, hub *Hub) *Handler {
+	h := &Handler{
+		svc:                 svc,
+		sessions:            sessions,
+		pushLimiter:         pushLimiter,
+		bootstrapLimiter:    bootstrapLimiter,
+		hub:                 hub,
+		wsKeepaliveInterval: wsKeepaliveIntervalDefault,
+		wsPongTimeout:       wsPongTimeoutDefault,
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/sync/push", h.handlePush)
 	mux.HandleFunc("GET /v1/sync/pull", h.handlePull)
@@ -280,17 +379,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.Serv
 
 const bearerPrefix = "Bearer "
 
-// auth resolves the request's bearer token to an account.
-func (h *Handler) auth(r *http.Request) (uuid.UUID, bool) {
+// auth resolves the request's bearer token to an account. It also returns
+// the token itself: /v1/events needs it to watch session revocation.
+func (h *Handler) auth(r *http.Request) (account uuid.UUID, token string, ok bool) {
 	hdr := r.Header.Get("Authorization")
 	if !strings.HasPrefix(hdr, bearerPrefix) {
-		return uuid.UUID{}, false
+		return uuid.UUID{}, "", false
 	}
-	token := strings.TrimSpace(hdr[len(bearerPrefix):])
+	token = strings.TrimSpace(hdr[len(bearerPrefix):])
 	if token == "" {
-		return uuid.UUID{}, false
+		return uuid.UUID{}, "", false
 	}
-	return h.sessions.Lookup(token)
+	account, ok = h.sessions.Lookup(token)
+	return account, token, ok
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -304,20 +405,37 @@ func writeError(w http.ResponseWriter, status int, code string) {
 }
 
 func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
-	accountID, ok := h.auth(r)
+	accountID, _, ok := h.auth(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	if allowed, retry := h.limiter.Allow(accountID); !allowed {
+	if allowed, retry := h.pushLimiter.Allow(accountID); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
 		writeError(w, http.StatusTooManyRequests, "rate_limited")
 		return
 	}
 	// Hard cap on the wire body before parsing (spec: 256 KiB push body).
 	r.Body = http.MaxBytesReader(w, r.Body, MaxPushBodyBytes)
+	dec := json.NewDecoder(r.Body)
 	var req PushRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := dec.Decode(&req); err != nil {
+		// Over the wire cap the limited reader fails with
+		// *http.MaxBytesError: that is a size violation (413), not a
+		// malformed body (400) - Greptile PR #43 P2.
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_body")
+		}
+		return
+	}
+	// The body must be exactly ONE JSON object: trailing bytes (garbage or
+	// a second object) would escape the size cap and slip past validation
+	// (Greptile PR #43 P2). Trailing whitespace is fine (decoder EOF).
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid_body")
 		return
 	}
@@ -358,7 +476,7 @@ func anyApplied(resp PushResponse) bool {
 }
 
 func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
-	accountID, ok := h.auth(r)
+	accountID, _, ok := h.auth(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -397,9 +515,17 @@ func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
-	accountID, ok := h.auth(r)
+	accountID, _, ok := h.auth(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	// Bootstrap reads the account's WHOLE snapshot in one repeatable-read
+	// transaction: throttle it like push (stricter budget) so one valid
+	// session cannot loop full scans of its own data (Greptile PR #43 P2).
+	if allowed, retry := h.bootstrapLimiter.Allow(accountID); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
 		return
 	}
 	resp, err := h.svc.Bootstrap(r.Context(), accountID)
@@ -412,17 +538,35 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 const wsWriteTimeout = 10 * time.Second
 
+const (
+	// wsKeepaliveIntervalDefault is the keepalive ping cadence for
+	// /v1/events sockets.
+	wsKeepaliveIntervalDefault = 30 * time.Second
+	// wsPongTimeoutDefault is the window a peer gets to answer a keepalive
+	// ping; missing it means the peer is dead or silently gone and its
+	// socket is closed (Greptile PR #43 P2: no idle timeout left silent
+	// clients holding goroutines, a hub slot and buffers forever).
+	wsPongTimeoutDefault = 10 * time.Second
+)
+
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
-	accountID, ok := h.auth(r)
+	accountID, token, ok := h.auth(r)
 	if !ok {
 		// Reject BEFORE any upgrade so a client without a session never
 		// gets a connection.
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	// Connection caps (per account and server-wide) BEFORE the upgrade:
+	// one token must not be able to exhaust the server with sockets
+	// (Greptile PR #43 P2).
+	events, unsub, err := h.hub.Subscribe(accountID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "too_many_connections")
+		return
+	}
 	// Subscribe BEFORE Accept: once the client's dial completes the
 	// subscription is guaranteed active (no missed first event).
-	events, unsub := h.hub.Subscribe(accountID)
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		unsub()
@@ -435,6 +579,14 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	// Session revocation ends the SOCKET, not just future handshakes:
+	// logout / token rotation / compromise cancels this connection's
+	// context (Greptile PR #43 P1). OnRevoke runs fn immediately when the
+	// token is already gone, so the auth->register race cannot leave a
+	// revoked socket alive either.
+	unwatch := h.sessions.OnRevoke(token, cancel)
+	defer unwatch()
+
 	// Drain client frames (notifications are server->client only); a read
 	// error means the client is gone, which cancels the write loop.
 	go func() {
@@ -445,10 +597,23 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+
+	// Keepalive: one ping per interval reaps dead peers - a client that
+	// stops answering pings is dropped after the pong timeout instead of
+	// holding its resources forever.
+	ticker := time.NewTicker(h.wsKeepaliveInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-ticker.C:
+			pctx, pcancel := context.WithTimeout(ctx, h.wsPongTimeout)
+			err := conn.Ping(pctx)
+			pcancel()
+			if err != nil {
+				return
+			}
 		case ev, ok := <-events:
 			if !ok {
 				return

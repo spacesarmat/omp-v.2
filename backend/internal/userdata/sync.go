@@ -130,11 +130,13 @@ type Service struct {
 func NewService(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
 
 // SetDeletionAuditor installs the deletion audit sink (task 4.3). The sink is
-// called inside the push transaction for every op that applies a deletion and
-// is FAIL-CLOSED: a sink error aborts the whole push (tx rollback), so no data
-// deletion is ever committed without an audit record. Entries carry account /
-// entity / seq / timestamp ONLY - never personal data (privacy rule). The
-// durable sink wiring lands with task 4.4 (DELETE /v1/userdata).
+// called AFTER the push commit for every op that applied a deletion: entries
+// are buffered inside the transaction and discarded on rollback, so the sink
+// never records a deletion that was not committed. A sink error after the
+// commit aborts nothing (the deletions are durable) and surfaces as a push
+// error. Entries carry account / entity / seq / timestamp ONLY - never
+// personal data (privacy rule). The transactional durable sink lands with
+// task 4.4 (DELETE /v1/userdata).
 func (s *Service) SetDeletionAuditor(a DeletionAuditor) { s.auditor = a }
 
 // ---- entity registry: wire entity <-> typed table mapping ----
@@ -708,23 +710,28 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 	}
 
 	results := make([]PushResultItem, 0, len(req.Ops))
+	// Task 4.3: deletion audit. Entries are buffered INSIDE the transaction
+	// and handed to the sink only after the commit succeeds: a rollback (a
+	// later op failing or the commit failing) discards them, so the audit can
+	// never claim a deletion that was not committed (Greptile PR #43 P2). A
+	// sink failure AFTER the commit leaves the audit incomplete - never
+	// false - and surfaces as a push error; the committed deletions stand and
+	// an opId retry is idempotent. The transactional durable sink lands with
+	// task 4.4. Entries carry account/entity/seq/timestamp only, never
+	// personal data.
+	var auditEntries []DeletionAuditEntry
 	for _, op := range req.Ops {
 		result, wasDeletion, err := commitOp(ctx, tx, accountID, op)
 		if err != nil {
 			return PushResponse{}, err
 		}
-		// Task 4.3: deletion audit, fail-closed inside the push transaction -
-		// a sink failure rolls the whole push back (no deletion without a
-		// record; entries carry account/entity/seq only, never personal data).
 		if wasDeletion && s.auditor != nil {
-			if err := s.auditor.Record(DeletionAuditEntry{
+			auditEntries = append(auditEntries, DeletionAuditEntry{
 				AccountID: accountID,
 				Entity:    op.Entity,
 				Seq:       result.Seq,
 				At:        time.Now().UTC(),
-			}); err != nil {
-				return PushResponse{}, err
-			}
+			})
 		}
 		results = append(results, result)
 	}
@@ -733,6 +740,11 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 	_ = tx.QueryRow(ctx, `SELECT last_seq FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor)
 	if err := tx.Commit(ctx); err != nil {
 		return PushResponse{}, err
+	}
+	for _, entry := range auditEntries {
+		if err := s.auditor.Record(entry); err != nil {
+			return PushResponse{}, fmt.Errorf("userdata: deletion audit sink: %w", err)
+		}
 	}
 	return PushResponse{Results: results, Cursor: cursor}, nil
 }
