@@ -818,7 +818,7 @@ export async function pullPending(
   // first delivered on ANY page of the confirming pull (hasMore=true included)
   // needs its own follow-up pull from the NEXT terminal cursor, so it stays
   // pending with its original boundary until a subsequent pass confirms it.
-  let passCandidates: Set<string> | null = null;
+  let passCandidates: Map<string, TombstoneCandidateIdentity> | null = null;
   let confirming = false;
   const outcome: PullOutcome = {
     rounds: 0,
@@ -881,17 +881,26 @@ export async function pullPending(
         // round IS the confirming pull; its terminal result authorizes the
         // cleanup of the candidates pending at the PASS start (snapshot now).
         confirming = true;
-        passCandidates = new Set(candidates.keys());
+        passCandidates = new Map(candidates);
         continue;
       }
-      // Confirming pass: confirm ONLY the candidates pending when the pass
-      // began; each write re-asserts the account binding after its await
-      // (CodeRabbit Major, PR #41 round 9 - a rebind during isProfileDeleted
-      // must not let this stale run delete the NEW account's ops).
+      // Confirming pass: confirm ONLY the candidates whose EXACT identity
+      // {boundary, tombstoneSeq} was pending when the pass began (CodeRabbit
+      // Major + follow-up, PR #41 rounds 9-11 - a profile ID is NOT enough: a
+      // revival + re-tombstone DURING the pass produces a NEW identity that
+      // needs its own follow-up pull). Each write re-asserts the account
+      // binding after its await (CodeRabbit Major, PR #41 round 9 - a rebind
+      // during isProfileDeleted must not let this stale run delete the NEW
+      // account's ops).
       let deferred = false;
       for (const [profileId, identity] of candidates) {
-        if (!passCandidates?.has(profileId)) {
-          deferred = true; // first delivered during this pass: keep pending
+        const snapshot = passCandidates?.get(profileId);
+        if (
+          snapshot === undefined ||
+          snapshot.boundary !== identity.boundary ||
+          snapshot.tombstoneSeq !== identity.tombstoneSeq
+        ) {
+          deferred = true; // delivered/changed during this pass: keep pending
           continue;
         }
         assertRunBound(store, boundDatabase);
@@ -910,7 +919,7 @@ export async function pullPending(
       // Deferred tombstones stay pending with their original boundaries; the
       // NEXT round starts a new pass - its own start snapshot - and confirms
       // them from the new terminal cursor.
-      passCandidates = new Set(candidates.keys());
+      passCandidates = new Map(candidates);
     }
   }
   return outcome;
