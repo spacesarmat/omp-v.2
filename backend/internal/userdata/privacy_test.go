@@ -636,11 +636,15 @@ func TestStaleCursorAfterWipeRequiresFullResync(t *testing.T) {
 // slog.With(...) / WithGroup: bound attributes and group-prefixed keys
 // must reach the captured lines, else a future personal-data log through a
 // child logger would pass the guard silently (Greptile PR #46 P2 +
-// CodeRabbit PR #46 Minor).
+// CodeRabbit PR #46 Minor). Both binding orders are covered: attribute
+// bound BEFORE WithGroup and attribute bound AFTER WithGroup (CodeRabbit
+// PR #46 round 2) - the group prefix must apply to every attribute of the
+// derived handler regardless of when it was bound.
 func TestLogGuardCapturesBoundAttrs(t *testing.T) {
 	cap := newCaptureHandler()
 	slog.New(cap).With("tmdbId", testTmdbID).Info("probe")
-	slog.New(cap).With("tmdbId", testTmdbID).WithGroup("wipe").Info("probe-group")
+	slog.New(cap).With("tmdbId", testTmdbID).WithGroup("wipe").Info("probe-group-before")
+	slog.New(cap).WithGroup("wipe").With("tmdbId", testTmdbID).Info("probe-group-after")
 
 	cap.state.mu.Lock()
 	lines := append([]string(nil), cap.state.lines...)
