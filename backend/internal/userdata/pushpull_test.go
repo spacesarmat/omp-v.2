@@ -1460,3 +1460,197 @@ func TestRetentionCursorGate(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// Greptile P2 (security): a pull page is capped at MaxPushOps however large
+// the requested limit is - one request can never load the whole account.
+func TestPullLimitCappedAtMaxPushOps(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	const total = MaxPushOps + 50 // two pages: 200 + 50
+	ops := make([]PushOp, 0, total)
+	for i := 1; i <= total; i++ {
+		ops = append(ops, mkWatchlistOp(uuid.NewString(), watchlistKey(profile, i), i, int64(1000+i)))
+	}
+
+	first, err := svc.Push(ctx, account, PushRequest{Ops: ops[:MaxPushOps]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range first.Results {
+		if r.Status != "applied" {
+			t.Fatalf("batch 1 result = %+v, want applied", r)
+		}
+	}
+	second, err := svc.Push(ctx, account, PushRequest{Cursor: first.Cursor, Ops: ops[MaxPushOps:]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range second.Results {
+		if r.Status != "applied" {
+			t.Fatalf("batch 2 result = %+v, want applied", r)
+		}
+	}
+
+	// A deliberately absurd limit is capped: the page holds exactly
+	// MaxPushOps rows and flags hasMore for the remaining 50.
+	page, err := svc.Pull(ctx, account, 0, MaxPushOps*5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Changes) != MaxPushOps {
+		t.Fatalf("page size = %d, want capped at %d", len(page.Changes), MaxPushOps)
+	}
+	if !page.HasMore {
+		t.Fatal("hasMore = false with 50 rows left, want true")
+	}
+
+	// The backlog completes through nextCursor (limit 0 -> the default page).
+	rest, err := svc.Pull(ctx, account, page.NextCursor, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rest.Changes) != total-MaxPushOps {
+		t.Fatalf("second page = %d changes, want %d", len(rest.Changes), total-MaxPushOps)
+	}
+	if rest.HasMore {
+		t.Fatal("hasMore = true on the last page, want false")
+	}
+}
+
+// Greptile P2 / CodeRabbit YRCW: an op that omits an OPTIONAL timestamp
+// (history endedAt - an event that has not ended yet; torrent lastUsedAt)
+// stores SQL NULL and the wire omits it; a REQUIRED timestamp (history
+// startedAt, NOT NULL) keeps the unchanged server-clock default. The server
+// must never fabricate a time for an absent OPTIONAL timestamp.
+func TestMissingTimestampsStoredAsNull(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+	eventID := newUUID()
+
+	histOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "history",
+		EntityKey: eventID.String(),
+		Fields: map[string]any{
+			"profileId":  profile.String(),
+			"mediaType":  "movie",
+			"tmdbId":     float64(550),
+			"season":     float64(0),
+			"episode":    float64(0),
+			"positionMs": float64(1000),
+			"durationMs": float64(60000),
+			"completed":  false,
+			"startedAt":  float64(1),
+			// endedAt and deviceId intentionally absent.
+		},
+		ProfileDataEpoch: ptr("1"),
+	}
+	torrentOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "torrent",
+		EntityKey: "abcdef0123456789abcdef0123456789abcdef01",
+		Intent:    "update",
+		Fields: map[string]any{
+			"title": "T", "sizeBytes": float64(1024), "addedAt": float64(2),
+			// category and lastUsedAt intentionally absent.
+		},
+	}
+	// A history event that omits the REQUIRED startedAt: the NOT NULL
+	// column keeps the unchanged server-clock default (YRCW: "required
+	// timestamp defaults unchanged") instead of failing the write.
+	noStartOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "history",
+		EntityKey: newUUID().String(),
+		Fields: map[string]any{
+			"profileId":  profile.String(),
+			"mediaType":  "movie",
+			"tmdbId":     float64(551),
+			"season":     float64(0),
+			"episode":    float64(0),
+			"positionMs": float64(1),
+			"durationMs": float64(60000),
+			"completed":  false,
+			// startedAt intentionally absent (NOT NULL column).
+		},
+		ProfileDataEpoch: ptr("1"),
+	}
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{histOp, torrentOp, noStartOp}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range resp.Results {
+		if r.Status != "applied" {
+			t.Fatalf("result = %+v, want applied", r)
+		}
+	}
+
+	// The database stores NULL, not a fabricated clock value.
+	var endedNull, deviceNull bool
+	if err := testPool.QueryRow(ctx,
+		`SELECT ended_at IS NULL, device_id IS NULL FROM user_history WHERE account_id = $1`,
+		account).Scan(&endedNull, &deviceNull); err != nil {
+		t.Fatal(err)
+	}
+	if !endedNull || !deviceNull {
+		t.Fatalf("history ended_at/device_id NULL = %v/%v, want true/true", endedNull, deviceNull)
+	}
+	var lastUsedNull bool
+	if err := testPool.QueryRow(ctx,
+		`SELECT last_used_at IS NULL FROM torrents WHERE account_id = $1`,
+		account).Scan(&lastUsedNull); err != nil {
+		t.Fatal(err)
+	}
+	if !lastUsedNull {
+		t.Fatal("torrent last_used_at NULL = false, want true")
+	}
+	// The required startedAt of the third op got the server-clock default:
+	// the NOT NULL write succeeded instead of storing NULL.
+	var startedNotNull bool
+	if err := testPool.QueryRow(ctx,
+		`SELECT started_at IS NOT NULL FROM user_history WHERE account_id = $1 AND tmdb_id = 551`,
+		account).Scan(&startedNotNull); err != nil {
+		t.Fatal(err)
+	}
+	if !startedNotNull {
+		t.Fatal("required history.startedAt stored as NULL, want the server-clock default")
+	}
+
+	// And the wire omits the NULLs while delivering the present timestamps.
+	pull, err := svc.Pull(ctx, account, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, ch := range pull.Changes {
+		seen[ch.Entity] = true
+		switch ch.Entity {
+		case "history":
+			for _, absent := range []string{"endedAt", "deviceId"} {
+				if _, ok := ch.Fields[absent]; ok {
+					t.Fatalf("NULL history.%s present on the wire: %v", absent, ch.Fields[absent])
+				}
+			}
+			if _, ok := ch.Fields["startedAt"]; !ok {
+				t.Fatal("non-NULL startedAt missing from the wire fields")
+			}
+		case "torrent":
+			for _, absent := range []string{"category", "lastUsedAt"} {
+				if _, ok := ch.Fields[absent]; ok {
+					t.Fatalf("NULL torrent.%s present on the wire: %v", absent, ch.Fields[absent])
+				}
+			}
+			if _, ok := ch.Fields["addedAt"]; !ok {
+				t.Fatal("non-NULL addedAt missing from the wire fields")
+			}
+		}
+	}
+	if !seen["history"] || !seen["torrent"] {
+		t.Fatalf("pull changes = %+v, want history and torrent rows", pull.Changes)
+	}
+}

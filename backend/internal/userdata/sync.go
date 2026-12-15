@@ -428,12 +428,31 @@ func buildEntityKey(spec entitySpec, values []any) string {
 	return string(buf)
 }
 
+// optionalTS marks the timestamp columns whose client field is OPTIONAL
+// (modules/userdata/src/types.ts: HistoryEvent.endedAt?, the torrent
+// lastUsedAt) and which are nullable in migrations/0002_userdata.sql. An
+// omitted value is stored as SQL NULL - fieldValue then omits it from the
+// wire - instead of a fabricated server-clock value (Greptile P2 /
+// CodeRabbit YRCW: an event that has not ended yet must not come back from
+// pull with an invented end time). Every other timestamp column is NOT NULL
+// and the shipped clients always send it; its missing-value default stays
+// the server clock ("required timestamp defaults unchanged", YRCW).
+var optionalTS = map[string]bool{
+	"ended_at":     true, // user_history.ended_at     (nullable)
+	"last_used_at": true, // torrents.last_used_at     (nullable)
+}
+
 // wireValue converts a field value from the wire kind to a column value.
 func wireValue(f wireField, v any) any {
 	if v == nil {
 		switch f.kind {
 		case kindStr:
 			return nil
+		case kindTS:
+			if optionalTS[f.col] {
+				return nil // SQL NULL: the absence stays honest
+			}
+			return time.Now().UTC() // NOT NULL column: unchanged default
 		case kindEpoch:
 			return int64(1)
 		case kindJSON:
@@ -473,8 +492,6 @@ func zeroForKind(k fieldKind) any {
 		return int64(0)
 	case kindBool:
 		return false
-	case kindTS:
-		return time.Now().UTC()
 	}
 	return nil
 }
@@ -619,6 +636,19 @@ func retainedSeqFor(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) (int64,
 	return retained, err
 }
 
+// lockAccount takes the per-account advisory lock (the two int32 halves of
+// the account UUID) for the lifetime of the transaction. It serializes the
+// account's writes - Push (baseSeq/tombstone races, the sync_ops PK race)
+// and EnsureFirstProfile (concurrent first-profile creation) - so every
+// check below reads the state as of the lock acquisition.
+func lockAccount(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) error {
+	_, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock($1::int, $2::int)`,
+		int32(binary.BigEndian.Uint32(accountID[0:4])),
+		int32(binary.BigEndian.Uint32(accountID[4:8])))
+	return err
+}
+
 // Push commits a batch of ops in one transaction. Per-op outcomes:
 // applied (new seq), conflict (LWW loser / append-only violation, with the
 // server state) or rejected (with a code). opId idempotence (rule 2): a
@@ -645,14 +675,10 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 
 	// Serialize pushes per account (spec rules 3/11): two devices must not
 	// both read the same revision, pass the baseSeq check, and have the
-	// second overwrite the first (or a newly committed tombstone). The
-	// per-account advisory lock - the two int32 halves of the account UUID -
+	// second overwrite the first (or a newly committed tombstone). The lock
 	// is held until the transaction ends, so every op below reads the state
 	// as of the lock acquisition. It also closes the sync_ops PK race.
-	if _, err := tx.Exec(ctx,
-		`SELECT pg_advisory_xact_lock($1::int, $2::int)`,
-		int32(binary.BigEndian.Uint32(accountID[0:4])),
-		int32(binary.BigEndian.Uint32(accountID[4:8]))); err != nil {
+	if err := lockAccount(ctx, tx, accountID); err != nil {
 		return PushResponse{}, err
 	}
 
@@ -1101,6 +1127,15 @@ func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushRe
 // purged revisions are gone); a cursor equal to retained_seq proceeds.
 func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, limit int) (PullResponse, error) {
 	if limit <= 0 {
+		limit = MaxPushOps
+	}
+	// Greptile P2 (security): an unbounded positive limit lets any logged-in
+	// device ask for the whole account in one request - every row of every
+	// table loaded into memory, merge-sorted and marshalled at once. Cap the
+	// page at MaxPushOps (the push-batch bound, and the client's
+	// DEFAULT_PULL_LIMIT); larger backlogs arrive page by page through
+	// hasMore/nextCursor.
+	if limit > MaxPushOps {
 		limit = MaxPushOps
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{

@@ -156,6 +156,41 @@ func TestEnsureFirstProfileIsIdempotentAndNeverFamily(t *testing.T) {
 	}
 }
 
+// Greptile P1: concurrent first-profile creation for one new account must
+// not race into a profiles_name_unique violation - the per-account advisory
+// lock serializes the check-then-insert (the ON CONFLICT clause only covers
+// the primary key, and every call generates a fresh profile UUID).
+func TestEnsureFirstProfileConcurrent(t *testing.T) {
+	ctx := context.Background()
+	account := newUUID()
+
+	const callers = 8
+	var wg sync.WaitGroup
+	errs := make([]error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = EnsureFirstProfile(ctx, testPool, account)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent ensure %d: %v", i, err)
+		}
+	}
+
+	var count int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("profiles = %d, want exactly 1 (concurrent creation)", count)
+	}
+}
+
 func TestFamilyProfileIDRejectsDataOwnership(t *testing.T) {
 	if err := ValidateDataProfileID(FamilyProfileID); !errors.Is(err, ErrFamilyProfileReadOnly) {
 		t.Fatalf("family profile id: err = %v, want ErrFamilyProfileReadOnly", err)

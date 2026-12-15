@@ -21,6 +21,15 @@ func EnsureFirstProfile(ctx context.Context, pool *pgxpool.Pool, accountID uuid.
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Greptile P1: the check-then-insert below must be atomic per account.
+	// Two concurrent first-profile calls for the same new account could both
+	// see zero profiles and insert different UUIDs under the same name; the
+	// loser then fails on profiles_name_unique (its ON CONFLICT only covers
+	// the primary key). Take the same per-account advisory lock Push holds.
+	if err := lockAccount(ctx, tx, accountID); err != nil {
+		return err
+	}
+
 	var existing int
 	if err := tx.QueryRow(ctx,
 		`SELECT count(*) FROM profiles
