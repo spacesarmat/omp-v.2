@@ -310,3 +310,88 @@ func TestDeletionAuditCarriesNoPersonalData(t *testing.T) {
 		}
 	}
 }
+
+// Rule 6 transport contract (plan 4.3): ErrFullResyncRequired surfaces as
+// HTTP 409 + code FULL_RESYNC_REQUIRED on BOTH push and pull - the exact
+// client contract string (modules/userdata/src/errors.ts
+// UserDataErrorCode; isFullResyncRequired in sync/pull.ts accepts any error
+// carrying it). A stale-cursor push applies nothing; cursor == retained_seq
+// proceeds on both surfaces.
+func TestFullResyncRequiredMapsTo409(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	ctx := context.Background()
+	account := newUUID()
+	profile := newUUID()
+	token := ts.token(t, account)
+
+	add := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 61), 61, 100)
+	resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{add}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("add push = %d, want 200", resp.StatusCode)
+	}
+
+	// Purge simulation (rule 10): the retention horizon rises to 1.
+	if _, err := testPool.Exec(ctx,
+		`UPDATE sync_seq SET retained_seq = 1 WHERE account_id = $1`, account); err != nil {
+		t.Fatal(err)
+	}
+
+	assertFullResync := func(r *http.Response, what string) {
+		t.Helper()
+		defer r.Body.Close()
+		if r.StatusCode != http.StatusConflict {
+			t.Fatalf("%s status = %d, want 409", what, r.StatusCode)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body["error"] != "FULL_RESYNC_REQUIRED" {
+			t.Fatalf("%s error body = %v, want FULL_RESYNC_REQUIRED", what, body)
+		}
+	}
+
+	// Stale-cursor push: the whole batch is rejected...
+	stale := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 62), 62, 200)
+	assertFullResync(ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{stale}}), "stale push")
+
+	// ...and nothing was applied.
+	var rows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1`, account).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("watchlist rows = %d, want 1 (the 409 push must apply nothing)", rows)
+	}
+
+	// Stale-cursor pull signals the same.
+	get := func(query string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, ts.srv.URL+query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	assertFullResync(get("/v1/sync/pull?cursor=0"), "stale pull")
+
+	// cursor == retained_seq proceeds on both surfaces.
+	fresh := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 63), 63, 300)
+	resp = ts.post(t, "/v1/sync/push", token, map[string]any{"cursor": 1, "ops": []PushOp{fresh}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("cursor == retained_seq push = %d, want 200", resp.StatusCode)
+	}
+	r2 := get("/v1/sync/pull?cursor=1")
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("cursor == retained_seq pull = %d, want 200", r2.StatusCode)
+	}
+}

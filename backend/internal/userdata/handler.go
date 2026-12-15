@@ -328,6 +328,13 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "batch_too_large")
 		case errors.Is(err, ErrBodyTooLarge):
 			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large")
+		case errors.Is(err, ErrFullResyncRequired):
+			// Rule 6: the request cursor sits below retained_seq - the whole
+			// batch was rejected. The code is the CLIENT contract string
+			// (UserDataErrorCode 'FULL_RESYNC_REQUIRED'; the client accepts
+			// any error carrying it - modules/userdata/src/sync/pull.ts
+			// isFullResyncRequired) and triggers the bootstrap path.
+			writeError(w, http.StatusConflict, "FULL_RESYNC_REQUIRED")
 		default:
 			writeError(w, http.StatusInternalServerError, "internal")
 		}
@@ -377,6 +384,12 @@ func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := h.svc.Pull(r.Context(), accountID, cursor, limit)
 	if err != nil {
+		if errors.Is(err, ErrFullResyncRequired) {
+			// Rule 6: same client contract as push (409 + the exact
+			// UserDataErrorCode string; the client full-resyncs).
+			writeError(w, http.StatusConflict, "FULL_RESYNC_REQUIRED")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal")
 		return
 	}
