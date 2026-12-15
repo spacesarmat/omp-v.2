@@ -17,6 +17,7 @@ import {
   exportAll as exportAllFn,
   importAll as importAllFn,
 } from './export.js';
+import { idbKeyFor } from './sync/conflicts.js';
 import {
   FAMILY_PROFILE_ID,
   progressKey,
@@ -25,6 +26,7 @@ import {
   type ExportBundle,
   type HistoryEvent,
   type HistoryPage,
+  type OpHold,
   type OutboxOp,
   type OutboxOpInput,
   type Profile,
@@ -718,6 +720,11 @@ export class UserDataStore {
       }
     }
     await this.updateOutboxOp(opId, patch);
+    if (epochScoped && epoch !== undefined) {
+      // Spec rule 16 «сохранить»: the kept activity row survives the wipe for
+      // the approved epoch (CodeRabbit follow-up, PR #41 round 14).
+      await this.#preserveKeptActivity(op, epoch);
+    }
   }
 
   /** The raw outbox op (undefined when already acked). */
@@ -731,6 +738,73 @@ export class UserDataStore {
     });
     await done(tx);
     return op;
+  }
+
+  /**
+   * Preserves the kept activity row at the approved epoch (spec rule 16
+   * «сохранить», CodeRabbit follow-up PR #41 round 14): a row the wipe
+   * already removed is RESTORED from the op with the approved epoch; an
+   * existing row holding a NEWER (or equal) generation is PRESERVED
+   * untouched - a newer server version is never overwritten; an older or
+   * epoch-less row keeps its content but is stamped with the approved epoch
+   * so the cleanup for E preserves it.
+   */
+  async #preserveKeptActivity(op: OutboxOp, epoch: string): Promise<void> {
+    const storeName = op.entity === 'progress' ? 'progress' : 'history';
+    const key = idbKeyFor(op.entity, op.entityKey);
+    const db = this.database;
+    const tx = db.db.transaction(storeName, 'readwrite');
+    const rows = tx.objectStore(storeName);
+    const request = rows.get(key as IDBValidKey);
+    request.onsuccess = () => {
+      const row = request.result as Record<string, unknown> | undefined;
+      if (row === undefined) {
+        rows.put({ ...op.fields, dataEpoch: epoch }); // restore the kept value
+        return;
+      }
+      const rowEpoch = row['dataEpoch'];
+      if (typeof rowEpoch === 'string' && /^\d+$/.test(rowEpoch) && /^\d+$/.test(epoch)) {
+        if (BigInt(rowEpoch) >= BigInt(epoch)) {
+          return; // newer/equal generation: preserve the server version
+        }
+      } else if (typeof rowEpoch === 'string' && rowEpoch !== '' && rowEpoch !== epoch) {
+        return; // opaque epoch: never overwrite on a guess
+      }
+      rows.put({ ...row, dataEpoch: epoch }); // older/epoch-less row: stamp E
+    };
+    request.onerror = () => tx.abort();
+    await done(tx);
+  }
+
+  /**
+   * Holds an outbox op for a new explicit decision ONLY if its rule-16
+   * approval is unchanged since the caller's snapshot (CodeRabbit Minor, PR
+   * #41 round 15): engine coalescing does not serialize resolveHeldOp with
+   * push, so a keep approval completed AFTER the push snapshot (userSavedEpoch
+   * changed) must not be overwritten by the stale generation check. Returns
+   * true when the hold was written (the caller reports it as a new hold).
+   */
+  async holdOpForNewDecision(
+    opId: string,
+    hold: OpHold,
+    snapshotApprovalEpoch: string | undefined,
+  ): Promise<boolean> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readwrite');
+    const rows = tx.objectStore('outbox');
+    let written = false;
+    const request = rows.get(opId);
+    request.onsuccess = () => {
+      const op = request.result as OutboxOp | undefined;
+      if (op === undefined || op.userSavedEpoch !== snapshotApprovalEpoch || op.hold === hold) {
+        return; // gone / approval changed / already held: keep the newer decision
+      }
+      rows.put({ ...op, hold });
+      written = true;
+    };
+    request.onerror = () => tx.abort();
+    await done(tx);
+    return written;
   }
 
   /**

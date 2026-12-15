@@ -987,6 +987,157 @@ describe('push queue (task 3.1: idempotent push)', () => {
     expect(outcome.held).toEqual([{ opId: 'op-1', hold: 'staleEpoch' }]);
   });
 
+  it('keep restores the wiped activity row at the approved epoch (progress AND history)', async () => {
+    // CodeRabbit follow-up, PR #41 round 14: the wipe marker can remove the
+    // local activity row before the user chooses keep - the keep path must
+    // restore it at the approved epoch (spec rule 16 «сохранить»).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.enqueue({
+      entity: 'history',
+      entityKey: 'evt-1',
+      fields: {
+        eventId: 'evt-1',
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        startedAt: 1,
+        deviceId: 'dev-1',
+      },
+    });
+    await store.resolveHeldOp('op-1', 'keep');
+    await store.resolveHeldOp('op-2', 'keep');
+
+    const progressRows = await readAll<Progress>(store, 'progress');
+    expect(progressRows).toHaveLength(1);
+    expect(progressRows[0]!.dataEpoch).toBe('epoch-2');
+    expect(progressRows[0]!.positionMs).toBe(PROGRESS_FIELDS.positionMs);
+    const historyRows = await readAll(store, 'history');
+    expect(historyRows).toHaveLength(1);
+    expect((historyRows[0] as Record<string, unknown>)['dataEpoch']).toBe('epoch-2');
+  });
+
+  it('keep preserves a NEWER server-version activity row untouched', async () => {
+    // CodeRabbit follow-up, PR #41 round 14: a newer server version must
+    // never be overwritten by the kept offline value.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await putRow(store, 'progress', {
+      ...PROGRESS_FIELDS,
+      positionMs: 99,
+      dataEpoch: 'epoch-5',
+    });
+    await store.resolveHeldOp('op-1', 'keep');
+
+    const rows = await readAll<Progress>(store, 'progress');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.positionMs).toBe(99); // newer server version preserved
+    expect(rows[0]!.dataEpoch).toBe('epoch-5');
+  });
+
+  it('keep stamps an OLDER activity row at the approved epoch, preserving content', async () => {
+    // Spec rule 16 «сохранить»: the kept record is stamped with the restored
+    // epoch E so the cleanup for E preserves it - content stays the user's.
+    // Decimal epochs compare numerically (like the wipe flow); an opaque
+    // row epoch is never re-stamped on a guess (same rule as isStaleRowEpoch).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: '2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await putRow(store, 'progress', {
+      ...PROGRESS_FIELDS,
+      positionMs: 5,
+      dataEpoch: '1',
+    });
+    await store.resolveHeldOp('op-1', 'keep');
+
+    const rows = await readAll<Progress>(store, 'progress');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.positionMs).toBe(5); // content preserved
+    expect(rows[0]!.dataEpoch).toBe('2'); // stamped at the approved epoch
+  });
+
+  it('holdOpForNewDecision writes the hold only while the snapshot approval is current', async () => {
+    // CodeRabbit Minor, PR #41 round 15: engine coalescing does not serialize
+    // resolveHeldOp with push - a keep approval completed AFTER the push
+    // snapshot must not be overwritten by the stale generation check.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // approval bound to epoch-1
+
+    // Unchanged approval -> the hold is written once.
+    expect(await store.holdOpForNewDecision('op-1', 'staleEpoch', 'epoch-1')).toBe(true);
+    expect((await readAll<OutboxOp>(store, 'outbox'))[0]!.hold).toBe('staleEpoch');
+    // Already held -> no duplicate write/report.
+    expect(await store.holdOpForNewDecision('op-1', 'staleEpoch', 'epoch-1')).toBe(false);
+
+    // The approval moves to epoch-2 AFTER the snapshot (the race): the stale
+    // epoch-1 snapshot must NOT overwrite the completed epoch-2 approval.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // re-approves at epoch-2, hold released
+    expect(await store.holdOpForNewDecision('op-1', 'staleEpoch', 'epoch-1')).toBe(false);
+    const op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.hold).toBeUndefined(); // the completed approval stands
+    expect(op.userSavedEpoch).toBe('epoch-2');
+
+    // A missing op is never held.
+    expect(await store.holdOpForNewDecision('nope', 'staleEpoch', 'epoch-2')).toBe(false);
+  });
+
   it('a restored profile row that still carries the wipe marker blocks auto-stamping', async () => {
     // No observation marker (e.g. a database written before the marker
     // existed): the live row's progressHistoryWiped flag blocks the stamp.

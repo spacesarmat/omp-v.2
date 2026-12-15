@@ -207,11 +207,18 @@ async function stampAwaitingProfileEpochs(
       // PR #41 rounds 13-14): stamping the newer epoch would bypass the
       // observed-deletion check - hold the op again for a new explicit
       // decision. The op's epoch is NEVER re-stamped here.
-      if (op.hold !== 'staleEpoch') {
-        await store.updateOutboxOp(op.opId, { hold: 'staleEpoch' });
+      //
+      // The hold write re-checks the CURRENT approval inside its own tx
+      // (CodeRabbit Minor, PR #41 round 15): engine coalescing does not
+      // serialize resolveHeldOp with push, so a keep approval completed
+      // after this snapshot must not be overwritten by the stale check -
+      // the hold is written only while the approval still belongs to the
+      // snapshot generation.
+      const held = await store.holdOpForNewDecision(op.opId, 'staleEpoch', op.userSavedEpoch);
+      if (held) {
         newHolds.push({ opId: op.opId, hold: 'staleEpoch' });
       }
-      op.hold = 'staleEpoch'; // in-memory: not pushable in this round
+      op.hold = 'staleEpoch'; // in-memory: not pushable in this round either way
       continue;
     }
     if (op.userSaved !== true && (await store.isEpochStampBlocked(profileId))) {
