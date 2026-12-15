@@ -20,7 +20,7 @@ tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration,
 ## Global Constraints
 
 - TDD в каждой задаче: сначала падающий тест → реализация → зелёный прогон. Задача не завершена без зафиксированного прогона: `cd backend && go test ./internal/userdata -count=1 -timeout 300s` → PASS.
-- Security-гейты pairing (CodeRabbit PR #5, PR #8; spec правила 7–10) блокирующие: CWE-287 (poll secret), CWE-319 (TLS-only токены), SSRF-валидация `sourceUrl`, quarantine кодов, CSPRNG-энтропия ≥256 бит для `pollSecret`/`userCode` (docs-гейт, коммит 03a77a7).
+- Security-гейты pairing (CodeRabbit PR #5, PR #8; spec правила 7–10) блокирующие: CWE-287 (poll secret), CWE-319 (TLS-only токены), SSRF-валидация `sourceUrl`, quarantine кодов, CSPRNG-энтропия ≥256 бит для `pollSecret` (docs-гейт, коммит 03a77a7 — требование относится именно к poll-секрету; `userCode` — короткие 6–8-значные коды с низкой энтропией по замыслу (~20–27 бит), защищаются rate limit'ом, quarantine и коротким TTL, ≥256 бит к нему не применяются).
 - Серверные колонки `data_epoch` / `progress_history_wiped` не включаются в SET клиентских UPDATE-опов (существующее правило 4.2/PR #42).
 - CI не ослаблять; не отключать тесты ради зелёного прогона.
 - Текстовые файлы: UTF-8, без BOM, LF. Правки существующих файлов — по байтовому протоколу (диагностика → точное предложение → разрешение → запись → побайтовая верификация).
@@ -130,7 +130,7 @@ tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration,
 
 **Работы:**
 
-- [ ] Нормализация `infohash`: hex (40 символов) после приведения; base32-вход нормализуется в hex; неканоничный → `rejected` с кодом (spec rule 7: неканонический ключ → rejected).
+- [ ] Правило приёмки `infohash` (единое; конвертация — на сервере, единственная точка доверия; клиент шлёт канонический hex): каноническая форма — 40 символов нижнего регистра hex, принимается как есть; upper-case hex (40 символов) — сервер нормализует (приводит к нижнему регистру) и принимает, сливая с существующей канонической записью (это нормализация той же канонической формы, а не отдельный принимаемый формат и НЕ rejected); нечётная длина, не-hex мусор, иные длины → `rejected` с кодом (spec rule 7: неканонический ключ → rejected). Вход base32 (мастер-план упоминает hex/base32): принимать и декодировать (32 символа, RFC4648) или требовать канонический hex от клиента — открытый вопрос п.9; до решения тесты покрывают только каноническое правило выше.
 - [ ] Валидация полей: `sizeBytes >= 0`, `fileIndex >= 0`, `title` 1–300, `category` из allowlist (**решение владельца п.4**: значения allowlist взять из клиентской модели TorrServer и зафиксировать в spec); magnet/tracker-поля: wire-схема их не содержит — неизвестные поля тела сейчас игнорируются декодером; решение: игнорировать (статус-кво) или явно отклонять — зафиксировать в spec (рекомендация: игнорировать, как прочие неизвестные поля, единое поведение).
 - [ ] Concurrent push одного infohash с двух устройств → ОДНА запись; оба opId получают `applied`/`merged` с корректным seq; дублей нет (upsert по infohash; merge media links — ADR-019).
 - [ ] Тот же infohash с другим `sizeBytes` → `conflict TORRENT_METADATA_MISMATCH`, выставляется `metadata_conflict=true`, исходные поля НЕ перезаписываются.
@@ -138,7 +138,7 @@ tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration,
 - [ ] Удаление: tombstone `torrents` И связанных `torrent_media_links` в одной tx; повторное добавление (revive) снимает tombstone; удаление не вызывает TorrServer (тест-заглушка/отсутствие клиентского кода — grep-гейт).
 - [ ] Spec: коды `TORRENT_METADATA_MISMATCH`, уточнение merge-семантики в контракт push.
 
-**Тесты (мастер-план 4.6):** все четыре сценария выше + неканоничные ключи (нечётная длина, не-hex, upper-case) → rejected.
+**Тесты (мастер-план 4.6):** все четыре сценария выше + ключи: нечётная длина/не-hex мусор → rejected; upper-case hex → applied после нормализации и сливается с канонической записью (НЕ rejected); base32 — по решению п.9 (если принят: декодирован + applied; если нет: rejected с кодом). Правила приёмки и тесты согласованы: нормализация upper-case не противоречит rejected-ветке, потому что rejected — только для truly неканонических мусора и длин.
 
 **Риски:** гонки двух пушей — тест с двумя параллельными tx на testcontainers (существующий паттерн из 4.2).
 
@@ -173,7 +173,7 @@ tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration,
 
 **Работы:**
 
-- [ ] `POST /v1/pairing/start` (без сессии, rate limit ПО IP — новый limiter по аналогии с `PushLimiter`, ключ — remote IP; зафиксировать доверие к X-Forwarded-For или брать RemoteAddr — решение по deploy-схеме): создаёт `pairingId` (uuid), `userCode` (6–8 цифр, CSPRNG, ≥256 бит энтропии на секрет), `pollSecret` (CSPRNG ≥256 бит; в БД — только хэш `poll_secret_hash`;plaintext возвращается один раз в ответе start), TTL 2–5 мин; ответ `{ pairingId, userCode, pollSecret, expiresAt, qrPayload }`; `qrPayload = omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>` — БЕЗ секретов.
+- [ ] `POST /v1/pairing/start` (без сессии, rate limit ПО IP — новый limiter по аналогии с `PushLimiter`, ключ — remote IP; зафиксировать доверие к X-Forwarded-For или брать RemoteAddr — решение по deploy-схеме): создаёт `pairingId` (uuid v4, CSPRNG), `userCode` (6–8 цифр, генерируется CSPRNG; энтропия ~20–27 бит — низкая по замыслу короткого кода, компенсируется rate limit/quarantine/TTL; требование ≥256 бит к коду НЕ применяется), `pollSecret` (CSPRNG ≥256 бит — docs-гейт 03a77a7 относится именно к нему; в БД — только хэш `poll_secret_hash`; plaintext возвращается один раз в ответе start), TTL 2–5 мин; ответ `{ pairingId, userCode, pollSecret, expiresAt, qrPayload }`; `qrPayload = omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>` — БЕЗ секретов.
 - [ ] Quarantine кодов (spec правило 1): код освобождается при выходе пейринга из pending и не назначается заново до cooldown ≥ max TTL + запас (рекомендация: 15 мин); не более одного pending на код (partial unique index уже есть); bounded reuse сохраняет preview→pairingId биндинг.
 - [ ] `GET /v1/pairing/{pairingId}` (TV polling, заголовок `X-Pairing-Secret`): без секрета или с неверным → 404 БЕЗ раскрытия существования пейринга (CWE-287 гейт); состояния `pending|approved|expired|cancelled`; при approved — device token (одноразовая выдача), accountId, profileId, sourceUrl; grace-период (рекомендация 60 с) после approved — секрет ещё валиден для доставки токена, затем 404.
 - [ ] `GET /v1/pairing/preview?userCode=|pairingId=` (авторизован, rate limit): данные pending-пейринга без секретов; неверный/истёкший код → rejected с кодом.
@@ -203,6 +203,7 @@ tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration,
 6. **4.8 device token vs сессия:** полный паритет с user-сессией или sync-подмножество эндпоинтов.
 7. **Gap `/v1/sync/state`:** endpoint есть в spec-контракте, не реализован — включить в 4.4 или отдельный микротаск.
 8. **4.4 devices при wipe:** удалять device-сущности вместе с данными (рекомендация: НЕТ — wipe данных ≠ отзыв устройств).
+9. **4.6 base32 infohash:** декодировать ли base32-вход (32 символа, RFC4648) → hex на сервере, или требовать канонический hex от клиента (мастер-план упоминает «hex/base32», spec rule 7 — канонический ключ). Рекомендация: канонический hex от клиента; сервер принимает нижний регистр hex + нормализует upper-case (единая каноническая форма, одна точка доверия).
 
 ## Реестр отклонений
 
