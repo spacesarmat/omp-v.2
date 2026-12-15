@@ -69,7 +69,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # GitHub-owned action (repo action policy), SHA-pinned. go-version-file
-      # reads backend/go.mod (go 1.27.1); the module cache is keyed on
+      # reads backend/go.mod (go 1.27.5); the module cache is keyed on
       # backend/go.sum.
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
