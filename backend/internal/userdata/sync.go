@@ -2,9 +2,11 @@ package userdata
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strconv"
@@ -95,6 +97,10 @@ const (
 	CodeEpochRequired  = "PROFILE_DATA_EPOCH_REQUIRED"
 	CodeTombstoned     = "TOMBSTONED"
 	CodeStaleRevival   = "STALE_REVIVAL"
+	// Rule 7/12: an update-op to an entity that does not exist on the server.
+	CodeEntityNotFound = "ENTITY_NOT_FOUND"
+	// Rule 16 (rule 2 exception): a progress/history op with a stale epoch.
+	CodeStaleEpoch = "PROFILE_DATA_STALE_EPOCH"
 )
 
 var (
@@ -188,7 +194,9 @@ var entitySpecs = map[string]entitySpec{
 	},
 	"history": {
 		entity: "history", store: "history", table: "user_history",
-		keys: []keyPart{{wire: "", col: "id", str: true}},
+		// The client history store keys rows by `eventId` (schema.ts keyPath);
+		// reconstructFields must emit it or the client apply aborts.
+		keys: []keyPart{{wire: "eventId", col: "id", str: true}},
 		fields: []wireField{
 			{"profileId", "profile_id", kindStr},
 			{"mediaType", "media_type", kindStr},
@@ -261,9 +269,11 @@ var entitySpecs = map[string]entitySpec{
 	},
 	"prefs": {
 		entity: "prefs", store: "prefs", table: "user_prefs",
+		// The client prefs store keys rows by [profileId, key] (schema.ts
+		// keyPath); reconstructFields must emit `key` or the apply aborts.
 		keys: []keyPart{
 			{wire: "profileId", col: "profile_id", str: true},
-			{wire: "prefKey", col: "pref_key", str: true},
+			{wire: "key", col: "pref_key", str: true},
 		},
 		keyJSON:   true,
 		hasDelete: true,
@@ -313,7 +323,12 @@ func init() {
 	}
 }
 
-// pushKey parses the canonical entityKey into typed key values.
+// pushKey parses the canonical entityKey into typed key values, validating
+// every part against the column type/range BEFORE PostgreSQL sees it: a
+// non-UUID owner, a non-integer media ID or an out-of-int4 number would make
+// PostgreSQL fail the whole push transaction (rolling back earlier valid
+// ops), so noncanonical keys are rejected per-op instead (spec rule 7:
+// «Невидомая сущность или неканонический ключ -> rejected с кодом»).
 func pushKey(spec entitySpec, entityKey string) ([]any, error) {
 	if !spec.keyJSON {
 		if len(spec.keys) != 1 {
@@ -322,7 +337,11 @@ func pushKey(spec entitySpec, entityKey string) ([]any, error) {
 		if entityKey == "" {
 			return nil, errors.New("empty entity key")
 		}
-		return []any{entityKey}, nil
+		v, err := validateKeyPart(spec.keys[0], entityKey)
+		if err != nil {
+			return nil, err
+		}
+		return []any{v}, nil
 	}
 	var parts []any
 	if err := json.Unmarshal([]byte(entityKey), &parts); err != nil {
@@ -331,7 +350,55 @@ func pushKey(spec entitySpec, entityKey string) ([]any, error) {
 	if len(parts) != len(spec.keys) {
 		return nil, fmt.Errorf("entity key has %d parts, want %d", len(parts), len(spec.keys))
 	}
-	return parts, nil
+	out := make([]any, len(parts))
+	for i, kp := range spec.keys {
+		v, err := validateKeyPart(kp, parts[i])
+		if err != nil {
+			return nil, fmt.Errorf("key part %d (%s): %w", i, kp.col, err)
+		}
+		out[i] = v
+	}
+	return out, nil
+}
+
+// validateKeyPart checks one JSON key part against its column contract:
+// uuid columns must parse as UUID (normalized to the canonical lowercase
+// form), text columns must be strings (media_type also honors the DB CHECK),
+// and integer columns must be JSON whole numbers within int4 range (the key
+// columns are `integer`). Returns the normalized value.
+func validateKeyPart(kp keyPart, v any) (any, error) {
+	if kp.uuid {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("not a string")
+		}
+		u, err := uuid.Parse(s)
+		if err != nil {
+			return nil, fmt.Errorf("not a UUID")
+		}
+		return u, nil // keyString renders the canonical lowercase form
+	}
+	if kp.str {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("not a string")
+		}
+		if kp.col == "media_type" && s != "movie" && s != "tv" {
+			return nil, fmt.Errorf("outside the media_type CHECK")
+		}
+		return s, nil
+	}
+	n, ok := v.(float64)
+	if !ok {
+		return nil, fmt.Errorf("not a JSON number")
+	}
+	if n != math.Trunc(n) {
+		return nil, fmt.Errorf("not a whole number")
+	}
+	if n > math.MaxInt32 || n < -math.MaxInt32-1 {
+		return nil, fmt.Errorf("outside int4 range")
+	}
+	return int64(n), nil
 }
 
 // buildEntityKey renders the canonical entityKey from typed key values.
@@ -452,8 +519,19 @@ func keyString(v any) string {
 	return asString(v)
 }
 
-// fieldValue converts a column value back to the wire kind.
+// fieldValue converts a column value back to the wire kind. Nullable
+// columns are scanned into double pointers (**T -> *T); a nil inner pointer
+// is SQL NULL, which is absent from the wire (a typed nil is NOT a nil
+// interface, so unwrap explicitly instead of fmt.Sprint's "<nil>").
 func fieldValue(f wireField, v any) (any, bool) {
+	if v != nil {
+		if rv := reflect.ValueOf(v); rv.Kind() == reflect.Ptr {
+			if rv.IsNil() {
+				return nil, false // SQL NULL -> omit from fields
+			}
+			v = rv.Elem().Interface() // *T -> T
+		}
+	}
 	if v == nil && f.kind != kindJSON {
 		return nil, false // nullable: omit from fields when NULL
 	}
@@ -543,6 +621,19 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Serialize pushes per account (spec rules 3/11): two devices must not
+	// both read the same revision, pass the baseSeq check, and have the
+	// second overwrite the first (or a newly committed tombstone). The
+	// per-account advisory lock - the two int32 halves of the account UUID -
+	// is held until the transaction ends, so every op below reads the state
+	// as of the lock acquisition. It also closes the sync_ops PK race.
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock($1::int, $2::int)`,
+		int32(binary.BigEndian.Uint32(accountID[0:4])),
+		int32(binary.BigEndian.Uint32(accountID[4:8]))); err != nil {
+		return PushResponse{}, err
+	}
+
 	results := make([]PushResultItem, 0, len(req.Ops))
 	for _, op := range req.Ops {
 		result, err := commitOp(ctx, tx, accountID, op)
@@ -560,44 +651,20 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 	return PushResponse{Results: results, Cursor: cursor}, nil
 }
 
-// commitOp applies one op and caches applied ops in sync_ops (rule 2).
-func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (PushResultItem, error) {
-	// Rule 2: opId idempotence - a cached applied op returns its stored seq.
-	var cachedSeq int64
-	err := tx.QueryRow(ctx,
-		`SELECT applied_seq FROM sync_ops WHERE account_id = $1 AND op_id = $2`,
-		accountID, op.OpID).Scan(&cachedSeq)
-	if err == nil {
-		return PushResultItem{OpID: op.OpID, Status: "applied", Seq: cachedSeq}, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return PushResultItem{}, err
-	}
+// rowState is the current server state of one entity key: what commitOp
+// gates against, and the winner returned on an insert-only conflict.
+type rowState struct {
+	hasRow  bool
+	seq     int64
+	deleted bool
+	keys    []any
+	payload []any
+}
 
-	spec, ok := entitySpecs[op.Entity]
-	if !ok {
-		return PushResultItem{OpID: op.OpID, Status: "rejected", Code: CodeEntityUnknown}, nil
-	}
-
-	// The virtual family screen never stores data (spec «Профили»).
-	if op.Entity == "profile" && op.EntityKey == FamilyProfileID.String() {
-		return rejected(op.OpID, CodeFamilyReadOnly), nil
-	}
-	if asString(op.Fields["profileId"]) == FamilyProfileID.String() {
-		return rejected(op.OpID, CodeFamilyReadOnly), nil
-	}
-
-	// Rule 16: progress/history ops REQUIRE the profile data epoch.
-	if (op.Entity == "progress" || op.Entity == "history") && op.ProfileDataEpoch == nil {
-		return rejected(op.OpID, CodeEpochRequired), nil
-	}
-
-	keyValues, err := pushKey(spec, op.EntityKey)
-	if err != nil {
-		return rejected(op.OpID, CodeEntityUnknown), nil
-	}
-
-	// Current row state (key match) for tombstone/revival/LWW gating.
+// readRow loads the current row for one entity key (key match), typed:
+// uuid keys decode as uuid.UUID, payload columns through destFor (nullable
+// double pointers). keyValues must already be validated (pushKey).
+func readRow(ctx context.Context, tx pgx.Tx, spec entitySpec, accountID uuid.UUID, keyValues []any) (rowState, error) {
 	where := []string{"account_id = $1"}
 	args := []any{accountID}
 	argN := 2
@@ -616,15 +683,14 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s",
 		strings.Join(selCols, ", "), spec.table, strings.Join(where, " AND "))
 	var (
-		curSeq   int64
-		curDel   bool
-		hasRow   bool
-		keyVals  = make([]any, len(spec.keys))
-		payload  = make([]any, len(spec.fields))
-		scanArgs []any
+		st        rowState
+		keyVals   = make([]any, len(spec.keys))
+		payload   = make([]any, len(spec.fields))
+		scanArgs  []any
+		keyPtrs         = make([]any, len(keyVals))
+		payloadPr []any = make([]any, len(payload))
 	)
-	scanArgs = append(scanArgs, &curSeq)
-	keyPtrs := make([]any, len(keyVals))
+	scanArgs = append(scanArgs, &st.seq)
 	for i, kp := range spec.keys {
 		if kp.uuid {
 			keyPtrs[i] = new(uuid.UUID)
@@ -634,54 +700,196 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		scanArgs = append(scanArgs, keyPtrs[i])
 	}
 	if spec.hasDelete {
-		scanArgs = append(scanArgs, &curDel)
+		scanArgs = append(scanArgs, &st.deleted)
 	}
-	payloadPtrs := make([]any, len(payload))
 	for i, f := range spec.fields {
-		payloadPtrs[i] = destFor(f)
-		scanArgs = append(scanArgs, payloadPtrs[i])
+		payloadPr[i] = destFor(f)
+		scanArgs = append(scanArgs, payloadPr[i])
 	}
-	err = tx.QueryRow(ctx, query, args...).Scan(scanArgs...)
+	err := tx.QueryRow(ctx, query, args...).Scan(scanArgs...)
 	switch {
 	case err == nil:
-		hasRow = true
+		st.hasRow = true
 		for i, kp := range spec.keys {
 			if kp.uuid {
 				keyVals[i] = deref(keyPtrs[i])
 			}
 		}
+		st.keys = keyVals
 		for i := range payload {
-			payload[i] = deref(payloadPtrs[i])
+			payload[i] = deref(payloadPr[i])
 		}
+		st.payload = payload
 	case errors.Is(err, pgx.ErrNoRows):
-		hasRow = false
+		// absent: nothing scanned
 	default:
+		return rowState{}, err
+	}
+	return st, nil
+}
+
+// ownerProfileID resolves the profile UUID an op stores data under: the
+// first key part for profile-scoped entities (profile/progress/watchlist/
+// favorites/ratings/prefs - validated and normalized by pushKey), or the
+// payload owner for history and lists (a NOT NULL uuid column). listItems
+// own no profile_id (ownership follows the parent list); torrents own none.
+// An unparseable/missing payload owner is a per-op rejection instead of a
+// PostgreSQL error, which would roll back the whole batch.
+func ownerProfileID(spec entitySpec, op PushOp, keyValues []any) (uuid.UUID, error) {
+	switch op.Entity {
+	case "profile", "progress", "watchlist", "favorites", "ratings", "prefs":
+		if u, ok := keyValues[0].(uuid.UUID); ok {
+			return u, nil
+		}
+		return uuid.UUID{}, errors.New("owner key part is not a UUID")
+	case "history", "lists":
+		s, _ := op.Fields["profileId"].(string)
+		u, err := uuid.Parse(s)
+		if err != nil {
+			return uuid.UUID{}, errors.New("fields.profileId is not a UUID")
+		}
+		return u, nil
+	}
+	return uuid.UUID{}, nil // listItems/torrents: no profile owner
+}
+
+// commitOp applies one op and caches applied ops in sync_ops (rule 2).
+// Validation order (spec rules 2/7/11/16): entity -> family owner -> epoch
+// format -> key parts -> owner UUID -> current row -> epoch staleness ->
+// opId idempotence -> tombstone/revival -> intent -> baseSeq LWW -> write.
+// The epoch checks run BEFORE the cached-result return (rule 2 exception:
+// a stale-epoch progress/history replay is rejected, not acknowledged).
+func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (PushResultItem, error) {
+	spec, ok := entitySpecs[op.Entity]
+	if !ok {
+		return rejected(op.OpID, CodeEntityUnknown), nil
+	}
+
+	// The virtual family screen never stores data (spec «Профили»).
+	if asString(op.Fields["profileId"]) == FamilyProfileID.String() {
+		return rejected(op.OpID, CodeFamilyReadOnly), nil
+	}
+
+	// Rule 16: progress/history ops REQUIRE a valid profile data epoch.
+	// Missing, empty, unparseable or non-positive (no such generation
+	// exists) -> PROFILE_DATA_EPOCH_REQUIRED. The parsed value is what gets
+	// written - never the fields copy, never a default of 1.
+	epochScoped := op.Entity == "progress" || op.Entity == "history"
+	var opEpoch int64
+	if epochScoped {
+		if op.ProfileDataEpoch == nil {
+			return rejected(op.OpID, CodeEpochRequired), nil
+		}
+		n, err := strconv.ParseInt(*op.ProfileDataEpoch, 10, 64)
+		if err != nil || n < 1 {
+			return rejected(op.OpID, CodeEpochRequired), nil
+		}
+		opEpoch = n
+	}
+
+	keyValues, err := pushKey(spec, op.EntityKey)
+	if err != nil {
+		return rejected(op.OpID, CodeEntityUnknown), nil
+	}
+
+	// Rule 8: the stored owner must be a real personal profile - validate
+	// the PARSED owner by value, so every equivalent UUID spelling is
+	// rejected even when fields.profileId is omitted.
+	owner, err := ownerProfileID(spec, op, keyValues)
+	if err != nil {
+		return rejected(op.OpID, CodeEntityUnknown), nil
+	}
+	if err := ValidateDataProfileID(owner); err != nil {
+		return rejected(op.OpID, CodeFamilyReadOnly), nil
+	}
+
+	st, err := readRow(ctx, tx, spec, accountID, keyValues)
+	if err != nil {
+		return PushResultItem{}, err
+	}
+
+	// Rule 16 staleness: an op whose epoch predates the profile's current
+	// data generation was created before a profile deletion and must not
+	// resurrect the wiped records. Any profile row counts (deletion bumps
+	// the epoch on the tombstoned row); with no profile row there is no
+	// current generation to compare against, so the op is not stale.
+	if epochScoped {
+		var curEpoch int64
+		err := tx.QueryRow(ctx,
+			`SELECT data_epoch FROM profiles WHERE account_id = $1 AND profile_id = $2`,
+			accountID, owner).Scan(&curEpoch)
+		switch {
+		case err == nil:
+			if opEpoch < curEpoch {
+				return rejected(op.OpID, CodeStaleEpoch), nil
+			}
+		case errors.Is(err, pgx.ErrNoRows):
+			// no profile row: nothing to compare
+		default:
+			return PushResultItem{}, err
+		}
+	}
+
+	// Rule 2: opId idempotence - a cached applied op returns its stored seq.
+	// Runs AFTER the epoch checks (rule 2 exception): a stale-epoch replay
+	// is rejected PROFILE_DATA_STALE_EPOCH and stays held, not acknowledged.
+	var cachedSeq int64
+	err = tx.QueryRow(ctx,
+		`SELECT applied_seq FROM sync_ops WHERE account_id = $1 AND op_id = $2`,
+		accountID, op.OpID).Scan(&cachedSeq)
+	if err == nil {
+		return PushResultItem{OpID: op.OpID, Status: "applied", Seq: cachedSeq}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
 		return PushResultItem{}, err
 	}
 
 	isDelete := (op.Deleted != nil && *op.Deleted) || asString(op.Fields["deleted"]) == "true"
 
-	// Rules 11-13: tombstone protection + revival gating (tables with
-	// tombstones only; progress/history are purged, never tombstoned).
-	if hasRow && spec.hasDelete && curDel {
-		if op.Revive == nil || !*op.Revive {
-			return rejected(op.OpID, CodeTombstoned), nil
-		}
-		if op.BaseSeq == nil || *op.BaseSeq != curSeq {
+	// Rules 11-13: revival is bound to the tombstone the user saw and is
+	// checked INDEPENDENTLY of hasRow: a revive without a current matching
+	// tombstone (absent, live, purged, or a newer deletion) -> STALE_REVIVAL.
+	// Any other write into a tombstone -> TOMBSTONED; add does not bypass it.
+	if op.Revive != nil && *op.Revive {
+		if !st.hasRow || !spec.hasDelete || !st.deleted ||
+			op.BaseSeq == nil || *op.BaseSeq != st.seq {
 			return rejected(op.OpID, CodeStaleRevival), nil
 		}
 		// Revival falls through to the upsert below (deleted=false).
 		isDelete = false
+	} else if st.hasRow && spec.hasDelete && st.deleted {
+		return rejected(op.OpID, CodeTombstoned), nil
+	}
+
+	// Rule 7: intent gates against the state at commit time. An add is an
+	// atomic create-if-absent (it never overwrites a live record); an update
+	// never creates (ENTITY_NOT_FOUND). The torrent entities keep their
+	// documented exceptions (ADR-019 merge / duplicate idempotence, plan
+	// task 4.6) and are not gated here.
+	if op.Entity != "torrent" && op.Entity != "torrentMediaLinks" {
+		switch op.Intent {
+		case "add":
+			if st.hasRow && !st.deleted {
+				return conflictResult(op.OpID, spec, st.keys, st.payload), nil
+			}
+		case "update":
+			if !st.hasRow {
+				return rejected(op.OpID, CodeEntityNotFound), nil
+			}
+		}
+		// No intent: the shipped clients (except the torrent entities) do not
+		// send one; upsert semantics are kept for them (compatibility - the
+		// strict default-update reading would reject every client create).
 	}
 
 	// Append-only (history): an existing event row is never overwritten.
-	if hasRow && spec.appendOK {
-		return conflictResult(op.OpID, spec, keyVals, payload), nil
+	if st.hasRow && spec.appendOK {
+		return conflictResult(op.OpID, spec, st.keys, st.payload), nil
 	}
 
 	// Rule 3: stale baseSeq -> conflict with the server winner (LWW).
-	if op.BaseSeq != nil && hasRow && *op.BaseSeq != curSeq {
-		return conflictResult(op.OpID, spec, keyVals, payload), nil
+	if op.BaseSeq != nil && st.hasRow && *op.BaseSeq != st.seq {
+		return conflictResult(op.OpID, spec, st.keys, st.payload), nil
 	}
 
 	seq, err := nextSeqInTx(ctx, tx, accountID)
@@ -689,7 +897,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		return PushResultItem{}, err
 	}
 
-	// Upsert the typed row (key columns are added by the key loop below).
+	// Insert the typed row (key columns are added by the key loop below).
 	cols := []string{"account_id"}
 	placeholders := []string{"$1"}
 	valArgs := []any{accountID}
@@ -704,7 +912,12 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	for _, f := range spec.fields {
 		cols = append(cols, f.col)
 		placeholders = append(placeholders, fmt.Sprintf("$%d", n))
-		valArgs = append(valArgs, wireValue(f, op.Fields[f.wire]))
+		if epochScoped && f.col == "data_epoch" {
+			// Rule 16: the validated op epoch is what gets written.
+			valArgs = append(valArgs, opEpoch)
+		} else {
+			valArgs = append(valArgs, wireValue(f, op.Fields[f.wire]))
+		}
 		updates = append(updates, fmt.Sprintf("%s = EXCLUDED.%s", f.col, f.col))
 		n++
 	}
@@ -725,12 +938,41 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	for _, kp := range spec.keys {
 		conflictKeys = append(conflictKeys, kp.col)
 	}
-	upsert := fmt.Sprintf(
-		"INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s",
-		spec.table, strings.Join(cols, ", "), strings.Join(placeholders, ", "),
-		strings.Join(conflictKeys, ", "), strings.Join(updates, ", "))
-	if _, err := tx.Exec(ctx, upsert, valArgs...); err != nil {
-		return PushResultItem{}, err
+
+	if spec.appendOK {
+		// History (rule 4) is insert-only: a concurrent winner of the same
+		// eventId must never be replaced. The per-account advisory lock
+		// normally makes this unreachable (the append-only check above
+		// already conflicts); DO NOTHING + RowsAffected is the
+		// belt-and-braces path. A skipped insert consumes its seq - a
+		// harmless gap: seq values are never reused, pull/bootstrap skip
+		// gaps.
+		insertOnly := fmt.Sprintf(
+			"INSERT INTO %s (%s) VALUES (%s) ON CONFLICT DO NOTHING",
+			spec.table, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
+		tag, err := tx.Exec(ctx, insertOnly, valArgs...)
+		if err != nil {
+			return PushResultItem{}, err
+		}
+		if tag.RowsAffected() == 0 {
+			winner, err := readRow(ctx, tx, spec, accountID, keyValues)
+			if err != nil {
+				return PushResultItem{}, err
+			}
+			if !winner.hasRow {
+				return PushResultItem{}, fmt.Errorf(
+					"userdata: history insert %s lost to a conflicting row that is gone", op.OpID)
+			}
+			return conflictResult(op.OpID, spec, winner.keys, winner.payload), nil
+		}
+	} else {
+		upsert := fmt.Sprintf(
+			"INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s",
+			spec.table, strings.Join(cols, ", "), strings.Join(placeholders, ", "),
+			strings.Join(conflictKeys, ", "), strings.Join(updates, ", "))
+		if _, err := tx.Exec(ctx, upsert, valArgs...); err != nil {
+			return PushResultItem{}, err
+		}
 	}
 
 	if _, err := tx.Exec(ctx,
@@ -773,11 +1015,23 @@ func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushRe
 // Pull delivers every revision with seq > cursor in ascending seq order,
 // paged by limit. A cursor beyond last_seq returns an empty page. Each
 // synced table is queried separately (column layouts differ) and the rows
-// are merge-sorted by seq in Go.
+// are merge-sorted by seq in Go. All tables are read from ONE REPEATABLE
+// READ READ-ONLY snapshot: a Push committing between two table queries can
+// no longer make the page skip a revision while advancing NextCursor past
+// it (the skipped item would then be lost for every later page).
 func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, limit int) (PullResponse, error) {
 	if limit <= 0 {
 		limit = MaxPushOps
 	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return PullResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	all := make([]PullChange, 0, 64)
 	for _, spec := range entitySpecs {
 		sel := "seq"
@@ -792,7 +1046,7 @@ func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, l
 		}
 		query := fmt.Sprintf("SELECT %s FROM %s WHERE account_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
 			sel, spec.table)
-		rows, err := s.pool.Query(ctx, query, accountID, cursor, limit+1)
+		rows, err := tx.Query(ctx, query, accountID, cursor, limit+1)
 		if err != nil {
 			return PullResponse{}, err
 		}
@@ -819,6 +1073,9 @@ func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, l
 	nextCursor := cursor
 	if len(all) > 0 {
 		nextCursor = all[len(all)-1].Seq
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return PullResponse{}, err
 	}
 	return PullResponse{Changes: all, NextCursor: nextCursor, HasMore: hasMore}, nil
 }
@@ -879,19 +1136,25 @@ func scanRow(spec entitySpec, rows pgx.Rows) (PullChange, error) {
 
 func deref(p any) any { return reflect.Indirect(reflect.ValueOf(p)).Interface() }
 
+// destFor picks the scan destination for one payload column. Nullable text
+// and timestamptz columns (profile avatar/maturity_rating/pin_hash, history
+// ended_at/device_id, torrent category/last_used_at) are scanned into double
+// pointers: pgx v5 rejects NULL for *string/*time.Time but accepts **T,
+// leaving the inner pointer nil for NULL (fieldValue turns that into absence
+// on the wire). Non-NULL values scan identically through **T.
 func destFor(f wireField) any {
 	if f.col == "profile_id" || f.col == "list_id" {
-		return new(uuid.UUID) // uuid payload columns
+		return new(uuid.UUID) // uuid payload columns (NOT NULL)
 	}
 	switch f.kind {
 	case kindStr:
-		return new(string)
+		return new(*string)
 	case kindInt:
 		return new(int64)
 	case kindBool:
 		return new(bool)
 	case kindTS:
-		return new(time.Time)
+		return new(*time.Time)
 	case kindEpoch:
 		return new(int64)
 	case kindJSON:
@@ -926,8 +1189,15 @@ func toNum(v any) int64 {
 
 // Bootstrap returns the latest revision per entity key from ONE
 // transactional slice plus the current cursor (spec: applied atomically).
+// Rows and cursor are read from a single REPEATABLE READ READ-ONLY
+// snapshot: a write committed after the snapshot started cannot appear in
+// the cursor while missing from the rows (the client would then pull past
+// the missing item forever).
 func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (BootstrapResponse, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
 	if err != nil {
 		return BootstrapResponse{}, err
 	}
@@ -962,7 +1232,19 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 				rows.Close()
 				return BootstrapResponse{}, err
 			}
-			snapshot[spec.store] = append(snapshot[spec.store], change.Fields)
+			row := change.Fields
+			if spec.entity == "torrent" || spec.entity == "torrentMediaLinks" {
+				// The client applies bootstrap rows as-is; torrent rows carry
+				// the server seq so a revival can bind to the tombstone seq
+				// it saw (rule 11) - exactly what the incremental pull does
+				// by stamping change.seq onto fields (pull.ts).
+				row = make(map[string]any, len(change.Fields)+1)
+				for k, v := range change.Fields {
+					row[k] = v
+				}
+				row["seq"] = change.Seq
+			}
+			snapshot[spec.store] = append(snapshot[spec.store], row)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {

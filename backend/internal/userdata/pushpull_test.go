@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -367,6 +369,800 @@ func TestBootstrapSnapshotLatestPerKey(t *testing.T) {
 	}
 	if bs.Cursor != 2 {
 		t.Fatalf("bootstrap cursor = %d, want 2", bs.Cursor)
+	}
+}
+
+// ---- CodeRabbit PR #42 regressions (one test per Major finding) ----
+
+// Finding 1: pull/bootstrap must emit the client key fields - history rows
+// are keyed by eventId and prefs rows by key (schema.ts keyPath); without
+// them the client apply transaction aborts.
+func TestPullWireFieldsEventIdAndPrefsKey(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	eventID := newUUID()
+	histOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "history",
+		EntityKey: eventID.String(),
+		Fields: map[string]any{
+			"profileId":  profile.String(),
+			"mediaType":  "movie",
+			"tmdbId":     float64(123),
+			"season":     float64(0),
+			"episode":    float64(0),
+			"positionMs": float64(1000),
+			"durationMs": float64(60000),
+			"completed":  false,
+			"startedAt":  float64(1),
+			"deviceId":   "dev-1",
+		},
+		ProfileDataEpoch: ptr("1"),
+	}
+	prefOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "prefs",
+		EntityKey: composite(profile.String(), "theme"),
+		Fields:    map[string]any{"value": map[string]any{"mode": "dark"}},
+	}
+	if _, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{histOp, prefOp}}); err != nil {
+		t.Fatal(err)
+	}
+
+	pull, err := svc.Pull(ctx, account, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hist, prefs map[string]any
+	for _, ch := range pull.Changes {
+		switch ch.Entity {
+		case "history":
+			hist = ch.Fields
+		case "prefs":
+			prefs = ch.Fields
+		}
+	}
+	if hist == nil || prefs == nil {
+		t.Fatalf("pull changes = %+v, want history and prefs rows", pull.Changes)
+	}
+	if got := hist["eventId"]; got != eventID.String() {
+		t.Fatalf("history fields.eventId = %v, want %q (client keys the store by eventId)", got, eventID.String())
+	}
+	if _, ok := hist["id"]; ok {
+		t.Fatal("history fields leak the column name id")
+	}
+	if hist["deviceId"] != "dev-1" {
+		t.Fatalf("history fields.deviceId = %v, want dev-1", hist["deviceId"])
+	}
+	if got := prefs["key"]; got != "theme" {
+		t.Fatalf("prefs fields.key = %v, want theme (client keys the store by [profileId, key])", got)
+	}
+	if _, ok := prefs["prefKey"]; ok {
+		t.Fatal("prefs fields leak the column name prefKey")
+	}
+}
+
+// Finding 10: nullable columns (profile avatar/maturity_rating/pin_hash,
+// history ended_at/device_id) must be absent from the wire when NULL - a
+// typed nil is not a nil interface and must never surface as "<nil>".
+func TestNullablesOmittedFromWire(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	profOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: profile.String(),
+		Fields:    map[string]any{"name": "Main", "kind": "adult"},
+	}
+	if _, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{profOp}}); err != nil {
+		t.Fatal(err)
+	}
+	pull, err := svc.Pull(ctx, account, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prof map[string]any
+	for _, ch := range pull.Changes {
+		if ch.Entity == "profile" {
+			prof = ch.Fields
+		}
+	}
+	if prof == nil {
+		t.Fatal("profile row not delivered")
+	}
+	for _, absent := range []string{"avatar", "maturityRating", "pinHash"} {
+		if _, ok := prof[absent]; ok {
+			t.Fatalf("NULL profile.%s present on the wire: %v", absent, prof[absent])
+		}
+	}
+	if prof["name"] != "Main" || prof["kind"] != "adult" {
+		t.Fatalf("profile fields = %+v, want name/kind present", prof)
+	}
+}
+
+// Finding 10 (read path, nullable columns): rows stored with SQL NULL in
+// history ended_at/device_id and torrent category/last_used_at deliver those
+// fields as ABSENT - the scan must not fail on NULL and must not surface
+// "<nil>". Seeded directly so the assertion covers the scan path (the push
+// write path is a separate concern).
+func TestNullableHistoryAndTorrentColumnsAbsentFromWire(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+	eventID := newUUID()
+
+	// A history row with NULL ended_at and device_id (an event that has not
+	// ended yet - both are optional on the client).
+	if _, err := testPool.Exec(ctx,
+		`INSERT INTO user_history (account_id, id, profile_id, media_type, tmdb_id, season, episode,
+		  position_ms, duration_ms, completed, started_at, ended_at, device_id, data_epoch, seq)
+		 VALUES ($1, $2, $3, 'movie', 550, 0, 0, 1000, 60000, false, now(), NULL, NULL, 1, 1)`,
+		account, eventID, profile); err != nil {
+		t.Fatal(err)
+	}
+	// A torrent row with NULL category and last_used_at.
+	if _, err := testPool.Exec(ctx,
+		`INSERT INTO torrents (account_id, infohash, title, size_bytes, category, metadata_conflict,
+		  added_at, last_used_at, deleted, seq)
+		 VALUES ($1, 'seedhash', 'T', 1024, NULL, false, now(), NULL, false, 2)`,
+		account); err != nil {
+		t.Fatal(err)
+	}
+
+	pull, err := svc.Pull(ctx, account, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hist, torrent map[string]any
+	for _, ch := range pull.Changes {
+		switch ch.Entity {
+		case "history":
+			hist = ch.Fields
+		case "torrent":
+			torrent = ch.Fields
+		}
+	}
+	if hist == nil || torrent == nil {
+		t.Fatalf("pull changes = %+v, want history and torrent rows", pull.Changes)
+	}
+	for _, absent := range []string{"endedAt", "deviceId"} {
+		if _, ok := hist[absent]; ok {
+			t.Fatalf("NULL history.%s present on the wire: %v (%T)", absent, hist[absent], hist[absent])
+		}
+	}
+	if hist["eventId"] != eventID.String() {
+		t.Fatalf("history fields.eventId = %v, want %q", hist["eventId"], eventID.String())
+	}
+	if _, ok := hist["startedAt"]; !ok {
+		t.Fatal("non-NULL startedAt missing from the wire fields")
+	}
+	for _, absent := range []string{"category", "lastUsedAt"} {
+		if _, ok := torrent[absent]; ok {
+			t.Fatalf("NULL torrent.%s present on the wire: %v (%T)", absent, torrent[absent], torrent[absent])
+		}
+	}
+	if torrent["title"] != "T" {
+		t.Fatalf("torrent fields.title = %v, want T", torrent["title"])
+	}
+}
+
+// Finding 2: noncanonical entity keys are rejected per-op (spec rule 7),
+// never handed to PostgreSQL as a whole-batch error that rolls back valid ops.
+func TestNoncanonicalKeyRejectedPerOp(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	mk := func(opID, entityKey string, fields map[string]any) PushOp {
+		return PushOp{OpID: opID, Entity: "watchlist", EntityKey: entityKey, Fields: fields}
+	}
+	badUUID := mk(uuid.NewString(), composite("not-a-uuid", "movie", 7),
+		map[string]any{"mediaType": "movie", "tmdbId": float64(7)})
+	badMedia := mk(uuid.NewString(), composite(profile.String(), "book", 7),
+		map[string]any{"mediaType": "book", "tmdbId": float64(7)})
+	badStrID := mk(uuid.NewString(), composite(profile.String(), "movie", "7"),
+		map[string]any{"mediaType": "movie", "tmdbId": float64(7)})
+	badOverflow := mk(uuid.NewString(), composite(profile.String(), "movie", 3000000000),
+		map[string]any{"mediaType": "movie", "tmdbId": float64(3000000000)})
+	good := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 7), 7, 100)
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{badUUID, badMedia, badStrID, badOverflow, good}})
+	if err != nil {
+		t.Fatalf("push with noncanonical keys must not fail the batch: %v", err)
+	}
+	results := resp.Results
+	if len(results) != 5 {
+		t.Fatalf("results = %d, want 5", len(results))
+	}
+	for i, r := range results[:4] {
+		if r.Status != "rejected" || r.Code != CodeEntityUnknown {
+			t.Fatalf("bad op %d = %+v, want rejected %s", i, r, CodeEntityUnknown)
+		}
+	}
+	if results[4].Status != "applied" || results[4].Seq != 1 {
+		t.Fatalf("valid op = %+v, want applied seq 1 (batch not rolled back)", results[4])
+	}
+	var rows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1`, account).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("watchlist rows = %d, want 1", rows)
+	}
+}
+
+// Finding 3: the stored owner is resolved from the key parts for
+// profile-scoped entities and validated by value - a family-profile key part
+// is rejected even when fields.profileId is omitted; an unparseable payload
+// owner (history) is a per-op rejection.
+func TestFamilyOwnerFromKeyPart(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	// watchlist keyed under the family profile, no fields.profileId.
+	famOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "watchlist",
+		EntityKey: composite(FamilyProfileID.String(), "movie", 5),
+		Fields:    map[string]any{"mediaType": "movie", "tmdbId": float64(5), "addedAt": float64(1)},
+	}
+	// history with an unparseable payload owner.
+	badHist := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "history",
+		EntityKey: newUUID().String(),
+		Fields: map[string]any{
+			"profileId": "not-a-uuid", "mediaType": "movie",
+			"tmdbId": float64(0), "season": float64(0), "episode": float64(0),
+			"positionMs": float64(0), "durationMs": float64(0),
+			"completed": false, "startedAt": float64(1),
+		},
+		ProfileDataEpoch: ptr("1"),
+	}
+	good := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 5), 5, 1)
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{famOp, badHist, good}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeFamilyReadOnly {
+		t.Fatalf("family key part = %+v, want rejected %s", r, CodeFamilyReadOnly)
+	}
+	if r := resp.Results[1]; r.Status != "rejected" || r.Code != CodeEntityUnknown {
+		t.Fatalf("unparseable history owner = %+v, want rejected %s", r, CodeEntityUnknown)
+	}
+	if r := resp.Results[2]; r.Status != "applied" {
+		t.Fatalf("valid op = %+v, want applied", r)
+	}
+}
+
+// Finding 4: the epoch is parsed and validated up front; a stale-epoch replay
+// is rejected PROFILE_DATA_STALE_EPOCH even when the opId is cached (rule 2
+// exception); the validated epoch - never a default - is what gets stored.
+func TestEpochStaleBeforeCachedResult(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	// Create the profile row (data_epoch defaults to 1).
+	profOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: profile.String(),
+		Fields:    map[string]any{"name": "Main", "kind": "adult"},
+	}
+	if _, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{profOp}}); err != nil {
+		t.Fatal(err)
+	}
+
+	progressKey := composite(profile.String(), "movie", 550, 0, 0)
+	mkProgress := func(opID, epoch string) PushOp {
+		return PushOp{
+			OpID:      opID,
+			Entity:    "progress",
+			EntityKey: progressKey,
+			Fields: map[string]any{
+				"positionMs": float64(5000), "durationMs": float64(60000), "completed": false,
+			},
+			ProfileDataEpoch: ptr(epoch),
+		}
+	}
+
+	// Invalid epochs are rejected up front.
+	for _, bad := range []string{"", "abc", "0", "-3"} {
+		resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{mkProgress(uuid.NewString(), bad)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeEpochRequired {
+			t.Fatalf("epoch %q = %+v, want rejected %s", bad, r, CodeEpochRequired)
+		}
+	}
+
+	// Current epoch applied; the validated value lands in the row.
+	op := mkProgress(uuid.NewString(), "1")
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{op}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("epoch 1 op = %+v, want applied", resp.Results[0])
+	}
+	var stored int64
+	if err := testPool.QueryRow(ctx,
+		`SELECT data_epoch FROM user_progress WHERE account_id = $1 AND tmdb_id = 550`,
+		account).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != 1 {
+		t.Fatalf("stored data_epoch = %d, want 1", stored)
+	}
+
+	// Profile deletion bumps the generation: replay of the CACHED op is now
+	// stale and must be rejected, not acknowledged (rule 2 exception).
+	if _, err := testPool.Exec(ctx,
+		`UPDATE profiles SET data_epoch = 5 WHERE account_id = $1 AND profile_id = $2`,
+		account, profile); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{op}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeStaleEpoch {
+		t.Fatalf("stale replay = %+v, want rejected %s (cached result must not win)", r, CodeStaleEpoch)
+	}
+	// A fresh op on the same stale epoch is stale too.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{mkProgress(uuid.NewString(), "1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeStaleEpoch {
+		t.Fatalf("fresh stale op = %+v, want rejected %s", r, CodeStaleEpoch)
+	}
+	// The current generation is accepted and stored.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{mkProgress(uuid.NewString(), "5")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("epoch 5 op = %+v, want applied", resp.Results[0])
+	}
+	if err := testPool.QueryRow(ctx,
+		`SELECT data_epoch FROM user_progress WHERE account_id = $1 AND tmdb_id = 550`,
+		account).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != 5 {
+		t.Fatalf("stored data_epoch = %d, want the validated 5", stored)
+	}
+}
+
+// Finding 5: revival is gated against the CURRENT tombstone independently of
+// the generic row state: a revive without a matching live tombstone (absent,
+// live, or a stale baseSeq) is STALE_REVIVAL, and add never bypasses a
+// tombstone.
+func TestReviveGating(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	// Key A: add -> delete -> revive bound to the tombstone seq.
+	keyA := watchlistKey(profile, 21)
+	addA := mkWatchlistOp(uuid.NewString(), keyA, 21, 100)
+	delA := mkWatchlistOp(uuid.NewString(), keyA, 21, 200)
+	delA.Deleted = ptr(true)
+	delA.BaseSeq = ptr(int64(1))
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{addA, delA}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" || resp.Results[1].Status != "applied" {
+		t.Fatalf("add/delete results = %+v, want both applied", resp.Results)
+	}
+	tombSeq := resp.Results[1].Seq
+
+	// Stale baseSeq -> STALE_REVIVAL.
+	revStale := mkWatchlistOp(uuid.NewString(), keyA, 21, 300)
+	revStale.Revive = ptr(true)
+	revStale.BaseSeq = ptr(tombSeq - 1)
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{revStale}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeStaleRevival {
+		t.Fatalf("revive with stale baseSeq = %+v, want rejected %s", r, CodeStaleRevival)
+	}
+
+	// Revive without baseSeq -> STALE_REVIVAL (unbound).
+	revNoBase := mkWatchlistOp(uuid.NewString(), keyA, 21, 400)
+	revNoBase.Revive = ptr(true)
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{revNoBase}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeStaleRevival {
+		t.Fatalf("revive without baseSeq = %+v, want rejected %s", r, CodeStaleRevival)
+	}
+
+	// Revive on a key with no row -> STALE_REVIVAL (independent of hasRow).
+	revAbsent := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 22), 22, 500)
+	revAbsent.Revive = ptr(true)
+	revAbsent.BaseSeq = ptr(int64(99))
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{revAbsent}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeStaleRevival {
+		t.Fatalf("revive on absent key = %+v, want rejected %s", r, CodeStaleRevival)
+	}
+
+	// Correct revive: bound to the tombstone seq -> applied, row live again.
+	revOK := mkWatchlistOp(uuid.NewString(), keyA, 21, 600)
+	revOK.Revive = ptr(true)
+	revOK.BaseSeq = ptr(tombSeq)
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{revOK}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("valid revive = %+v, want applied", resp.Results[0])
+	}
+	var deleted bool
+	if err := testPool.QueryRow(ctx,
+		`SELECT deleted FROM user_watchlist WHERE account_id = $1 AND tmdb_id = 21`,
+		account).Scan(&deleted); err != nil {
+		t.Fatal(err)
+	}
+	if deleted {
+		t.Fatal("revived row still deleted")
+	}
+
+	// Key B: add -> delete; a second add must hit TOMBSTONED, never create.
+	keyB := watchlistKey(profile, 23)
+	resp, err = svc.Push(ctx, account, PushRequest{
+		Ops: []PushOp{mkWatchlistOp(uuid.NewString(), keyB, 23, 700)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addSeqB := resp.Results[0].Seq
+	delB := mkWatchlistOp(uuid.NewString(), keyB, 23, 800)
+	delB.Deleted = ptr(true)
+	delB.BaseSeq = ptr(addSeqB)
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{delB}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("delete B = %+v, want applied", resp.Results[0])
+	}
+	addB2 := mkWatchlistOp(uuid.NewString(), keyB, 23, 900)
+	addB2.Intent = "add"
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{addB2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeTombstoned {
+		t.Fatalf("add over tombstone = %+v, want rejected %s (add never bypasses it)", r, CodeTombstoned)
+	}
+	var rows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1`, account).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 2 {
+		t.Fatalf("watchlist rows = %d, want 2 (revived A + tombstoned B)", rows)
+	}
+}
+
+// Finding 7: intent gates against the state at commit time - add is an
+// atomic create-if-absent (conflict over a live record), update never creates
+// (ENTITY_NOT_FOUND); the torrent entities keep their documented exceptions.
+func TestIntentGates(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	key := watchlistKey(profile, 31)
+	addOp := mkWatchlistOp(uuid.NewString(), key, 31, 100)
+	addOp.Intent = "add"
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{addOp}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("add = %+v, want applied", resp.Results[0])
+	}
+
+	// add over a live record -> conflict (create-if-absent).
+	add2 := mkWatchlistOp(uuid.NewString(), key, 31, 200)
+	add2.Intent = "add"
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{add2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "conflict" {
+		t.Fatalf("add over live record = %+v, want conflict", r)
+	}
+
+	// update over an absent entity -> ENTITY_NOT_FOUND.
+	missing := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 32), 32, 100)
+	missing.Intent = "update"
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{missing}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeEntityNotFound {
+		t.Fatalf("update over absent entity = %+v, want rejected %s", r, CodeEntityNotFound)
+	}
+
+	// update over an existing entity -> applied.
+	upd := mkWatchlistOp(uuid.NewString(), key, 31, 300)
+	upd.Intent = "update"
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{upd}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("update over live record = %+v, want applied", resp.Results[0])
+	}
+
+	// Torrent entities are not gated: an update to an absent torrent is an
+	// accepted upsert (ADR-019 merge path, plan task 4.6).
+	torrentOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "torrent",
+		EntityKey: "abc123infohash",
+		Intent:    "update",
+		Fields: map[string]any{
+			"title": "T", "sizeBytes": float64(10), "addedAt": float64(1),
+		},
+	}
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{torrentOp}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "applied" {
+		t.Fatalf("torrent update over absent = %+v, want applied (not gated)", r)
+	}
+
+	// torrentMediaLinks likewise: update over an absent link is applied.
+	linkOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "torrentMediaLinks",
+		EntityKey: composite("abc123infohash", "movie", 550, 0, 0),
+		Intent:    "update",
+		Fields: map[string]any{
+			"fileIndex": float64(0), "preferred": false, "addedAt": float64(1),
+		},
+	}
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{linkOp}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "applied" {
+		t.Fatalf("link update over absent = %+v, want applied (not gated)", r)
+	}
+}
+
+// Finding 8: history is append-only - a second op with the same eventId
+// conflicts with the winner instead of overwriting it (rule 4).
+func TestHistoryAppendOnlyConflict(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	eventID := newUUID()
+	mkEvent := func(opID string, pos float64) PushOp {
+		return PushOp{
+			OpID:      opID,
+			Entity:    "history",
+			EntityKey: eventID.String(),
+			Fields: map[string]any{
+				"profileId":  profile.String(),
+				"mediaType":  "movie",
+				"tmdbId":     float64(0),
+				"season":     float64(0),
+				"episode":    float64(0),
+				"positionMs": pos,
+				"durationMs": float64(60000),
+				"completed":  false,
+				"startedAt":  float64(1),
+			},
+			ProfileDataEpoch: ptr("1"),
+		}
+	}
+
+	first := mkEvent(uuid.NewString(), 1000)
+	second := mkEvent(uuid.NewString(), 2000)
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{first, second}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("first event = %+v, want applied", resp.Results[0])
+	}
+	r := resp.Results[1]
+	if r.Status != "conflict" || r.Server == nil {
+		t.Fatalf("second event = %+v, want conflict with the winner state", r)
+	}
+	if got := toNum(r.Server["positionMs"]); got != 1000 {
+		t.Fatalf("winner positionMs = %v, want the first event's 1000", got)
+	}
+	var rows int
+	var stored int64
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*), max(position_ms) FROM user_history WHERE account_id = $1`, account).
+		Scan(&rows, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 || stored != 1000 {
+		t.Fatalf("history rows = %d, position_ms = %d, want 1 row holding the winner 1000", rows, stored)
+	}
+}
+
+// Finding 6: concurrent pushes of the same opId serialize on the per-account
+// advisory lock: both deliveries resolve to the SAME applied seq and the row
+// is written once (no sync_ops PK violation, no double revision).
+func TestConcurrentSameOpIdPush(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+	key := watchlistKey(profile, 41)
+	// sync_ops.op_id is a uuid column (client generates UUID opIds), so the
+	// fixed id shared by both deliveries must be a valid UUID.
+	op := mkWatchlistOp(newUUID().String(), key, 41, 100)
+
+	const n = 2
+	results := make([]PushResultItem, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{op}})
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			results[i] = resp.Results[0]
+		}(i)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("concurrent push did not finish (advisory lock deadlock?)")
+	}
+	for i := range errs {
+		if errs[i] != nil {
+			t.Fatalf("push %d: %v", i, errs[i])
+		}
+	}
+	if results[0].Status != "applied" || results[1].Status != "applied" {
+		t.Fatalf("results = %+v, want both applied", results)
+	}
+	if results[0].Seq != results[1].Seq {
+		t.Fatalf("seqs differ: %d vs %d, want the same applied seq", results[0].Seq, results[1].Seq)
+	}
+	var rows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1`, account).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("watchlist rows = %d, want 1 (single revision)", rows)
+	}
+}
+
+// Finding 9: paged pull over the snapshot transaction still delivers pages
+// in ascending seq order with a correct NextCursor/HasMore.
+func TestPullPagingAscending(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	ops := make([]PushOp, 0, 3)
+	for i, tmdb := range []int{51, 52, 53} {
+		ops = append(ops, mkWatchlistOp(uuid.NewString(), watchlistKey(profile, tmdb), tmdb, int64(100+i)))
+	}
+	if _, err := svc.Push(ctx, account, PushRequest{Ops: ops}); err != nil {
+		t.Fatal(err)
+	}
+
+	page1, err := svc.Pull(ctx, account, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page1.Changes) != 2 || !page1.HasMore || page1.NextCursor != 2 {
+		t.Fatalf("page1 = %+v, want 2 changes, hasMore, cursor 2", page1)
+	}
+	if page1.Changes[0].Seq != 1 || page1.Changes[1].Seq != 2 {
+		t.Fatalf("page1 seqs = %d,%d, want 1,2", page1.Changes[0].Seq, page1.Changes[1].Seq)
+	}
+	page2, err := svc.Pull(ctx, account, page1.NextCursor, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Changes) != 1 || page2.HasMore || page2.NextCursor != 3 {
+		t.Fatalf("page2 = %+v, want 1 change, no more, cursor 3", page2)
+	}
+	if page2.Changes[0].Seq != 3 {
+		t.Fatalf("page2 seq = %d, want 3", page2.Changes[0].Seq)
+	}
+}
+
+// Finding 12: bootstrap snapshot rows for torrent/torrentMediaLinks carry
+// the server seq INSIDE the row - the client applies bootstrap rows as-is,
+// and revival binds to the tombstone seq it saw (rule 11).
+func TestBootstrapTorrentRowsCarrySeq(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	torrentOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "torrent",
+		EntityKey: "deadbeefinfohash",
+		Intent:    "add",
+		Fields: map[string]any{
+			"title": "T", "sizeBytes": float64(1024), "addedAt": float64(1),
+		},
+	}
+	linkOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "torrentMediaLinks",
+		EntityKey: composite("deadbeefinfohash", "movie", 550, 0, 0),
+		Intent:    "add",
+		Fields: map[string]any{
+			"fileIndex": float64(0), "preferred": false, "addedAt": float64(1),
+		},
+	}
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{torrentOp, linkOp}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" || resp.Results[1].Status != "applied" {
+		t.Fatalf("push results = %+v, want both applied", resp.Results)
+	}
+
+	bs, err := svc.Bootstrap(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := bs.Snapshot["torrents"]
+	if len(rows) != 1 {
+		t.Fatalf("snapshot torrents = %d rows, want 1", len(rows))
+	}
+	if got, ok := rows[0]["seq"].(int64); !ok || got != resp.Results[0].Seq {
+		t.Fatalf("torrent bootstrap seq = %v (%T), want %d", rows[0]["seq"], rows[0]["seq"], resp.Results[0].Seq)
+	}
+	lrows := bs.Snapshot["torrentMediaLinks"]
+	if len(lrows) != 1 {
+		t.Fatalf("snapshot torrentMediaLinks = %d rows, want 1", len(lrows))
+	}
+	if got, ok := lrows[0]["seq"].(int64); !ok || got != resp.Results[1].Seq {
+		t.Fatalf("link bootstrap seq = %v (%T), want %d", lrows[0]["seq"], lrows[0]["seq"], resp.Results[1].Seq)
 	}
 }
 
