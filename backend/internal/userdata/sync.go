@@ -21,11 +21,14 @@ import (
 // ---- /v1/sync/* wire contract (spec «Контракт /v1/sync/*», client
 // modules/userdata/src/types.ts is the reference shape). ----
 
-// PushRequest is the POST /v1/sync/push body.
+// PushRequest is the POST /v1/sync/push body. Generation is the last
+// wipe_generation the client observed (ADR-029); a mismatch with the
+// server value rejects the whole batch with ErrFullResyncRequired.
 type PushRequest struct {
-	DeviceID string   `json:"deviceId"`
-	Cursor   int64    `json:"cursor"`
-	Ops      []PushOp `json:"ops"`
+	DeviceID   string   `json:"deviceId"`
+	Cursor     int64    `json:"cursor"`
+	Generation int64    `json:"generation"`
+	Ops        []PushOp `json:"ops"`
 }
 
 // PushOp is one op in the push body (wire shape; device-local metadata is
@@ -54,10 +57,13 @@ type PushResultItem struct {
 }
 
 // PushResponse is the push response. Cursor is the informational server seq
-// at commit time - NOT a safe pull cursor (spec rule 6).
+// at commit time - NOT a safe pull cursor (spec rule 6). Generation is the
+// account's current wipe_generation (ADR-029): clients store it next to
+// their cursor and send it with every sync request.
 type PushResponse struct {
-	Results []PushResultItem `json:"results"`
-	Cursor  int64            `json:"cursor"`
+	Results    []PushResultItem `json:"results"`
+	Cursor     int64            `json:"cursor"`
+	Generation int64            `json:"generation"`
 }
 
 // PullChange is one delivered revision.
@@ -69,18 +75,24 @@ type PullChange struct {
 	Seq       int64          `json:"seq"`
 }
 
-// PullResponse is the GET /v1/sync/pull response.
+// PullResponse is the GET /v1/sync/pull response. Generation is the
+// account's current wipe_generation (ADR-029).
 type PullResponse struct {
 	Changes    []PullChange `json:"changes"`
 	NextCursor int64        `json:"nextCursor"`
 	HasMore    bool         `json:"hasMore"`
+	Generation int64        `json:"generation"`
 }
 
 // BootstrapResponse is the POST /v1/sync/bootstrap response: one
 // transactional snapshot slice (latest revision per entity key) + cursor.
+// Generation is the account's current wipe_generation (ADR-029): the
+// bootstrap response never gates on the client's value - recovery must
+// always succeed - it only refreshes the client's stored generation.
 type BootstrapResponse struct {
-	Snapshot map[string][]map[string]any `json:"snapshot"`
-	Cursor   int64                       `json:"cursor"`
+	Snapshot   map[string][]map[string]any `json:"snapshot"`
+	Cursor     int64                       `json:"cursor"`
+	Generation int64                       `json:"generation"`
 }
 
 // Service limits (plan task 4.2: batch limit 200, body limit 256 KiB).
@@ -108,17 +120,20 @@ var (
 	ErrBatchTooLarge = errors.New("userdata: push batch too large")
 	// ErrBodyTooLarge: serialized push payload over MaxPushBodyBytes.
 	ErrBodyTooLarge = errors.New("userdata: push body too large")
-	// ErrFullResyncRequired: the client cursor sits OUTSIDE the deliverable
-	// range - either below retained_seq (rule 6: purged revisions can no
-	// longer be delivered by pull) or above last_seq (Greptile PR #46 P1:
-	// server-issued cursors never exceed last_seq and only a privacy wipe
-	// lowers it, so an ahead cursor is a pre-wipe device or a broken
-	// client - either way it must bootstrap). Push applies nothing and
-	// Push/Pull return this sentinel as-is: this package does NOT wire it
-	// to any status code. The HTTP transport owns that mapping - it must
-	// surface the sentinel as HTTP 409 + code FULL_RESYNC_REQUIRED; the
-	// client checks the code, not the status, and accepts any error
-	// carrying it (modules/userdata/src/sync/pull.ts isFullResyncRequired).
+	// ErrFullResyncRequired: the client sits OUTSIDE the deliverable state -
+	// either its cursor is below retained_seq (rule 6: purged revisions can
+	// no longer be delivered by pull), or above last_seq (Greptile PR #46
+	// P1: server-issued cursors never exceed last_seq and only a privacy
+	// wipe lowers it, so an ahead cursor is a pre-wipe device or a broken
+	// client), or its wipe_generation differs from the server's (ADR-029:
+	// the device predates a privacy wipe, or is broken - post-wipe pushes
+	// can raise last_seq back above a stale cursor, so the cursor gates
+	// alone leave that window open). Push applies nothing and Push/Pull
+	// return this sentinel as-is: this package does NOT wire it to any
+	// status code. The HTTP transport owns that mapping - it must surface
+	// the sentinel as HTTP 409 + code FULL_RESYNC_REQUIRED; the client
+	// checks the code, not the status, and accepts any error carrying it
+	// (modules/userdata/src/sync/pull.ts isFullResyncRequired).
 	ErrFullResyncRequired = errors.New("userdata: client cursor outside deliverable range; full resync required")
 )
 
@@ -716,7 +731,10 @@ func lockAccount(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) error {
 // cached applied op returns its stored seq without a second revision.
 // Rule 6 / wipe signal: a request whose cursor is below retained_seq, or
 // above last_seq (the post-wipe / broken-client signal, Greptile PR #46
-// P1), is rejected WHOLE with ErrFullResyncRequired - no op is applied.
+// P1), or whose wipe_generation differs from the server's (ADR-029: the
+// device predates a privacy wipe - the residual window the cursor gates
+// alone leave open), is rejected WHOLE with ErrFullResyncRequired - no op
+// is applied.
 func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest) (PushResponse, error) {
 	if len(req.Ops) > MaxPushOps {
 		return PushResponse{}, ErrBatchTooLarge
@@ -776,6 +794,23 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 		return PushResponse{}, ErrFullResyncRequired
 	}
 
+	// Generation gate (ADR-029, PR #46 residual window): the client must
+	// carry the wipe_generation it last observed. A mismatch - stale (the
+	// device predates a privacy wipe) or impossible (a future generation,
+	// e.g. a restored database) - rejects the WHOLE batch with the
+	// full-resync signal. This closes the window the cursor gate leaves
+	// open: post-wipe pushes climb last_seq back up, so a stale cursor can
+	// sit BELOW last_seq while the device still believes in the pre-wipe
+	// state. Read inside the lock: a concurrent wipe holds the same lock,
+	// so the gate sees one consistent value.
+	serverGen, err := wipeGenerationFor(ctx, tx, accountID)
+	if err != nil {
+		return PushResponse{}, err
+	}
+	if req.Generation != serverGen {
+		return PushResponse{}, ErrFullResyncRequired
+	}
+
 	results := make([]PushResultItem, 0, len(req.Ops))
 	// Task 4.3/4.4: deletion audit. Sinks implementing TxDeletionAuditor
 	// (task 4.4, e.g. PGDeletionAuditor) are recorded INTO this transaction
@@ -812,8 +847,8 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 		results = append(results, result)
 	}
 
-	var cursor int64
-	_ = tx.QueryRow(ctx, `SELECT last_seq FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor)
+	var cursor, committedGen int64
+	_ = tx.QueryRow(ctx, `SELECT last_seq, wipe_generation FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor, &committedGen)
 	if err := tx.Commit(ctx); err != nil {
 		return PushResponse{}, err
 	}
@@ -822,11 +857,11 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 			// The commit SUCCEEDED: hand the committed result back WITH a
 			// typed post-commit error so the transport can still publish
 			// the change notice before answering 5xx (CodeRabbit PR #43).
-			return PushResponse{Results: results, Cursor: cursor},
+			return PushResponse{Results: results, Cursor: cursor, Generation: committedGen},
 				&PostCommitAuditError{Err: fmt.Errorf("userdata: deletion audit sink: %w", err)}
 		}
 	}
-	return PushResponse{Results: results, Cursor: cursor}, nil
+	return PushResponse{Results: results, Cursor: cursor, Generation: committedGen}, nil
 }
 
 // rowState is the current server state of one entity key: what commitOp
@@ -1267,7 +1302,12 @@ func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushRe
 // ErrFullResyncRequired too - only a privacy wipe lowers last_seq, so an
 // ahead cursor is a pre-wipe device or a broken client; a cursor equal to
 // last_seq proceeds with an empty page.
-func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, limit int) (PullResponse, error) {
+// Generation gate (ADR-029): a generation different from the server's
+// wipe_generation (the client's last observed value) signals
+// ErrFullResyncRequired - the device predates a privacy wipe (or is
+// broken), and paging it would silently skip the post-wipe rebuild even
+// when its cursor happens to sit below last_seq (PR #46 residual window).
+func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, limit int, generation int64) (PullResponse, error) {
 	if limit <= 0 {
 		limit = MaxPushOps
 	}
@@ -1317,6 +1357,21 @@ func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, l
 		return PullResponse{}, ErrFullResyncRequired
 	}
 
+	// Generation gate (ADR-029, PR #46 residual window): the puller must
+	// carry the wipe_generation it last observed. A mismatch means the
+	// device predates a privacy wipe (stale generation) or is broken
+	// (future generation): paging it would return post-wipe revisions as
+	// if they were incremental updates to pre-wipe local state, or an
+	// empty page that leaves the device's deleted rows in place. Read
+	// inside the SAME repeatable-read snapshot as the page.
+	serverGen, err := wipeGenerationFor(ctx, tx, accountID)
+	if err != nil {
+		return PullResponse{}, err
+	}
+	if generation != serverGen {
+		return PullResponse{}, ErrFullResyncRequired
+	}
+
 	all := make([]PullChange, 0, 64)
 	for _, spec := range entitySpecs {
 		sel := "seq"
@@ -1362,7 +1417,7 @@ func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, l
 	if err := tx.Commit(ctx); err != nil {
 		return PullResponse{}, err
 	}
-	return PullResponse{Changes: all, NextCursor: nextCursor, HasMore: hasMore}, nil
+	return PullResponse{Changes: all, NextCursor: nextCursor, HasMore: hasMore, Generation: serverGen}, nil
 }
 
 // scanRow scans one row of a spec-shaped query with typed destinations
@@ -1537,10 +1592,10 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 		}
 	}
 
-	var cursor int64
-	_ = tx.QueryRow(ctx, `SELECT last_seq FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor)
+	var cursor, generation int64
+	_ = tx.QueryRow(ctx, `SELECT last_seq, wipe_generation FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor, &generation)
 	if err := tx.Commit(ctx); err != nil {
 		return BootstrapResponse{}, err
 	}
-	return BootstrapResponse{Snapshot: snapshot, Cursor: cursor}, nil
+	return BootstrapResponse{Snapshot: snapshot, Cursor: cursor, Generation: generation}, nil
 }

@@ -549,7 +549,7 @@ func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	resp, err := h.svc.Pull(r.Context(), accountID, cursor, limit)
+	resp, err := h.svc.Pull(r.Context(), accountID, cursor, limit, 0)
 	if err != nil {
 		if errors.Is(err, ErrFullResyncRequired) {
 			// Rule 6: same client contract as push (409 + the exact

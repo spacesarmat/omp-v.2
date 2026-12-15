@@ -155,8 +155,10 @@ func TestWipeUserDataClearsAllTablesAndResetsSeq(t *testing.T) {
 		t.Fatalf("audit row = (%q,%d), want (%q,7)", entity, seq, AuditEntityUserData)
 	}
 
-	// Pull and bootstrap are empty after the wipe (any cursor).
-	pull, err := svc.Pull(ctx, account, 0, 100)
+	// Pull and bootstrap are empty after the wipe (any cursor; the pull
+	// carries the post-wipe generation - a stale one is a 409, tested in
+	// generation_test.go).
+	pull, err := svc.Pull(ctx, account, 0, 100, 1)
 	if err != nil {
 		t.Fatalf("pull after wipe: %v", err)
 	}
@@ -595,8 +597,10 @@ func TestStaleCursorAfterWipeRequiresFullResync(t *testing.T) {
 		t.Fatalf("wipe: %v", err)
 	}
 
-	// Pull with the pre-wipe cursor -> full resync, not an empty page.
-	if _, err := svc.Pull(ctx, account, 7, 10); !errors.Is(err, ErrFullResyncRequired) {
+	// Pull with the pre-wipe cursor -> full resync, not an empty page
+	// (stale cursor 7 exceeds the post-wipe last_seq 0; the stale
+	// generation 0 differs from the server's 1 - either gate signals).
+	if _, err := svc.Pull(ctx, account, 7, 10, 0); !errors.Is(err, ErrFullResyncRequired) {
 		t.Fatalf("pull at stale cursor after wipe = %v, want ErrFullResyncRequired", err)
 	}
 	// Push with the pre-wipe cursor -> the WHOLE batch is rejected.
@@ -611,9 +615,10 @@ func TestStaleCursorAfterWipeRequiresFullResync(t *testing.T) {
 		t.Fatalf("watchlist rows = %d, want 0 (the stale push must not commit)", n)
 	}
 
-	// Boundary: cursor == last_seq (0 after the wipe) still proceeds -
-	// pull delivers the empty post-wipe state and a fresh push commits.
-	pull, err := svc.Pull(ctx, account, 0, 100)
+	// Boundary: a device AWARE of the wipe (cursor 0 == last_seq, current
+	// generation 1) still proceeds - pull delivers the empty post-wipe
+	// state and a fresh push commits.
+	pull, err := svc.Pull(ctx, account, 0, 100, 1)
 	if err != nil {
 		t.Fatalf("pull at cursor 0 after wipe: %v", err)
 	}
@@ -621,7 +626,7 @@ func TestStaleCursorAfterWipeRequiresFullResync(t *testing.T) {
 		t.Fatalf("pull at cursor 0 after wipe = %d changes, want 0", len(pull.Changes))
 	}
 	resp, err := svc.Push(ctx, account, PushRequest{
-		DeviceID: "dev", Cursor: 0,
+		DeviceID: "dev", Cursor: 0, Generation: 1,
 		Ops: []PushOp{mkWatchlistOp(uuid.NewString(), watchlistKey(profile, testTmdbID), testTmdbID, 1000)},
 	})
 	if err != nil {

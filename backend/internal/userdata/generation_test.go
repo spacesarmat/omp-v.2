@@ -116,9 +116,10 @@ func TestWipeAfterPostWipePushBumpsAgain(t *testing.T) {
 		t.Fatalf("wipe 1 generation = %d, want 1", res.Generation)
 	}
 
-	// Post-wipe push from another device: last_seq climbs back up.
+	// Post-wipe push from another device (generation-aware): last_seq
+	// climbs back up - the residual-window scenario of PR #46.
 	op3 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 44), 44, 1002)
-	if _, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{op3}}); err != nil {
+	if _, err := svc.Push(ctx, account, PushRequest{Generation: 1, Ops: []PushOp{op3}}); err != nil {
 		t.Fatalf("post-wipe push: %v", err)
 	}
 
@@ -132,5 +133,182 @@ func TestWipeAfterPostWipePushBumpsAgain(t *testing.T) {
 	}
 	if gen, _ := scanWipeGeneration(t, account); gen != 2 {
 		t.Fatalf("post-wipe-2 wipe_generation = %d, want 2", gen)
+	}
+}
+
+// ---- Task 2: generation gates in the sync service ----
+
+// TestResidualWindowClosedByGeneration is the key end-to-end of the PR #46
+// residual window: after a wipe, post-wipe pushes climb last_seq back ABOVE
+// a stale device cursor, so the cursor gate alone would pass silently. The
+// generation gate must catch the stale device (its generation predates the
+// wipe) while a generation-aware device proceeds and receives the post-wipe
+// revisions.
+func TestResidualWindowClosedByGeneration(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account, profile := newUUID(), newUUID()
+
+	// Pre-wipe: three pushes allocate seq 1..3; device B's cursor ends at 3.
+	for i := 1; i <= 3; i++ {
+		op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, i), i, int64(1000+i))
+		if _, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{op}}); err != nil {
+			t.Fatalf("pre-wipe push %d: %v", i, err)
+		}
+	}
+
+	// Wipe: generation 0 -> 1, last_seq -> 0.
+	if _, err := svc.WipeUserData(ctx, account); err != nil {
+		t.Fatalf("wipe: %v", err)
+	}
+
+	// Post-wipe device C pushes one batch of 4 ops: last_seq climbs to 4,
+	// ABOVE the stale cursor 3 - the cursor gate alone would pass now.
+	ops := make([]PushOp, 0, 4)
+	for i := 4; i <= 7; i++ {
+		ops = append(ops, mkWatchlistOp(uuid.NewString(), watchlistKey(profile, i), i, int64(1000+i)))
+	}
+	if _, err := svc.Push(ctx, account, PushRequest{Generation: 1, Ops: ops}); err != nil {
+		t.Fatalf("post-wipe push: %v", err)
+	}
+	if last, _, ok := scanSeq(t, account); !ok || last != 4 {
+		t.Fatalf("post-residual-push last_seq = (%d,%v), want 4", last, ok)
+	}
+
+	// Stale device B (cursor 3, generation 0 - predates the wipe): the
+	// cursor gate passes (3 <= 4) but the generation gate must fire.
+	if _, err := svc.Pull(ctx, account, 3, 10, 0); !errors.Is(err, ErrFullResyncRequired) {
+		t.Fatalf("stale-generation pull err = %v, want ErrFullResyncRequired", err)
+	}
+
+	// Generation-aware device: the same cursor proceeds and receives the
+	// post-wipe revision (seq 4).
+	resp, err := svc.Pull(ctx, account, 3, 10, 1)
+	if err != nil {
+		t.Fatalf("current-generation pull: %v", err)
+	}
+	if len(resp.Changes) != 1 || resp.Changes[0].Seq != 4 {
+		t.Fatalf("pull changes = %+v, want one change at seq 4", resp.Changes)
+	}
+	if resp.Generation != 1 {
+		t.Fatalf("pull response generation = %d, want 1", resp.Generation)
+	}
+}
+
+// TestPushStaleGenerationRejected: after a wipe, a push carrying a stale
+// generation (0) is rejected WHOLE - no op is applied - while the
+// generation-aware push proceeds.
+func TestPushStaleGenerationRejected(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account, profile := newUUID(), newUUID()
+
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 7), 7, 1000)
+	if _, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{op}}); err != nil {
+		t.Fatalf("pre-wipe push: %v", err)
+	}
+	if _, err := svc.WipeUserData(ctx, account); err != nil {
+		t.Fatalf("wipe: %v", err)
+	}
+
+	// Stale generation: whole-batch rejection, nothing lands.
+	stale := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 8), 8, 1001)
+	if _, err := svc.Push(ctx, account, PushRequest{Generation: 0, Ops: []PushOp{stale}}); !errors.Is(err, ErrFullResyncRequired) {
+		t.Fatalf("stale-generation push err = %v, want ErrFullResyncRequired", err)
+	}
+	if n := countRows(t, "user_watchlist", account); n != 0 {
+		t.Fatalf("stale-generation push applied %d watchlist rows, want 0", n)
+	}
+
+	// Current generation: proceeds and the response carries it back.
+	fresh := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 9), 9, 1002)
+	resp, err := svc.Push(ctx, account, PushRequest{Generation: 1, Ops: []PushOp{fresh}})
+	if err != nil {
+		t.Fatalf("current-generation push: %v", err)
+	}
+	if resp.Generation != 1 {
+		t.Fatalf("push response generation = %d, want 1", resp.Generation)
+	}
+	if n := countRows(t, "user_watchlist", account); n != 1 {
+		t.Fatalf("current-generation push applied %d watchlist rows, want 1", n)
+	}
+}
+
+// TestGenerationZeroBackwardCompat: an account with no wipe behaves exactly
+// as before the change for clients that send no generation (0). After a
+// wipe, the same generation-0 client gets the full-resync signal.
+func TestGenerationZeroBackwardCompat(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account, profile := newUUID(), newUUID()
+
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 5), 5, 1000)
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{op}})
+	if err != nil {
+		t.Fatalf("generation-less push: %v", err)
+	}
+	if resp.Generation != 0 {
+		t.Fatalf("pre-wipe push response generation = %d, want 0", resp.Generation)
+	}
+	if _, err := svc.Pull(ctx, account, 0, 10, 0); err != nil {
+		t.Fatalf("generation-less pull: %v", err)
+	}
+
+	if _, err := svc.WipeUserData(ctx, account); err != nil {
+		t.Fatalf("wipe: %v", err)
+	}
+	if _, err := svc.Pull(ctx, account, 0, 10, 0); !errors.Is(err, ErrFullResyncRequired) {
+		t.Fatalf("post-wipe generation-less pull err = %v, want ErrFullResyncRequired", err)
+	}
+}
+
+// TestSyncResponsesCarryGeneration: all sync responses (and the wipe
+// response) carry the account's current generation so clients keep their
+// stored value fresh with every exchange.
+func TestSyncResponsesCarryGeneration(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account, profile := newUUID(), newUUID()
+
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 6), 6, 1000)
+	pushResp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{op}})
+	if err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if pushResp.Generation != 0 {
+		t.Fatalf("pre-wipe push generation = %d, want 0", pushResp.Generation)
+	}
+
+	wipeResp, err := svc.WipeUserData(ctx, account)
+	if err != nil {
+		t.Fatalf("wipe: %v", err)
+	}
+	if wipeResp.Generation != 1 {
+		t.Fatalf("wipe generation = %d, want 1", wipeResp.Generation)
+	}
+
+	bootResp, err := svc.Bootstrap(ctx, account)
+	if err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if bootResp.Generation != 1 {
+		t.Fatalf("bootstrap generation = %d, want 1", bootResp.Generation)
+	}
+
+	pullResp, err := svc.Pull(ctx, account, 0, 10, 1)
+	if err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if pullResp.Generation != 1 {
+		t.Fatalf("pull generation = %d, want 1", pullResp.Generation)
+	}
+
+	op2 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 7), 7, 1001)
+	pushResp2, err := svc.Push(ctx, account, PushRequest{Generation: 1, Ops: []PushOp{op2}})
+	if err != nil {
+		t.Fatalf("post-wipe push: %v", err)
+	}
+	if pushResp2.Generation != 1 {
+		t.Fatalf("post-wipe push generation = %d, want 1", pushResp2.Generation)
 	}
 }
