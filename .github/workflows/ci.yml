@@ -59,6 +59,42 @@ jobs:
       - name: Test
         run: pnpm test
 
+  # Plan 4 (backend userdata domain, ADR-010 Go monolith): gofmt + vet +
+  # tests. The userdata tests spin up PostgreSQL 17 through
+  # testcontainers-go, so the runner needs Docker - ubuntu-latest ships it.
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # GitHub-owned action (repo action policy), SHA-pinned. go-version-file
+      # reads backend/go.mod (go 1.27.1); the module cache is keyed on
+      # backend/go.sum.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Format check
+        working-directory: backend
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        working-directory: backend
+        run: go vet ./...
+
+      - name: Test
+        working-directory: backend
+        run: go test ./...
+
   rust:
     runs-on: ubuntu-latest
     steps:
