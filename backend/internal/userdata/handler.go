@@ -344,6 +344,16 @@ func (h *Hub) Publish(accountID uuid.UUID, ev Event) {
 	}
 }
 
+// LiveConnections returns the number of live WS sockets currently subscribed
+// for the account. It backs the devices count of GET /v1/sync/state (the
+// spec defines devices as the account's live WS connections). The count is
+// per-process, consistent with the hub connection caps.
+func (h *Hub) LiveConnections(accountID uuid.UUID) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs[accountID])
+}
+
 // ---- HTTP handler ----
 
 // Handler serves the authenticated sync surface:
