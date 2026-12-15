@@ -338,10 +338,11 @@ func (h *Hub) Publish(accountID uuid.UUID, ev Event) {
 
 // Handler serves the authenticated sync surface:
 //
-//	POST /v1/sync/push      (session + rate limit)
-//	GET  /v1/sync/pull      (session)
-//	POST /v1/sync/bootstrap (session)
-//	GET  /v1/events         (WS, session on the handshake)
+//	POST   /v1/sync/push      (session + rate limit)
+//	GET    /v1/sync/pull      (session)
+//	POST   /v1/sync/bootstrap (session)
+//	DELETE /v1/userdata       (session; task 4.4 privacy wipe)
+//	GET    /v1/events         (WS, session on the handshake)
 //
 // The account is resolved ONLY from the bearer session (ADR-005): any
 // accountId/account_id key in a request body is ignored (PushRequest has no
@@ -377,6 +378,7 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	mux.HandleFunc("POST /v1/sync/push", h.handlePush)
 	mux.HandleFunc("GET /v1/sync/pull", h.handlePull)
 	mux.HandleFunc("POST /v1/sync/bootstrap", h.handleBootstrap)
+	mux.HandleFunc("DELETE /v1/userdata", h.handleWipeUserData)
 	mux.HandleFunc("GET /v1/events", h.handleEvents)
 	h.mux = mux
 	return h
@@ -566,6 +568,27 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleWipeUserData serves DELETE /v1/userdata (task 4.4 privacy wipe):
+// clears every account-scoped userdata row in one transaction, resets the
+// seq cursor and records the wipe in the durable audit. Idempotent: a
+// repeat call returns the same 200 without changing anything. The account
+// is resolved ONLY from the bearer session (ADR-005) - there is no body to
+// smuggle an accountId through. No rate limit: the wipe is idempotent and
+// a stolen token's damage is done on the first call regardless.
+func (h *Handler) handleWipeUserData(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	res, err := h.svc.WipeUserData(r.Context(), accountID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 const wsWriteTimeout = 10 * time.Second

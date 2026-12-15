@@ -123,8 +123,9 @@ var (
 // deletion audit flush failed (CodeRabbit PR #43). Push returns the committed
 // result ALONGSIDE this error so the transport can still publish the change
 // notice before answering 5xx; the audit stays incomplete - never false - and
-// an opId retry is idempotent. The transactional durable sink lands with
-// task 4.4.
+// an opId retry is idempotent. Only post-commit sinks can produce it: task
+// 4.4 in-transaction sinks (TxDeletionAuditor) fail INSIDE the transaction,
+// so their failures roll the push back and never reach this state.
 type PostCommitAuditError struct {
 	Err error
 }
@@ -144,14 +145,17 @@ type Service struct {
 // NewService builds the sync service over a pgx pool.
 func NewService(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
 
-// SetDeletionAuditor installs the deletion audit sink (task 4.3). The sink is
-// called AFTER the push commit for every op that applied a deletion: entries
-// are buffered inside the transaction and discarded on rollback, so the sink
-// never records a deletion that was not committed. A sink error after the
-// commit aborts nothing (the deletions are durable) and surfaces as a
-// *PostCommitAuditError carrying the committed result. Entries carry account
-// / entity / seq / timestamp ONLY - never personal data (privacy rule). The
-// transactional durable sink lands with task 4.4 (DELETE /v1/userdata).
+// SetDeletionAuditor installs the deletion audit sink (task 4.3). Sinks
+// implementing TxDeletionAuditor (task 4.4, e.g. PGDeletionAuditor) are
+// recorded INSIDE the push transaction: audit and deletions commit together
+// or not at all - a sink failure rolls the push back. Post-commit sinks are
+// called AFTER the push commit for every op that applied a deletion:
+// entries are buffered inside the transaction and discarded on rollback, so
+// the sink never records a deletion that was not committed. A sink error
+// after the commit aborts nothing (the deletions are durable) and surfaces
+// as a *PostCommitAuditError carrying the committed result. Entries carry
+// account / entity / seq / timestamp ONLY - never personal data (privacy
+// rule).
 func (s *Service) SetDeletionAuditor(a DeletionAuditor) { s.auditor = a }
 
 // ---- entity registry: wire entity <-> typed table mapping ----
@@ -725,28 +729,37 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 	}
 
 	results := make([]PushResultItem, 0, len(req.Ops))
-	// Task 4.3: deletion audit. Entries are buffered INSIDE the transaction
-	// and handed to the sink only after the commit succeeds: a rollback (a
-	// later op failing or the commit failing) discards them, so the audit can
-	// never claim a deletion that was not committed (Greptile PR #43 P2). A
-	// sink failure AFTER the commit leaves the audit incomplete - never
-	// false - and surfaces as a *PostCommitAuditError carrying the committed
-	// result; the committed deletions stand and an opId retry is idempotent.
-	// The transactional durable sink lands with task 4.4. Entries carry
+	// Task 4.3/4.4: deletion audit. Sinks implementing TxDeletionAuditor
+	// (task 4.4, e.g. PGDeletionAuditor) are recorded INTO this transaction
+	// as the deletions commit: audit and deletions land together or not at
+	// all - a sink failure rolls the push back, closing the post-commit gap.
+	// Post-commit sinks (task 4.3 memory sink, tests) keep the buffered
+	// flush: entries are discarded on rollback, so the audit can never claim
+	// a deletion that was not committed; a sink failure AFTER the commit
+	// leaves the audit incomplete - never false - and surfaces as a
+	// *PostCommitAuditError carrying the committed result. Entries carry
 	// account/entity/seq/timestamp only, never personal data.
 	var auditEntries []DeletionAuditEntry
+	txSink, inTxAudit := s.auditor.(TxDeletionAuditor)
 	for _, op := range req.Ops {
 		result, wasDeletion, err := commitOp(ctx, tx, accountID, op)
 		if err != nil {
 			return PushResponse{}, err
 		}
 		if wasDeletion && s.auditor != nil {
-			auditEntries = append(auditEntries, DeletionAuditEntry{
+			entry := DeletionAuditEntry{
 				AccountID: accountID,
 				Entity:    op.Entity,
 				Seq:       result.Seq,
 				At:        time.Now().UTC(),
-			})
+			}
+			if inTxAudit {
+				if err := txSink.RecordInTx(ctx, tx, entry); err != nil {
+					return PushResponse{}, fmt.Errorf("userdata: deletion audit: %w", err)
+				}
+			} else {
+				auditEntries = append(auditEntries, entry)
+			}
 		}
 		results = append(results, result)
 	}

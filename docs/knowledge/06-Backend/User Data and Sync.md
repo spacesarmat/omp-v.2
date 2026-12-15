@@ -656,6 +656,45 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
      unintended устройство (принятое ограничение с митигациями, owner
      подтвердил).
 
+## Контракт `DELETE /v1/userdata` (privacy wipe, task 4.4)
+
+- Авторизация: Bearer-сессия; account берётся ТОЛЬКО из сессии (ADR-005),
+  тела запроса нет - smuggle `accountId` структурно невозможен.
+- Ответы: 200 `{"deleted": true, "cursorReset": true}`; 401 `unauthorized`
+  без сессии; 500 `internal` при ошибке; 405 для прочих методов.
+- Семантика: в ОДНОЙ транзакции (advisory-lock аккаунта, сериализуется с
+  push) сервер удаляет все строки аккаунта из 11 data-таблиц схемы
+  userdata (`profiles`, `user_progress`, `user_history`, `user_watchlist`,
+  `user_favorites`, `user_ratings`, `user_lists`, `user_list_items`,
+  `user_prefs`, `torrent_media_links`, `torrents` - дети раньше родителя,
+  FK) и из `sync_ops`, сбрасывает `sync_seq` в `(0,0)` и пишет запись в
+  `deletion_audit` В ТОЙ ЖЕ транзакции (`entity='userdata'`, `seq` =
+  `last_seq` до wipe). Запись аудита ставится последней: её сбой
+  откатывает весь wipe - `deletion_audit` не может описать несостоявшийся
+  wipe.
+- Идемпотентность: повторный вызов -> 200, состояние не меняется
+  (строки уже удалены, seq уже 0), вторая запись аудита НЕ создаётся.
+- `cursorReset=true` (решение владельца, план 4.4 п.1): клиент после 200
+  сбрасывает курсор и выполняет полный bootstrap. Pull с любым курсором и
+  bootstrap после wipe пусты.
+- Устройства НЕ удаляются (решение владельца, план 4.4 п.8): `devices` /
+  `device_tokens` / `device_pairings` переживают wipe - зачистка данных ≠
+  отзыв устройств; отзыв живёт в отдельном flow (4.8).
+- `deletion_audit` (миграция 0003) - append-only, wipe его не трогает;
+  записи несут account/entity/seq/timestamp и НИКОГДА персональные данные
+  (privacy rule). Durable-аудит push-пути: `PGDeletionAuditor` пишет
+  tombstone-записи в той же транзакции, что и push (закрытие residual gap
+  PR #43: сбой sink откатывает push, а не оставляет неполный аудит;
+  `PostCommitAuditError` остаётся только для post-commit sink'ов).
+- Production: wipe необратим - требование отдельного подтверждения
+  (feature flag / dry-run) на уровне deploy вынесено за scope 4.4 и
+  фиксируется здесь как обязательство развёртывания.
+- Открытый вопрос (владелец): wipe НЕ публикует `userdata.changed` -
+  семантика seq события после сброса курсора требует клиентского решения;
+  остальные устройства узнают о wipe при следующем pull/bootstrap (сервер
+  пуст по любому курсору), но до этого держат локальные копии удалённых
+  данных.
+
 ## Retention и privacy
 
 - Tombstones: профили - 30 дней, прочие сущности - 90 дней; tombstones,
@@ -663,6 +702,9 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
   приоритетно над правилом сущности, CodeRabbit PR #8); затем purge
   job; `retained_seq` поднимается purge'ом (см. правило 10 выше).
 - Удаление аккаунта каскадно удаляет все сущности, устройства и привязки.
+- Privacy wipe `DELETE /v1/userdata` (task 4.4): транзакционное удаление
+  всех данных аккаунта с записью в `deletion_audit`; устройства не
+  трогаются; контракты и идемпотентность - см. секцию выше.
 - Запрет логов с историей, infohash, данными kids-профилей, PIN,
   `userCode`/`pairingId` в связке с accountId.
 - Минимизация: magnet/трекеры не синхронизируются по умолчанию; PIN -
@@ -685,7 +727,8 @@ Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`,
 Таблицы: `profiles`, `user_progress`, `user_history`, `user_watchlist`,
 `user_favorites`, `user_ratings`, `user_lists`, `user_list_items`,
 `user_prefs`, `torrents`, `torrent_media_links`, `sync_seq`, `sync_ops`,
-`devices`, `device_pairings`. `seq` выдаётся в транзакции
+`devices`, `device_pairings`, `deletion_audit` (0003, append-only аудит
+удалений). `seq` выдаётся в транзакции
 (`UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`);
 индексы `(account_id, seq)` на каждой синхронизируемой таблице;
 unique-индекс имён профилей case-insensitive среди неудалённых.
