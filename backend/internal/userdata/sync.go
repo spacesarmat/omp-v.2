@@ -684,6 +684,19 @@ func lastSeqFor(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) (int64, err
 	return last, err
 }
 
+// wipeGenerationFor reads the account's wipe_generation (ADR-029): the
+// number of real privacy wipes the account has seen. A missing sync_seq row
+// means no wipe has ever happened, so the generation is 0.
+func wipeGenerationFor(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) (int64, error) {
+	var gen int64
+	err := tx.QueryRow(ctx,
+		`SELECT wipe_generation FROM sync_seq WHERE account_id = $1`, accountID).Scan(&gen)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return gen, err
+}
+
 // lockAccount takes the per-account advisory lock (the two int32 halves of
 // the account UUID) for the lifetime of the transaction. It serializes the
 // account's writes - Push (baseSeq/tombstone races, the sync_ops PK race)
