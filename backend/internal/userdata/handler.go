@@ -160,10 +160,11 @@ type pushWindow struct {
 
 // PushLimiter is a fixed-window per-account rate limiter for POST /v1/sync/push.
 type PushLimiter struct {
-	mu      sync.Mutex
-	limit   int
-	window  time.Duration
-	windows map[uuid.UUID]*pushWindow
+	mu        sync.Mutex
+	limit     int
+	window    time.Duration
+	windows   map[uuid.UUID]*pushWindow
+	nextSweep time.Time
 }
 
 // NewPushLimiter builds a limiter: at most limit requests per window per account.
@@ -177,13 +178,19 @@ func (l *PushLimiter) Allow(accountID uuid.UUID) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
-	// Lazy sweep keeps the map bounded for long-lived processes.
-	if len(l.windows) > 4096 {
+	// Lazy sweep keeps the map bounded for long-lived processes. The full
+	// scan is TIME-GATED to at most once per window: a map over the 4096
+	// threshold must not make every request - including rate-limited ones -
+	// pay an O(n) pass under the lock (CodeRabbit PR #43). Between sweeps
+	// the map stays bounded by the accounts active within one window, and
+	// the per-account expiry check below still reclaims each window on reuse.
+	if len(l.windows) > 4096 && now.After(l.nextSweep) {
 		for id, w := range l.windows {
 			if now.After(w.resetAt) {
 				delete(l.windows, id)
 			}
 		}
+		l.nextSweep = now.Add(l.window)
 	}
 	w, ok := l.windows[accountID]
 	if !ok || now.After(w.resetAt) {
@@ -212,8 +219,9 @@ type DeletionAuditEntry struct {
 // DeletionAuditor is the deletion audit sink. Record is called AFTER the
 // push commit: entries are buffered inside the transaction and discarded on
 // rollback, so the sink never sees a deletion that was not committed. A
-// non-nil error after the commit surfaces as a push error - the committed
-// deletions stand and an opId retry is idempotent.
+// failure after the commit surfaces as a *PostCommitAuditError carrying the
+// committed push result - the committed deletions stand, the transport still
+// publishes the change notice, and an opId retry is idempotent.
 type DeletionAuditor interface {
 	Record(entry DeletionAuditEntry) error
 }
@@ -404,6 +412,19 @@ func writeError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]string{"error": code})
 }
 
+// writeDecodeError maps a push-body decode failure onto the client contract:
+// the capped reader fails with *http.MaxBytesError when the wire body is over
+// the cap - a SIZE violation (413), not a malformed body (400) (Greptile /
+// CodeRabbit PR #43).
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large")
+	} else {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+	}
+}
+
 func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	accountID, _, ok := h.auth(r)
 	if !ok {
@@ -418,17 +439,17 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	// Hard cap on the wire body before parsing (spec: 256 KiB push body).
 	r.Body = http.MaxBytesReader(w, r.Body, MaxPushBodyBytes)
 	dec := json.NewDecoder(r.Body)
-	var req PushRequest
+	// Decode into a POINTER: a top-level JSON null leaves it nil instead of
+	// filling a zero-value struct, so the null literal cannot sneak through
+	// as an empty (but "successful") push (CodeRabbit PR #43). An empty-ops
+	// object stays valid.
+	var req *PushRequest
 	if err := dec.Decode(&req); err != nil {
-		// Over the wire cap the limited reader fails with
-		// *http.MaxBytesError: that is a size violation (413), not a
-		// malformed body (400) - Greptile PR #43 P2.
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large")
-		} else {
-			writeError(w, http.StatusBadRequest, "invalid_body")
-		}
+		writeDecodeError(w, err)
+		return
+	}
+	if req == nil {
+		writeError(w, http.StatusBadRequest, "invalid_body")
 		return
 	}
 	// The body must be exactly ONE JSON object: trailing bytes (garbage or
@@ -436,11 +457,22 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	// (Greptile PR #43 P2). Trailing whitespace is fine (decoder EOF).
 	var extra json.RawMessage
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "invalid_body")
+		// The second decode can hit the wire cap too (trailing bytes over
+		// 256 KiB): classify it like the first - size violation, not
+		// malformed body (CodeRabbit PR #43).
+		writeDecodeError(w, err)
 		return
 	}
-	resp, err := h.svc.Push(r.Context(), accountID, req)
+	resp, err := h.svc.Push(r.Context(), accountID, *req)
 	if err != nil {
+		// A post-commit audit failure carries the COMMITTED result (typed
+		// error): the data changed, so the WS notice is still owed before
+		// the 500 below (CodeRabbit PR #43). The client retries by opId -
+		// the commit is idempotent.
+		var postCommit *PostCommitAuditError
+		if errors.As(err, &postCommit) && anyApplied(resp) {
+			h.hub.Publish(accountID, Event{Event: EventUserDataChanged, Seq: resp.Cursor})
+		}
 		switch {
 		case errors.Is(err, ErrBatchTooLarge):
 			writeError(w, http.StatusBadRequest, "batch_too_large")

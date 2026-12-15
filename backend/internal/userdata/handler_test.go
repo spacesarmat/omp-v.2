@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -724,8 +725,11 @@ func TestWSEventsConnectionCap(t *testing.T) {
 }
 
 // The keepalive ping must not drop a HEALTHY connection (and exercises the
-// ping/pong path): a client answering pings stays connected across many
-// keepalive intervals and still receives events.
+// ping/pong path for real): coder/websocket answers pings from its READ
+// path, so the client must be reading for pings to be ponged (CodeRabbit
+// PR #43). A concurrent reader keeps the connection alive across many
+// keepalive intervals, several ping/pong cycles are counted, and the
+// connection still delivers events afterwards.
 func TestWSKeepaliveKeepsHealthyConnectionAlive(t *testing.T) {
 	ts := newTestServer(t, DefaultPushLimitPerMin)
 	ts.handler.wsKeepaliveInterval = 20 * time.Millisecond
@@ -734,8 +738,193 @@ func TestWSKeepaliveKeepsHealthyConnectionAlive(t *testing.T) {
 	profile := newUUID()
 	token := ts.token(t, account)
 	wsURL := "ws://" + strings.TrimPrefix(ts.srv.URL, "http://") + "/v1/events"
+
+	var pings int32
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelDial()
+	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+		// Count pings to prove the cycles happened; returning true keeps
+		// the library's automatic pong for every ping.
+		OnPingReceived: func(ctx context.Context, payload []byte) bool {
+			atomic.AddInt32(&pings, 1)
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	// Read continuously: pongs are sent from the read path, and the sync
+	// event is forwarded to the test from here.
+	readCtx, cancelRead := context.WithCancel(context.Background())
+	defer cancelRead()
+	events := make(chan Event, 4)
+	go func() {
+		for {
+			typ, data, err := conn.Read(readCtx)
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			var ev Event
+			if err := json.Unmarshal(data, &ev); err != nil {
+				continue
+			}
+			select {
+			case events <- ev:
+			default:
+			}
+		}
+	}()
+
+	// Wait for SEVERAL complete ping/pong cycles: the server pings every
+	// keepalive interval and drops the socket when a pong is missing, so a
+	// healthy connection keeps answering.
+	deadline := time.Now().Add(5 * time.Second)
+	for atomic.LoadInt32(&pings) < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := atomic.LoadInt32(&pings); n < 3 {
+		t.Fatalf("keepalive pings answered = %d, want >= 3 (connection dropped?)", n)
+	}
+
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 88), 88, 8000)
+	resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case ev := <-events:
+		if ev.Event != EventUserDataChanged || ev.Seq != 1 {
+			t.Fatalf("ws event = %+v, want userdata.changed seq 1", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no ws event after keepalive intervals")
+	}
+}
+
+// ---- CodeRabbit PR #43 follow-ups ----
+
+// The lazy window-map sweep is TIME-GATED (CodeRabbit PR #43): over the 4096
+// threshold it runs at most once per window instead of on every request,
+// expired windows are still reclaimed when it runs, and the per-account rate
+// accounting is untouched.
+func TestPushLimiterSweepIsTimeGated(t *testing.T) {
+	l := NewPushLimiter(5, time.Minute)
+	account := newUUID()
+	expired := time.Now().Add(-time.Hour)
+
+	stuffExpired := func() {
+		for i := 0; i < 4097; i++ {
+			l.windows[uuid.New()] = &pushWindow{resetAt: expired}
+		}
+	}
+
+	// First Allow over the threshold: nextSweep is zero, so the sweep runs
+	// and reclaims every expired window.
+	stuffExpired()
+	if ok, _ := l.Allow(account); !ok {
+		t.Fatal("first Allow rejected")
+	}
+	if n := len(l.windows); n != 1 {
+		t.Fatalf("windows after sweep = %d, want 1 (expired windows reclaimed)", n)
+	}
+
+	// Within the window the sweep is gated: a fresh batch of expired windows
+	// survives Allow untouched.
+	stuffExpired()
+	if ok, _ := l.Allow(account); !ok {
+		t.Fatal("second Allow rejected")
+	}
+	if n := len(l.windows); n != 4098 {
+		t.Fatalf("windows after gated Allow = %d, want 4098 (sweep gated, nothing reclaimed)", n)
+	}
+
+	// Once the window elapses the sweep runs again and reclaims them.
+	l.mu.Lock()
+	l.nextSweep = time.Now().Add(-time.Second)
+	l.mu.Unlock()
+	if ok, _ := l.Allow(account); !ok {
+		t.Fatal("third Allow rejected")
+	}
+	if n := len(l.windows); n != 1 {
+		t.Fatalf("windows after elapsed-window sweep = %d, want 1", n)
+	}
+}
+
+// A top-level JSON null is NOT a push object: decoding it into a struct would
+// yield a zero-value request and a bogus 200 (CodeRabbit PR #43). The handler
+// must reject it with 400 while an empty-ops object stays valid.
+func TestPushRejectsNullBody(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	token := ts.token(t, newUUID())
+
+	resp := rawPost(t, ts, "/v1/sync/push", token, `null`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("null body = %d, want 400", resp.StatusCode)
+	}
+
+	// An empty-ops object is still a valid (no-op) push.
+	resp = ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("empty-ops push = %d, want 200", resp.StatusCode)
+	}
+}
+
+// Trailing bytes over the wire cap hit the SAME MaxBytesReader on the second
+// decode: that is a size violation (413), not a malformed body (400)
+// (CodeRabbit PR #43).
+func TestPushTrailingOverflowIs413(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	token := ts.token(t, newUUID())
+
+	// The first decode succeeds; the trailing spaces push the second decode
+	// past the 256 KiB cap.
+	body := `{"ops":[]}` + strings.Repeat(" ", MaxPushBodyBytes)
+	resp := rawPost(t, ts, "/v1/sync/push", token, body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("trailing overflow = %d, want 413", resp.StatusCode)
+	}
+	var errBody map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&errBody); err != nil {
+		t.Fatal(err)
+	}
+	if errBody["error"] != "body_too_large" {
+		t.Fatalf("trailing overflow error = %v, want body_too_large", errBody)
+	}
+}
+
+// A sink failing AFTER the commit must not swallow the change notice
+// (CodeRabbit PR #43): the deletions are durable, the push still answers
+// 500, but the WS userdata.changed event is published.
+func TestDeletionAuditSinkFailureStillPublishesNotice(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	sink := &failingAuditor{failAt: 1}
+	ts.svc.SetDeletionAuditor(sink)
+	account := newUUID()
+	profile := newUUID()
+	token := ts.token(t, account)
+
+	// Seed one committed op BEFORE the socket exists: the delete push below
+	// is the only event this connection must receive.
+	add := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 41), 41, 100)
+	resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{add}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("add push = %d, want 200", resp.StatusCode)
+	}
+
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	wsURL := "ws://" + strings.TrimPrefix(ts.srv.URL, "http://") + "/v1/events"
 	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
 	})
@@ -744,20 +933,19 @@ func TestWSKeepaliveKeepsHealthyConnectionAlive(t *testing.T) {
 	}
 	defer conn.CloseNow()
 
-	// Let several keepalive intervals pass (pings answered by the client).
-	time.Sleep(150 * time.Millisecond)
-
-	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 88), 88, 8000)
-	resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+	del := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 41), 41, 200)
+	del.Deleted = ptr(true)
+	resp = ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{del}})
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("push = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("delete push with down sink = %d, want 500", resp.StatusCode)
 	}
+
 	readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelRead()
 	typ, data, err := conn.Read(readCtx)
 	if err != nil {
-		t.Fatalf("ws read after keepalive intervals: %v", err)
+		t.Fatalf("ws read after post-commit audit failure: %v", err)
 	}
 	if typ != websocket.MessageText {
 		t.Fatalf("ws message type = %v, want text", typ)
@@ -766,7 +954,7 @@ func TestWSKeepaliveKeepsHealthyConnectionAlive(t *testing.T) {
 	if err := json.Unmarshal(data, &ev); err != nil {
 		t.Fatal(err)
 	}
-	if ev.Event != EventUserDataChanged || ev.Seq != 1 {
-		t.Fatalf("ws event = %+v, want userdata.changed seq 1", ev)
+	if ev.Event != EventUserDataChanged || ev.Seq != 2 {
+		t.Fatalf("ws event = %+v, want userdata.changed seq 2 (committed cursor)", ev)
 	}
 }
