@@ -7,6 +7,21 @@ tags: [plan, frontend, userdata, phase-4, privacy, sync, follow-up, client]
 
 # Client Wipe Generation Support — Implementation Plan (follow-up PR #47)
 
+## Статус выполнения (live-трекер, обновляется агентом на каждом шаге)
+
+| Фаза | Статус | Результат |
+|---|---|---|
+| Task 1: Store — meta-ключ `syncGeneration` | ✅ сделано | коммит `a49c371`, +2 теста |
+| Task 2: Wire — generation в pull query + персист на страницах | ✅ сделано | коммит `55d06d4`, +3 теста |
+| Task 3: Bootstrap wipe-aware — cursor reset + clear outbox | ✅ сделано | коммит `5bd5105`, +4 теста |
+| Task 4: Push 409 → `resyncRequired` (не network error) | ✅ сделано | коммит `859cab6`, +3 теста |
+| Task 5: Спека + ADR-029 | ✅ сделано | спека: контракт `/v1/sync/*`, правила 6, 12, wipe-секция; ADR-029: Decision п.7, Consequences, Implementation |
+| Финал: полный прогон, окончания строк, отчёт | 🔄 в процессе | — |
+| push/PR | ⬜ ждёт явного разрешения владельца | — |
+
+Прогон после Task 4: 173/173 тестов зелёные, typecheck/build/lint чистые.
+Чекбоксы шагов ниже — внутренняя разметка плана; авторитетный статус — эта таблица.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Закрыть клиентскую часть ADR-029 (CodeRabbit Major PR #47): клиент хранит `wipe_generation` рядом с курсором и несёт его в каждом sync-запросе, чтобы после privacy wipe устройство не зацикливалось на 409 `FULL_RESYNC_REQUIRED` и корректно применяло post-wipe bootstrap. Ключевой баг, который закрывает PR: stale-guard `applyBootstrap` (`response.cursor < cursorBefore` → reject) отклоняет легитимный post-wipe bootstrap (cursor 0 < локальный курсор) — wipe никогда не применяется, цикл 409 бесконечен.
