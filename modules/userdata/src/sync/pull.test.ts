@@ -380,6 +380,105 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(state.recoveryBoundaries).toEqual([1]); // queueCounter 0 + 1
   });
 
+  // ---- Wipe generation (ADR-029): a bootstrap whose generation DIFFERS
+  // from the stored one is a WIPE: the snapshot is applied with a cursor
+  // RESET (the stale-snapshot guard must not reject it - CodeRabbit Major,
+  // PR #47) and the pending outbox is CLEARED (owner decision 2026-12-16:
+  // stale offline edits must not resurrect data the user deleted; a rule-12
+  // exception for the wipe branch only).
+
+  it('wipe bootstrap (generation mismatch) applies with a cursor RESET and clears the outbox', async () => {
+    // Local state: cursor 7, a syncable row and a pending op (offline edits
+    // written before the wipe).
+    await store.setCursor(7);
+    await putRow(store, 'watchlist', watchlistRow(7, 10));
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: watchlistRow(8, 11),
+    });
+
+    // The server wiped: generation 0 -> 1, last_seq reset to 0. Pull gates
+    // with 409; bootstrap carries the post-wipe snapshot.
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');
+    api.bootstrapResponse = { snapshot: {}, cursor: 0, generation: 1 };
+
+    const outcome = await pullPending(api, store);
+
+    // KEY regression: the stale-snapshot guard must NOT reject the post-wipe
+    // bootstrap (cursor 0 < local 7) - otherwise the 409 cycle never ends.
+    expect(outcome.resynced).toBe(true);
+    expect(outcome.cursor).toBe(0); // RESET to response.cursor, not max(7, 0)
+    expect(await store.getCursor()).toBe(0);
+    expect(await store.getGeneration()).toBe(1);
+    // The snapshot replaces everything: the pre-wipe row is gone.
+    expect(await readAll(store, 'watchlist')).toHaveLength(0);
+    // Owner decision 2026-12-16: the wipe clears the pending outbox.
+    expect(await readAll<OutboxOp>(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('wipe bootstrap applies a snapshot from other devices with its own cursor', async () => {
+    await store.setCursor(7);
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [watchlistRow(42, 5)] },
+      cursor: 5,
+      generation: 1,
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    expect(outcome.cursor).toBe(5); // response.cursor, not max(7, 5)
+    expect(await store.getCursor()).toBe(5);
+    expect(await store.getGeneration()).toBe(1);
+    expect((await readAll<WatchlistItem>(store, 'watchlist')).map((r) => r.tmdbId)).toEqual([42]);
+  });
+
+  it('equal generation + stale cursor is still rejected (PR #41 regression)', async () => {
+    // A bootstrap with the SAME generation never resets the cursor: the
+    // stale-snapshot guard keeps rejecting it untouched.
+    await store.setGeneration(2);
+    await store.setCursor(9);
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'cursor below retained_seq');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [watchlistRow(42, 5)] },
+      cursor: 3,
+      generation: 2, // equal -> NOT a wipe
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(false);
+    expect(outcome.cursor).toBe(9); // the committed cursor is unchanged
+    expect(await store.getCursor()).toBe(9);
+    expect(await readAll(store, 'watchlist')).toHaveLength(0); // nothing replaced
+    expect(await store.getGeneration()).toBe(2);
+  });
+
+  it('equal-generation bootstrap keeps the outbox (rule 12) and the max() cursor', async () => {
+    await store.setGeneration(1);
+    await store.setCursor(4);
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: watchlistRow(8, 11),
+    });
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'stale cursor');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [watchlistRow(42, 5)] },
+      cursor: 6,
+      generation: 1, // equal -> not a wipe
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    expect(outcome.cursor).toBe(6); // max(4, 6) - the equal branch keeps max()
+    expect(await readAll<OutboxOp>(store, 'outbox')).toHaveLength(1); // rule 12
+    expect(await store.getGeneration()).toBe(1);
+  });
+
   it('pull error without resync code propagates (no silent data loss)', async () => {
     api.pullError = new Error('network down');
 

@@ -37,6 +37,7 @@ import {
   markProfilesRecoveryObservedInTx,
   mergePendingTombstoneCleanupInTx,
   readCursorInTx,
+  readGenerationInTx,
   readSyncStateInTx,
   recordAppliedWipeEpochsInTx,
   recordRecoveryBoundaryInTx,
@@ -661,8 +662,8 @@ async function applyPullPage(
  * syncable store (stores missing from the snapshot are cleared), the cursor
  * and a recovery boundary commit in the SAME transaction (spec: bootstrap
  * applies snapshot and cursor atomically; rule 16 recovery point).
- * The outbox is NOT touched (rule 12: bootstrap never acks ops) and
- * device-local stores/meta keys are never cleared.
+ * The outbox is NOT touched (rule 12: bootstrap never acks ops) EXCEPT in the
+ * wipe branch below, and device-local stores/meta keys are never cleared.
  *
  * A locally pending metadataConflict marker SURVIVES the replacement
  * (CodeRabbit Minor, PR #41): the server never stores the flag, so the
@@ -680,6 +681,17 @@ async function applyPullPage(
  * untouched (the transaction commits with reads only) and the caller keeps
  * the current cursor; the device re-pulls from it.
  *
+ * Wipe branch (ADR-029): when the response generation DIFFERS from the
+ * stored one, the snapshot is a POST-WIPE recovery and the stale guard does
+ * NOT apply - the server wiped the account (privacy), so its cursor (the
+ * post-wipe last_seq, typically 0) is LOWER than the local one and the
+ * guard would reject the legitimate recovery forever (CodeRabbit Major,
+ * PR #47). The wipe branch RESETS the cursor to response.cursor and CLEARS
+ * the pending outbox (owner decision 2026-12-16: stale offline edits must
+ * not resurrect data the user deleted - a rule-12 exception for this branch
+ * only). The generation commits atomically with the snapshot, cursor and
+ * outbox clear in ONE transaction.
+ *
  * Returns the applied flag AND the cursor committed INSIDE the transaction
  * (CodeRabbit Minor, PR #41 round 9): re-resolving the store's cursor after
  * the transaction could pair this run's flag with ANOTHER account's cursor if
@@ -690,73 +702,97 @@ async function applyBootstrap(
   store: UserDataStore,
   response: BootstrapResponse,
 ): Promise<{ applied: boolean; cursor: number }> {
-  const stores = [...EXPORT_STORES, 'meta'];
+  // 'outbox' is in the scope so the wipe branch can clear it in THIS
+  // transaction (a concurrent enqueue serializes on the shared stores).
+  const stores = [...EXPORT_STORES, 'meta', 'outbox'];
   const tx = store.database.db.transaction(stores, 'readwrite');
   let applied = false;
   let appliedCursor = 0;
 
-  // The cursor read runs first, inside the transaction; every later request
-  // is issued from its success callback, so the transaction stays alive until
-  // done(tx) resolves; an errored read aborts the transaction loudly
-  // (nothing is replaced).
+  // The cursor and generation reads run first, inside the transaction; every
+  // later request is issued from the previous success callback, so the
+  // transaction stays alive until done(tx) resolves; an errored read aborts
+  // the transaction loudly (nothing is replaced).
   readCursorInTx(tx, (cursorBefore) => {
-    if (response.cursor < cursorBefore) {
-      appliedCursor = cursorBefore; // stale: the cursor is unchanged
-      return; // stale snapshot: no further requests -> tx commits empty
-    }
-    // Read the current torrents FIRST (same transaction), then clear + write
-    // the snapshot + cursor in the request's onsuccess.
-    const existingRequest = tx.objectStore('torrents').getAll();
-    existingRequest.onsuccess = () => {
-      const conflicted = new Set<string>();
-      for (const row of existingRequest.result as Array<Record<string, unknown>>) {
-        if (row['metadataConflict'] === true && typeof row['infohash'] === 'string') {
-          conflicted.add(row['infohash']);
-        }
+    readGenerationInTx(tx, (generationBefore) => {
+      const responseGeneration = response.generation ?? 0;
+      // A DIFFERENT generation is a wipe (ADR-029): the stale-snapshot guard
+      // does not apply - the post-wipe snapshot legitimately carries a lower
+      // cursor. An EQUAL generation keeps the guard and the max() cursor.
+      const wipe = responseGeneration !== generationBefore;
+      if (!wipe && response.cursor < cursorBefore) {
+        appliedCursor = cursorBefore; // stale: the cursor is unchanged
+        return; // stale snapshot: no further requests -> tx commits empty
       }
-      // Replacement: clear every syncable store, then write the snapshot.
-      for (const name of EXPORT_STORES) {
-        tx.objectStore(name).clear();
-      }
-      for (const [name, rows] of Object.entries(response.snapshot)) {
-        if (!EXPORT_STORES.includes(name)) {
-          continue; // unknown store: schema drift, skip (never fail sync over it)
-        }
-        const os = tx.objectStore(name);
-        for (const row of rows) {
-          os.put(
-            name === 'torrents' &&
-              row['metadataConflict'] !== true &&
-              typeof row['infohash'] === 'string' &&
-              conflicted.has(row['infohash'])
-              ? { ...row, metadataConflict: true }
-              : row,
-          );
-        }
-      }
-      const cursor = Math.max(cursorBefore, response.cursor);
-      // Rule-16 observation: tombstone / wipe-marker rows inside the snapshot
-      // mark the profile recovery-observed (the deletion was observed by this
-      // device): pre-deletion epoch-less ops stay held for explicit resolution.
-      const observed = new Set<string>();
-      const snapshotProfiles = response.snapshot['profiles'];
-      if (Array.isArray(snapshotProfiles)) {
-        for (const row of snapshotProfiles) {
-          const profileId = row['profileId'];
-          if (typeof profileId !== 'string' || profileId === '' || profileId === FAMILY_PROFILE_ID) {
-            continue;
-          }
-          if (row['deleted'] === true || row['progressHistoryWiped'] === true) {
-            observed.add(profileId);
+      // Read the current torrents FIRST (same transaction), then clear + write
+      // the snapshot + cursor in the request's onsuccess.
+      const existingRequest = tx.objectStore('torrents').getAll();
+      existingRequest.onsuccess = () => {
+        const conflicted = new Set<string>();
+        for (const row of existingRequest.result as Array<Record<string, unknown>>) {
+          if (row['metadataConflict'] === true && typeof row['infohash'] === 'string') {
+            conflicted.add(row['infohash']);
           }
         }
-      }
-      markProfilesRecoveryObservedInTx(tx, [...observed]);
-      setCursorInTx(tx, cursor);
-      recordRecoveryBoundaryInTx(tx);
-      applied = true;
-      appliedCursor = cursor;
-    };
+        // Replacement: clear every syncable store, then write the snapshot.
+        for (const name of EXPORT_STORES) {
+          tx.objectStore(name).clear();
+        }
+        for (const [name, rows] of Object.entries(response.snapshot)) {
+          if (!EXPORT_STORES.includes(name)) {
+            continue; // unknown store: schema drift, skip (never fail sync over it)
+          }
+          const os = tx.objectStore(name);
+          for (const row of rows) {
+            os.put(
+              name === 'torrents' &&
+                row['metadataConflict'] !== true &&
+                typeof row['infohash'] === 'string' &&
+                conflicted.has(row['infohash'])
+                ? { ...row, metadataConflict: true }
+                : row,
+            );
+          }
+        }
+        if (wipe) {
+          // Owner decision 2026-12-16 (ADR-029): a wipe bootstrap CLEARS the
+          // pending outbox - stale offline edits written before the wipe must
+          // not resurrect data the user deleted (rule-12 exception, this
+          // branch only). Ops enqueued AFTER this commit survive (the clear
+          // is deterministic for everything in the outbox at tx start).
+          tx.objectStore('outbox').clear();
+        }
+        // Wipe branch: the cursor RESETS to response.cursor (the post-wipe
+        // last_seq is the only truth after a wipe). Equal generation: the
+        // existing max() semantics keep the newer local cursor.
+        const cursor = wipe ? response.cursor : Math.max(cursorBefore, response.cursor);
+        // Rule-16 observation: tombstone / wipe-marker rows inside the snapshot
+        // mark the profile recovery-observed (the deletion was observed by this
+        // device): pre-deletion epoch-less ops stay held for explicit resolution.
+        const observed = new Set<string>();
+        const snapshotProfiles = response.snapshot['profiles'];
+        if (Array.isArray(snapshotProfiles)) {
+          for (const row of snapshotProfiles) {
+            const profileId = row['profileId'];
+            if (typeof profileId !== 'string' || profileId === '' || profileId === FAMILY_PROFILE_ID) {
+              continue;
+            }
+            if (row['deleted'] === true || row['progressHistoryWiped'] === true) {
+              observed.add(profileId);
+            }
+          }
+        }
+        markProfilesRecoveryObservedInTx(tx, [...observed]);
+        setCursorInTx(tx, cursor);
+        // The generation commits atomically with the rows/cursor it belongs
+        // to (ADR-029): an interrupted apply can never leave the generation
+        // of an unapplied snapshot behind.
+        setGenerationInTx(tx, responseGeneration);
+        recordRecoveryBoundaryInTx(tx);
+        applied = true;
+        appliedCursor = cursor;
+      };
+    });
   });
   await done(tx);
   return { applied, cursor: appliedCursor };
