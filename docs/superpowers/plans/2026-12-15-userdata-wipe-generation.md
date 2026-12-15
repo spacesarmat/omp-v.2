@@ -131,7 +131,7 @@ git commit -m "feat(userdata): bump wipe_generation on privacy wipe (ADR-029)"
 // TestResidualWindowClosedByGeneration (КЛЮЧЕВОЙ e2e, residual window PR #46):
 // 1. seedWipeTables-like push-путь: аккаунт с last_seq=3 (push'ами или seed);
 // 2. WipeUserData (gen -> 1, last_seq -> 0);
-// 3. push с Generation=1, Cursor=0, 1 op -> last_seq=4 (пост-wipe push,
+// 3. push с Generation=1, Cursor=0, 4 distinct ops -> last_seq=4 (пост-wipe push,
 //    имитация устройства C);
 // 4. Pull(ctx, account, 3, 10, 0) -> ErrFullResyncRequired  <- старый курсор
 //    3 <= last_seq 4, курсорный гейт молча прошёл бы; ловит generation;
