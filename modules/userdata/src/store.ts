@@ -677,27 +677,51 @@ export class UserDataStore {
    * Explicit user resolution of a durable hold (rule 16): 'discard' removes
    * the op; 'keep' releases the hold and marks the offline value as
    * user-saved so later conflicts are deferred to explicit resolution
-   * instead of being overwritten silently. The keep decision is BOUND to the
-   * profile generation observed at approval (`userSavedEpoch`): a later
-   * deletion + revival with a NEWER epoch re-holds the op instead of
-   * stamping it with the newer generation (CodeRabbit Major, PR #41 round
-   * 13 - that would bypass the observed-deletion check).
+   * instead of being overwritten silently.
+   *
+   * The keep decision is BOUND to the profile generation observed at approval
+   * (`userSavedEpoch`): a later deletion + revival with a NEWER epoch
+   * re-holds the op instead of stamping it with the newer generation
+   * (CodeRabbit Major, PR #41 round 13 - that would bypass the
+   * observed-deletion check). An epoch-scoped op whose generation is NOT
+   * known at approval stays held: the approval cannot be bound to a
+   * generation the user never saw, so the user decides again once the epoch
+   * is observed (CodeRabbit Major, PR #41 round 14). An approved epoch-scoped
+   * op is stamped with the approved epoch (spec rule 16 «сохранить»: the kept
+   * record is stamped with the restored profile's epoch E), including ops
+   * that already carried an epoch - a later push never re-stamps them
+   * automatically (CodeRabbit Major, PR #41 round 14).
    */
   async resolveHeldOp(opId: string, resolution: 'keep' | 'discard'): Promise<void> {
     if (resolution === 'discard') {
       await this.ackOps([opId]);
       return;
     }
-    const epoch = await this.#opProfileEpoch(opId);
-    await this.updateOutboxOp(opId, {
-      hold: undefined,
-      userSaved: true,
-      userSavedEpoch: epoch,
-    });
+    const op = await this.#getOutboxOp(opId);
+    if (op === undefined) {
+      return; // already acked
+    }
+    const profileId = op.fields['profileId'];
+    const epoch =
+      typeof profileId === 'string' && profileId !== ''
+        ? await this.getProfileDataEpoch(profileId)
+        : undefined;
+    const epochScoped = op.entity === 'progress' || op.entity === 'history';
+    if (epochScoped && epoch === undefined) {
+      return; // generation unknown: the op stays held for a new decision
+    }
+    const patch: OutboxOpPatch = { hold: undefined, userSaved: true };
+    if (epoch !== undefined) {
+      patch.userSavedEpoch = epoch;
+      if (epochScoped) {
+        patch.profileDataEpoch = epoch;
+      }
+    }
+    await this.updateOutboxOp(opId, patch);
   }
 
-  /** The op's profile data epoch at call time (undefined when unresolvable). */
-  async #opProfileEpoch(opId: string): Promise<string | undefined> {
+  /** The raw outbox op (undefined when already acked). */
+  async #getOutboxOp(opId: string): Promise<OutboxOp | undefined> {
     const db = this.database;
     const tx = db.db.transaction('outbox', 'readonly');
     const request = tx.objectStore('outbox').get(opId);
@@ -706,11 +730,7 @@ export class UserDataStore {
       request.onerror = () => reject(request.error);
     });
     await done(tx);
-    const profileId = op?.fields['profileId'];
-    if (typeof profileId !== 'string' || profileId === '') {
-      return undefined;
-    }
-    return this.getProfileDataEpoch(profileId);
+    return op;
   }
 
   /**

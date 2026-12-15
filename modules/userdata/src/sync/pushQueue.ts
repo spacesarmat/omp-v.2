@@ -159,7 +159,8 @@ function awaitingProfileEpoch(op: OutboxOp): boolean {
  * which is only known once the profile exists server-side (sync delivers
  * it) or the profile-confirmation flow sets it; until then the op stays
  * queued. Ops that already carry an epoch are NEVER re-stamped: the queued
- * value is the one confirmed with the op.
+ * value is the one confirmed with the op - EXCEPT the generation check
+ * below, which never stamps but only re-holds.
  *
  * Rule-16 guard (CodeRabbit Major, PR #41): a profile whose deletion (tombstone)
  * or wipe marker (progressHistoryWiped) this device OBSERVED is never
@@ -169,11 +170,24 @@ function awaitingProfileEpoch(op: OutboxOp): boolean {
  * Their epoch-less ops stay held in the outbox for the explicit keep/discard
  * choice; an explicitly saved op (`userSaved`, set by the resolution flow) is
  * the user's own decision and is stamped normally.
+ *
+ * A kept op whose generation changed after the approval (its bound
+ * `userSavedEpoch` differs from the profile's current epoch) is held AGAIN
+ * for a new explicit decision - whether it still awaits its epoch or already
+ * carries the approved one (CodeRabbit Major, PR #41 rounds 13-14). Newly
+ * created holds are returned so pushPending can report them on EVERY outcome
+ * path, including an empty batch (CodeRabbit Minor, PR #41 round 14).
  */
-async function stampAwaitingProfileEpochs(store: UserDataStore, ops: OutboxOp[]): Promise<void> {
-  const waiting = ops.filter(awaitingProfileEpoch);
+async function stampAwaitingProfileEpochs(
+  store: UserDataStore,
+  ops: OutboxOp[],
+): Promise<Array<{ opId: string; hold: OpHold }>> {
+  const newHolds: Array<{ opId: string; hold: OpHold }> = [];
+  const waiting = ops.filter(
+    (op) => awaitingProfileEpoch(op) || (op.userSaved === true && op.profileDataEpoch !== undefined),
+  );
   if (waiting.length === 0) {
-    return;
+    return newHolds;
   }
   const epochs = new Map<string, string | undefined>();
   for (const op of waiting) {
@@ -188,17 +202,16 @@ async function stampAwaitingProfileEpochs(store: UserDataStore, ops: OutboxOp[])
     if (epoch === undefined) {
       continue;
     }
-    if (
-      op.userSaved === true &&
-      op.userSavedEpoch !== undefined &&
-      op.userSavedEpoch !== epoch
-    ) {
-      // Generation changed AFTER the keep approval (CodeRabbit Major, PR #41
-      // round 13): stamping the newer epoch would bypass the observed-deletion
-      // check - hold the op again for a new explicit decision.
+    if (op.userSaved === true && op.userSavedEpoch !== epoch) {
+      // Generation changed AFTER/OUTSIDE the keep approval (CodeRabbit Major,
+      // PR #41 rounds 13-14): stamping the newer epoch would bypass the
+      // observed-deletion check - hold the op again for a new explicit
+      // decision. The op's epoch is NEVER re-stamped here.
       if (op.hold !== 'staleEpoch') {
         await store.updateOutboxOp(op.opId, { hold: 'staleEpoch' });
+        newHolds.push({ opId: op.opId, hold: 'staleEpoch' });
       }
+      op.hold = 'staleEpoch'; // in-memory: not pushable in this round
       continue;
     }
     if (op.userSaved !== true && (await store.isEpochStampBlocked(profileId))) {
@@ -207,6 +220,7 @@ async function stampAwaitingProfileEpochs(store: UserDataStore, ops: OutboxOp[])
     op.profileDataEpoch = epoch;
     await store.updateOutboxOp(op.opId, { profileDataEpoch: epoch });
   }
+  return newHolds;
 }
 
 /** queueOrder (persistent counter) defines replay order; createdAt breaks ties. */
@@ -230,14 +244,18 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   const all = await store.pendingOps(PUSH_SCAN_LIMIT);
   // Stamp epoch-less progress/history ops with the profile's now-known data
   // epoch BEFORE filtering, so a released epoch does not wait for the next
-  // push round (spec: «клиент выставляет epoch профиля до отправки»).
-  await stampAwaitingProfileEpochs(store, all);
+  // push round (spec: «клиент выставляет epoch профиля до отправки»). Holds
+  // created by the generation check are reported on EVERY outcome path
+  // below, including an empty batch and a network failure.
+  const stampHolds = await stampAwaitingProfileEpochs(store, all);
   const batch = all
     .filter((op) => isPushable(op, nowMs))
     .sort(byQueueOrder)
     .slice(0, batchSize);
   if (batch.length === 0) {
-    return emptyOutcome();
+    const outcome = emptyOutcome();
+    outcome.held.push(...stampHolds);
+    return outcome;
   }
 
   const cursor = await store.getCursor();
@@ -260,11 +278,13 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
     const outcome = emptyOutcome();
     outcome.pushed = ops.length;
     outcome.networkError = true;
+    outcome.held.push(...stampHolds);
     return outcome;
   }
 
   const outcome = emptyOutcome();
   outcome.pushed = ops.length;
+  outcome.held.push(...stampHolds);
   const results = new Map<string, PushResultItem>();
   for (const item of response.results) {
     results.set(item.opId, item);

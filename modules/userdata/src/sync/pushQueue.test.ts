@@ -260,6 +260,17 @@ describe('push queue (task 3.1: idempotent push)', () => {
 
   it('rejected PROFILE_DATA_STALE_EPOCH after a recovery boundary -> hold for the explicit keep/discard choice', async () => {
     await store.recordRecoveryBoundary(); // boundary = 1 (queueCounter 0 + 1)
+    // The keep approval binds to the profile generation observed at approval:
+    // the fixture carries the profile row with its epoch (CodeRabbit Major,
+    // PR #41 round 14 - a keep without a known generation stays held).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
     await store.putProgress({
       profileId: 'p1',
       mediaType: 'movie',
@@ -722,6 +733,7 @@ describe('push queue (task 3.1: idempotent push)', () => {
       entityKey: '["p1","movie",1,0,0]',
       fields: PROGRESS_FIELDS,
       userSaved: true, // explicit keep/discard resolution happened
+      userSavedEpoch: 'epoch-2', // approval bound to the observed generation
     });
     api.respondWith = (req) => allApplied(req, 1);
 
@@ -736,7 +748,10 @@ describe('push queue (task 3.1: idempotent push)', () => {
     // generation observed at approval (userSavedEpoch). When a later deletion
     // + revival changes the epoch BEFORE the op is pushed, stamping the newer
     // epoch would bypass the observed-deletion check - the op must be held
-    // again for a new explicit decision instead.
+    // again for a new explicit decision instead. The approval ALSO stamps the
+    // op with the approved epoch (round 14: «сохранить» stamps E), and the
+    // re-hold guard catches the generation change on both epoch-less and
+    // stamped kept ops.
     await putRow(store, 'profiles', {
       profileId: 'p1',
       kind: 'adult',
@@ -752,7 +767,9 @@ describe('push queue (task 3.1: idempotent push)', () => {
       fields: PROGRESS_FIELDS,
     });
     await store.resolveHeldOp('op-1', 'keep'); // approval at generation epoch-1
-    expect((await readAll<OutboxOp>(store, 'outbox'))[0]?.userSavedEpoch).toBe('epoch-1');
+    const afterKeep = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(afterKeep.userSavedEpoch).toBe('epoch-1');
+    expect(afterKeep.profileDataEpoch).toBe('epoch-1'); // approval stamps the epoch
 
     // A revival with a NEWER generation arrives before the push.
     await putRow(store, 'profiles', {
@@ -770,8 +787,9 @@ describe('push queue (task 3.1: idempotent push)', () => {
     expect(outcome.pushed).toBe(0);
     expect(api.pushCalls).toHaveLength(0); // never stamped with epoch-2
     const op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
-    expect(op.profileDataEpoch).toBeUndefined();
+    expect(op.profileDataEpoch).toBe('epoch-1'); // keeps the approved epoch, never rebased
     expect(op.hold).toBe('staleEpoch'); // held again for a new decision
+    expect(outcome.held).toEqual([{ opId: 'op-1', hold: 'staleEpoch' }]);
 
     // The user keeps again: the decision re-binds to epoch-2 and pushes.
     await store.resolveHeldOp('op-1', 'keep');
@@ -779,6 +797,194 @@ describe('push queue (task 3.1: idempotent push)', () => {
     const outcome2 = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
     expect(outcome2.applied).toEqual(['op-1']);
     expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-2');
+  });
+
+  it('keep with no known profile epoch stays held: the approval does not survive a later generation change', async () => {
+    // CodeRabbit Major, PR #41 round 14: a keep approval cannot be bound to a
+    // generation the user never saw - the op stays held until the epoch is
+    // observed and the user decides again.
+    await store.markProfileRecoveryObserved('p1'); // deletion observed
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    // No profile row: the generation is unknown.
+    const unknown = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(unknown.pushed).toBe(0);
+    await store.resolveHeldOp('op-1', 'keep'); // approval without a known epoch
+    const op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.userSaved).toBeUndefined(); // the approval did NOT take effect
+    expect(op.userSavedEpoch).toBeUndefined();
+
+    // The generation arrives later (revival) - the stale approval must not
+    // stamp the op with it (deletion was observed -> stamp blocked).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+    const after = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(after.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect((await readAll<OutboxOp>(store, 'outbox'))[0]?.profileDataEpoch).toBeUndefined();
+
+    // The user decides again WITH the generation known: bound, stamped, pushed.
+    await store.resolveHeldOp('op-1', 'keep');
+    const kept = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(kept.userSavedEpoch).toBe('epoch-2');
+    expect(kept.profileDataEpoch).toBe('epoch-2');
+    const done = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(done.applied).toEqual(['op-1']);
+    expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-2');
+  });
+
+  it('explicit keep stamps the restored epoch onto ops that already carry one (progress AND history)', async () => {
+    // CodeRabbit Major, PR #41 round 14: a kept op carrying E1 must be
+    // stamped with the restored epoch E2 at approval - otherwise the next
+    // push sends E1 again (awaitingProfileEpoch only accepts epoch-less ops).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+      profileDataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'history',
+      entityKey: 'evt-1',
+      fields: {
+        eventId: 'evt-1',
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        startedAt: 1,
+        deviceId: 'dev-1',
+      },
+      profileDataEpoch: 'epoch-1',
+    });
+    api.respondWith = (req) => ({
+      results: req.ops.map((op) => ({
+        opId: op.opId,
+        status: 'rejected' as const,
+        code: 'PROFILE_DATA_STALE_EPOCH',
+      })),
+      cursor: 0,
+    });
+    const held = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(held.held).toHaveLength(2);
+
+    // The restored generation arrives.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.resolveHeldOp('op-1', 'keep');
+    await store.resolveHeldOp('op-2', 'keep');
+    for (const op of await readAll<OutboxOp>(store, 'outbox')) {
+      expect(op.userSavedEpoch).toBe('epoch-2');
+      expect(op.profileDataEpoch).toBe('epoch-2'); // stamped at approval
+      expect(op.hold).toBeUndefined();
+    }
+    api.respondWith = (req) => allApplied(req, 2);
+    const done = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(done.applied).toEqual(['op-1', 'op-2']);
+    for (const wire of api.pushCalls[1]!.ops) {
+      expect(wire.profileDataEpoch).toBe('epoch-2');
+    }
+  });
+
+  it('a generation-check re-hold is reported even when nothing is pushable', async () => {
+    // CodeRabbit Minor, PR #41 round 14: the re-hold persisted during stamping
+    // must appear in PushOutcome.held on EVERY path - including an empty batch.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // bound + stamped epoch-1
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect(outcome.held).toEqual([{ opId: 'op-1', hold: 'staleEpoch' }]);
+  });
+
+  it('a generation-check re-hold survives a network-failure outcome', async () => {
+    // CodeRabbit Minor, PR #41 round 14: newly created stamping holds are
+    // preserved across every outcome path, including a network failure.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // bound + stamped epoch-1
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",7]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 7, addedAt: 5 },
+    });
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    api.failWith = new Error('network down');
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.networkError).toBe(true);
+    expect(outcome.pushed).toBe(1); // the watchlist op went on the wire
+    expect(outcome.held).toEqual([{ opId: 'op-1', hold: 'staleEpoch' }]);
   });
 
   it('a restored profile row that still carries the wipe marker blocks auto-stamping', async () => {
