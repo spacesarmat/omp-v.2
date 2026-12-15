@@ -37,6 +37,13 @@ import {
 } from './types.js';
 
 const CURSOR_META_KEY = 'syncCursor';
+/**
+ * Last wipe_generation observed by this device (ADR-029): server state stored
+ * device-local next to the cursor; the client sends it with every push/pull
+ * and the server rejects a mismatch with FULL_RESYNC_REQUIRED. Missing == 0
+ * (backward-compat convention: pre-generation accounts carry generation 0).
+ */
+const GENERATION_META_KEY = 'syncGeneration';
 const SYNC_STATE_META_KEY = 'syncState';
 const REJECTED_LOG_META_KEY = 'rejectedLog';
 /**
@@ -396,6 +403,37 @@ export function readCursorInTx(
   onValue: (cursor: number) => void,
 ): void {
   const request = tx.objectStore('meta').get(CURSOR_META_KEY);
+  request.onsuccess = () => {
+    const row = request.result as { key: string; value?: unknown } | undefined;
+    onValue(typeof row?.value === 'number' ? row.value : 0);
+  };
+}
+
+/**
+ * Writes the wipe generation inside the caller's transaction (the transaction
+ * MUST include the 'meta' store). Used by the bootstrap application, which
+ * commits the generation atomically with the snapshot and cursor it applies
+ * (ADR-029): an interrupted apply must never leave the generation of an
+ * unapplied snapshot behind.
+ */
+export function setGenerationInTx(tx: IDBTransaction, generation: number): void {
+  tx.objectStore('meta').put({ key: GENERATION_META_KEY, value: generation });
+}
+
+/**
+ * Reads the wipe generation INSIDE the caller's transaction and hands it to
+ * `onValue` from the request callback (chain further requests from that
+ * callback to keep the transaction alive). Used to compare a bootstrap
+ * response's generation against the stored one atomically with the
+ * replacement, so a wipe snapshot (a DIFFERENT generation, possibly a lower
+ * cursor) is applied instead of being rejected by the stale-cursor guard
+ * (ADR-029; CodeRabbit Major, PR #47).
+ */
+export function readGenerationInTx(
+  tx: IDBTransaction,
+  onValue: (generation: number) => void,
+): void {
+  const request = tx.objectStore('meta').get(GENERATION_META_KEY);
   request.onsuccess = () => {
     const row = request.result as { key: string; value?: unknown } | undefined;
     onValue(typeof row?.value === 'number' ? row.value : 0);
@@ -1087,6 +1125,34 @@ export class UserDataStore {
     const db = this.database;
     const tx = db.db.transaction('meta', 'readwrite');
     tx.objectStore('meta').put({ key: CURSOR_META_KEY, value: seq });
+    await done(tx);
+  }
+
+  /**
+   * Last wipe_generation observed by this device (ADR-029, device-local
+   * server state next to the cursor). The sync flows send it with every
+   * push/pull; a bootstrap/pull response moves it (atomically with the
+   * cursor), a push response never does (the gate guarantees request ==
+   * response; persisting it without the applied snapshot would mask a wipe).
+   */
+  async getGeneration(): Promise<number> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(GENERATION_META_KEY);
+    const record = await new Promise<{ key: string; value: number } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () => resolve(request.result as { key: string; value: number } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    return record?.value ?? 0;
+  }
+
+  async setGeneration(generation: number): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put({ key: GENERATION_META_KEY, value: generation });
     await done(tx);
   }
 
