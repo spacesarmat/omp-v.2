@@ -97,6 +97,27 @@ query-параметр `generation` в `GET /v1/sync/pull`).
    внутри advisory-lock аккаунта (сериализуется с wipe), pull — внутри
    REPEATABLE READ snapshot страницы; concurrent wipe не может рассинхронить
    гейт и данные.
+7. **Клиентская часть** (follow-up, ветка `feat/phase4-followup-
+   client-generation`): generation хранится в meta-ключе `syncGeneration`
+   рядом с `syncCursor` (миграция не нужна - meta открытый KV), персистится
+   атомарно с курсором (каждая pull-страница и bootstrap) и шлётся в push
+   body и pull query. Wipe-ветка bootstrap (generation != сохранённой):
+   snapshot заменяет всё, курсор СБРАСЫВАЕТСЯ на `response.cursor`
+   (post-wipe `last_seq` - единственный truth после wipe; stale-guard
+   `response.cursor < cursorBefore` к wipe-ветке НЕ применяется - иначе
+   цикл 409 бесконечен, CodeRabbit Major PR #47), pending outbox
+   очищается ЦЕЛИКОМ (решение владельца 2026-12-16: stale оффлайн-правки
+   не должны воскрешать удалённые пользователем данные - исключение
+   правила 12 только для wipe-ветки; обычный bootstrap outbox не трогает).
+   Push 409 - resync-сигнал, не сетевая ошибка: op'ы не получают
+   attempts/backoff-инфляцию (`resyncRequired` в outcome).
+   Привязка generation на клиенте (Greptile P1 + CodeRabbit Major,
+   PR #48): apply pull-страницы и bootstrap перечитывает сохранённую
+   generation первой и отклоняет ответ нетронутым, если она сместилась,
+   пока запрос был в полёте (superseded -> повтор под свежей
+   generation); подлинный wipe И server-backup restore внутри одного
+   неконкурирующего раунда применяются как прежде. Push читает batch,
+   cursor и generation одной store-транзакцией (`readPushSnapshot`).
 
 ## Consequences
 
@@ -109,8 +130,9 @@ query-параметр `generation` в `GET /v1/sync/pull`).
 
 **Отрицательно / риски:**
 - клиентская часть (хранение и отправка `generation` в `modules/userdata`) —
-  отдельный follow-up PR: до него клиенты остаются в backward-compat режиме
-  (0 до первого wipe, сигнал после);
+  реализована follow-up'ом (ветка `feat/phase4-followup-client-generation`):
+  до его merge клиенты остаются в backward-compat режиме (0 до первого
+  wipe, сигнал после);
 - восстановление БД из бэкапа со старым `wipe_generation` при более свежих
   клиентах даст «будущую» generation -> 409 -> bootstrap (принято: recovery
   через bootstrap всегда доступен).
@@ -131,9 +153,12 @@ query-параметр `generation` в `GET /v1/sync/pull`).
   `generation` в `handlePull` (handler.go); тесты `generation_test.go`
   (bump-семантика, residual-window e2e, stale-generation reject,
   backward-compat, HTTP-параметр).
-- Клиент (`modules/userdata`): хранение generation рядом с курсором и
-  отправка в push/pull — отдельная задача (follow-up); обработка 409 ->
-  bootstrap уже реализована (`isFullResyncRequired`).
+- Клиент (`modules/userdata`, follow-up): хранение generation (meta-ключ
+  `syncGeneration`, `getGeneration`/`setGeneration` + in-tx хелперы),
+  отправка в push body и pull query, персист с курсором на каждой
+  pull-странице; wipe-ветка bootstrap (cursor reset + clear outbox в одной
+  транзакции - решение владельца 2026-12-16); push 409 -> `resyncRequired`
+  без backoff-инфляции op'ов.
 
 ## Открытые вопросы
 

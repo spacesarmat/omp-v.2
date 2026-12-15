@@ -8,6 +8,7 @@
 
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it, vi } from 'vitest';
+import { UserDataError } from '../errors.js';
 import { UserDataStore } from '../store.js';
 import type { OutboxOp, SyncApi, WatchlistItem } from '../types.js';
 import { SyncEngine } from './engine.js';
@@ -70,7 +71,7 @@ describe('SyncEngine (task 3.4: triggers)', () => {
     store = await setupStore();
     api = {
       push: (req) => server.push(req),
-      pull: (cursor, limit) => server.pull(cursor, limit),
+      pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
       bootstrap: () => server.bootstrap(),
     };
   }
@@ -86,6 +87,7 @@ describe('SyncEngine (task 3.4: triggers)', () => {
     await server.push({
       deviceId: 'dev-b',
       cursor: 0,
+      generation: 0,
       ops: [
         {
           opId: 'seed-1',
@@ -176,11 +178,11 @@ describe('SyncEngine (task 3.4: triggers)', () => {
         }
         return server.push(req);
       },
-      async pull(cursor, limit) {
+      async pull(cursor, limit, generation) {
         if (transportDown) {
           throw new Error('network down');
         }
-        return server.pull(cursor, limit);
+        return server.pull(cursor, limit, generation);
       },
       bootstrap: () => server.bootstrap(),
     };
@@ -207,17 +209,53 @@ describe('SyncEngine (task 3.4: triggers)', () => {
     expect(await store.getCursor()).toBe(1);
   });
 
+  // Wipe generation (ADR-029): a push 409 is a resync signal, not a network
+  // failure - the round is marked NOT ok, but the pull phase still runs (that
+  // is where the bootstrap recovery happens in the same round).
+  it('a push 409 resync signal fails the round but the pull phase still runs', async () => {
+    await fresh();
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: watchlistKey('p1', 1),
+      fields: watchlistRow('p1', 1, 10),
+    });
+    let pushFailed = true;
+    const resyncApi: SyncApi = {
+      async push(req) {
+        if (pushFailed) {
+          pushFailed = false;
+          throw new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');
+        }
+        return server.push(req);
+      },
+      pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
+      bootstrap: () => server.bootstrap(),
+    };
+    const engine = createEngine(resyncApi);
+
+    const result = await engine.syncOnce('manual');
+
+    expect(result.ok).toBe(false);
+    expect(result.push?.resyncRequired).toBe(true);
+    expect(result.push?.networkError).toBe(false);
+    // The pull phase RAN after the push 409: the bootstrap recovery happens
+    // there (the same round's pull gates with 409 too and bootstraps).
+    expect(result.pull).not.toBeNull();
+    // The op stays pending for the next round (with the refreshed generation).
+    expect(await readAll<OutboxOp>(store, 'outbox')).toHaveLength(1);
+  });
+
   it('while started, a failed sync is retried after backoffMs', async () => {
     await fresh();
     let pullAttempts = 0;
     const flakyApi: SyncApi = {
       push: (req) => server.push(req),
-      async pull(cursor, limit) {
+      async pull(cursor, limit, generation) {
         pullAttempts += 1;
         if (pullAttempts === 1) {
           throw new Error('transient');
         }
-        return server.pull(cursor, limit);
+        return server.pull(cursor, limit, generation);
       },
       bootstrap: () => server.bootstrap(),
     };

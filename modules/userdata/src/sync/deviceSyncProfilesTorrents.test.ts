@@ -166,7 +166,7 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     await store.init('acc1');
     const api: SyncApi = {
       push: (req) => server.push(req),
-      pull: (cursor, limit) => server.pull(cursor, limit),
+      pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
       bootstrap: () => server.bootstrap(),
     };
     return { store, api, deviceId };
@@ -281,6 +281,7 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     const resp = await server.push({
       deviceId: 'dev-x',
       cursor: 0,
+      generation: 0,
       ops: [
         { opId: 'fam-1', entity: 'profile', entityKey: FAMILY_PROFILE_ID, fields: familyFields },
       ],

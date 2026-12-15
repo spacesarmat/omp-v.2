@@ -1,6 +1,13 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { mergePendingTombstoneCleanupInTx, recordAppliedWipeEpochsInTx, UserDataStore } from './store.js';
+import {
+  mergePendingTombstoneCleanupInTx,
+  readGenerationInTx,
+  recordAppliedWipeEpochsInTx,
+  setCursorInTx,
+  setGenerationInTx,
+  UserDataStore,
+} from './store.js';
 import type { UserDataDatabase } from './database.js';
 import type { HistoryEvent, OutboxOp, Progress } from './types.js';
 
@@ -136,6 +143,60 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
     expect(await store.getCursor()).toBe(42);
     await store.setCursor(7);
     expect(await store.getCursor()).toBe(7);
+  });
+
+  // Wipe generation (ADR-029): device-local server state stored next to the
+  // cursor; missing == 0 (backward-compat convention).
+  it('generation round-trips through meta and defaults to 0', async () => {
+    expect(await store.getGeneration()).toBe(0);
+    await store.setGeneration(5);
+    expect(await store.getGeneration()).toBe(5);
+    await store.setGeneration(0);
+    expect(await store.getGeneration()).toBe(0);
+  });
+
+  // Atomic push snapshot (Greptile P1, PR #48): the outbox, cursor and wipe
+  // generation of ONE push round are read in a SINGLE transaction, so a wipe
+  // committed by another sync consumer can never interleave with the batch.
+  it('readPushSnapshot returns the ops, cursor and generation together', async () => {
+    const empty = await store.readPushSnapshot(10);
+    expect(empty.ops).toEqual([]);
+    expect(empty.cursor).toBe(0);
+    expect(empty.generation).toBe(0);
+
+    await store.setCursor(5);
+    await store.setGeneration(2);
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 8, addedAt: 11 },
+    });
+
+    const snap = await store.readPushSnapshot(10);
+    expect(snap.cursor).toBe(5);
+    expect(snap.generation).toBe(2);
+    expect(snap.ops).toHaveLength(1);
+    expect(snap.ops[0]!.entityKey).toBe('["p1","movie",8]');
+  });
+
+  it('setGenerationInTx/readGenerationInTx commit atomically with the cursor', async () => {
+    // The pull/bootstrap apply writes cursor AND generation in ONE transaction:
+    // an interrupted apply must never leave the generation of an unapplied
+    // snapshot behind. The in-tx read sees the committed value; the in-tx
+    // writes are visible only after commit.
+    await store.setCursor(11);
+    await store.setGeneration(2);
+    const tx = store.database.db.transaction(['meta'], 'readwrite');
+    const seen: number[] = [];
+    readGenerationInTx(tx, (generation) => {
+      seen.push(generation);
+      setCursorInTx(tx, 20);
+      setGenerationInTx(tx, 3);
+    });
+    await txDone(tx);
+    expect(seen).toEqual([2]); // in-tx read: the committed value
+    expect(await store.getCursor()).toBe(20);
+    expect(await store.getGeneration()).toBe(3);
   });
 
   it('putProgress before init() is rejected with a clear error', async () => {

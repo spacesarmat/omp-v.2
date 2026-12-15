@@ -24,11 +24,17 @@ import type {
 import { pullPending } from './pull.js';
 
 interface FakeSyncApi extends SyncApi {
-  pullCalls: Array<{ cursor: number; limit: number }>;
+  pullCalls: Array<{ cursor: number; limit: number; generation: number }>;
   pullResponses: PullResponse[];
   pullError: Error | null;
   bootstrapCalls: number;
   bootstrapResponse: BootstrapResponse;
+  /** Queue taking precedence over `bootstrapResponse`, one entry per call. */
+  bootstrapResponses: BootstrapResponse[];
+  /** Runs INSIDE the pull request, before the response is returned. */
+  onPullCall: ((callIndex: number) => Promise<void>) | null;
+  /** Runs INSIDE the bootstrap request, before the response is returned. */
+  onBootstrapCall: ((callIndex: number) => Promise<void>) | null;
 }
 
 function createFakeApi(): FakeSyncApi {
@@ -38,14 +44,20 @@ function createFakeApi(): FakeSyncApi {
     pullError: null,
     bootstrapCalls: 0,
     bootstrapResponse: { snapshot: {}, cursor: 0 },
+    bootstrapResponses: [],
+    onPullCall: null,
+    onBootstrapCall: null,
     async push(): Promise<PushResponse> {
       throw new Error('push is not used by task 3.2');
     },
-    async pull(cursor: number, limit: number): Promise<PullResponse> {
-      api.pullCalls.push({ cursor, limit });
+    async pull(cursor: number, limit: number, generation: number): Promise<PullResponse> {
+      api.pullCalls.push({ cursor, limit, generation });
       if (api.pullError !== null) {
         throw api.pullError;
       }
+      // Concurrent-commit simulation: the hook runs while the request is in
+      // flight, before the (possibly stale) response is delivered.
+      await api.onPullCall?.(api.pullCalls.length - 1);
       const next = api.pullResponses.shift();
       if (next === undefined) {
         // The server AT the current cursor answers with an empty terminal
@@ -55,8 +67,10 @@ function createFakeApi(): FakeSyncApi {
       return next;
     },
     async bootstrap(): Promise<BootstrapResponse> {
+      const callIndex = api.bootstrapCalls;
       api.bootstrapCalls += 1;
-      return api.bootstrapResponse;
+      await api.onBootstrapCall?.(callIndex);
+      return api.bootstrapResponses.shift() ?? api.bootstrapResponse;
     },
   };
   return api;
@@ -155,7 +169,38 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     const rows = await readAll<WatchlistItem>(store, 'watchlist');
     expect(rows.map((r) => r.tmdbId)).toEqual([1, 2]);
     expect(await store.getCursor()).toBe(2);
-    expect(api.pullCalls).toEqual([{ cursor: 0, limit: 200 }]);
+    expect(api.pullCalls).toEqual([{ cursor: 0, limit: 200, generation: 0 }]);
+  });
+
+  // Wipe generation (ADR-029): every pull carries the stored generation and
+  // the applied page persists the response's generation (missing == 0, the
+  // backward-compat convention).
+  it('pullPending sends the stored generation with every pull', async () => {
+    await store.setGeneration(3);
+    api.pullResponses = [{ changes: [], nextCursor: 0, hasMore: false }];
+
+    await pullPending(api, store);
+
+    expect(api.pullCalls).toEqual([{ cursor: 0, limit: 200, generation: 3 }]);
+  });
+
+  it('applied page persists the response generation', async () => {
+    api.pullResponses = [
+      { changes: [watchlistChange(1, 10, 1)], nextCursor: 1, hasMore: false, generation: 7 },
+    ];
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.cursor).toBe(1);
+    expect(await store.getGeneration()).toBe(7);
+  });
+
+  it('response without generation is tolerated: stored generation stays 0', async () => {
+    api.pullResponses = [{ changes: [], nextCursor: 0, hasMore: false }];
+
+    await pullPending(api, store);
+
+    expect(await store.getGeneration()).toBe(0);
   });
 
   it('duplicate seq is idempotent: re-applying the same page changes nothing', async () => {
@@ -215,9 +260,9 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(outcome.applied).toBe(3);
     expect(outcome.cursor).toBe(3);
     expect(api.pullCalls).toEqual([
-      { cursor: 0, limit: 50 },
-      { cursor: 1, limit: 50 },
-      { cursor: 2, limit: 50 },
+      { cursor: 0, limit: 50, generation: 0 },
+      { cursor: 1, limit: 50, generation: 0 },
+      { cursor: 2, limit: 50, generation: 0 },
     ]);
     expect(await readAll(store, 'watchlist')).toHaveLength(3);
   });
@@ -347,6 +392,255 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(await readAll(store, 'watchlist')).toHaveLength(1);
     const state = await store.getSyncState();
     expect(state.recoveryBoundaries).toEqual([1]); // queueCounter 0 + 1
+  });
+
+  // ---- Wipe generation (ADR-029): a bootstrap whose generation DIFFERS
+  // from the stored one is a WIPE: the snapshot is applied with a cursor
+  // RESET (the stale-snapshot guard must not reject it - CodeRabbit Major,
+  // PR #47) and the pending outbox is CLEARED (owner decision 2026-12-16:
+  // stale offline edits must not resurrect data the user deleted; a rule-12
+  // exception for the wipe branch only).
+
+  it('wipe bootstrap (generation mismatch) applies with a cursor RESET and clears the outbox', async () => {
+    // Local state: cursor 7, a syncable row and a pending op (offline edits
+    // written before the wipe).
+    await store.setCursor(7);
+    await putRow(store, 'watchlist', watchlistRow(7, 10));
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: watchlistRow(8, 11),
+    });
+
+    // The server wiped: generation 0 -> 1, last_seq reset to 0. Pull gates
+    // with 409; bootstrap carries the post-wipe snapshot.
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');
+    api.bootstrapResponse = { snapshot: {}, cursor: 0, generation: 1 };
+
+    const outcome = await pullPending(api, store);
+
+    // KEY regression: the stale-snapshot guard must NOT reject the post-wipe
+    // bootstrap (cursor 0 < local 7) - otherwise the 409 cycle never ends.
+    expect(outcome.resynced).toBe(true);
+    expect(outcome.cursor).toBe(0); // RESET to response.cursor, not max(7, 0)
+    expect(await store.getCursor()).toBe(0);
+    expect(await store.getGeneration()).toBe(1);
+    // The snapshot replaces everything: the pre-wipe row is gone.
+    expect(await readAll(store, 'watchlist')).toHaveLength(0);
+    // Owner decision 2026-12-16: the wipe clears the pending outbox.
+    expect(await readAll<OutboxOp>(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('wipe bootstrap applies a snapshot from other devices with its own cursor', async () => {
+    await store.setCursor(7);
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [watchlistRow(42, 5)] },
+      cursor: 5,
+      generation: 1,
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    expect(outcome.cursor).toBe(5); // response.cursor, not max(7, 5)
+    expect(await store.getCursor()).toBe(5);
+    expect(await store.getGeneration()).toBe(1);
+    expect((await readAll<WatchlistItem>(store, 'watchlist')).map((r) => r.tmdbId)).toEqual([42]);
+  });
+
+  it('equal generation + stale cursor is still rejected (PR #41 regression)', async () => {
+    // A bootstrap with the SAME generation never resets the cursor: the
+    // stale-snapshot guard keeps rejecting it untouched.
+    await store.setGeneration(2);
+    await store.setCursor(9);
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'cursor below retained_seq');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [watchlistRow(42, 5)] },
+      cursor: 3,
+      generation: 2, // equal -> NOT a wipe
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(false);
+    expect(outcome.cursor).toBe(9); // the committed cursor is unchanged
+    expect(await store.getCursor()).toBe(9);
+    expect(await readAll(store, 'watchlist')).toHaveLength(0); // nothing replaced
+    expect(await store.getGeneration()).toBe(2);
+  });
+
+  it('equal-generation bootstrap keeps the outbox (rule 12) and the max() cursor', async () => {
+    await store.setGeneration(1);
+    await store.setCursor(4);
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: watchlistRow(8, 11),
+    });
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'stale cursor');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [watchlistRow(42, 5)] },
+      cursor: 6,
+      generation: 1, // equal -> not a wipe
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    expect(outcome.cursor).toBe(6); // max(4, 6) - the equal branch keeps max()
+    expect(await readAll<OutboxOp>(store, 'outbox')).toHaveLength(1); // rule 12
+    expect(await store.getGeneration()).toBe(1);
+  });
+
+  // Generation binding (Greptile P1 + CodeRabbit Major, PR #48): a response is
+  // valid only for the generation the run SENT. A generation change committed
+  // by another sync consumer while the request was in flight SUPERSEDES the
+  // response: it is rejected untouched - no rows, no cursor/generation
+  // rollback, no outbox clear - and the run retries under the fresh
+  // generation. Genuine changes within one uncontended run (wipe AND
+  // server-backup restore) still apply.
+
+  it('page superseded by a concurrent wipe: rejected untouched, pull restarts under the fresh generation', async () => {
+    await store.setCursor(4);
+    // Another sync consumer commits the wipe while our pull is in flight.
+    api.onPullCall = async () => {
+      await store.setGeneration(1);
+      await store.setCursor(0);
+    };
+    api.pullResponses = [
+      // Stale PRE-wipe page: built before the wipe, delivered after it.
+      { changes: [watchlistChange(1, 10, 5)], nextCursor: 5, hasMore: false, generation: 0 },
+      // The restart under the fresh generation lands on the terminal page.
+      { changes: [], nextCursor: 0, hasMore: false, generation: 1 },
+    ];
+
+    const outcome = await pullPending(api, store);
+
+    // The stale page left NO trace: no resurrected row, no rolled-back
+    // generation, no cursor regression.
+    expect(await readAll<WatchlistItem>(store, 'watchlist')).toHaveLength(0);
+    expect(await store.getGeneration()).toBe(1);
+    expect(await store.getCursor()).toBe(0);
+    expect(api.pullCalls).toEqual([
+      { cursor: 4, limit: 200, generation: 0 },
+      { cursor: 0, limit: 200, generation: 1 },
+    ]);
+    expect(outcome.applied).toBe(0);
+  });
+
+  it('superseded restart pulls under the transaction pair, not a later generation re-read', async () => {
+    await store.setCursor(4);
+    let firstCall = true;
+    api.onPullCall = async () => {
+      if (!firstCall) {
+        return;
+      }
+      firstCall = false;
+      // Another consumer commits the wipe while the first pull is in flight.
+      await store.setGeneration(1);
+      await store.setCursor(0);
+    };
+    api.pullResponses = [
+      // Stale PRE-wipe page: built before the wipe, delivered after it.
+      { changes: [watchlistChange(1, 10, 5)], nextCursor: 5, hasMore: false, generation: 0 },
+      // Terminal page under generation 2 (server contract: a response carries
+      // the generation of the request it answers).
+      { changes: [], nextCursor: 0, hasMore: false, generation: 2 },
+    ];
+    // Greptile P1 (PR #48 round 2): a SECOND generation change lands exactly
+    // when the restart re-reads the generation. The restart must reuse the
+    // (cursor, generation) pair read by the SAME transaction that rejected the
+    // page - re-reading the generation separately pairs the transaction's
+    // stale cursor with the newer generation, and once other devices raise the
+    // server cursor past it, both server gates pass and the changes in between
+    // are skipped permanently.
+    const originalGetGeneration = store.getGeneration.bind(store);
+    let generationReads = 0;
+    store.getGeneration = async (): Promise<number> => {
+      generationReads += 1;
+      if (generationReads === 2) {
+        await store.setGeneration(2); // the second change commits HERE
+        return 2;
+      }
+      return originalGetGeneration();
+    };
+
+    const outcome = await pullPending(api, store);
+
+    // Round 2 pulls under the transaction pair (cursor 0, generation 1) - NOT
+    // the separately re-read generation 2; the terminal response persists
+    // generation 2 atomically with the cursor.
+    expect(api.pullCalls).toEqual([
+      { cursor: 4, limit: 200, generation: 0 },
+      { cursor: 0, limit: 200, generation: 1 },
+    ]);
+    expect(await readAll<WatchlistItem>(store, 'watchlist')).toHaveLength(0);
+    expect(await store.getGeneration()).toBe(2);
+    expect(await store.getCursor()).toBe(0);
+    expect(outcome.applied).toBe(0);
+  });
+
+  it('bootstrap superseded by a concurrent wipe: rejected untouched, the retry applies the post-wipe state and keeps post-wipe ops', async () => {
+    await store.setCursor(4);
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');
+    // Another consumer commits the wipe, its recovery (cursor 10) and a fresh
+    // offline edit while THIS run's bootstrap request is in flight.
+    api.onBootstrapCall = async (callIndex) => {
+      if (callIndex === 0) {
+        await store.setGeneration(1);
+        await store.setCursor(10);
+        await store.enqueue({
+          entity: 'watchlist',
+          entityKey: '["p1","movie",9]',
+          fields: watchlistRow(9, 12),
+        });
+      }
+    };
+    api.bootstrapResponses = [
+      // In-flight response: PRE-wipe snapshot, built before the wipe.
+      { snapshot: { watchlist: [watchlistRow(42, 5)] }, cursor: 4, generation: 0 },
+      // Retry under the fresh generation: the server's current state.
+      { snapshot: { watchlist: [watchlistRow(99, 1)] }, cursor: 10, generation: 1 },
+    ];
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    expect(api.bootstrapCalls).toBe(2); // the superseded response was retried
+    // The superseded response left no trace: the pre-wipe row is absent and
+    // the post-wipe snapshot was applied instead.
+    const rows = await readAll<WatchlistItem>(store, 'watchlist');
+    expect(rows.map((r) => r.tmdbId)).toEqual([99]);
+    expect(await store.getGeneration()).toBe(1);
+    expect(await store.getCursor()).toBe(10);
+    // The post-wipe offline edit survived: a superseded response must NOT
+    // clear the outbox - the wipe branch's clear belongs to the run that
+    // actually applied the wipe.
+    expect(await readAll<OutboxOp>(store, 'outbox')).toHaveLength(1);
+  });
+
+  it('server-backup restore (generation LOWER than stored) still applies within one uncontended run', async () => {
+    // CodeRabbit Major, PR #48: the generation binding must not break a
+    // genuine recovery where the server's generation moved BACKWARDS (backup
+    // restore): stored === request generation, so the response is NOT
+    // superseded and the wipe branch accepts the older snapshot.
+    await store.setGeneration(1);
+    await store.setCursor(10);
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [watchlistRow(7, 3)] },
+      cursor: 3,
+      generation: 0, // restored PRE-wipe state
+    };
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.resynced).toBe(true);
+    expect(api.bootstrapCalls).toBe(1); // no retry: the response was valid
+    expect(await store.getGeneration()).toBe(0);
+    expect(await store.getCursor()).toBe(3); // RESET to response.cursor
+    expect((await readAll<WatchlistItem>(store, 'watchlist')).map((r) => r.tmdbId)).toEqual([7]);
   });
 
   it('pull error without resync code propagates (no silent data loss)', async () => {

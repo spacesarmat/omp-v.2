@@ -186,7 +186,12 @@ QR (ADR-021).
     (CodeRabbit PR #8 round 11);
   - `generation` в ответах push, pull и bootstrap - текущий
     `wipe_generation` аккаунта (ADR-029): клиент хранит его рядом с курсором
-    и отправляет каждым sync-запросом.
+    и отправляет каждым sync-запросом. Клиентская часть (ADR-029,
+    клиентский follow-up): generation живёт в meta-ключе `syncGeneration`
+    рядом с `syncCursor` (миграция не нужна - meta открытый KV),
+    персистится атомарно с курсором в той же транзакции (каждая
+    pull-страница и bootstrap) и шлётся в теле push и query pull; чтение
+    ответов терпимое: missing == 0.
 - `GET /v1/sync/pull?cursor=<seq>&limit=<n>&generation=<gen>`
   response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore, generation }`
   - `generation` - последний наблюдавшийся клиентом `wipe_generation`
@@ -269,7 +274,26 @@ QR (ADR-021).
     `internal/userdata`) возвращает sentinel `ErrFullResyncRequired` как
     есть и не привязывает его к коду ответа: сопоставление с HTTP 409 +
     код `FULL_RESYNC_REQUIRED` - обязанность HTTP-транспорта (handler,
-    отдельная задача); клиент проверяет код, а не статус.
+    отдельная задача); клиент проверяет код, а не статус. Клиентская
+    обработка 409 (ADR-029): 409 на push - сигнал resync, а не сетевая
+    ошибка: op'ы сохраняют состояние attempts/backoff (outcome
+    `resyncRequired`), bootstrap выполняется pull-фазой того же раунда,
+    следующий раунд пушит с обновлённой generation.
+    Клиентская привязка generation (Greptile P1 + CodeRabbit Major,
+    PR #48): страница pull или bootstrap-ответ валиден только для той
+    generation, которую раунд ОТПРАВИЛ. Если пока запрос был в полёте,
+    другой sync-консьюмер на том же устройстве изменил сохранённую
+    generation (закоммитил wipe или восстановление из бэкапа), ответ
+    SUPERSEDED: apply-транзакция перечитывает сохранённую generation
+    ПЕРВОЙ и отклоняет ответ нетронутым (без строк, без записи
+    cursor/generation, без очистки outbox); drain перезапускается со
+    свежей generation (bootstrap-retry ограничен, 3 попытки). Подлинное
+    изменение внутри одного неконкурирующего раунда - wipe И
+    server-backup restore (generation НИЖЕ сохранённой) - применяется
+    как прежде. Push-раунд читает batch, cursor и generation ОДНОЙ
+    store-транзакцией (`readPushSnapshot`), поэтому wipe между чтениями
+    не может спарить pre-wipe op'и с post-wipe generation (серверный гейт
+    сравнивает только generation и принял бы смешанный batch).
 7. Невидомая сущность или неканонический ключ -> `rejected` с кодом.
     Update-op (`intent: 'update'`, в т.ч. по умолчанию и без `baseSeq`) к
     сущности, которой нет на сервере (purged или никогда не было), ->
@@ -351,6 +375,23 @@ QR (ADR-021).
     принятый trade-off retention vs consistency (хранить deletion-запись
     вечно = нарушение retention/privacy); задокументировано как известное
     ограничение, решение owner подтверждено (вариант A).
+     Исключение - wipe-ветка bootstrap (ADR-029): bootstrap с generation,
+     ОТЛИЧАЮЩИМСЯ от сохранённой клиентом, очищает pending outbox ЦЕЛИКОМ
+     (решение владельца 2026-12-16: stale оффлайн-правки не должны
+     воскрешать данные, удалённые пользователем; исключение из правила 12
+     только для этой ветки). Обычный bootstrap (generation равен) outbox
+     не трогает. К wipe-ветке НЕ применяется stale-snapshot guard:
+     post-wipe снапшот легитимно несёт курсор ниже локального (после wipe
+     `last_seq` сброшен), поэтому курсор клиента СБРАСЫВАЕТСЯ на
+     `response.cursor` (семантика `cursorReset` секции «Контракт
+     `DELETE /v1/userdata`»), а не берётся max; generation персистится
+     атомарно со снапшотом и курсором в той же транзакции.
+     Привязка generation (PR #48): wipe-ветка срабатывает только если
+     сохранённая generation РАВНА generation, которую recovery-раунд
+     ОТПРАВИЛ (apply-транзакция перечитывает её первой). Запоздавший
+     pre-wipe ответ, для которого параллельный wipe уже закоммичен
+     (сохранённая generation сместилась), отклоняется нетронутым - без
+     замены данных и без очистки outbox (см. правило 6).
 13. Последовательные оффлайн-правки одной сущности сохраняются: клиент
     реплеит outbox в порядке создания; после применения правки (сервер
     вернул seq S) последующие pending-правки той же сущности ребейзят свой
@@ -749,8 +790,15 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
   с серверным -> 409 `FULL_RESYNC_REQUIRED` независимо от значения
   `last_seq`. Отсутствующий `generation` == 0: старые клиенты получают
   сигнал после wipe через существующий bootstrap-путь. Клиентская часть
-  (хранение и отправка `generation` в `modules/userdata`) - отдельный
-  follow-up.
+  реализована (клиентский follow-up, `modules/userdata`): generation
+  хранится в meta-ключе `syncGeneration` рядом с курсором, шлётся в push
+  body и pull query, персистится с курсором атомарно; bootstrap с
+  generation, отличным от сохранённого, - wipe-ветка: snapshot заменяет
+  всё, курсор СБРАСЫВАЕТСЯ на `response.cursor` (cursorReset), pending
+  outbox очищается (решение владельца 2026-12-16, исключение правила 12
+  для wipe-ветки); push 409 трактуется как resync-сигнал (без
+  backoff-инфляции op'ов), bootstrap выполняется pull-фазой того же
+  раунда.
 
 ## Retention и privacy
 

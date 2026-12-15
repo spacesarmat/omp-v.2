@@ -37,6 +37,13 @@ import {
 } from './types.js';
 
 const CURSOR_META_KEY = 'syncCursor';
+/**
+ * Last wipe_generation observed by this device (ADR-029): server state stored
+ * device-local next to the cursor; the client sends it with every push/pull
+ * and the server rejects a mismatch with FULL_RESYNC_REQUIRED. Missing == 0
+ * (backward-compat convention: pre-generation accounts carry generation 0).
+ */
+const GENERATION_META_KEY = 'syncGeneration';
 const SYNC_STATE_META_KEY = 'syncState';
 const REJECTED_LOG_META_KEY = 'rejectedLog';
 /**
@@ -91,6 +98,18 @@ export interface PendingTombstoneCleanup {
    * removes only its ops queued at or below ITS OWN boundary.
    */
   candidates: Record<string, TombstoneCandidateIdentity>;
+}
+
+/**
+ * One push round's view of the device state: the pending ops, the cursor and
+ * the wipe generation read IN ONE transaction (Greptile P1, PR #48). The
+ * three values a push request is built from must describe the SAME moment -
+ * see UserDataStore.readPushSnapshot.
+ */
+export interface PushSnapshot {
+  ops: OutboxOp[];
+  cursor: number;
+  generation: number;
 }
 
 function parseCandidates(value: unknown): Record<string, TombstoneCandidateIdentity> {
@@ -403,6 +422,37 @@ export function readCursorInTx(
 }
 
 /**
+ * Writes the wipe generation inside the caller's transaction (the transaction
+ * MUST include the 'meta' store). Used by the bootstrap application, which
+ * commits the generation atomically with the snapshot and cursor it applies
+ * (ADR-029): an interrupted apply must never leave the generation of an
+ * unapplied snapshot behind.
+ */
+export function setGenerationInTx(tx: IDBTransaction, generation: number): void {
+  tx.objectStore('meta').put({ key: GENERATION_META_KEY, value: generation });
+}
+
+/**
+ * Reads the wipe generation INSIDE the caller's transaction and hands it to
+ * `onValue` from the request callback (chain further requests from that
+ * callback to keep the transaction alive). Used to compare a bootstrap
+ * response's generation against the stored one atomically with the
+ * replacement, so a wipe snapshot (a DIFFERENT generation, possibly a lower
+ * cursor) is applied instead of being rejected by the stale-cursor guard
+ * (ADR-029; CodeRabbit Major, PR #47).
+ */
+export function readGenerationInTx(
+  tx: IDBTransaction,
+  onValue: (generation: number) => void,
+): void {
+  const request = tx.objectStore('meta').get(GENERATION_META_KEY);
+  request.onsuccess = () => {
+    const row = request.result as { key: string; value?: unknown } | undefined;
+    onValue(typeof row?.value === 'number' ? row.value : 0);
+  };
+}
+
+/**
  * Records a recovery boundary inside the caller's transaction (the
  * transaction MUST include the 'meta' store). Bootstrap uses this so the
  * boundary, the replaced snapshot and the cursor commit together.
@@ -579,6 +629,54 @@ export class UserDataStore {
     const tx = db.db.transaction(['outbox', 'meta'], 'readwrite');
     putOpWithQueueOrder(tx, op);
     await done(tx);
+  }
+
+  /**
+   * Reads the pending ops, the cursor and the wipe generation IN ONE
+   * transaction (Greptile P1, PR #48): the three values a push request is
+   * built from must describe the SAME moment. Separate reads would let a wipe
+   * committed by another sync consumer between them pair PRE-wipe ops with
+   * the POST-wipe cursor/generation - the server gate only compares
+   * generations, so it would accept the mixed batch and resurrect wiped rows.
+   * With one transaction the snapshot is pre-wipe OR post-wipe, never mixed:
+   * a wipe landing after the snapshot makes the server reject the batch (409
+   * FULL_RESYNC_REQUIRED) instead of applying it to the wiped account.
+   */
+  async readPushSnapshot(limit: number): Promise<PushSnapshot> {
+    const db = this.database;
+    const tx = db.db.transaction(['outbox', 'meta'], 'readonly');
+    const opsRequest = tx.objectStore('outbox').index('createdAt').getAll(null, limit);
+    const cursorRequest = tx.objectStore('meta').get(CURSOR_META_KEY);
+    const generationRequest = tx.objectStore('meta').get(GENERATION_META_KEY);
+    const snapshot = await new Promise<PushSnapshot>((resolve, reject) => {
+      let ops: OutboxOp[] | undefined;
+      let cursor: number | undefined;
+      let generation: number | undefined;
+      const settle = (): void => {
+        if (ops !== undefined && cursor !== undefined && generation !== undefined) {
+          resolve({ ops, cursor, generation });
+        }
+      };
+      opsRequest.onsuccess = () => {
+        ops = opsRequest.result as OutboxOp[];
+        settle();
+      };
+      cursorRequest.onsuccess = () => {
+        const row = cursorRequest.result as { key: string; value?: unknown } | undefined;
+        cursor = typeof row?.value === 'number' ? row.value : 0;
+        settle();
+      };
+      generationRequest.onsuccess = () => {
+        const row = generationRequest.result as { key: string; value?: unknown } | undefined;
+        generation = typeof row?.value === 'number' ? row.value : 0;
+        settle();
+      };
+      opsRequest.onerror = () => reject(opsRequest.error);
+      cursorRequest.onerror = () => reject(cursorRequest.error);
+      generationRequest.onerror = () => reject(generationRequest.error);
+    });
+    await done(tx);
+    return snapshot;
   }
 
   /** Pending ops in creation order, at most `limit`. */
@@ -1087,6 +1185,34 @@ export class UserDataStore {
     const db = this.database;
     const tx = db.db.transaction('meta', 'readwrite');
     tx.objectStore('meta').put({ key: CURSOR_META_KEY, value: seq });
+    await done(tx);
+  }
+
+  /**
+   * Last wipe_generation observed by this device (ADR-029, device-local
+   * server state next to the cursor). The sync flows send it with every
+   * push/pull; a bootstrap/pull response moves it (atomically with the
+   * cursor), a push response never does (the gate guarantees request ==
+   * response; persisting it without the applied snapshot would mask a wipe).
+   */
+  async getGeneration(): Promise<number> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(GENERATION_META_KEY);
+    const record = await new Promise<{ key: string; value: number } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () => resolve(request.result as { key: string; value: number } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    return record?.value ?? 0;
+  }
+
+  async setGeneration(generation: number): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put({ key: GENERATION_META_KEY, value: generation });
     await done(tx);
   }
 
