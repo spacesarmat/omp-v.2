@@ -1,0 +1,979 @@
+package userdata
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ---- /v1/sync/* wire contract (spec «Контракт /v1/sync/*», client
+// modules/userdata/src/types.ts is the reference shape). ----
+
+// PushRequest is the POST /v1/sync/push body.
+type PushRequest struct {
+	DeviceID string    `json:"deviceId"`
+	Cursor   int64     `json:"cursor"`
+	Ops      []PushOp  `json:"ops"`
+}
+
+// PushOp is one op in the push body (wire shape; device-local metadata is
+// stripped by the client before sending).
+type PushOp struct {
+	OpID             string         `json:"opId"`
+	Entity           string         `json:"entity"`
+	EntityKey        string         `json:"entityKey"`
+	Fields           map[string]any `json:"fields"`
+	Deleted          *bool          `json:"deleted,omitempty"`
+	Intent           string         `json:"intent,omitempty"`
+	Revive           *bool          `json:"revive,omitempty"`
+	ConsentToken     *string        `json:"consentToken,omitempty"`
+	ProfileDataEpoch *string        `json:"profileDataEpoch,omitempty"`
+	ClientTime       *int64         `json:"clientTime,omitempty"`
+	BaseSeq          *int64         `json:"baseSeq,omitempty"`
+}
+
+// PushResultItem is the per-op outcome (status: applied|conflict|rejected).
+type PushResultItem struct {
+	OpID   string         `json:"opId"`
+	Status string         `json:"status"`
+	Seq    int64          `json:"seq,omitempty"`
+	Server map[string]any `json:"server,omitempty"`
+	Code   string         `json:"code,omitempty"`
+}
+
+// PushResponse is the push response. Cursor is the informational server seq
+// at commit time - NOT a safe pull cursor (spec rule 6).
+type PushResponse struct {
+	Results []PushResultItem `json:"results"`
+	Cursor  int64            `json:"cursor"`
+}
+
+// PullChange is one delivered revision.
+type PullChange struct {
+	Entity    string         `json:"entity"`
+	EntityKey string         `json:"entityKey"`
+	Fields    map[string]any `json:"fields"`
+	Deleted   bool           `json:"deleted"`
+	Seq       int64          `json:"seq"`
+}
+
+// PullResponse is the GET /v1/sync/pull response.
+type PullResponse struct {
+	Changes    []PullChange `json:"changes"`
+	NextCursor int64        `json:"nextCursor"`
+	HasMore    bool         `json:"hasMore"`
+}
+
+// BootstrapResponse is the POST /v1/sync/bootstrap response: one
+// transactional snapshot slice (latest revision per entity key) + cursor.
+type BootstrapResponse struct {
+	Snapshot map[string][]map[string]any `json:"snapshot"`
+	Cursor   int64                       `json:"cursor"`
+}
+
+// Service limits (plan task 4.2: batch limit 200, body limit 256 KiB).
+const (
+	MaxPushOps        = 200
+	MaxPushBodyBytes  = 256 * 1024
+)
+
+// Rejection codes (spec rules; the client drops plain rejections with a
+// persisted reason log).
+const (
+	CodeEntityUnknown        = "ENTITY_UNKNOWN"
+	CodeFamilyReadOnly       = "PROFILE_FAMILY_READONLY"
+	CodeEpochRequired        = "PROFILE_DATA_EPOCH_REQUIRED"
+	CodeTombstoned           = "TOMBSTONED"
+	CodeStaleRevival         = "STALE_REVIVAL"
+)
+
+var (
+	// ErrBatchTooLarge: more ops than MaxPushOps in one push.
+	ErrBatchTooLarge = errors.New("userdata: push batch too large")
+	// ErrBodyTooLarge: serialized push payload over MaxPushBodyBytes.
+	ErrBodyTooLarge = errors.New("userdata: push body too large")
+)
+
+// Service is the server-side sync engine: seq allocation, op commit with
+// LWW/tombstone/revival gating, pull delivery and bootstrap snapshots.
+type Service struct {
+	pool *pgxpool.Pool
+}
+
+// NewService builds the sync service over a pgx pool.
+func NewService(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
+
+// ---- entity registry: wire entity <-> typed table mapping ----
+
+// fieldKind drives wire (camelCase JSON) <-> column conversions.
+type fieldKind int
+
+const (
+	kindStr fieldKind = iota // text (nullable on wire: omitted when NULL)
+	kindInt                  // integer
+	kindBool                 // boolean
+	kindTS                   // timestamptz <-> epoch-ms number
+	kindEpoch                // bigint <-> decimal string (profile data epoch)
+	kindJSON                 // jsonb <-> arbitrary JSON value
+)
+
+type wireField struct {
+	wire string   // camelCase key in fields
+	col  string   // column name
+	kind fieldKind
+}
+
+type keyPart struct {
+	wire string // wire field name reconstructed from this key column
+	col  string // key column
+	str  bool   // string part (true) or integer part (false)
+	uuid bool   // uuid key column (profile_id/id/list_id): decode as uuid.UUID
+}
+
+type entitySpec struct {
+	entity    string         // wire entity name
+	store     string         // client store name (bootstrap snapshot key)
+	table     string         // typed table
+	keys      []keyPart      // ordered key columns after account_id
+	keyJSON   bool           // entityKey is a JSON array of key parts (else bare string)
+	hasDelete bool           // table has a deleted column (tombstones)
+	fields    []wireField    // payload columns (account_id/key/seq/deleted excluded)
+	appendOK  bool           // append-only (history): insert-only, conflict on existing
+}
+
+var entitySpecs = map[string]entitySpec{
+	"profile": {
+		entity: "profile", store: "profiles", table: "profiles",
+		keys:      []keyPart{{wire: "profileId", col: "profile_id", str: true}},
+		hasDelete: true,
+		fields: []wireField{
+			{"name", "name", kindStr},
+			{"kind", "kind", kindStr},
+			{"avatar", "avatar", kindStr},
+			{"maturityRating", "maturity_rating", kindStr},
+			{"familyVisible", "family_visible", kindBool},
+			{"pinHash", "pin_hash", kindStr},
+			{"dataEpoch", "data_epoch", kindEpoch},
+			{"progressHistoryWiped", "progress_history_wiped", kindBool},
+			{"createdAt", "created_at", kindTS},
+		},
+	},
+	"progress": {
+		entity: "progress", store: "progress", table: "user_progress",
+		keys: []keyPart{
+			{wire: "profileId", col: "profile_id", str: true},
+			{wire: "mediaType", col: "media_type", str: true},
+			{wire: "tmdbId", col: "tmdb_id"},
+			{wire: "season", col: "season"},
+			{wire: "episode", col: "episode"},
+		},
+		keyJSON: true,
+		fields: []wireField{
+			{"positionMs", "position_ms", kindInt},
+			{"durationMs", "duration_ms", kindInt},
+			{"completed", "completed", kindBool},
+			{"dataEpoch", "data_epoch", kindEpoch},
+			{"updatedAt", "updated_at", kindTS},
+		},
+	},
+	"history": {
+		entity: "history", store: "history", table: "user_history",
+		keys:     []keyPart{{wire: "", col: "id", str: true}},
+		fields: []wireField{
+			{"profileId", "profile_id", kindStr},
+			{"mediaType", "media_type", kindStr},
+			{"tmdbId", "tmdb_id", kindInt},
+			{"season", "season", kindInt},
+			{"episode", "episode", kindInt},
+			{"positionMs", "position_ms", kindInt},
+			{"durationMs", "duration_ms", kindInt},
+			{"completed", "completed", kindBool},
+			{"startedAt", "started_at", kindTS},
+			{"endedAt", "ended_at", kindTS},
+			{"deviceId", "device_id", kindStr},
+			{"dataEpoch", "data_epoch", kindEpoch},
+		},
+		appendOK: true,
+	},
+	"watchlist": {
+		entity: "watchlist", store: "watchlist", table: "user_watchlist",
+		keys: []keyPart{
+			{wire: "profileId", col: "profile_id", str: true},
+			{wire: "mediaType", col: "media_type", str: true},
+			{wire: "tmdbId", col: "tmdb_id"},
+		},
+		keyJSON:   true,
+		hasDelete: true,
+		fields:    []wireField{{"addedAt", "added_at", kindTS}},
+	},
+	"favorites": {
+		entity: "favorites", store: "favorites", table: "user_favorites",
+		keys: []keyPart{
+			{wire: "profileId", col: "profile_id", str: true},
+			{wire: "mediaType", col: "media_type", str: true},
+			{wire: "tmdbId", col: "tmdb_id"},
+		},
+		keyJSON:   true,
+		hasDelete: true,
+		fields:    []wireField{{"addedAt", "added_at", kindTS}},
+	},
+	"ratings": {
+		entity: "ratings", store: "ratings", table: "user_ratings",
+		keys: []keyPart{
+			{wire: "profileId", col: "profile_id", str: true},
+			{wire: "mediaType", col: "media_type", str: true},
+			{wire: "tmdbId", col: "tmdb_id"},
+		},
+		keyJSON:   true,
+		hasDelete: true,
+		fields:    []wireField{{"value", "value", kindInt}},
+	},
+	"lists": {
+		entity: "lists", store: "lists", table: "user_lists",
+		keys:      []keyPart{{wire: "listId", col: "list_id", str: true}},
+		hasDelete: true,
+		fields: []wireField{
+			{"profileId", "profile_id", kindStr},
+			{"name", "name", kindStr},
+			{"createdAt", "created_at", kindTS},
+		},
+	},
+	"listItems": {
+		entity: "listItems", store: "listItems", table: "user_list_items",
+		keys: []keyPart{
+			{wire: "listId", col: "list_id", str: true},
+			{wire: "mediaType", col: "media_type", str: true},
+			{wire: "tmdbId", col: "tmdb_id"},
+		},
+		keyJSON:   true,
+		hasDelete: true,
+		fields:    []wireField{{"addedAt", "added_at", kindTS}},
+	},
+	"prefs": {
+		entity: "prefs", store: "prefs", table: "user_prefs",
+		keys: []keyPart{
+			{wire: "profileId", col: "profile_id", str: true},
+			{wire: "prefKey", col: "pref_key", str: true},
+		},
+		keyJSON:   true,
+		hasDelete: true,
+		fields:    []wireField{{"value", "value_json", kindJSON}},
+	},
+	"torrent": {
+		entity: "torrent", store: "torrents", table: "torrents",
+		keys:      []keyPart{{wire: "infohash", col: "infohash", str: true}},
+		hasDelete: true,
+		fields: []wireField{
+			{"title", "title", kindStr},
+			{"sizeBytes", "size_bytes", kindInt},
+			{"category", "category", kindStr},
+			{"metadataConflict", "metadata_conflict", kindBool},
+			{"addedAt", "added_at", kindTS},
+			{"lastUsedAt", "last_used_at", kindTS},
+		},
+	},
+	"torrentMediaLinks": {
+		entity: "torrentMediaLinks", store: "torrentMediaLinks", table: "torrent_media_links",
+		keys: []keyPart{
+			{wire: "infohash", col: "infohash", str: true},
+			{wire: "mediaType", col: "media_type", str: true},
+			{wire: "tmdbId", col: "tmdb_id"},
+			{wire: "season", col: "season"},
+			{wire: "episode", col: "episode"},
+		},
+		keyJSON:   true,
+		hasDelete: true,
+		fields: []wireField{
+			{"fileIndex", "file_index", kindInt},
+			{"preferred", "preferred", kindBool},
+			{"addedAt", "added_at", kindTS},
+		},
+	},
+}
+
+// init marks uuid key/payload columns so scanRow decodes them as uuid.UUID.
+func init() {
+	for name, spec := range entitySpecs {
+		for i, kp := range spec.keys {
+			if kp.col == "profile_id" || kp.col == "id" || kp.col == "list_id" {
+				spec.keys[i].uuid = true
+			}
+		}
+		entitySpecs[name] = spec
+	}
+}
+
+// pushKey parses the canonical entityKey into typed key values.
+func pushKey(spec entitySpec, entityKey string) ([]any, error) {
+	if !spec.keyJSON {
+		if len(spec.keys) != 1 {
+			return nil, fmt.Errorf("bare key with %d parts", len(spec.keys))
+		}
+		if entityKey == "" {
+			return nil, errors.New("empty entity key")
+		}
+		return []any{entityKey}, nil
+	}
+	var parts []any
+	if err := json.Unmarshal([]byte(entityKey), &parts); err != nil {
+		return nil, fmt.Errorf("entity key is not a JSON array: %w", err)
+	}
+	if len(parts) != len(spec.keys) {
+		return nil, fmt.Errorf("entity key has %d parts, want %d", len(parts), len(spec.keys))
+	}
+	return parts, nil
+}
+
+// buildEntityKey renders the canonical entityKey from typed key values.
+func buildEntityKey(spec entitySpec, values []any) string {
+	if !spec.keyJSON {
+		return fmt.Sprint(values[0])
+	}
+	parts := make([]any, 0, len(values))
+	for i, v := range values {
+		if spec.keys[i].str {
+			parts = append(parts, keyString(v))
+		} else {
+			parts = append(parts, toNum(v))
+		}
+	}
+	buf, err := json.Marshal(parts)
+	if err != nil {
+		return ""
+	}
+	return string(buf)
+}
+
+// wireValue converts a field value from the wire kind to a column value.
+func wireValue(f wireField, v any) any {
+	if v == nil {
+		switch f.kind {
+		case kindStr:
+			return nil
+		case kindEpoch:
+			return int64(1)
+		case kindJSON:
+			return []byte("null")
+		default:
+			return zeroForKind(f.kind)
+		}
+	}
+	switch f.kind {
+	case kindStr:
+		return asString(v)
+	case kindInt:
+		n, _ := v.(float64)
+		return int64(n)
+	case kindBool:
+		b, _ := v.(bool)
+		return b
+	case kindTS:
+		ms, _ := v.(float64)
+		return time.UnixMilli(int64(ms)).UTC()
+	case kindEpoch:
+		n, _ := strconv.ParseInt(asString(v), 10, 64)
+		return n
+	case kindJSON:
+		buf, err := json.Marshal(v)
+		if err != nil {
+			return []byte("null")
+		}
+		return buf
+	}
+	return nil
+}
+
+func zeroForKind(k fieldKind) any {
+	switch k {
+	case kindInt:
+		return int64(0)
+	case kindBool:
+		return false
+	case kindTS:
+		return time.Now().UTC()
+	}
+	return nil
+}
+
+func asString(v any) string {
+	switch s := v.(type) {
+	case string:
+		return s
+	case nil:
+		return ""
+	}
+	if s, ok := v.(fmt.Stringer); ok {
+		return s.String()
+	}
+	rv := reflect.ValueOf(v)
+	if rv.IsValid() {
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Array:
+			if rv.Type().Elem().Kind() == reflect.Uint8 {
+				b := make([]byte, rv.Len())
+				reflect.Copy(reflect.ValueOf(b), rv)
+				return string(b)
+			}
+		}
+	}
+	return fmt.Sprint(v)
+}
+
+// keyString renders a string key value. uuid columns decode as raw 16-byte
+// values (arrays/slices/named types or Stringers), so normalize by kind.
+func keyString(v any) string {
+	if s, ok := v.(fmt.Stringer); ok {
+		return s.String()
+	}
+	rv := reflect.ValueOf(v)
+	if rv.IsValid() {
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Array:
+			if rv.Type().Elem().Kind() == reflect.Uint8 {
+				b := make([]byte, rv.Len())
+				reflect.Copy(reflect.ValueOf(b), rv)
+				if len(b) == 16 {
+					return uuid.UUID(b).String()
+				}
+				return string(b)
+			}
+		}
+	}
+	return asString(v)
+}
+
+// fieldValue converts a column value back to the wire kind.
+func fieldValue(f wireField, v any) (any, bool) {
+	if v == nil && f.kind != kindJSON {
+		return nil, false // nullable: omit from fields when NULL
+	}
+	switch f.kind {
+	case kindStr:
+		return asString(v), true
+	case kindInt:
+		return toNum(v), true
+	case kindTS:
+		if t, ok := v.(time.Time); ok {
+			return t.UnixMilli(), true
+		}
+		return nil, false
+	case kindBool:
+		b, _ := v.(bool)
+		return b, true
+	case kindEpoch:
+		n, _ := v.(int64)
+		return strconv.FormatInt(n, 10), true
+	case kindJSON:
+		var out any
+		if err := json.Unmarshal(toBytes(v), &out); err != nil {
+			return nil, false
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func toBytes(v any) []byte {
+	switch b := v.(type) {
+	case []byte:
+		return b
+	case string:
+		return []byte(b)
+	}
+	return nil
+}
+
+// reconstructFields builds the wire fields for one row (keys + payload +
+// deleted), used by pull/bootstrap and conflict server states.
+func reconstructFields(spec entitySpec, keyValues []any, cols []any) map[string]any {
+	out := make(map[string]any, len(spec.keys)+len(spec.fields)+1)
+	for i, kp := range spec.keys {
+		if kp.wire == "" {
+			continue
+		}
+		if kp.str {
+			out[kp.wire] = keyString(keyValues[i])
+		} else {
+			out[kp.wire] = toNum(keyValues[i])
+		}
+	}
+	for j, f := range spec.fields {
+		if v, ok := fieldValue(f, cols[j]); ok {
+			out[f.wire] = v
+		}
+	}
+	if spec.hasDelete {
+		d, _ := cols[len(cols)-1].(bool) // deleted column scanned last
+		out["deleted"] = d
+	}
+	return out
+}
+
+// ---- Push ----
+
+// Push commits a batch of ops in one transaction. Per-op outcomes:
+// applied (new seq), conflict (LWW loser / append-only violation, with the
+// server state) or rejected (with a code). opId idempotence (rule 2): a
+// cached applied op returns its stored seq without a second revision.
+func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest) (PushResponse, error) {
+	if len(req.Ops) > MaxPushOps {
+		return PushResponse{}, ErrBatchTooLarge
+	}
+	body, err := json.Marshal(req.Ops)
+	if err != nil {
+		return PushResponse{}, err
+	}
+	if len(body) > MaxPushBodyBytes {
+		return PushResponse{}, ErrBodyTooLarge
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return PushResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	results := make([]PushResultItem, 0, len(req.Ops))
+	for _, op := range req.Ops {
+		result, err := commitOp(ctx, tx, accountID, op)
+		if err != nil {
+			return PushResponse{}, err
+		}
+		results = append(results, result)
+	}
+
+	var cursor int64
+	_ = tx.QueryRow(ctx, `SELECT last_seq FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor)
+	if err := tx.Commit(ctx); err != nil {
+		return PushResponse{}, err
+	}
+	return PushResponse{Results: results, Cursor: cursor}, nil
+}
+
+// commitOp applies one op and caches applied ops in sync_ops (rule 2).
+func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (PushResultItem, error) {
+	// Rule 2: opId idempotence - a cached applied op returns its stored seq.
+	var cachedSeq int64
+	err := tx.QueryRow(ctx,
+		`SELECT applied_seq FROM sync_ops WHERE account_id = $1 AND op_id = $2`,
+		accountID, op.OpID).Scan(&cachedSeq)
+	if err == nil {
+		return PushResultItem{OpID: op.OpID, Status: "applied", Seq: cachedSeq}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return PushResultItem{}, err
+	}
+
+	spec, ok := entitySpecs[op.Entity]
+	if !ok {
+		return PushResultItem{OpID: op.OpID, Status: "rejected", Code: CodeEntityUnknown}, nil
+	}
+
+	// The virtual family screen never stores data (spec «Профили»).
+	if op.Entity == "profile" && op.EntityKey == FamilyProfileID.String() {
+		return rejected(op.OpID, CodeFamilyReadOnly), nil
+	}
+	if asString(op.Fields["profileId"]) == FamilyProfileID.String() {
+		return rejected(op.OpID, CodeFamilyReadOnly), nil
+	}
+
+	// Rule 16: progress/history ops REQUIRE the profile data epoch.
+	if (op.Entity == "progress" || op.Entity == "history") && op.ProfileDataEpoch == nil {
+		return rejected(op.OpID, CodeEpochRequired), nil
+	}
+
+	keyValues, err := pushKey(spec, op.EntityKey)
+	if err != nil {
+		return rejected(op.OpID, CodeEntityUnknown), nil
+	}
+
+	// Current row state (key match) for tombstone/revival/LWW gating.
+	where := []string{"account_id = $1"}
+	args := []any{accountID}
+	argN := 2
+	for i, kp := range spec.keys {
+		where = append(where, fmt.Sprintf("%s = $%d", kp.col, argN))
+		args = append(args, keyArg(kp, keyValues[i]))
+		argN++
+	}
+	selCols := append([]string{"seq"}, keyCols(spec)...)
+	if spec.hasDelete {
+		selCols = append(selCols, "deleted")
+	}
+	for _, f := range spec.fields {
+		selCols = append(selCols, f.col)
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s",
+		strings.Join(selCols, ", "), spec.table, strings.Join(where, " AND "))
+	var (
+		curSeq    int64
+		curDel    bool
+		hasRow    bool
+		keyVals   = make([]any, len(spec.keys))
+		payload   = make([]any, len(spec.fields))
+		scanArgs  []any
+	)
+	scanArgs = append(scanArgs, &curSeq)
+	keyPtrs := make([]any, len(keyVals))
+	for i, kp := range spec.keys {
+		if kp.uuid {
+			keyPtrs[i] = new(uuid.UUID)
+		} else {
+			keyPtrs[i] = &keyVals[i]
+		}
+		scanArgs = append(scanArgs, keyPtrs[i])
+	}
+	if spec.hasDelete {
+		scanArgs = append(scanArgs, &curDel)
+	}
+	payloadPtrs := make([]any, len(payload))
+	for i, f := range spec.fields {
+		payloadPtrs[i] = destFor(f)
+		scanArgs = append(scanArgs, payloadPtrs[i])
+	}
+	err = tx.QueryRow(ctx, query, args...).Scan(scanArgs...)
+	switch {
+	case err == nil:
+		hasRow = true
+		for i, kp := range spec.keys {
+			if kp.uuid {
+				keyVals[i] = deref(keyPtrs[i])
+			}
+		}
+		for i := range payload {
+			payload[i] = deref(payloadPtrs[i])
+		}
+	case errors.Is(err, pgx.ErrNoRows):
+		hasRow = false
+	default:
+		return PushResultItem{}, err
+	}
+
+	isDelete := (op.Deleted != nil && *op.Deleted) || asString(op.Fields["deleted"]) == "true"
+
+	// Rules 11-13: tombstone protection + revival gating (tables with
+	// tombstones only; progress/history are purged, never tombstoned).
+	if hasRow && spec.hasDelete && curDel {
+		if op.Revive == nil || !*op.Revive {
+			return rejected(op.OpID, CodeTombstoned), nil
+		}
+		if op.BaseSeq == nil || *op.BaseSeq != curSeq {
+			return rejected(op.OpID, CodeStaleRevival), nil
+		}
+		// Revival falls through to the upsert below (deleted=false).
+		isDelete = false
+	}
+
+	// Append-only (history): an existing event row is never overwritten.
+	if hasRow && spec.appendOK {
+		return conflictResult(op.OpID, spec, keyVals, payload), nil
+	}
+
+	// Rule 3: stale baseSeq -> conflict with the server winner (LWW).
+	if op.BaseSeq != nil && hasRow && *op.BaseSeq != curSeq {
+		return conflictResult(op.OpID, spec, keyVals, payload), nil
+	}
+
+	seq, err := nextSeqInTx(ctx, tx, accountID)
+	if err != nil {
+		return PushResultItem{}, err
+	}
+
+	// Upsert the typed row (key columns are added by the key loop below).
+	cols := []string{"account_id"}
+	placeholders := []string{"$1"}
+	valArgs := []any{accountID}
+	n := 2
+	for i, kp := range spec.keys {
+		cols = append(cols, kp.col)
+		placeholders = append(placeholders, fmt.Sprintf("$%d", n))
+		valArgs = append(valArgs, keyArg(kp, keyValues[i]))
+		n++
+	}
+	updates := []string{}
+	for _, f := range spec.fields {
+		cols = append(cols, f.col)
+		placeholders = append(placeholders, fmt.Sprintf("$%d", n))
+		valArgs = append(valArgs, wireValue(f, op.Fields[f.wire]))
+		updates = append(updates, fmt.Sprintf("%s = EXCLUDED.%s", f.col, f.col))
+		n++
+	}
+	if spec.hasDelete {
+		cols = append(cols, "deleted")
+		placeholders = append(placeholders, fmt.Sprintf("$%d", n))
+		valArgs = append(valArgs, isDelete)
+		updates = append(updates, "deleted = EXCLUDED.deleted")
+		n++
+	}
+	cols = append(cols, "seq")
+	placeholders = append(placeholders, fmt.Sprintf("$%d", n))
+	valArgs = append(valArgs, seq)
+	updates = append(updates, "seq = EXCLUDED.seq")
+
+	conflictKeys := make([]string, 0, len(spec.keys)+1)
+	conflictKeys = append(conflictKeys, "account_id") // PK includes account_id
+	for _, kp := range spec.keys {
+		conflictKeys = append(conflictKeys, kp.col)
+	}
+	upsert := fmt.Sprintf(
+		"INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s",
+		spec.table, strings.Join(cols, ", "), strings.Join(placeholders, ", "),
+		strings.Join(conflictKeys, ", "), strings.Join(updates, ", "))
+	if _, err := tx.Exec(ctx, upsert, valArgs...); err != nil {
+		return PushResultItem{}, err
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO sync_ops (account_id, op_id, applied_seq) VALUES ($1, $2, $3)`,
+		accountID, op.OpID, seq); err != nil {
+		return PushResultItem{}, err
+	}
+	return PushResultItem{OpID: op.OpID, Status: "applied", Seq: seq}, nil
+}
+
+func keyArg(kp keyPart, v any) any {
+	if kp.str {
+		return keyString(v)
+	}
+	return toNum(v)
+}
+
+func keyCols(spec entitySpec) []string {
+	cols := make([]string, 0, len(spec.keys))
+	for _, kp := range spec.keys {
+		cols = append(cols, kp.col)
+	}
+	return cols
+}
+
+func rejected(opID, code string) PushResultItem {
+	return PushResultItem{OpID: opID, Status: "rejected", Code: code}
+}
+
+func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushResultItem {
+	return PushResultItem{
+		OpID:   opID,
+		Status: "conflict",
+		Server: reconstructFields(spec, keyVals, payload),
+	}
+}
+
+// ---- Pull ----
+
+// Pull delivers every revision with seq > cursor in ascending seq order,
+// paged by limit. A cursor beyond last_seq returns an empty page. Each
+// synced table is queried separately (column layouts differ) and the rows
+// are merge-sorted by seq in Go.
+func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, limit int) (PullResponse, error) {
+	if limit <= 0 {
+		limit = MaxPushOps
+	}
+	all := make([]PullChange, 0, 64)
+	for _, spec := range entitySpecs {
+		sel := "seq"
+		for _, kp := range spec.keys {
+			sel += ", " + kp.col
+		}
+		if spec.hasDelete {
+			sel += ", deleted"
+		}
+		for _, f := range spec.fields {
+			sel += ", " + f.col
+		}
+		query := fmt.Sprintf("SELECT %s FROM %s WHERE account_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+			sel, spec.table)
+		rows, err := s.pool.Query(ctx, query, accountID, cursor, limit+1)
+		if err != nil {
+			return PullResponse{}, err
+		}
+		for rows.Next() {
+			change, err := scanRow(spec, rows)
+			if err != nil {
+				rows.Close()
+				return PullResponse{}, err
+			}
+			all = append(all, change)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return PullResponse{}, err
+		}
+	}
+
+	// Merge-sort by seq (seq is unique per account, so the order is total).
+	sort.Slice(all, func(i, j int) bool { return all[i].Seq < all[j].Seq })
+	hasMore := len(all) > limit
+	if hasMore {
+		all = all[:limit]
+	}
+	nextCursor := cursor
+	if len(all) > 0 {
+		nextCursor = all[len(all)-1].Seq
+	}
+	return PullResponse{Changes: all, NextCursor: nextCursor, HasMore: hasMore}, nil
+}
+
+// scanRow scans one row of a spec-shaped query with typed destinations
+// (uuid columns decode as uuid.UUID; ts as time.Time; jsonb as raw bytes)
+// and rebuilds the wire change.
+func scanRow(spec entitySpec, rows pgx.Rows) (PullChange, error) {
+	n := 1 + len(spec.keys) + boolInt(spec.hasDelete) + len(spec.fields)
+	ptrs := make([]any, n)
+	ptrs[0] = new(int64)
+	idx := 1
+	for _, kp := range spec.keys {
+		if kp.uuid {
+			ptrs[idx] = new(uuid.UUID)
+		} else {
+			ptrs[idx] = new(any)
+		}
+		idx++
+	}
+	deleted := false
+	if spec.hasDelete {
+		ptrs[idx] = new(bool)
+		idx++
+	}
+	for _, f := range spec.fields {
+		ptrs[idx] = destFor(f)
+		idx++
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return PullChange{}, err
+	}
+
+	seq := ptrs[0].(*int64)
+	keyVals := make([]any, len(spec.keys))
+	for i := range spec.keys {
+		keyVals[i] = deref(ptrs[1+i])
+	}
+	off := 1 + len(spec.keys)
+	if spec.hasDelete {
+		deleted = *(ptrs[off].(*bool))
+		off++
+	}
+	payload := make([]any, 0, len(spec.fields)+1)
+	for i := range spec.fields {
+		payload = append(payload, deref(ptrs[off+i]))
+	}
+	payload = append(payload, deleted) // deleted scanned last (reconstructFields)
+
+	return PullChange{
+		Entity:    spec.entity,
+		EntityKey: buildEntityKey(spec, keyVals),
+		Fields:    reconstructFields(spec, keyVals, payload),
+		Deleted:   deleted,
+		Seq:       *seq,
+	}, nil
+}
+
+func deref(p any) any { return reflect.Indirect(reflect.ValueOf(p)).Interface() }
+
+func destFor(f wireField) any {
+	if f.col == "profile_id" || f.col == "list_id" {
+		return new(uuid.UUID) // uuid payload columns
+	}
+	switch f.kind {
+	case kindStr:
+		return new(string)
+	case kindInt:
+		return new(int64)
+	case kindBool:
+		return new(bool)
+	case kindTS:
+		return new(time.Time)
+	case kindEpoch:
+		return new(int64)
+	case kindJSON:
+		return new([]byte)
+	}
+	return new(any)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// toNum normalizes integer decodings (int32/int64/float64) to int64.
+func toNum(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int32:
+		return int64(n)
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	}
+	return 0
+}
+
+// ---- Bootstrap ----
+
+// Bootstrap returns the latest revision per entity key from ONE
+// transactional slice plus the current cursor (spec: applied atomically).
+func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (BootstrapResponse, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return BootstrapResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	snapshot := make(map[string][]map[string]any)
+	for _, spec := range entitySpecs {
+		keyList := make([]string, 0, len(spec.keys))
+		for _, kp := range spec.keys {
+			keyList = append(keyList, kp.col)
+		}
+		sel := "seq"
+		for _, kp := range spec.keys {
+			sel += ", " + kp.col
+		}
+		if spec.hasDelete {
+			sel += ", deleted"
+		}
+		for _, f := range spec.fields {
+			sel += ", " + f.col
+		}
+		query := fmt.Sprintf(
+			"SELECT DISTINCT ON (%s) %s FROM %s WHERE account_id = $1 ORDER BY %s, seq DESC",
+			strings.Join(keyList, ", "), sel, spec.table, strings.Join(keyList, ", "))
+		rows, err := tx.Query(ctx, query, accountID)
+		if err != nil {
+			return BootstrapResponse{}, err
+		}
+		for rows.Next() {
+			change, err := scanRow(spec, rows)
+			if err != nil {
+				rows.Close()
+				return BootstrapResponse{}, err
+			}
+			snapshot[spec.store] = append(snapshot[spec.store], change.Fields)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return BootstrapResponse{}, err
+		}
+	}
+
+	var cursor int64
+	_ = tx.QueryRow(ctx, `SELECT last_seq FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor)
+	if err := tx.Commit(ctx); err != nil {
+		return BootstrapResponse{}, err
+	}
+	return BootstrapResponse{Snapshot: snapshot, Cursor: cursor}, nil
+}
