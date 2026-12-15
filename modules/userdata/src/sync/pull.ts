@@ -38,7 +38,7 @@ import {
   mergePendingTombstoneCleanupInTx,
   readCursorInTx,
   readSyncStateInTx,
-  recordAppliedWipeEpochInTx,
+  recordAppliedWipeEpochsInTx,
   recordRecoveryBoundaryInTx,
   setCursorInTx,
   type UserDataStore,
@@ -193,18 +193,24 @@ interface WipeTargets {
 
 /**
  * Wipe-epoch ordering for the wipe-marker flow (plan: `appliedWipeEpochs`).
- * Server epochs are bigint counters serialized as decimal strings, so they
- * compare numerically; for a non-numeric (opaque) epoch any DIFFERENT value
- * counts as newer - each distinct epoch applies once, the same epoch never
- * re-applies (CodeRabbit Major, PR #41 round 8).
+ * Server epochs are bigint counters serialized as decimal strings: decimal
+ * values compare NUMERICALLY with BigInt (CodeRabbit Minor, PR #41 round 9 -
+ * Number loses precision above 2^53, which could skip a newer wipe or keep a
+ * stale row while recording the wipe as applied); for a non-numeric (opaque)
+ * epoch any DIFFERENT value counts as newer - each distinct epoch applies
+ * once, the same epoch never re-applies (CodeRabbit Major, PR #41 round 8).
  */
+function decimalEpoch(value: string): bigint | undefined {
+  return /^\d+$/.test(value) ? BigInt(value) : undefined;
+}
+
 function isNewerWipeEpoch(epoch: string, applied: string | undefined): boolean {
   if (applied === undefined) {
     return true;
   }
-  const e = Number(epoch);
-  const a = Number(applied);
-  if (Number.isFinite(e) && Number.isFinite(a)) {
+  const e = decimalEpoch(epoch);
+  const a = decimalEpoch(applied);
+  if (e !== undefined && a !== undefined) {
     return e > a;
   }
   return epoch !== applied;
@@ -216,14 +222,15 @@ function isNewerWipeEpoch(epoch: string, applied: string | undefined): boolean {
  * plan keeps rows with epoch >= E, including rows pulled during the deferral
  * window). Epoch-less rows are KEPT: they get stamped before the wipe applies
  * (plan), and an unparseable epoch is never a reason to delete on a guess.
+ * Decimal epochs compare with BigInt (round-9 precision fix).
  */
 function isStaleRowEpoch(rowEpoch: unknown, wipeEpoch: string): boolean {
   if (typeof rowEpoch !== 'string' || rowEpoch === '') {
     return false;
   }
-  const r = Number(rowEpoch);
-  const e = Number(wipeEpoch);
-  if (Number.isFinite(r) && Number.isFinite(e)) {
+  const r = decimalEpoch(rowEpoch);
+  const e = decimalEpoch(wipeEpoch);
+  if (r !== undefined && e !== undefined) {
     return r < e;
   }
   return false;
@@ -515,9 +522,13 @@ async function applyPullPage(
         }
       }
       // Wipe-marker flow (CodeRabbit Major, PR #41 round 8): remove the stale
-      // pre-deletion rows and record the applied epoch so each wipe epoch
+      // pre-deletion rows and record the applied epochs so each wipe epoch
       // applies exactly once. Unresolved outbox ops are NOT touched - they go
-      // through the explicit keep/discard flow (spec rule 16).
+      // through the explicit keep/discard flow (spec rule 16). ALL epochs are
+      // recorded in ONE read-modify-write (CodeRabbit Minor, PR #41 round 9):
+      // per-profile calls would race and the last put would drop the earlier
+      // profiles' epochs.
+      const wipeEpochEntries: Array<{ profileId: string; epoch: string }> = [];
       for (const marker of markers) {
         for (const key of marker.progressKeys) {
           tx.objectStore('progress').delete(key);
@@ -525,8 +536,9 @@ async function applyPullPage(
         for (const key of marker.historyKeys) {
           tx.objectStore('history').delete(key);
         }
-        recordAppliedWipeEpochInTx(tx, marker.profileId, marker.epoch);
+        wipeEpochEntries.push({ profileId: marker.profileId, epoch: marker.epoch });
       }
+      recordAppliedWipeEpochsInTx(tx, wipeEpochEntries);
       if (recoveryObserved.size > 0) {
         markProfilesRecoveryObservedInTx(tx, [...recoveryObserved]);
       }
@@ -654,15 +666,20 @@ async function applyPullPage(
  * untouched (the transaction commits with reads only) and the caller keeps
  * the current cursor; the device re-pulls from it.
  *
- * Returns true when the snapshot was applied, false when rejected as stale.
+ * Returns the applied flag AND the cursor committed INSIDE the transaction
+ * (CodeRabbit Minor, PR #41 round 9): re-resolving the store's cursor after
+ * the transaction could pair this run's flag with ANOTHER account's cursor if
+ * the store re-binds mid-flight (or reject with INVALID_INPUT); the caller
+ * re-checks the account binding before publishing the result.
  */
 async function applyBootstrap(
   store: UserDataStore,
   response: BootstrapResponse,
-): Promise<boolean> {
+): Promise<{ applied: boolean; cursor: number }> {
   const stores = [...EXPORT_STORES, 'meta'];
   const tx = store.database.db.transaction(stores, 'readwrite');
   let applied = false;
+  let appliedCursor = 0;
 
   // The cursor read runs first, inside the transaction; every later request
   // is issued from its success callback, so the transaction stays alive until
@@ -670,6 +687,7 @@ async function applyBootstrap(
   // (nothing is replaced).
   readCursorInTx(tx, (cursorBefore) => {
     if (response.cursor < cursorBefore) {
+      appliedCursor = cursorBefore; // stale: the cursor is unchanged
       return; // stale snapshot: no further requests -> tx commits empty
     }
     // Read the current torrents FIRST (same transaction), then clear + write
@@ -723,10 +741,11 @@ async function applyBootstrap(
       setCursorInTx(tx, cursor);
       recordRecoveryBoundaryInTx(tx);
       applied = true;
+      appliedCursor = cursor;
     };
   });
   await done(tx);
-  return applied;
+  return { applied, cursor: appliedCursor };
 }
 
 /**
@@ -735,26 +754,33 @@ async function applyBootstrap(
  * bootstrap and stops; other transport errors propagate unchanged (a lost
  * pull must never look like an empty one).
  *
- * Rule-16 tombstone cleanup (CodeRabbit Major+Minor, PR #41 rounds 7-8):
+ * Rule-16 tombstone cleanup (CodeRabbit Major+Minor, PR #41 rounds 7-9):
  * - per-profile recovery boundaries are persisted atomically with each page
  *   cursor, so a transport failure between pages cannot lose them; a retry
  *   resumes with the persisted boundaries and assigns newly observed
  *   profiles its own run-start counter;
  * - the first terminal response does NOT authorize deletion: a revival
  *   committed after the server read the tombstone response has a higher seq
- *   and is not in it, so a CONFIRMING pull runs from the terminal cursor
- *   (pull until hasMore=false); revivals delivered there cancel the
- *   candidate;
+ *   and is not in it, so a CONFIRMING pull runs from the terminal cursor;
+ *   revivals delivered anywhere cancel the candidate (the page transaction
+ *   already acknowledges it);
+ * - a confirmation pass confirms ONLY the tombstones that were pending when
+ *   the pass BEGAN (CodeRabbit Major, PR #41 round 9): a tombstone first
+ *   delivered DURING the confirming pull stays pending with its original
+ *   boundary until a subsequent pass confirms it - rule 16 needs a follow-up
+ *   read for every tombstone;
  * - only then are the still-deleted profiles' progress/history ops queued at
- *   or below THEIR OWN boundary removed (cleanConfirmedDeletions), and the
- *   run acknowledges ONLY the candidates it processed - candidates committed
- *   by another overlapping run survive, staying retryable.
+ *   or below THEIR OWN boundary removed, and each candidate is acknowledged
+ *   boundary-verified IN THE SAME TRANSACTION as its cleanup (CodeRabbit
+ *   Minor, PR #41 round 9) - a bulk ID-based acknowledgement could remove a
+ *   NEWER candidate committed by another overlapping run in between.
  *
- * Account binding (CodeRabbit Major security, PR #41 round 8): the run is
- * bound to the account database active at start and every write phase (page
- * apply, bootstrap, cleanup) asserts the binding before it writes, so a
- * mid-flight re-init to another account rejects the stale run (ACCOUNT_REBOUND)
- * instead of writing account A's changes into account B's database.
+ * Account binding (CodeRabbit Major security, PR #41 rounds 8-9): the run is
+ * bound to the account database active at start and EVERY await-to-write gap
+ * re-asserts the binding (page apply, bootstrap apply AND result publish,
+ * every cleanup/acknowledgement write), so a mid-flight re-init to another
+ * account rejects the stale run (ACCOUNT_REBOUND) instead of writing account
+ * A's changes into account B's database.
  */
 export async function pullPending(
   api: SyncApi,
@@ -777,10 +803,6 @@ export async function pullPending(
   const candidates = new Map<string, number>(
     Object.entries(persisted?.boundaries ?? {}),
   );
-  // Profiles this run processed (delivered as tombstone/revival on any page,
-  // or confirmed at cleanup): the ONLY ones removed from the persisted record
-  // (CodeRabbit Minor, PR #41 round 8 - targeted acknowledgement).
-  const processed = new Set<string>();
   let confirming = false;
   const outcome: PullOutcome = {
     rounds: 0,
@@ -793,6 +815,10 @@ export async function pullPending(
 
   for (let round = 0; round < MAX_PULL_ROUNDS; round += 1) {
     assertRunBound(store, boundDatabase); // re-init during the previous await
+    // Tombstones this pass can confirm: those pending when the pass BEGAN
+    // (CodeRabbit Major, PR #41 round 9 - a tombstone first delivered during
+    // the confirming pull needs its own follow-up from the new cursor).
+    const passCandidates = new Set(candidates.keys());
     let response: PullResponse;
     try {
       response = await api.pull(outcome.cursor, limit);
@@ -803,9 +829,14 @@ export async function pullPending(
       // Rule 6: the cursor is below retained_seq -> full bootstrap once.
       const snapshot = await api.bootstrap();
       assertRunBound(store, boundDatabase); // before the bootstrap writes
-      outcome.resynced = await applyBootstrap(store, snapshot);
+      const bootstrap = await applyBootstrap(store, snapshot);
+      // CodeRabbit Minor, PR #41 round 9: the cursor comes from the bound
+      // transaction, not a re-resolved store read - and the binding is
+      // re-checked before publishing the result.
+      assertRunBound(store, boundDatabase);
+      outcome.resynced = bootstrap.applied;
       outcome.rounds += 1;
-      outcome.cursor = await store.getCursor();
+      outcome.cursor = bootstrap.cursor;
       return outcome;
     }
     outcome.rounds += 1;
@@ -821,55 +852,51 @@ export async function pullPending(
       if (!candidates.has(profileId)) {
         candidates.set(profileId, queueOrderBefore); // first delivery: run-start counter
       }
-      processed.add(profileId);
     }
     for (const profileId of page.revivedProfiles) {
-      candidates.delete(profileId); // revival cancels the candidate
-      processed.add(profileId);
+      candidates.delete(profileId); // revival cancels the candidate (the page
+      // transaction already acknowledged it; no ID-based re-acknowledgement -
+      // CodeRabbit Minor, PR #41 round 9)
     }
     if (!response.hasMore || response.changes.length === 0) {
-      if (candidates.size === 0 || confirming) {
-        // Pagination complete and (when candidates exist) confirmed by the
-        // confirming pull: run the rule-16 cleanup with each profile's own
-        // boundary, then acknowledge ONLY the processed candidates.
-        for (const profileId of candidates.keys()) {
-          processed.add(profileId);
+      if (candidates.size === 0) {
+        return outcome; // nothing to confirm or clean
+      }
+      if (!confirming) {
+        // Rule 16 confirmation (CodeRabbit Major, PR #41): pull once more from
+        // the terminal cursor - a revival committed after the server read the
+        // terminal response has a higher seq and only arrives here. The next
+        // round IS the confirming pull; a terminal result now authorizes the
+        // cleanup of the candidates pending at ITS start.
+        confirming = true;
+        continue;
+      }
+      // Confirming pass: confirm ONLY the candidates pending when this pass
+      // began; each write re-asserts the account binding after its await
+      // (CodeRabbit Major, PR #41 round 9 - a rebind during isProfileDeleted
+      // must not let this stale run delete the NEW account's ops).
+      let deferred = false;
+      for (const [profileId, boundary] of candidates) {
+        if (!passCandidates.has(profileId)) {
+          deferred = true; // first delivered during this pass: keep pending
+          continue;
         }
-        assertRunBound(store, boundDatabase); // before the cleanup writes
-        await cleanConfirmedDeletions(store, candidates, boundDatabase);
-        await store.removePendingTombstoneCleanupProfiles([...processed]);
+        assertRunBound(store, boundDatabase);
+        if (await store.isProfileDeleted(profileId)) {
+          assertRunBound(store, boundDatabase); // after the await, before the write
+          // Cleanup + boundary-verified acknowledgement in ONE transaction.
+          await store.deleteProfileOpsForConfirmedDeletion(profileId, boundary, boundary);
+        } else {
+          assertRunBound(store, boundDatabase);
+          await store.removePendingTombstoneCandidate(profileId, boundary);
+        }
+      }
+      if (!deferred) {
         return outcome;
       }
-      // Rule 16 confirmation (CodeRabbit Major, PR #41): pull once more from
-      // the terminal cursor - a revival committed after the server read the
-      // terminal response has a higher seq and only arrives here. The next
-      // round IS the confirming pull; a terminal result now authorizes the
-      // cleanup.
-      confirming = true;
+      // Deferred tombstones stay pending with their original boundaries; the
+      // next round pulls from the new terminal cursor and confirms them there.
     }
   }
   return outcome;
-}
-
-/**
- * Rule-16 tombstone cleanup after pagination AND the confirming pull
- * completed (CodeRabbit Major+Minor, PR #41 rounds 7-8): for each candidate
- * profile the local row state is the confirmation - a revival (delivered by
- * any page or the wipe-marker restore flow) leaves the row alive, so the
- * profile's pending ops are KEPT for the explicit keep/discard choice; a
- * profile that still reads as deleted gets its progress/history ops queued at
- * or below its OWN recovery boundary removed (the store re-checks liveness
- * inside the cleanup transaction).
- */
-async function cleanConfirmedDeletions(
-  store: UserDataStore,
-  candidates: ReadonlyMap<string, number>,
-  boundDatabase: UserDataDatabase,
-): Promise<void> {
-  for (const [profileId, boundary] of candidates) {
-    assertRunBound(store, boundDatabase); // re-init during the previous await
-    if (await store.isProfileDeleted(profileId)) {
-      await store.deleteProfileOpsForConfirmedDeletion(profileId, boundary);
-    }
-  }
 }

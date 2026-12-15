@@ -990,4 +990,115 @@ describe('pull round-8 fixes', () => {
     // B's interrupted candidate survives (targeted acknowledgement only).
     expect((await store.getPendingTombstoneCleanup())?.boundaries['p1']).toBe(0);
   });
+
+  it('tombstones first delivered DURING the confirming pass stay pending', async () => {
+    // CodeRabbit Major, PR #41 round 9: a confirmation pass confirms ONLY the
+    // tombstones pending when the pass BEGAN - a tombstone first delivered
+    // during the confirming pull keeps its original boundary until a
+    // subsequent pass confirms it (rule 16 follow-up). The run is interrupted
+    // right after the deferral to observe the persisted state.
+    api.pullResponses.push({
+      changes: [profileChange('p1', 1, { deleted: true })],
+      nextCursor: 1,
+      hasMore: false,
+    });
+
+    // Round 2 (confirming pass): delivers a NEW tombstone p2, terminal.
+    api.pullResponses.push({
+      changes: [profileChange('p2', 2, { deleted: true })],
+      nextCursor: 2,
+      hasMore: false,
+    });
+
+    // Round 3 (follow-up for p2): transient failure BEFORE any further write.
+    const basePull = api.pull.bind(api);
+    let calls = 0;
+    api.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      calls += 1;
+      if (calls === 3) {
+        throw new Error('transient network failure');
+      }
+      return basePull(cursor, limit);
+    };
+    await expect(pullPending(api, store)).rejects.toThrow('transient network failure');
+
+    // p1 (pending at the confirming pass start) was confirmed and acked;
+    // p2 (first delivered DURING that pass) stays pending with its original
+    // boundary - a retry confirms it from the new terminal cursor.
+    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 0 });
+  });
+
+  it('huge wipe epochs (above 2^53) compare numerically with BigInt', async () => {
+    // CodeRabbit Minor, PR #41 round 9: Number loses precision above 2^53 -
+    // two consecutive epochs round to the SAME Number value, which could skip
+    // a newer wipe or keep a stale row.
+    const historyRow = (eventId: string, dataEpoch: string): Record<string, unknown> => ({
+      eventId,
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 1,
+      durationMs: 10,
+      completed: false,
+      updatedAt: 1,
+      startedAt: 1,
+      deviceId: 'dev-1',
+      dataEpoch,
+    });
+    await putRow(store, 'history', historyRow('ev-a', '9007199254740991')); // 2^53-1: stale
+    await putRow(store, 'history', historyRow('ev-b', '9007199254740993')); // 2^53+1: current
+
+    // Round 1: marker epoch 2^53 removes ev-a (2^53-1 < 2^53) and keeps ev-b.
+    api.pullResponses.push({
+      changes: [profileChange('p1', 1, { dataEpoch: '9007199254740992', progressHistoryWiped: true })],
+      nextCursor: 1,
+      hasMore: false,
+    });
+    await pullPending(api, store);
+    expect((await readAll<{ eventId: string }>(store, 'history')).map((r) => r.eventId)).toEqual([
+      'ev-b',
+    ]);
+
+    // Round 2: marker epoch 2^53+1 is NEWER than the applied 2^53 numerically
+    // (under Number both round to 2^53 and the wipe would be skipped): ev-c
+    // (2^53-1) is removed.
+    await putRow(store, 'history', historyRow('ev-c', '9007199254740991'));
+    api.pullResponses.push({
+      changes: [profileChange('p1', 2, { dataEpoch: '9007199254740993', progressHistoryWiped: true })],
+      nextCursor: 2,
+      hasMore: false,
+    });
+    await pullPending(api, store);
+
+    expect((await readAll<{ eventId: string }>(store, 'history')).map((r) => r.eventId)).toEqual([
+      'ev-b',
+    ]);
+    expect((await store.getSyncState()).appliedWipeEpochs['p1']).toBe('9007199254740993');
+  });
+
+  it('rebinding during the confirming-cleanup isProfileDeleted await rejects before writing B', async () => {
+    // CodeRabbit Major, PR #41 round 9: after the isProfileDeleted await the
+    // cleanup re-asserts the account binding - a stale run never deletes the
+    // NEW account's ops.
+    api.pullResponses.push({
+      changes: [profileChange('p1', 1, { deleted: true })],
+      nextCursor: 1,
+      hasMore: false,
+    });
+
+    const baseIsDeleted = store.isProfileDeleted.bind(store);
+    store.isProfileDeleted = async (profileId: string): Promise<boolean> => {
+      const result = await baseIsDeleted(profileId);
+      await store.init('acc2'); // rebind DURING the confirming pass
+      await store.enqueue({ entity: 'progress', entityKey: 'kb', fields: activityOp('p1') }); // B's op
+      return result;
+    };
+
+    await expect(pullPending(api, store)).rejects.toMatchObject({ code: 'ACCOUNT_REBOUND' });
+
+    // B's data is untouched: the stale run was rejected before its writes.
+    expect(await readAll<Record<string, unknown>>(store, 'outbox')).toHaveLength(1);
+  });
 });

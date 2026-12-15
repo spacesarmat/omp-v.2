@@ -230,22 +230,68 @@ export function readSyncStateInTx(tx: IDBTransaction, onValue: (state: SyncState
 }
 
 /**
- * Records the applied wipe-marker epoch for one profile inside the caller's
- * transaction (the transaction MUST include the 'meta' store): each wipe epoch
- * applies exactly once even if the server re-delivers the marker
- * (CodeRabbit Major, PR #41 round 8; plan: `appliedWipeEpochs`).
+ * Records the applied wipe-marker epochs for ALL profiles of one page in a
+ * SINGLE read-modify-write inside the caller's transaction (the transaction
+ * MUST include the 'meta' store): each wipe epoch applies exactly once even if
+ * the server re-delivers the marker (CodeRabbit Major, PR #41 round 8; plan:
+ * `appliedWipeEpochs`). Per-profile calls would race (CodeRabbit Minor, PR #41
+ * round 9): every call's read is queued before any callback writes, so with
+ * two markers both reads see the pre-write state and the LAST put drops the
+ * earlier profile's epoch - a re-delivered marker would then re-apply its
+ * wipe. One read -> apply every entry -> one write. `queueCounter` and
+ * `recoveryBoundaries` are preserved (normalizeSyncState).
  */
-export function recordAppliedWipeEpochInTx(
+export function recordAppliedWipeEpochsInTx(
   tx: IDBTransaction,
-  profileId: string,
-  epoch: string,
+  entries: ReadonlyArray<{ profileId: string; epoch: string }>,
 ): void {
+  if (entries.length === 0) {
+    return;
+  }
   const meta = tx.objectStore('meta');
   const request = meta.get(SYNC_STATE_META_KEY);
   request.onsuccess = () => {
     const state = normalizeSyncState(request.result as { key: string; value: unknown } | undefined);
-    state.appliedWipeEpochs[profileId] = epoch;
+    for (const { profileId, epoch } of entries) {
+      state.appliedWipeEpochs[profileId] = epoch;
+    }
     meta.put({ key: SYNC_STATE_META_KEY, value: state });
+  };
+}
+
+/**
+ * Boundary-verified acknowledgement of ONE persisted rule-16 cleanup candidate
+ * (CodeRabbit Minor, PR #41 round 9): removes the candidate ONLY when its
+ * stored boundary still equals the boundary this run processed - a NEWER
+ * candidate for the same profile (committed by another overlapping run after
+ * this run read it) survives, so an interrupted cleanup stays retryable.
+ * The row is deleted when no candidate remains. Chain-safe inside any
+ * transaction that includes the 'meta' store.
+ */
+function acknowledgeCandidateInTx(
+  tx: IDBTransaction,
+  profileId: string,
+  boundary: number,
+): void {
+  const meta = tx.objectStore('meta');
+  const request = meta.get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
+  request.onsuccess = () => {
+    const row = request.result as { key: string; value?: unknown } | undefined;
+    if (row === undefined) {
+      return;
+    }
+    const boundaries = parseBoundaries(
+      (row.value as PendingTombstoneCleanup | undefined)?.boundaries,
+    );
+    if (boundaries[profileId] !== boundary) {
+      return; // a newer candidate owns this profile now: leave it untouched
+    }
+    delete boundaries[profileId];
+    if (Object.keys(boundaries).length === 0) {
+      meta.delete(PENDING_TOMBSTONE_CLEANUP_META_KEY);
+      return;
+    }
+    meta.put({ key: PENDING_TOMBSTONE_CLEANUP_META_KEY, value: { boundaries } });
   };
 }
 
@@ -716,13 +762,20 @@ export class UserDataStore {
    * separate check and this transaction could revive the profile, and the
    * cleanup would then delete the revived profile's pending activity.
    * Returns the number of removed ops (0 when the profile is alive).
+   *
+   * `acknowledgeBoundary` (CodeRabbit Minor, PR #41 round 9): when supplied,
+   * the candidate is acknowledged IN THE SAME TRANSACTION as the cleanup, and
+   * only when its stored boundary still matches (acknowledgeCandidateInTx) -
+   * a bulk ID-based acknowledgement after the cleanup could remove a NEWER
+   * candidate committed by another overlapping run in between.
    */
   async deleteProfileOpsForConfirmedDeletion(
     profileId: string,
     maxQueueOrder: number,
+    acknowledgeBoundary?: number,
   ): Promise<number> {
     const db = this.database;
-    const tx = db.db.transaction(['profiles', 'outbox'], 'readwrite');
+    const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
     const profileRequest = tx.objectStore('profiles').get(profileId);
     let removed = 0;
     profileRequest.onsuccess = () => {
@@ -742,6 +795,9 @@ export class UserDataStore {
             os.delete(op.opId);
             removed += 1;
           }
+        }
+        if (acknowledgeBoundary !== undefined) {
+          acknowledgeCandidateInTx(tx, profileId, acknowledgeBoundary);
         }
       };
     };
@@ -775,36 +831,15 @@ export class UserDataStore {
   }
 
   /**
-   * Rule-16 targeted acknowledgement (CodeRabbit Minor, PR #41 round 8):
-   * removes ONLY the candidate profiles the completing run processed from the
-   * persisted record; candidates committed by another overlapping run survive,
-   * so an interrupted cleanup stays retryable. The row is deleted when no
-   * candidate remains. One meta transaction: read -> remove -> put/delete.
+   * Boundary-verified acknowledgement of ONE rule-16 cleanup candidate
+   * (CodeRabbit Minor, PR #41 round 9): used for a candidate confirmed ALIVE
+   * (no ops to clean). Removes the candidate only when its stored boundary
+   * still equals the processed one - a newer candidate committed by another
+   * overlapping run survives (acknowledgeCandidateInTx).
    */
-  async removePendingTombstoneCleanupProfiles(profileIds: readonly string[]): Promise<void> {
-    if (profileIds.length === 0) {
-      return;
-    }
+  async removePendingTombstoneCandidate(profileId: string, boundary: number): Promise<void> {
     const tx = this.database.db.transaction('meta', 'readwrite');
-    const request = tx.objectStore('meta').get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
-    request.onsuccess = () => {
-      const row = request.result as { key: string; value?: unknown } | undefined;
-      if (row === undefined) {
-        return;
-      }
-      const boundaries = parseBoundaries(
-        (row.value as PendingTombstoneCleanup | undefined)?.boundaries,
-      );
-      for (const profileId of profileIds) {
-        delete boundaries[profileId];
-      }
-      const meta = tx.objectStore('meta');
-      if (Object.keys(boundaries).length === 0) {
-        meta.delete(PENDING_TOMBSTONE_CLEANUP_META_KEY);
-        return;
-      }
-      meta.put({ key: PENDING_TOMBSTONE_CLEANUP_META_KEY, value: { boundaries } });
-    };
+    acknowledgeCandidateInTx(tx, profileId, boundary);
     await done(tx);
   }
 

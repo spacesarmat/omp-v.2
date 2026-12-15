@@ -1,6 +1,6 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { mergePendingTombstoneCleanupInTx, UserDataStore } from './store.js';
+import { mergePendingTombstoneCleanupInTx, recordAppliedWipeEpochsInTx, UserDataStore } from './store.js';
 import type { UserDataDatabase } from './database.js';
 import type { HistoryEvent, OutboxOp, Progress } from './types.js';
 
@@ -512,21 +512,71 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
     expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p1: 1, p2: 5 });
   });
 
-  it('targeted removal clears only the processed profiles; an empty list is a no-op', async () => {
+  it('boundary-verified acknowledgement removes only the exact candidate', async () => {
     const tx = store.database.db.transaction('meta', 'readwrite');
     mergePendingTombstoneCleanupInTx(tx, ['p1', 'p2'], [], 1);
     await txDone(tx);
 
-    // A completing run acknowledges ONLY its own candidates: another run's
-    // row survives, staying retryable (CodeRabbit Minor, PR #41 round 8).
-    await store.removePendingTombstoneCleanupProfiles(['p1']);
+    // A completing run acknowledges ONLY the candidate it processed, and only
+    // while its stored boundary still matches (CodeRabbit Minor, PR #41 round 9):
+    // another run's candidate survives, staying retryable.
+    await store.removePendingTombstoneCandidate('p1', 1);
     expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 1 });
 
-    // A run with NO processed candidates writes nothing at all.
-    await store.removePendingTombstoneCleanupProfiles([]);
+    // A stale run's acknowledgement (older boundary) removes nothing.
+    await store.removePendingTombstoneCandidate('p2', 0);
     expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 1 });
 
-    await store.removePendingTombstoneCleanupProfiles(['p2']);
+    await store.removePendingTombstoneCandidate('p2', 1);
     expect(await store.getPendingTombstoneCleanup()).toBeUndefined(); // row deleted when empty
+  });
+
+  it('confirmed-deletion cleanup acknowledges the candidate in the SAME transaction', async () => {
+    await putProfile({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      deleted: true,
+    });
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: { profileId: 'p1' } }); // queueOrder 1
+    const tx = store.database.db.transaction('meta', 'readwrite');
+    mergePendingTombstoneCleanupInTx(tx, ['p1'], [], 1);
+    await txDone(tx);
+
+    // Cleanup + acknowledgement are ONE transaction (CodeRabbit Minor, PR #41
+    // round 9): the candidate row is gone together with the ops removal.
+    expect(await store.deleteProfileOpsForConfirmedDeletion('p1', 1, 1)).toBe(1);
+    expect(await store.getPendingTombstoneCleanup()).toBeUndefined();
+
+    // A mismatched boundary leaves the candidate untouched.
+    await putProfile({
+      profileId: 'p2',
+      kind: 'adult',
+      name: 'P2',
+      familyVisible: true,
+      createdAt: 1,
+      deleted: true,
+    });
+    const tx2 = store.database.db.transaction('meta', 'readwrite');
+    mergePendingTombstoneCleanupInTx(tx2, ['p2'], [], 2);
+    await txDone(tx2);
+    expect(await store.deleteProfileOpsForConfirmedDeletion('p2', 5, 9)).toBe(0); // no ops for p2
+    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 2 });
+  });
+
+  it('recordAppliedWipeEpochsInTx records every profile of one page in one write', async () => {
+    // CodeRabbit Minor, PR #41 round 9: per-profile calls raced (all reads
+    // queued before the first write) and the last put dropped the earlier
+    // profile's epoch. ONE read-modify-write records all entries.
+    const tx = store.database.db.transaction('meta', 'readwrite');
+    recordAppliedWipeEpochsInTx(tx, [
+      { profileId: 'p1', epoch: '2' },
+      { profileId: 'p2', epoch: '3' },
+    ]);
+    await txDone(tx);
+
+    expect((await store.getSyncState()).appliedWipeEpochs).toEqual({ p1: '2', p2: '3' });
   });
 });
