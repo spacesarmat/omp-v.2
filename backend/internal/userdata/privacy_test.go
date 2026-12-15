@@ -394,29 +394,65 @@ func TestDurableAuditSinkFailureRollsBackPush(t *testing.T) {
 }
 
 // captureHandler collects every log record as one string per record.
+// Bound attributes are PRESERVED: WithAttrs returns a derived handler
+// carrying them and Handle emits them alongside the record's own attrs, so
+// the privacy guard cannot be blinded by slog.With(...) logging (Greptile
+// PR #46 P2: a guard that drops bound attributes passes silently while
+// personal data flows through With).
 type captureHandler struct {
+	state *captureState
+	attrs []slog.Attr
+	group string // accumulated "g1.g2." key prefix ("" = no group)
+}
+
+// captureState is the shared line buffer behind every derived handler.
+type captureState struct {
 	mu    sync.Mutex
 	lines []string
+}
+
+func newCaptureHandler() *captureHandler {
+	return &captureHandler{state: &captureState{}}
 }
 
 func (c *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
 func (c *captureHandler) Handle(_ context.Context, r slog.Record) error {
 	var sb strings.Builder
 	sb.WriteString(r.Message)
-	r.Attrs(func(a slog.Attr) bool {
+	writeAttr := func(key string, v any) {
 		sb.WriteString(" ")
-		sb.WriteString(a.Key)
+		sb.WriteString(c.group)
+		sb.WriteString(key)
 		sb.WriteString("=")
-		sb.WriteString(fmt.Sprint(a.Value.Any()))
+		sb.WriteString(fmt.Sprint(v))
+	}
+	for _, a := range c.attrs {
+		writeAttr(a.Key, a.Value.Any())
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		writeAttr(a.Key, a.Value.Any())
 		return true
 	})
-	c.mu.Lock()
-	c.lines = append(c.lines, sb.String())
-	c.mu.Unlock()
+	c.state.mu.Lock()
+	c.state.lines = append(c.state.lines, sb.String())
+	c.state.mu.Unlock()
 	return nil
 }
-func (c *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return c }
-func (c *captureHandler) WithGroup(string) slog.Handler      { return c }
+func (c *captureHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return c
+	}
+	merged := make([]slog.Attr, 0, len(c.attrs)+len(attrs))
+	merged = append(merged, c.attrs...)
+	merged = append(merged, attrs...)
+	return &captureHandler{state: c.state, attrs: merged, group: c.group}
+}
+func (c *captureHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return c
+	}
+	return &captureHandler{state: c.state, attrs: c.attrs, group: c.group + name + "."}
+}
 
 // TestWipeAndPushNeverLogPersonalData is the task-4.4 log-hygiene guard:
 // the userdata domain must NEVER log payloads (history, infohash, profile
@@ -425,7 +461,7 @@ func (c *captureHandler) WithGroup(string) slog.Handler      { return c }
 // paths, a sentinel probe fails the test. (Pairing paths join the guard
 // when task 4.8 lands them.)
 func TestWipeAndPushNeverLogPersonalData(t *testing.T) {
-	cap := &captureHandler{}
+	cap := newCaptureHandler()
 	old := slog.Default()
 	slog.SetDefault(slog.New(cap))
 	defer slog.SetDefault(old)
@@ -452,9 +488,9 @@ func TestWipeAndPushNeverLogPersonalData(t *testing.T) {
 		t.Fatalf("wipe: %v", err)
 	}
 
-	cap.mu.Lock()
-	lines := append([]string(nil), cap.lines...)
-	cap.mu.Unlock()
+	cap.state.mu.Lock()
+	lines := append([]string(nil), cap.state.lines...)
+	cap.state.mu.Unlock()
 	probes := []string{testProfileNm, fmt.Sprint(testTmdbID), testInfohash, profile.String()}
 	for _, line := range lines {
 		for _, probe := range probes {
@@ -507,5 +543,122 @@ func TestDeleteUserDataEndpoint(t *testing.T) {
 	ts.handler.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("repeat DELETE = %d, want 200", w.Code)
+	}
+}
+
+// Wipe rate limit (Greptile PR #46 P2): every wipe opens a transaction,
+// takes the account advisory lock and runs 13 DELETEs + the audit INSERT.
+// Idempotence only prevents data damage - it does NOT protect the shared
+// pgx pool, so one valid session must not be able to flood the endpoint
+// (pool exhaustion would stall push/pull for every other account). Over
+// the per-account budget the server answers 429 + Retry-After.
+func TestWipeRateLimitReturns429(t *testing.T) {
+	ts := newTestServerLimits(t, DefaultPushLimitPerMin, DefaultBootstrapLimitPerMin, 2)
+	account := newUUID()
+	token := ts.token(t, account)
+
+	deleteReq := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodDelete, "/v1/userdata", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		ts.handler.ServeHTTP(w, req)
+		return w
+	}
+
+	for i := 0; i < 2; i++ {
+		if w := deleteReq(); w.Code != http.StatusOK {
+			t.Fatalf("wipe %d = %d, want 200", i+1, w.Code)
+		}
+	}
+	w := deleteReq()
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("wipe over limit = %d, want 429", w.Code)
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("wipe 429 without Retry-After header")
+	}
+}
+
+// Stale-cursor signal after a wipe (Greptile PR #46 P1): server-issued
+// cursors never exceed last_seq (seq is monotonic per account; only a
+// privacy wipe lowers it). A device holding a pre-wipe cursor must NOT get
+// an empty page at its stale cursor - it would keep the deleted local rows
+// and silently miss every post-wipe revision numbered below its cursor -
+// pull AND push must signal full resync instead.
+func TestStaleCursorAfterWipeRequiresFullResync(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account, profile := newUUID(), newUUID()
+	seedWipeTables(t, account, profile) // sync_seq = (7, 3)
+
+	if _, err := svc.WipeUserData(ctx, account); err != nil {
+		t.Fatalf("wipe: %v", err)
+	}
+
+	// Pull with the pre-wipe cursor -> full resync, not an empty page.
+	if _, err := svc.Pull(ctx, account, 7, 10); !errors.Is(err, ErrFullResyncRequired) {
+		t.Fatalf("pull at stale cursor after wipe = %v, want ErrFullResyncRequired", err)
+	}
+	// Push with the pre-wipe cursor -> the WHOLE batch is rejected.
+	_, err := svc.Push(ctx, account, PushRequest{
+		DeviceID: "dev", Cursor: 7,
+		Ops: []PushOp{mkWatchlistOp(uuid.NewString(), watchlistKey(profile, testTmdbID), testTmdbID, 1000)},
+	})
+	if !errors.Is(err, ErrFullResyncRequired) {
+		t.Fatalf("push at stale cursor after wipe = %v, want ErrFullResyncRequired", err)
+	}
+	if n := countRows(t, "user_watchlist", account); n != 0 {
+		t.Fatalf("watchlist rows = %d, want 0 (the stale push must not commit)", n)
+	}
+
+	// Boundary: cursor == last_seq (0 after the wipe) still proceeds -
+	// pull delivers the empty post-wipe state and a fresh push commits.
+	pull, err := svc.Pull(ctx, account, 0, 100)
+	if err != nil {
+		t.Fatalf("pull at cursor 0 after wipe: %v", err)
+	}
+	if len(pull.Changes) != 0 {
+		t.Fatalf("pull at cursor 0 after wipe = %d changes, want 0", len(pull.Changes))
+	}
+	resp, err := svc.Push(ctx, account, PushRequest{
+		DeviceID: "dev", Cursor: 0,
+		Ops: []PushOp{mkWatchlistOp(uuid.NewString(), watchlistKey(profile, testTmdbID), testTmdbID, 1000)},
+	})
+	if err != nil {
+		t.Fatalf("push at cursor 0 after wipe: %v", err)
+	}
+	if resp.Cursor != 1 {
+		t.Fatalf("post-wipe push cursor = %d, want 1", resp.Cursor)
+	}
+}
+
+// TestLogGuardCapturesBoundAttrs proves the guard is not blind to
+// slog.With(...) / WithGroup: bound attributes and group-prefixed keys
+// must reach the captured lines, else a future personal-data log through a
+// child logger would pass the guard silently (Greptile PR #46 P2 +
+// CodeRabbit PR #46 Minor).
+func TestLogGuardCapturesBoundAttrs(t *testing.T) {
+	cap := newCaptureHandler()
+	slog.New(cap).With("tmdbId", testTmdbID).Info("probe")
+	slog.New(cap).With("tmdbId", testTmdbID).WithGroup("wipe").Info("probe-group")
+
+	cap.state.mu.Lock()
+	lines := append([]string(nil), cap.state.lines...)
+	cap.state.mu.Unlock()
+
+	var sawBound, sawGroup bool
+	for _, line := range lines {
+		if strings.Contains(line, fmt.Sprint(testTmdbID)) {
+			sawBound = true
+		}
+		if strings.Contains(line, "wipe.tmdbId="+fmt.Sprint(testTmdbID)) {
+			sawGroup = true
+		}
+	}
+	if !sawBound {
+		t.Fatal("guard did not capture the bound attribute - the privacy check would be blind to slog.With logs")
+	}
+	if !sawGroup {
+		t.Fatal("guard did not capture the group-prefixed attribute - the privacy check would be blind to WithGroup logs")
 	}
 }

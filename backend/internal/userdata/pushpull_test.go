@@ -322,7 +322,13 @@ func TestPushBodyLimit(t *testing.T) {
 	}
 }
 
-func TestPullCursorBeyondLastSeqEmpty(t *testing.T) {
+// A cursor beyond last_seq signals full resync, NOT an empty page: every
+// server-issued cursor is <= last_seq and last_seq only drops on a privacy
+// wipe, so an ahead cursor means a pre-wipe device (which would otherwise
+// keep deleted local rows and miss post-wipe revisions) or a broken client
+// - both must bootstrap (Greptile PR #46 P1; replaces the old empty-page
+// contract). A cursor AT last_seq still gets the empty page.
+func TestPullCursorBeyondLastSeqFullResync(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
 	account := newUUID()
@@ -332,12 +338,16 @@ func TestPullCursorBeyondLastSeqEmpty(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	pull, err := svc.Pull(ctx, account, 999, 10)
+	if _, err := svc.Pull(ctx, account, 999, 10); !errors.Is(err, ErrFullResyncRequired) {
+		t.Fatalf("pull beyond last_seq = %v, want ErrFullResyncRequired", err)
+	}
+	// Boundary: cursor == last_seq proceeds with an empty page.
+	pull, err := svc.Pull(ctx, account, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pull.Changes) != 0 || pull.HasMore || pull.NextCursor != 999 {
-		t.Fatalf("pull = %+v, want empty page at the given cursor", pull)
+	if len(pull.Changes) != 0 || pull.HasMore || pull.NextCursor != 1 {
+		t.Fatalf("pull at last_seq = %+v, want empty page at the given cursor", pull)
 	}
 }
 

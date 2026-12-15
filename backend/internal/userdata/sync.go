@@ -108,15 +108,18 @@ var (
 	ErrBatchTooLarge = errors.New("userdata: push batch too large")
 	// ErrBodyTooLarge: serialized push payload over MaxPushBodyBytes.
 	ErrBodyTooLarge = errors.New("userdata: push body too large")
-	// ErrFullResyncRequired: rule 6 - the client cursor sits below
-	// retained_seq, so purged revisions can no longer be delivered by pull.
-	// Push applies nothing and Push/Pull return this sentinel as-is: this
-	// package does NOT wire it to any status code. The HTTP transport owns
-	// that mapping - it must surface the sentinel as HTTP 409 + code
-	// FULL_RESYNC_REQUIRED (handler wiring is a separate task); the client
-	// checks the code, not the status, and accepts any error carrying it
-	// (modules/userdata/src/sync/pull.ts isFullResyncRequired).
-	ErrFullResyncRequired = errors.New("userdata: client cursor below retained_seq; full resync required")
+	// ErrFullResyncRequired: the client cursor sits OUTSIDE the deliverable
+	// range - either below retained_seq (rule 6: purged revisions can no
+	// longer be delivered by pull) or above last_seq (Greptile PR #46 P1:
+	// server-issued cursors never exceed last_seq and only a privacy wipe
+	// lowers it, so an ahead cursor is a pre-wipe device or a broken
+	// client - either way it must bootstrap). Push applies nothing and
+	// Push/Pull return this sentinel as-is: this package does NOT wire it
+	// to any status code. The HTTP transport owns that mapping - it must
+	// surface the sentinel as HTTP 409 + code FULL_RESYNC_REQUIRED; the
+	// client checks the code, not the status, and accepts any error
+	// carrying it (modules/userdata/src/sync/pull.ts isFullResyncRequired).
+	ErrFullResyncRequired = errors.New("userdata: client cursor outside deliverable range; full resync required")
 )
 
 // PostCommitAuditError reports that a push COMMITTED but the post-commit
@@ -668,6 +671,19 @@ func retainedSeqFor(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) (int64,
 	return retained, err
 }
 
+// lastSeqFor reads the account's last_seq (the highest seq allocated so
+// far). A missing sync_seq row means nothing was ever allocated for the
+// account, so the horizon is 0.
+func lastSeqFor(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) (int64, error) {
+	var last int64
+	err := tx.QueryRow(ctx,
+		`SELECT last_seq FROM sync_seq WHERE account_id = $1`, accountID).Scan(&last)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return last, err
+}
+
 // lockAccount takes the per-account advisory lock (the two int32 halves of
 // the account UUID) for the lifetime of the transaction. It serializes the
 // account's writes - Push (baseSeq/tombstone races, the sync_ops PK race)
@@ -685,8 +701,9 @@ func lockAccount(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) error {
 // applied (new seq), conflict (LWW loser / append-only violation, with the
 // server state) or rejected (with a code). opId idempotence (rule 2): a
 // cached applied op returns its stored seq without a second revision.
-// Rule 6: a request whose cursor is below retained_seq is rejected WHOLE
-// with ErrFullResyncRequired - no op is applied.
+// Rule 6 / wipe signal: a request whose cursor is below retained_seq, or
+// above last_seq (the post-wipe / broken-client signal, Greptile PR #46
+// P1), is rejected WHOLE with ErrFullResyncRequired - no op is applied.
 func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest) (PushResponse, error) {
 	if len(req.Ops) > MaxPushOps {
 		return PushResponse{}, ErrBatchTooLarge
@@ -725,6 +742,24 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 		return PushResponse{}, err
 	}
 	if req.Cursor < retained {
+		return PushResponse{}, ErrFullResyncRequired
+	}
+
+	// Wipe signal (Greptile PR #46 P1 / CodeRabbit PR #46 Major):
+	// server-issued cursors never exceed last_seq (seq is monotonic per
+	// account; only a privacy wipe lowers it). A push cursor beyond
+	// last_seq is therefore a pre-wipe cursor - the client still believes
+	// in the deleted seq space - or a broken client; either way the WHOLE
+	// batch is rejected with the full-resync signal, so the device
+	// bootstraps into the post-wipe state instead of committing against a
+	// seq space it never saw. A cursor equal to last_seq still proceeds.
+	// Read inside the lock: a concurrent wipe holds the same lock, so the
+	// gate sees one consistent value.
+	last, err := lastSeqFor(ctx, tx, accountID)
+	if err != nil {
+		return PushResponse{}, err
+	}
+	if req.Cursor > last {
 		return PushResponse{}, ErrFullResyncRequired
 	}
 
@@ -1207,14 +1242,18 @@ func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushRe
 // ---- Pull ----
 
 // Pull delivers every revision with seq > cursor in ascending seq order,
-// paged by limit. A cursor beyond last_seq returns an empty page. Each
-// synced table is queried separately (column layouts differ) and the rows
-// are merge-sorted by seq in Go. All tables are read from ONE REPEATABLE
-// READ READ-ONLY snapshot: a Push committing between two table queries can
-// no longer make the page skip a revision while advancing NextCursor past
-// it (the skipped item would then be lost for every later page).
+// paged by limit. Each synced table is queried separately (column layouts
+// differ) and the rows are merge-sorted by seq in Go. All tables are read
+// from ONE REPEATABLE READ READ-ONLY snapshot: a Push committing between
+// two table queries can no longer make the page skip a revision while
+// advancing NextCursor past it (the skipped item would then be lost for
+// every later page).
 // Rule 6: a cursor below retained_seq signals ErrFullResyncRequired (the
 // purged revisions are gone); a cursor equal to retained_seq proceeds.
+// Wipe signal (Greptile PR #46 P1): a cursor ABOVE last_seq signals
+// ErrFullResyncRequired too - only a privacy wipe lowers last_seq, so an
+// ahead cursor is a pre-wipe device or a broken client; a cursor equal to
+// last_seq proceeds with an empty page.
 func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, limit int) (PullResponse, error) {
 	if limit <= 0 {
 		limit = MaxPushOps
@@ -1245,6 +1284,23 @@ func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, l
 		return PullResponse{}, err
 	}
 	if cursor < retained {
+		return PullResponse{}, ErrFullResyncRequired
+	}
+
+	// Wipe signal (Greptile PR #46 P1 / CodeRabbit PR #46 Major): a cursor
+	// beyond last_seq is a pre-wipe cursor (server-issued cursors never
+	// exceed last_seq; only a wipe lowers it) or a broken client. Paging
+	// such a cursor would return an empty page at the stale cursor while
+	// the device keeps its deleted local rows and misses every post-wipe
+	// revision numbered below its cursor - signal full resync instead, so
+	// the client bootstraps into the post-wipe state. A cursor equal to
+	// last_seq proceeds (empty page, normal). Read inside the SAME
+	// repeatable-read snapshot as the page.
+	last, err := lastSeqFor(ctx, tx, accountID)
+	if err != nil {
+		return PullResponse{}, err
+	}
+	if cursor > last {
 		return PullResponse{}, ErrFullResyncRequired
 	}
 

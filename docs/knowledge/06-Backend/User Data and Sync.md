@@ -131,7 +131,9 @@ QR (ADR-021).
   body: `{ deviceId, cursor, ops: [{ opId, entity, entityKey, fields, deleted?, intent?, revive?, consentToken?, profileDataEpoch?, clientTime, baseSeq? }] }`
   - `cursor` - последний применённый клиентом seq; push с `cursor <
     retained_seq` не применяется целиком -> `full_resync_required`
-    (гейт CodeRabbit PR #8 round 3, симметрично правилу 6 для pull);
+    (гейт CodeRabbit PR #8 round 3, симметрично правилу 6 для pull); push
+    с `cursor > last_seq` также отклоняется целиком (сигнал после privacy
+    wipe - Greptile PR #46 P1, см. правило 6);
   - `intent: 'add' | 'update'` (по умолчанию `'update'`) - намерение op'а:
     `add` намеренно создаёт сущность, не являющуюся tombstone (запись в
     tombstone требует revival - правило 11); на момент коммита add
@@ -227,7 +229,14 @@ QR (ADR-021).
 5. Удаление = tombstone `deleted=true` с новым seq; pull доставляет.
 6. `cursor < retained_seq` -> `full_resync_required` -> bootstrap;
     гейт действует и для pull, и для push: push с устаревшим `cursor` не
-    применяется целиком (CodeRabbit PR #8 round 3). Транспортная форма
+    применяется целиком (CodeRabbit PR #8 round 3). Верхняя граница (сигнал
+    после privacy wipe, Greptile PR #46 P1 / CodeRabbit PR #46 Major):
+    `cursor > last_seq` -> тот же `full_resync_required` и для pull, и для
+    push - серверные курсоры никогда не превышают `last_seq` (seq монотонно
+    возрастает на аккаунт и уменьшается только privacy wipe), поэтому
+    опережающий курсор означает устройство до wipe или сломанный клиент;
+    `cursor == last_seq` проходит гейт (pull получает пустую страницу).
+    Транспортная форма
     сигнала: HTTP 409 + код `FULL_RESYNC_REQUIRED` (клиентский
     `isFullResyncRequired` принимает любую ошибку с этим кодом);
     `cursor == retained_seq` проходит гейт. Go-сервис (пакет
@@ -661,7 +670,12 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 - Авторизация: Bearer-сессия; account берётся ТОЛЬКО из сессии (ADR-005),
   тела запроса нет - smuggle `accountId` структурно невозможен.
 - Ответы: 200 `{"deleted": true, "cursorReset": true}`; 401 `unauthorized`
-  без сессии; 500 `internal` при ошибке; 405 для прочих методов.
+  без сессии; 429 `rate_limited` + `Retry-After` при превышении per-account
+  лимита wipe (`DefaultWipeLimitPerMin = 3` - строжайший бюджет на
+  sync-поверхности): идемпотентность предотвращает урон данным, но НЕ
+  исчерпание pgx-пула - каждый запрос держит соединение на всё время
+  транзакции (Greptile PR #46 P2);
+  500 `internal` при ошибке; 405 для прочих методов.
 - Семантика: в ОДНОЙ транзакции (advisory-lock аккаунта, сериализуется с
   push) сервер удаляет все строки аккаунта из 11 data-таблиц схемы
   userdata (`profiles`, `user_progress`, `user_history`, `user_watchlist`,
@@ -675,8 +689,10 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 - Идемпотентность: повторный вызов -> 200, состояние не меняется
   (строки уже удалены, seq уже 0), вторая запись аудита НЕ создаётся.
 - `cursorReset=true` (решение владельца, план 4.4 п.1): клиент после 200
-  сбрасывает курсор и выполняет полный bootstrap. Pull с любым курсором и
-  bootstrap после wipe пусты.
+  сбрасывает курсор и выполняет полный bootstrap. После wipe pull с курсором
+  0 (= `last_seq`) пуст; pull и push с курсором выше `last_seq` (любой
+  до-wipe курсор) отклоняются 409 `FULL_RESYNC_REQUIRED` - верхняя граница
+  правила 6, сигнал для остальных устройств.
 - Устройства НЕ удаляются (решение владельца, план 4.4 п.8): `devices` /
   `device_tokens` / `device_pairings` переживают wipe - зачистка данных ≠
   отзыв устройств; отзыв живёт в отдельном flow (4.8).
@@ -690,10 +706,15 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
   (feature flag / dry-run) на уровне deploy вынесено за scope 4.4 и
   фиксируется здесь как обязательство развёртывания.
 - Открытый вопрос (владелец): wipe НЕ публикует `userdata.changed` -
-  семантика seq события после сброса курсора требует клиентского решения;
-  остальные устройства узнают о wipe при следующем pull/bootstrap (сервер
-  пуст по любому курсору), но до этого держат локальные копии удалённых
-  данных.
+  семантика seq события после сброса курсора требует клиентского решения.
+  Остальные устройства узнают о wipe при следующем pull/push: курсор выше
+  `last_seq` получает 409 `FULL_RESYNC_REQUIRED` и забутстрапится (гейт
+  Greptile PR #46 P1 / CodeRabbit PR #46 Major), но до этого держат
+  локальные копии удалённых данных. Остаточное окно (открытый вопрос
+  владельца): если до следующего pull устройства пост-wipe push'и поднимут
+  `last_seq` не ниже его курсора, гейт молча пройдёт - полный сигнал
+  требует generation-счётчика wipe (изменение wire-контракта + клиент,
+  отдельное решение).
 
 ## Retention и privacy
 
