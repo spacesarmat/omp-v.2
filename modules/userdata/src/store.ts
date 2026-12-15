@@ -207,6 +207,7 @@ export type OutboxOpPatch = Partial<
     | 'hold'
     | 'lastError'
     | 'userSaved'
+    | 'userSavedEpoch'
     | 'baseSeq'
     | 'consentToken'
     | 'profileDataEpoch'
@@ -676,14 +677,40 @@ export class UserDataStore {
    * Explicit user resolution of a durable hold (rule 16): 'discard' removes
    * the op; 'keep' releases the hold and marks the offline value as
    * user-saved so later conflicts are deferred to explicit resolution
-   * instead of being overwritten silently.
+   * instead of being overwritten silently. The keep decision is BOUND to the
+   * profile generation observed at approval (`userSavedEpoch`): a later
+   * deletion + revival with a NEWER epoch re-holds the op instead of
+   * stamping it with the newer generation (CodeRabbit Major, PR #41 round
+   * 13 - that would bypass the observed-deletion check).
    */
   async resolveHeldOp(opId: string, resolution: 'keep' | 'discard'): Promise<void> {
     if (resolution === 'discard') {
       await this.ackOps([opId]);
       return;
     }
-    await this.updateOutboxOp(opId, { hold: undefined, userSaved: true });
+    const epoch = await this.#opProfileEpoch(opId);
+    await this.updateOutboxOp(opId, {
+      hold: undefined,
+      userSaved: true,
+      userSavedEpoch: epoch,
+    });
+  }
+
+  /** The op's profile data epoch at call time (undefined when unresolvable). */
+  async #opProfileEpoch(opId: string): Promise<string | undefined> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readonly');
+    const request = tx.objectStore('outbox').get(opId);
+    const op = await new Promise<OutboxOp | undefined>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as OutboxOp | undefined);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    const profileId = op?.fields['profileId'];
+    if (typeof profileId !== 'string' || profileId === '') {
+      return undefined;
+    }
+    return this.getProfileDataEpoch(profileId);
   }
 
   /**

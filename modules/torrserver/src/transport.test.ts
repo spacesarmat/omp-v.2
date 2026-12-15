@@ -104,6 +104,28 @@ describe('SecureTransport — redirect policy', () => {
     }
   });
 
+  it('strips a differently cased Authorization on redirect (case-insensitive)', async () => {
+    // CodeRabbit Major, PR #41 round 13: the raw header record preserves the
+    // caller-provided casing - an exact-match delete must not let an
+    // 'AUTHORIZATION'/'authorization' variant leak to the redirect target.
+    const transport = new FakeTransport([redirect('/b'), response(200, {}, 'done')]);
+    const secure = new SecureTransport({ transport, credentials });
+    await secure.request({
+      method: 'GET',
+      url: 'http://127.0.0.1:8090/a',
+      headers: { AUTHORIZATION: 'Basic caller', authorization: 'Basic caller2' },
+    });
+    expect(transport.calls).toHaveLength(2);
+    // No duplicate policy header on the initial call: the caller's own auth
+    // header (any casing) wins, and NOTHING auth-related survives the hop.
+    expect(transport.calls[0]?.headers?.['Authorization']).toBeUndefined();
+    for (const call of transport.calls.slice(1)) {
+      for (const key of Object.keys(call.headers ?? {})) {
+        expect(key.toLowerCase()).not.toBe('authorization');
+      }
+    }
+  });
+
   it('fails when the chain exceeds 3 redirects', async () => {
     const transport = new FakeTransport([redirect('/1'), redirect('/2'), redirect('/3'), redirect('/4')]);
     const secure = new SecureTransport({ transport, credentials });

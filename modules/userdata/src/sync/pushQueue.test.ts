@@ -731,6 +731,56 @@ describe('push queue (task 3.1: idempotent push)', () => {
     expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-2');
   });
 
+  it('a kept op is BOUND to the approval-time epoch: a newer generation re-holds it', async () => {
+    // CodeRabbit Major, PR #41 round 13: the keep decision binds to the
+    // generation observed at approval (userSavedEpoch). When a later deletion
+    // + revival changes the epoch BEFORE the op is pushed, stamping the newer
+    // epoch would bypass the observed-deletion check - the op must be held
+    // again for a new explicit decision instead.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.markProfileRecoveryObserved('p1'); // deletion observed -> stamp blocked
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // approval at generation epoch-1
+    expect((await readAll<OutboxOp>(store, 'outbox'))[0]?.userSavedEpoch).toBe('epoch-1');
+
+    // A revival with a NEWER generation arrives before the push.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0); // never stamped with epoch-2
+    const op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.profileDataEpoch).toBeUndefined();
+    expect(op.hold).toBe('staleEpoch'); // held again for a new decision
+
+    // The user keeps again: the decision re-binds to epoch-2 and pushes.
+    await store.resolveHeldOp('op-1', 'keep');
+    expect((await readAll<OutboxOp>(store, 'outbox'))[0]?.userSavedEpoch).toBe('epoch-2');
+    const outcome2 = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(outcome2.applied).toEqual(['op-1']);
+    expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-2');
+  });
+
   it('a restored profile row that still carries the wipe marker blocks auto-stamping', async () => {
     // No observation marker (e.g. a database written before the marker
     // existed): the live row's progressHistoryWiped flag blocks the stamp.

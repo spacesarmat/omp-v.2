@@ -188,6 +188,19 @@ async function stampAwaitingProfileEpochs(store: UserDataStore, ops: OutboxOp[])
     if (epoch === undefined) {
       continue;
     }
+    if (
+      op.userSaved === true &&
+      op.userSavedEpoch !== undefined &&
+      op.userSavedEpoch !== epoch
+    ) {
+      // Generation changed AFTER the keep approval (CodeRabbit Major, PR #41
+      // round 13): stamping the newer epoch would bypass the observed-deletion
+      // check - hold the op again for a new explicit decision.
+      if (op.hold !== 'staleEpoch') {
+        await store.updateOutboxOp(op.opId, { hold: 'staleEpoch' });
+      }
+      continue;
+    }
     if (op.userSaved !== true && (await store.isEpochStampBlocked(profileId))) {
       continue; // deletion/wipe observed: hold for the explicit choice
     }

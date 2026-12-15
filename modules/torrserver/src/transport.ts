@@ -110,7 +110,13 @@ export class SecureTransport {
     let current = parseBaseUrl(req.url);
     const headers: Record<string, string> = { ...req.headers };
     const hasCredentials = this.opts.credentials != null;
-    if (hasCredentials && headers['Authorization'] === undefined) {
+    // HTTP header names are case-insensitive: never duplicate an existing
+    // auth header regardless of the caller-provided casing (CodeRabbit Major,
+    // PR #41 round 13).
+    const hasAuthHeader = Object.keys(headers).some(
+      (key) => key.toLowerCase() === 'authorization',
+    );
+    if (hasCredentials && !hasAuthHeader) {
       headers['Authorization'] = createBasicAuthHeader(
         this.opts.credentials as BasicCredentials,
       );
@@ -148,8 +154,15 @@ export class SecureTransport {
       }
       assertSafeRedirect(current, next);
       current = next;
-      delete headers['Authorization'];
-      delete headers['authorization'];
+      // Strip auth headers case-insensitively before the redirect dispatch
+      // (CodeRabbit Major, PR #41 round 13): the raw header record preserves
+      // the caller-provided casing, so an exact-match delete can leave a
+      // differently cased Authorization header to leak to the redirect target.
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'authorization') {
+          delete headers[key];
+        }
+      }
       hops += 1;
     }
   }

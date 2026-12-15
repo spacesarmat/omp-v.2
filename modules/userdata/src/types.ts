@@ -69,6 +69,14 @@ export interface OutboxOp {
   hold?: OpHold;
   /** User explicitly kept this offline value during profile recovery (rule 16). */
   userSaved?: boolean;
+  /**
+   * Profile data epoch observed AT the keep approval (rule 16 binding): the
+   * kept op is stamped with this generation ONLY; when a later deletion +
+   * revival changes the epoch, the op is held again for a new decision
+   * (CodeRabbit Major, PR #41 round 13 - stamping the newer epoch would
+   * bypass the observed-deletion check).
+   */
+  userSavedEpoch?: string;
   /** Last rejection code (logged reason; never user data). */
   lastError?: string;
   /**
