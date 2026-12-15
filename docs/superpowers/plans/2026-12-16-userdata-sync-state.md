@@ -16,7 +16,7 @@ tags: [plan, backend, userdata, phase-4, sync, follow-up]
 | Task 3: GET /v1/sync/state | ✅ сделано | коммит `f86a6b2`; TDD RED→GREEN; `SyncStateResponse` + `handleSyncState` + маршрут; 401-таблица расширена, хелпер `ts.get`, тесты shape+devices; полный прогон пакета PASS, gofmt/vet чистые |
 | Task 4: Спека | ✅ сделано | коммит `399a97c`; контракт `/v1/sync/state` описан в секции «Контракт /v1/sync/*» (единственное совпадение, байты 18302+; CRLF/bareLF=0, UTF-8 без BOM проверены побайтово) |
 | Task 5: Финальные проверки | ✅ сделано | `go test ./...` (backend, единственный пакет) ok, exit 0; gofmt чист на коммитнутых blob'ах (байтово-безопасное извлечение из HEAD = вид CI); `go vet ./...` exit 0; `git diff --check origin/main...HEAD` чист; EOL: все blob'ы i/lf, спека CRLF/bareLF=0/UTF-8 без BOM; -race локально не запускался (нет gcc/cgo; CI гоняет без -race) |
-| push/PR | ⬜ | ждёт явного разрешения владельца |
+| push/PR | ✅ сделано | ветка запушена (remote==local `7674ecc`); PR #49 (OPEN, MERGEABLE, base main); CI запущен (все проверки pending на момент коммита) |
 
 ## Goal (Цель)
 
