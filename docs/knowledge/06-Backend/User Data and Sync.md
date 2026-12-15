@@ -166,6 +166,9 @@ QR (ADR-021).
     профиля; после этого op'ы штампуются текущим epoch нового профиля и
     пушатся, если удаление профиля не обнаружено (правило 16; CodeRabbit
     PR #8 round 16).
+  - транспортная валидация тела (Greptile PR #43): тело - ровно один
+    JSON-объект; хвостовые байты (мусор или второй объект) -> `400
+    invalid_body`; тело больше 256 KiB -> `413 body_too_large` (не `400`).
   response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor }`
   - `cursor` в ответе push - информационный серверный seq на момент
     коммита, это не безопасный курсор для pull: двигать `syncState.cursor`
@@ -183,9 +186,17 @@ QR (ADR-021).
   ответ `{ snapshot, cursor }` из одного транзакционного среза; клиент
   применяет snapshot и cursor атомарно и не берёт cursor отдельно из
   `/v1/sync/state` (иначе concurrent write может быть пропущен).
+  Rate limit на аккаунт (строже push-бюджета, по умолчанию 10/мин;
+  bootstrap - полное сканирование аккаунта, Greptile PR #43): превышение
+  -> `429` + `Retry-After`.
 - `GET /v1/sync/state` - `{ cursor, devices, serverTime }`.
 - `WS /v1/events` - только уведомление `userdata.changed { seq }`;
   источник истины - pull, WS данные не доставляет.
+  Сессия проверяется на handshake; лимит живых WS-сокетов на аккаунт (8) и
+  общий (1024) - превышение до upgrade -> `503` (Greptile PR #43); отзыв
+  сессии закрывает и живой сокет (logout/rotation/компрометация обрывают
+  канал событий, Greptile PR #43 P1); keepalive-ping (30s) убирает мёртвых
+  пиров - нет pong в окне 10s -> сокет закрывается.
 - `POST /v1/sync/consent` (авторизованная сессия устройства) - выдача
   consent token для profile data op'ов (правило 15; CodeRabbit PR #8
   round 12):
