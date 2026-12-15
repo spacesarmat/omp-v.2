@@ -1,0 +1,212 @@
+---
+type: plan
+status: proposed
+date: 2026-12-15
+tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration, pairing, security]
+---
+
+# OMP Фаза 4 — задачи 4.4–4.8 (backend `userdata`): Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Завершить Фазу 4 backend-синхронизации пользовательских данных: privacy (`DELETE /v1/userdata` + durable аудит удаления), валидация профилей, торренты и дубликаты, миграция legacy-данных, QR-пейринг TV (ADR-021). Задачи — мастер-план `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (строки 724–761); связывающий контракт — `docs/knowledge/06-Backend/User Data and Sync.md`.
+
+**Prerequisites:** PR #43 (задача 4.3) должен быть смёржен в main. Он даёт: `SessionStore` + `OnRevoke` (отзыв закрывает живой WS-сокет), per-account `PushLimiter` (push 60/мин, bootstrap 10/мин), `Hub` с лимитами соединений (8/аккаунт, 1024 общих) и keepalive, аудит удаления с буферизацией и flush после commit (3dec62b), 409 `FULL_RESYNC_REQUIRED`, валидацию тела push (ровно один JSON-объект; >256 KiB → 413). Точка старта каждой задачи — зелёный main.
+
+**Tech Stack (проверено по manifests/коду на 2026-12-15):** Go (toolchain bump до 1.27.5 — отдельный PR), pgx v5.13.0, coder/websocket v1.8.16, google/uuid v1.6.0, testcontainers-go v0.45.0 + postgres:17-alpine (тесты). **Новых зависимостей план не требует**: валидация `pinHash` — только формат (Argon2id PHC-строка), сервер не вычисляет и не сверяет хэши, библиотека не нужна; IP-rate-limit для pairing переиспользует паттерн `PushLimiter` (слайд на другой ключ — IP).
+
+**Spec:** `docs/knowledge/06-Backend/User Data and Sync.md` — контракт `/v1/sync/*` (строки 128+), контракт `/v1/pairing/*` (строки 577–651, 10 правил); ADR-010 (монолит), ADR-019 (слияние торрентов), ADR-020 (профили), ADR-021 (QR-пейринг); `docs/knowledge/08-Security/Security Principles.md`.
+
+## Global Constraints
+
+- TDD в каждой задаче: сначала падающий тест → реализация → зелёный прогон. Задача не завершена без зафиксированного прогона: `cd backend && go test ./internal/userdata -count=1 -timeout 300s` → PASS.
+- Security-гейты pairing (CodeRabbit PR #5, PR #8; spec правила 7–10) блокирующие: CWE-287 (poll secret), CWE-319 (TLS-only токены), SSRF-валидация `sourceUrl`, quarantine кодов, CSPRNG-энтропия ≥256 бит для `pollSecret` (docs-гейт, коммит 03a77a7 — требование относится именно к poll-секрету; `userCode` — короткие 6–8-значные коды с низкой энтропией по замыслу (~20–27 бит), защищаются rate limit'ом, quarantine и коротким TTL, ≥256 бит к нему не применяются).
+- Серверные колонки `data_epoch` / `progress_history_wiped` не включаются в SET клиентских UPDATE-опов (существующее правило 4.2/PR #42).
+- CI не ослаблять; не отключать тесты ради зелёного прогона.
+- Текстовые файлы: UTF-8, без BOM, LF. Правки существующих файлов — по байтовому протоколу (диагностика → точное предложение → разрешение → запись → побайтовая верификация).
+- Никаких commit/push/PR/merge без явного разрешения владельца.
+- Не выдумывать результаты тестов/CI/устройств; все числа в отчёте — из реальных прогонов.
+- Изменения контракта/поведения сопровождаются обновлением `docs/knowledge/06-Backend/User Data and Sync.md` в том же PR.
+
+## Review Focus
+
+- [ ] `DELETE /v1/userdata` идемпотентен и трогает только таблицы схемы userdata (агрегаты биллинга — будущие, в Current state их нет).
+- [ ] Аудит удаления транзакционен: нет записи об откатанном удалении; нет «тихого» пропуска при отказе sink (закрыт residual gap треда Greptile PR #43).
+- [ ] Валидация профилей не пропускает: дубликат имени (case-insensitive), 9-й профиль, kids без `familyVisible=false` по умолчанию, pinHash не-Argon2id, запись под `FAMILY_PROFILE_ID`.
+- [ ] Торренты: concurrent push одного infohash → одна запись; metadata mismatch → `TORRENT_METADATA_MISMATCH` + `metadata_conflict=true` без перезаписи исходных полей; удаление не трогает TorrServer.
+- [ ] Миграция 4.7 идемпотентна, rollback-safe, не использует `FAMILY_PROFILE_ID` как владельца.
+- [ ] Pairing: poll без валидного `X-Pairing-Secret` → 404 без раскрытия существования; device token ≠ refresh token пользователя; состояние переживает рестарт backend (только в PG); quarantine кодов соблюдается.
+- [ ] Все новые коды ошибок добавлены в spec-контракт в том же PR.
+
+## Verified Current State (2026-12-15)
+
+Проверено по коду (main `f94fec3` + ветка 4.3 `3dec62b`), а не по докам:
+
+- **Роуты** (`handler.go`): только `POST /v1/sync/push`, `GET /v1/sync/pull`, `POST /v1/sync/bootstrap`, `GET /v1/events`. **Gap:** `GET /v1/sync/state` есть в spec-контракте, но не реализован — требуется решение владельца (см. «Открытые решения», п.7).
+- **`entitySpecs`**: все 12 сущностей, включая `torrent` (key: infohash) и `torrentMediaLinks` (key: infohash+media+tmdb+season/episode); `commitOp` исключает torrent-сущности из intent-гейтинга со ссылкой на ADR-019 (merge/idempotence), bootstrap имеет torrent-специфичную ветку. Нормализация/валидация полей торрентов и metadata-conflict НЕ реализованы.
+- **Валидация профилей**: `PROFILE_FAMILY_READONLY`, epoch/wipe-логика (PR #42) есть; `PROFILE_NAME_TAKEN`, `PROFILE_LIMIT`, лимит 8, проверка формата `pinHash`, allowlist `maturityRating`/`kind` — ОТСУТСТВУЮТ (grep: ноль совпадений).
+- **Логирование**: в backend нет ни одного вызова log/slog — тест «логи не содержат персональные данные» является guard-тестом на будущее логирование (и правило 6 spec pairing: `pairingId`/`userCode` не логируются связке с accountId).
+- **Миграции**: единственный файл `0002_userdata.sql` — 16 таблиц: `profiles`, `user_progress`, `user_history`, `user_watchlist`, `user_favorites`, `user_ratings`, `user_lists`, `user_list_items`, `user_prefs`, `torrents`, `torrent_media_links`, `sync_seq`, `sync_ops`, `devices`, `device_tokens`, `device_pairings`. `profile_id` NOT NULL во всех данных-таблицах. Таблиц биллинга НЕТ — исключение «кроме агрегатов биллинга» относится к будущим таблицам.
+- **Pairing-схема готова** (`device_pairings`: `poll_secret_hash`, `poll_secret_expires_at`, `device_token_id`, `approved_at`; unique partial index на `user_code` WHERE status='pending'; `device_tokens`: `token_hash`, `token_enc`, `status`, `revoked_at`). Хендлеров/сервиса pairing нет.
+- **Аудит удаления**: `MemoryDeletionAuditor`; записи буферизуются в tx и сбрасываются в sink после успешного commit (3dec62b). Residual gap: отказ sink после commit оставляет аудит неполным (никогда ложным) — закрывается задачей 4.4.
+
+## File Structure
+
+| Файл | Действие | Ответственность |
+|---|---|---|
+| `backend/internal/userdata/privacy.go` | create | 4.4: wipe аккаунта, durable audit sink |
+| `backend/internal/userdata/profiles.go` | create | 4.5: валидация профилей, лимиты, имена |
+| `backend/internal/userdata/torrents.go` | create | 4.6: нормализация infohash, metadata conflict |
+| `backend/internal/userdata/pairing.go` | create | 4.8: pairing-сервис (start/poll/preview/approve/cancel, quarantine) |
+| `backend/internal/userdata/devices.go` | create | 4.8: devices list/revoke, device tokens |
+| `backend/internal/userdata/handler.go` | edit | маршруты 4.4/4.8 (+ возможно `/v1/sync/state`) |
+| `backend/internal/userdata/sync.go` | edit | хуки валидации в `commitOp`/push pipeline |
+| `backend/migrations/0003_deletion_audit.sql` | create | 4.4: таблица аудита удалений |
+| `backend/migrations/0004_legacy_profile_backfill.sql` | create | 4.7: backfill `profile_id IS NULL` (номер — по факту очерёдности) |
+| `backend/internal/userdata/privacy_test.go`, `profiles_test.go`, `torrents_test.go`, `pairing_test.go`, `migration_test.go` | create | тесты задач |
+| `docs/knowledge/06-Backend/User Data and Sync.md` | edit | новые коды ошибок, контракты, правила |
+
+Порядок выполнения: 4.4 → 4.5 → 4.6 → 4.7 → 4.8 (4.7 и 4.8 независимы между собой, но обе зависят от зелёного 4.5/4.6 для стабильности тест-скаффолдинга).
+
+---
+
+## Task 4.4: Privacy — `DELETE /v1/userdata` + durable аудит
+
+**Цель:** полный wipe данных аккаунта по требованию (spec privacy), идемпотентно, с транзакционным аудитом; закрыть residual gap аудита из Greptile PR #43.
+
+**Current state:** wipe прогресса/истории при удалении профиля реализован (PR #42, epoch-механика); аудит удаления — in-memory, flush после commit; `DELETE /v1/userdata` нет; durable-аудита нет.
+
+**Работы:**
+
+- [ ] Миграция `0003_deletion_audit.sql`: таблица `deletion_audit` (account_id, entity, seq, at, op-контекст без персональных данных; индекс по account_id). Записи только account/entity/seq/timestamp — никогда персональные данные (privacy rule, как у `DeletionAuditEntry`).
+- [ ] Durable sink: `DeletionAuditor` для push-пути переключается на запись в `deletion_audit` В ТЕХ ЖЕ транзакции push (буфер внутри tx остаётся, flush после commit заменяется записью до commit в той же tx) — это закрывает residual gap «отказ sink после commit» полностью: либо всё вместе с commit, либо ничего. Интерфейс `DeletionAuditor` и `MemoryDeletionAuditor` (тесты) сохраняются; production-sink — новый. **Решение владельца (п.2 реестра):** объём — только DELETE-путь или и push-путь тоже; рекомендация: единый путь (push + delete), иначе gap остаётся у push.
+- [ ] `DELETE /v1/userdata` (handler + privacy.go): в одной транзакции удаляет строки аккаунта из всех 11 data-таблиц схемы userdata и `sync_ops`; пишет аудит-wipe в `deletion_audit` той же tx; идемпотентен (повторный вызов → 200, ничего не меняет).
+- [ ] **Решение владельца (п.1 реестра):** семантика `sync_seq` после wipe. Рекомендация: сброс `last_seq` в 0 + явный флаг в ответе (`{"deleted": true, "cursorReset": true}`), клиент после 200 делает полный bootstrap (cursor=0). Альтернатива — не сбрасывать seq (сохраняется монотонность для внешних потребителей), но тогда push-гейт курсора отклонит батчи клиента с курсорами > 0… фактически клиент обязан сделать full resync; поведение должно быть зафиксировано в spec.
+- [ ] Guard-тест логирования: если в backend появится логирование payload-ов, тест падает при появлении `tmdbId`/`infohash`/истории в логах. Реализация: тест-заглушка slog-хука + проверка что wipe/push/pairing-пути не логируют персональные данные. (Сейчас логирования нет — тест фиксирует инвариант на будущее.)
+- [ ] Spec: контракт `DELETE /v1/userdata` + коды ошибок + семантика cursor reset в `docs/knowledge/06-Backend/User Data and Sync.md`.
+
+**Тесты:**
+
+- [ ] После удаления: pull (любой cursor) и bootstrap пусты; `sync_ops` очищены; повторный DELETE → 200 (идемпотентность).
+- [ ] Аудит: запись wipe в `deletion_audit` атомарна с wipe (сбой в середине tx → ни удаления, ни записи); push-путь: сбой sink не оставляет записей об откатанных удалениях (существующие тесты 3dec62b остаются зелёными).
+- [ ] Удаление НЕ трогает `devices`/`device_tokens`/`device_pairings`? — **решение:** wipe данных ≠ отзыв устройств; рекомендация: device-сущности НЕ удаляются (устройство привязано к аккаунту, не к данным), зафиксировать в spec. Вынести на подтверждение владельца вместе с п.1.
+
+**Риски:** wipe всей схемы — необратимая операция; тесты только на testcontainers; в production требуется отдельное подтверждение (feature flag / dry-run — вне scope 4.4, отметить в spec).
+
+**Run:** `cd backend && go test ./internal/userdata -count=1 -timeout 300s` → PASS.
+
+---
+
+## Task 4.5: Профили (backend-валидация)
+
+**Цель:** серверная валидация профилей по spec (мастер-план 4.5): имена, kind, maturityRating, лимит, pinHash, family-профиль.
+
+**Current state:** `entitySpecs["profile"]` покрывает wire-поля; `PROFILE_FAMILY_READONLY` и epoch/wipe есть; валидаций имени/лимита/формата нет (проверено grep-ом).
+
+**Работы:**
+
+- [ ] Валидация полей profile-опов в push-pipeline (до commitOp): `name` 1–40 руn после trim; `kind` ∈ {adult, kids} для личных (family — виртуальный, не создаётся клиентом); `maturityRating` из allowlist (**решение владельца п.3**: в spec явного allowlist нет — взять из клиентской TMDB-модели и зафиксировать в spec до реализации); `familyVisible` bool (уже типизировано wire-декодером); `pinHash` — только Argon2id PHC-формат (`$argon2id$v=19$m=…,t=…,p=…$…`), открытый PIN отклоняется; библиотечная Argon2-зависимость НЕ добавляется (сервер формат не вычисляет — Repository-First/Dependency Control).
+- [ ] Case-insensitive дубликат имени → `rejected PROFILE_NAME_TAKEN` (уникальный индекс имён — проверить наличие в 0002; если нет, миграция 0003 или отдельная — по факту).
+- [ ] Лимит 8 личных профилей на аккаунт → `rejected PROFILE_LIMIT` (счёт живых профилей аккаунта в tx).
+- [ ] Kids-профиль по умолчанию `familyVisible=false` (дефолт при отсутствии поля).
+- [ ] `FAMILY_PROFILE_ID`: нельзя создать/удалить/переименовать и нельзя писать под ним (`PROFILE_FAMILY_READONLY` — существующий код, покрыть тестами всех трёх веток).
+- [ ] Удаление профиля: tombstone профиля И всех его записей (progress/history/watchlist/favorites/ratings/lists/listItems/prefs) в ОДНОЙ транзакции; stale push с меньшим seq не воскрешает (покрыть тестом; epoch-механика PR #42 — основа).
+- [ ] Bootstrap: возвращает личные профили; при отсутствии личного профиля создаётся «Мой профиль» (adult) — идемпотентно (проверить, что уже есть из 4.1; если нет — добавить в bootstrap-путь).
+- [ ] Spec: новые коды `PROFILE_NAME_TAKEN`, `PROFILE_LIMIT` (+ уточнение allowlist maturityRating) в контракт push.
+
+**Тесты (мастер-план 4.5):** создание adult/kids; дубликат имени → rejected; 9-й профиль → rejected; family-readonly во всех ветках; familyVisible сохраняется и синхронизируется; kids-дефолт; запись progress/history/watchlist под FAMILY_PROFILE_ID отклоняется; удаление tombstone-ит всё в одной tx; stale push не воскрешает; bootstrap-дефолт профиля.
+
+**Риски:** валидация меняет поведение push для уже разосланных клиентов — backwards-compat: старые клиенты шлют имена ≤40? — зафиксировать в spec; отклонение старых «кривых» данных = намеренное ужесточение (security-гейт), отметить в PR.
+
+**Run:** `go test ./internal/userdata` → PASS.
+
+---
+
+## Task 4.6: Торренты и дубликаты
+
+**Цель:** валидация и слияние торрентов по ADR-019 (мастер-план 4.6).
+
+**Current state:** `torrent`/`torrentMediaLinks` entitySpecs есть; intent-гейт для них отключён (ссылка на ADR-019 в commitOp); `metadata_conflict` колонка в wire-полях есть; нормализации/валидации/мета-конфликта нет; TorrServer-клиента в backend нет (удаление физически не может дёрнуть TorrServer — зафиксировать тестом-заглушкой, что вызовов нет).
+
+**Работы:**
+
+- [ ] Правило приёмки `infohash` (единое; конвертация — на сервере, единственная точка доверия; клиент шлёт канонический hex): каноническая форма — 40 символов нижнего регистра hex, принимается как есть; upper-case hex (40 символов) — сервер нормализует (приводит к нижнему регистру) и принимает, сливая с существующей канонической записью (это нормализация той же канонической формы, а не отдельный принимаемый формат и НЕ rejected); нечётная длина, не-hex мусор, иные длины → `rejected` с кодом (spec rule 7: неканонический ключ → rejected). Вход base32 (мастер-план упоминает hex/base32): принимать и декодировать (32 символа, RFC4648) или требовать канонический hex от клиента — открытый вопрос п.9; до решения тесты покрывают только каноническое правило выше.
+- [ ] Валидация полей: `sizeBytes >= 0`, `fileIndex >= 0`, `title` 1–300, `category` из allowlist (**решение владельца п.4**: значения allowlist взять из клиентской модели TorrServer и зафиксировать в spec); magnet/tracker-поля: wire-схема их не содержит — неизвестные поля тела сейчас игнорируются декодером; решение: игнорировать (статус-кво) или явно отклонять — зафиксировать в spec (рекомендация: игнорировать, как прочие неизвестные поля, единое поведение).
+- [ ] Concurrent push одного infohash с двух устройств → ОДНА запись; оба opId получают `applied`/`merged` с корректным seq; дублей нет (upsert по infohash; merge media links — ADR-019).
+- [ ] Тот же infohash с другим `sizeBytes` → `conflict TORRENT_METADATA_MISMATCH`, выставляется `metadata_conflict=true`, исходные поля НЕ перезаписываются.
+- [ ] Два разных infohash для одного медиа → обе записи + media links; `preferred` по seq; exact duplicate media link идемпотентен.
+- [ ] Удаление: tombstone `torrents` И связанных `torrent_media_links` в одной tx; повторное добавление (revive) снимает tombstone; удаление не вызывает TorrServer (тест-заглушка/отсутствие клиентского кода — grep-гейт).
+- [ ] Spec: коды `TORRENT_METADATA_MISMATCH`, уточнение merge-семантики в контракт push.
+
+**Тесты (мастер-план 4.6):** все четыре сценария выше + ключи: нечётная длина/не-hex мусор → rejected; upper-case hex → applied после нормализации и сливается с канонической записью (НЕ rejected); base32 — по решению п.9 (если принят: декодирован + applied; если нет: rejected с кодом). Правила приёмки и тесты согласованы: нормализация upper-case не противоречит rejected-ветке, потому что rejected — только для truly неканонических мусора и длин.
+
+**Риски:** гонки двух пушей — тест с двумя параллельными tx на testcontainers (существующий паттерн из 4.2).
+
+**Run:** `go test ./internal/userdata` → PASS.
+
+---
+
+## Task 4.7: Миграция legacy-данных
+
+**Цель:** backfill строк legacy-дампа с `profile_id IS NULL` на первый личный профиль аккаунта (мастер-план 4.7).
+
+**Current state:** в схеме 0002 `profile_id` NOT NULL везде — легаси-данные появятся только при production-cutover из более старой схемы. Формат legacy-дампа владельцем НЕ зафиксирован.
+
+**Открытая зависимость (п.5 реестра):** до реализации владелец должен предоставить/подтвердить legacy-схему (какие таблицы, nullable ли profile_id, есть ли дубли). План ниже описывает целевое поведение; реализация блокируется до подтверждения.
+
+**Работы (после подтверждения legacy-схемы):**
+
+- [ ] Миграция `000N_legacy_profile_backfill.sql`: для `progress/history/watchlist/favorites/ratings/lists/listItems/prefs` с `profile_id IS NULL` → присвоить первый личный профиль аккаунта (при отсутствии — создать «Мой профиль», adult); `FAMILY_PROFILE_ID` НЕ используется как владелец данных.
+- [ ] Идемпотентность: повторный запуск не меняет данные (условие: обрабатываются только NULL-строки).
+- [ ] Rollback: down-миграция не оставляет NOT NULL-нарушений (возврат в legacy-состояние или явный fail — по legacy-схеме).
+- [ ] Тест before/after: количество записей совпадает; семейный экран не содержит собственных строк; повторный запуск идемпотентен.
+
+**Run:** `go test ./internal/userdata` → PASS.
+
+---
+
+## Task 4.8: QR pairing (backend)
+
+**Цель:** полный backend-контракт `/v1/pairing/*` + devices (spec строки 577–651, ADR-021; мастер-план 4.8).
+
+**Current state:** таблицы `devices`/`device_tokens`/`device_pairings` готовы (включая `poll_secret_hash`, grace-колонки, partial unique index на pending-коды); сервисов и хендлеров нет; IP-rate-limit нет (существующий `PushLimiter` — per-account).
+
+**Работы:**
+
+- [ ] `POST /v1/pairing/start` (без сессии, rate limit ПО IP — новый limiter по аналогии с `PushLimiter`, ключ — remote IP; зафиксировать доверие к X-Forwarded-For или брать RemoteAddr — решение по deploy-схеме): создаёт `pairingId` (uuid v4, CSPRNG), `userCode` (6–8 цифр, генерируется CSPRNG; энтропия ~20–27 бит — низкая по замыслу короткого кода, компенсируется rate limit/quarantine/TTL; требование ≥256 бит к коду НЕ применяется), `pollSecret` (CSPRNG ≥256 бит — docs-гейт 03a77a7 относится именно к нему; в БД — только хэш `poll_secret_hash`; plaintext возвращается один раз в ответе start), TTL 2–5 мин; ответ `{ pairingId, userCode, pollSecret, expiresAt, qrPayload }`; `qrPayload = omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>` — БЕЗ секретов.
+- [ ] Quarantine кодов (spec правило 1): код освобождается при выходе пейринга из pending и не назначается заново до cooldown ≥ max TTL + запас (рекомендация: 15 мин); не более одного pending на код (partial unique index уже есть); bounded reuse сохраняет preview→pairingId биндинг.
+- [ ] `GET /v1/pairing/{pairingId}` (TV polling, заголовок `X-Pairing-Secret`): без секрета или с неверным → 404 БЕЗ раскрытия существования пейринга (CWE-287 гейт); состояния `pending|approved|expired|cancelled`; при approved — device token (одноразовая выдача), accountId, profileId, sourceUrl; grace-период (рекомендация 60 с) после approved — секрет ещё валиден для доставки токена, затем 404.
+- [ ] `GET /v1/pairing/preview?userCode=|pairingId=` (авторизован, rate limit): данные pending-пейринга без секретов; неверный/истёкший код → rejected с кодом.
+- [ ] `POST /v1/pairing/approve` (авторизован): body `{ pairingId, profileId, sourceUrl? }`; approve по голому userCode НЕ принимается (preview-биндинг, CodeRabbit PR #8 round 2); проверка TTL/статуса/принадлежности профиля аккаунту; `sourceUrl` — SSRF-валидация (только http/https; локальные адреса — LAN-кандидат; `file:`/`javascript:` → rejected); привязка `deviceId`; повторный approve → `pairing_not_pending`; истёкший код → `pairing_expired`.
+- [ ] `POST /v1/pairing/{pairingId}/cancel` (TV или телефон — гейт по секрету/сессии); `GET /v1/devices`; `DELETE /v1/devices/{deviceId}` — отзыв инвалидирует device token (`status='revoked'`, `revoked_at`) и сессии этого устройства.
+- [ ] Device token: отдельный от refresh token пользователя, ограниченный sync-скоуп, revocable; хранение `token_hash` (+ `token_enc` по существующей схеме); проверка при запросах sync (интеграция с `SessionStore`/auth — **решение владельца п.6**: device token аутентифицирует те же эндпоинты, что и user-сессия, или только sync-подмножество).
+- [ ] Аудит привязки/отзыва (правило 6): события в `deletion_audit`-подобную таблицу или отдельную `pairing_audit`; `pairingId`/`userCode` НЕ логируются в связке с accountId.
+- [ ] Состояние только в PG (переживает рестарт backend — polling с тем же секретом после рестарта работает до grace-истечения): in-memory-кэшей состояния пейринга не допускать.
+- [ ] TLS-гейт (CWE-319): токены/секреты только по TLS — на уровне deploy-конфига; в backend — зафиксировать в spec, что backend не терминирует TLS сам (reverse proxy), и клиентские правила пересылки creds на редиректах.
+- [ ] Spec: все новые коды (`pairing_expired`, `pairing_not_pending`, rejected-коды preview) + финальные значения TTL/grace/quarantine в контракт `/v1/pairing/*`.
+
+**Тесты (мастер-план 4.8 + spec):** QR без секретов; polling без секрета и с неверным секретом → 404; polling с валидным секретом в expired → статус expired без токена; device token идемпотентен (два polling после approved → один токен); после grace → 404; повторный approve → `pairing_not_pending`; истёкший код → `pairing_expired`; чужой `profileId` → rejected; `sourceUrl` с `file:`/`javascript:` → rejected; device token ≠ refresh token; после approve TV получает токен и bootstrap; после revoke → 401; состояние переживает рестарт (тест: пересоздание service-объекта поверх той же БД).
+
+**Риски:** самый большой объём из пяти; security-критичен (CWE-гейты); rate limit по IP требует knowledge о deploy-схеме (proxy/without) — уточнить у владельца до реализации.
+
+**Run:** `go test ./internal/userdata` → PASS.
+
+---
+
+## Открытые решения (владелец) — до/во время реализации
+
+1. **4.4 `sync_seq` после wipe:** сброс в 0 + `cursorReset` в ответе (рекомендация) vs сохранение seq.
+2. **4.4 объём durable-аудита:** только DELETE-путь vs единый путь push+delete (рекомендация: единый — иначе residual gap остаётся у push).
+3. **4.5 allowlist `maturityRating`:** в spec отсутствует; взять из клиентской TMDB-модели и зафиксировать.
+4. **4.6 allowlist `category`:** аналогично — из клиентской модели TorrServer.
+5. **4.7 legacy-схема:** владелец должен предоставить/подтвердить формат legacy-дампа до реализации.
+6. **4.8 device token vs сессия:** полный паритет с user-сессией или sync-подмножество эндпоинтов.
+7. **Gap `/v1/sync/state`:** endpoint есть в spec-контракте, не реализован — включить в 4.4 или отдельный микротаск.
+8. **4.4 devices при wipe:** удалять device-сущности вместе с данными (рекомендация: НЕТ — wipe данных ≠ отзыв устройств).
+9. **4.6 base32 infohash:** декодировать ли base32-вход (32 символа, RFC4648) → hex на сервере, или требовать канонический hex от клиента (мастер-план упоминает «hex/base32», spec rule 7 — канонический ключ). Рекомендация: канонический hex от клиента; сервер принимает нижний регистр hex + нормализует upper-case (единая каноническая форма, одна точка доверия).
+
+## Реестр отклонений
+
+- Argon2-библиотека НЕ добавляется: сервер проверяет только формат `pinHash` (PHC-строка), вычисление/сверка — на клиенте. Обоснование: Dependency Control + Repository-First.
+- IP-rate-limit: собственной зависимости не требуется — переиспользуется паттерн фиксированного окна `PushLimiter` с ключом IP.
+- «Агрегаты биллинга» из мастер-плана 4.4: в схеме 0002 таблиц биллинга нет (проверено) — исключение формулируется как «wipe трогает только таблицы схемы userdata»; будущие billing-таблицы вне wipe.
