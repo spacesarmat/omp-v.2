@@ -1125,6 +1125,55 @@ describe('pull round-8 fixes', () => {
     expect(await readAll(store, 'outbox')).toHaveLength(1);
   });
 
+  it('revival + re-deletion on the SAME page reconciles the candidate identity (deferred)', async () => {
+    // CodeRabbit follow-up, PR #41 round 12: the page reports only the FINAL
+    // revision per profile, so a revival + new tombstone ON ONE PAGE must
+    // replace the in-memory identity (the committed merge already replaced
+    // it). The confirming pass compares identities and DEFERS the new
+    // tombstone - the run must not return as if it confirmed the stale one.
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') }); // queueOrder 1 == run-start counter 1
+
+    // Round 1: tombstone p1 seq 5, terminal -> candidate {boundary 1, seq 5}.
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: false,
+    });
+    // Round 2 (confirming pass, MID-PAGE): revival seq 6 AND new tombstone
+    // seq 7 on the SAME page (hasMore=true) -> identity becomes {1, 7}.
+    api.pullResponses.push({
+      changes: [
+        profileChange('p1', 6, { deleted: false, dataEpoch: 'e2' }),
+        profileChange('p1', 7, { deleted: true }),
+      ],
+      nextCursor: 7,
+      hasMore: true,
+    });
+    // Round 3 (terminal of the pass): identity {1, 7} differs from the
+    // pass-start snapshot {1, 5} -> deferred, no cleanup attempted.
+    api.pullResponses.push({ changes: [], nextCursor: 7, hasMore: false });
+    // Round 4 (follow-up pass for the new tombstone): interrupted. WITHOUT
+    // the reconciliation the run would have RETURNED at round 3 (stale
+    // identity rejected by the store), so the rejection proves the deferral.
+    const basePull = api.pull.bind(api);
+    let calls = 0;
+    api.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      calls += 1;
+      if (calls === 4) {
+        throw new Error('transient network failure');
+      }
+      return basePull(cursor, limit);
+    };
+    await expect(pullPending(api, store)).rejects.toThrow('transient network failure');
+
+    // The new tombstone stays pending with its reconciled identity; its op
+    // is KEPT (queueOrder 1 <= boundary 1 - a confirmation would remove it).
+    expect((await store.getPendingTombstoneCleanup())?.candidates).toEqual({
+      p1: { boundary: 1, tombstoneSeq: 7 },
+    });
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+
   it('overlapping pulls delivering the same tombstone keep the FIRST boundary (seq identity)', async () => {
     // CodeRabbit follow-up, PR #41 round 9: two tombstones of one profile can
     // share a boundary - the tombstone seq is the candidate's identity. Run A

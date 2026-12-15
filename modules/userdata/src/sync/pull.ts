@@ -861,7 +861,14 @@ export async function pullPending(
     outcome.invalidDropped += page.invalidDropped;
     outcome.cursor = page.cursor;
     for (const { profileId, tombstoneSeq } of page.deletedProfiles) {
-      if (!candidates.has(profileId)) {
+      const current = candidates.get(profileId);
+      // Reconcile the in-memory candidate with the committed identity (CodeRabbit
+      // Major + follow-up, PR #41 round 12): the SAME seq re-delivered keeps the
+      // stored identity (first-wins boundary); a DIFFERENT seq - including a
+      // revival + re-tombstone ON THE SAME PAGE, where the page reports only the
+      // FINAL revision - replaces it, so the confirming pass defers the new
+      // identity instead of confirming it with the stale snapshot.
+      if (current === undefined || current.tombstoneSeq !== tombstoneSeq) {
         candidates.set(profileId, { boundary: queueOrderBefore, tombstoneSeq });
       }
     }
