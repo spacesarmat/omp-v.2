@@ -549,7 +549,19 @@ func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	resp, err := h.svc.Pull(r.Context(), accountID, cursor, limit, 0)
+	// Generation (ADR-029): the last wipe_generation the client observed.
+	// Optional; absent means 0 (pre-generation clients). A garbage or
+	// negative value is a 400 - never a silent 0 and never a 500.
+	generation := int64(0)
+	if raw := q.Get("generation"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_generation")
+			return
+		}
+		generation = n
+	}
+	resp, err := h.svc.Pull(r.Context(), accountID, cursor, limit, generation)
 	if err != nil {
 		if errors.Is(err, ErrFullResyncRequired) {
 			// Rule 6: same client contract as push (409 + the exact

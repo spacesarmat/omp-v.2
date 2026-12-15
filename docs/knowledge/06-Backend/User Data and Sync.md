@@ -128,12 +128,18 @@ QR (ADR-021).
 ## Контракт `/v1/sync/*`
 
 - `POST /v1/sync/push`
-  body: `{ deviceId, cursor, ops: [{ opId, entity, entityKey, fields, deleted?, intent?, revive?, consentToken?, profileDataEpoch?, clientTime, baseSeq? }] }`
+  body: `{ deviceId, cursor, generation, ops: [{ opId, entity, entityKey, fields, deleted?, intent?, revive?, consentToken?, profileDataEpoch?, clientTime, baseSeq? }] }`
   - `cursor` - последний применённый клиентом seq; push с `cursor <
     retained_seq` не применяется целиком -> `full_resync_required`
     (гейт CodeRabbit PR #8 round 3, симметрично правилу 6 для pull); push
     с `cursor > last_seq` также отклоняется целиком (сигнал после privacy
     wipe - Greptile PR #46 P1, см. правило 6);
+  - `generation` - последний наблюдавшийся клиентом `wipe_generation`
+    аккаунта (ADR-029); push с generation, отличной от серверной, отклоняется
+    целиком -> `full_resync_required` (закрывает residual window PR #46:
+    пост-wipe push'и поднимают `last_seq` обратно вверх, и курсорный гейт
+    мог бы молча пропустить устаревшее устройство); отсутствует == 0
+    (backward-compat, правило 6);
   - `intent: 'add' | 'update'` (по умолчанию `'update'`) - намерение op'а:
     `add` намеренно создаёт сущность, не являющуюся tombstone (запись в
     tombstone требует revival - правило 11); на момент коммита add
@@ -171,23 +177,34 @@ QR (ADR-021).
   - транспортная валидация тела (Greptile PR #43): тело - ровно один
     JSON-объект; хвостовые байты (мусор или второй объект) -> `400
     invalid_body`; тело больше 256 KiB -> `413 body_too_large` (не `400`).
-  response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor }`
+  response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor, generation }`
   - `cursor` в ответе push - информационный серверный seq на момент
     коммита, это не безопасный курсор для pull: двигать `syncState.cursor`
     на это значение можно только после того, как pull доставит все изменения
     до него (иначе изменения других устройств между старым курсором и этим
     seq будут пропущены); курсор двигается ответами pull/bootstrap
-    (CodeRabbit PR #8 round 11).
-- `GET /v1/sync/pull?cursor=<seq>&limit=<n>`
-  response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore }`
+    (CodeRabbit PR #8 round 11);
+  - `generation` в ответах push, pull и bootstrap - текущий
+    `wipe_generation` аккаунта (ADR-029): клиент хранит его рядом с курсором
+    и отправляет каждым sync-запросом.
+- `GET /v1/sync/pull?cursor=<seq>&limit=<n>&generation=<gen>`
+  response: `{ changes: [{ entity, entityKey, fields, deleted, seq }], nextCursor, hasMore, generation }`
+  - `generation` - последний наблюдавшийся клиентом `wipe_generation`
+    (ADR-029); опциональный, отсутствует == 0; garbage или отрицательное
+    значение -> `400 invalid_generation` (не молчаливый 0 и не 500);
+    значение, отличное от серверного -> `409 FULL_RESYNC_REQUIRED`
+    (правило 6).
    progress/history в `changes` и в snapshot несут write-epoch строки
    (`dataEpoch` в `fields`, сохранён сервером при коммите op'а -
    правило 2); клиент классифицирует строки по доставленному write-epoch,
    а не по текущему epoch профиля (зачистка, см. сущности).
 - `POST /v1/sync/bootstrap` - полный снапшот (эквивалент cursor=0);
-  ответ `{ snapshot, cursor }` из одного транзакционного среза; клиент
-  применяет snapshot и cursor атомарно и не берёт cursor отдельно из
-  `/v1/sync/state` (иначе concurrent write может быть пропущен).
+  ответ `{ snapshot, cursor, generation }` из одного транзакционного
+  среза; клиент применяет snapshot и cursor атомарно и не берёт cursor
+  отдельно из `/v1/sync/state` (иначе concurrent write может быть
+  пропущен). Bootstrap не требует `generation` в запросе: recovery-путь
+  обязан всегда работать; его ответ только освежает хранящуюся generation
+  клиента (ADR-029).
   Rate limit на аккаунт (строже push-бюджета, по умолчанию 10/мин;
   bootstrap - полное сканирование аккаунта, Greptile PR #43): превышение
   -> `429` + `Retry-After`.
@@ -236,6 +253,15 @@ QR (ADR-021).
     возрастает на аккаунт и уменьшается только privacy wipe), поэтому
     опережающий курсор означает устройство до wipe или сломанный клиент;
     `cursor == last_seq` проходит гейт (pull получает пустую страницу).
+    Третье основание (ADR-029, закрытие residual window PR #46):
+    `generation` отличается от серверного `wipe_generation` (устаревший -
+    устройство до wipe; будущий - сломанный клиент или восстановленная
+    БД) -> тот же `full_resync_required` и для push, и для pull, и push
+    не применяется целиком; отсутствует `generation` == 0 (backward-compat:
+    до первого wipe серверное значение 0, поведение старых клиентов не
+    меняется; после wipe они получают сигнал и bootstrap). Гейт читает
+    счётчик в том же транзакционном срезе, что и данные: push - внутри
+    advisory-lock аккаунта, pull - внутри REPEATABLE READ snapshot.
     Транспортная форма
     сигнала: HTTP 409 + код `FULL_RESYNC_REQUIRED` (клиентский
     `isFullResyncRequired` принимает любую ошибку с этим кодом);
@@ -669,7 +695,8 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 
 - Авторизация: Bearer-сессия; account берётся ТОЛЬКО из сессии (ADR-005),
   тела запроса нет - smuggle `accountId` структурно невозможен.
-- Ответы: 200 `{"deleted": true, "cursorReset": true}`; 401 `unauthorized`
+- Ответы: 200 `{"deleted": true, "cursorReset": true, "generation": N}`
+  (N - `wipe_generation` аккаунта после вызова, ADR-029); 401 `unauthorized`
   без сессии; 429 `rate_limited` + `Retry-After` при превышении per-account
   лимита wipe (`DefaultWipeLimitPerMin = 3` - строжайший бюджет на
   sync-поверхности): идемпотентность предотвращает урон данным, но НЕ
@@ -681,13 +708,16 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
   userdata (`profiles`, `user_progress`, `user_history`, `user_watchlist`,
   `user_favorites`, `user_ratings`, `user_lists`, `user_list_items`,
   `user_prefs`, `torrent_media_links`, `torrents` - дети раньше родителя,
-  FK) и из `sync_ops`, сбрасывает `sync_seq` в `(0,0)` и пишет запись в
+  FK) и из `sync_ops`, сбрасывает `sync_seq` в `(0,0)`, поднимает
+  `wipe_generation` на 1 (миграция 0004, ADR-029) и пишет запись в
   `deletion_audit` В ТОЙ ЖЕ транзакции (`entity='userdata'`, `seq` =
   `last_seq` до wipe). Запись аудита ставится последней: её сбой
   откатывает весь wipe - `deletion_audit` не может описать несостоявшийся
   wipe.
 - Идемпотентность: повторный вызов -> 200, состояние не меняется
-  (строки уже удалены, seq уже 0), вторая запись аудита НЕ создаётся.
+  (строки уже удалены, seq уже 0), вторая запись аудита НЕ создаётся,
+  `wipe_generation` НЕ поднимается (счётчик растёт только реальным wipe -
+  ADR-029).
 - `cursorReset=true` (решение владельца, план 4.4 п.1): клиент после 200
   сбрасывает курсор и выполняет полный bootstrap. После wipe pull с курсором
   0 (= `last_seq`) пуст; pull и push с курсором выше `last_seq` (любой
@@ -706,15 +736,21 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
   (feature flag / dry-run) на уровне deploy вынесено за scope 4.4 и
   фиксируется здесь как обязательство развёртывания.
 - Открытый вопрос (владелец): wipe НЕ публикует `userdata.changed` -
-  семантика seq события после сброса курсора требует клиентского решения.
-  Остальные устройства узнают о wipe при следующем pull/push: курсор выше
+  семантика seq события после сброса курсора требует клиентского решения
+  (остаётся открытым: generation-счётчик закрывает доставку сигнала
+  следующим sync-обменом, но не мгновенный трейсер всем живым устройствам).
+- Остальные устройства узнают о wipe при следующем pull/push: курсор выше
   `last_seq` получает 409 `FULL_RESYNC_REQUIRED` и забутстрапится (гейт
   Greptile PR #46 P1 / CodeRabbit PR #46 Major), но до этого держат
-  локальные копии удалённых данных. Остаточное окно (открытый вопрос
-  владельца): если до следующего pull устройства пост-wipe push'и поднимут
-  `last_seq` не ниже его курсора, гейт молча пройдёт - полный сигнал
-  требует generation-счётчика wipe (изменение wire-контракта + клиент,
-  отдельное решение).
+  локальные копии удалённых данных. Остаточное окно этого гейта
+  (пост-wipe push'и поднимают `last_seq` обратно вверх выше курсора
+  устаревшего устройства) закрыто счётчиком `wipe_generation` (ADR-029,
+  решение владельца 2026-12-15): push/pull несут `generation`, несовпадение
+  с серверным -> 409 `FULL_RESYNC_REQUIRED` независимо от значения
+  `last_seq`. Отсутствующий `generation` == 0: старые клиенты получают
+  сигнал после wipe через существующий bootstrap-путь. Клиентская часть
+  (хранение и отправка `generation` в `modules/userdata`) - отдельный
+  follow-up.
 
 ## Retention и privacy
 
@@ -747,7 +783,8 @@ Stores: `meta`, `profiles`, `progress`, `history`, `watchlist`,
 
 Таблицы: `profiles`, `user_progress`, `user_history`, `user_watchlist`,
 `user_favorites`, `user_ratings`, `user_lists`, `user_list_items`,
-`user_prefs`, `torrents`, `torrent_media_links`, `sync_seq`, `sync_ops`,
+`user_prefs`, `torrents`, `torrent_media_links`, `sync_seq` (включая
+`wipe_generation` - 0004, per-account счётчик wipe, ADR-029), `sync_ops`,
 `devices`, `device_pairings`, `deletion_audit` (0003, append-only аудит
 удалений). `seq` выдаётся в транзакции
 (`UPDATE sync_seq SET last_seq = last_seq + 1 RETURNING last_seq`);
@@ -772,7 +809,7 @@ bootstrap доставляют её в `fields` каждой строки (вк�
 
 ## Related Documents
 
-- ADR-016, ADR-017, ADR-019, ADR-020, ADR-021
+- ADR-016, ADR-017, ADR-019, ADR-020, ADR-021, ADR-029
 - `07-Integrations/TorrServer Integration.md`
 - `15-Research/TorrServer Integration.md`
 - `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`

@@ -7,7 +7,11 @@ package userdata
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -310,5 +314,102 @@ func TestSyncResponsesCarryGeneration(t *testing.T) {
 	}
 	if pushResp2.Generation != 1 {
 		t.Fatalf("post-wipe push generation = %d, want 1", pushResp2.Generation)
+	}
+}
+
+// ---- Task 3: HTTP surface of the generation contract ----
+
+// TestPullGenerationQueryParam pins GET /v1/sync/pull?generation=N
+// (ADR-029): the parameter is optional, absent means 0, and a garbage or
+// negative value is a 400 invalid_generation - not a 500 and not a silent
+// 0. The wipe response also carries the generation over the wire.
+func TestPullGenerationQueryParam(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	account, profile := newUUID(), newUUID()
+	token := ts.token(t, account)
+
+	do := func(method, path string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		var req *http.Request
+		var err error
+		if body != nil {
+			buf, merr := json.Marshal(body)
+			if merr != nil {
+				t.Fatalf("marshal body: %v", merr)
+			}
+			req, err = http.NewRequest(method, path, strings.NewReader(string(buf)))
+			if err == nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+		} else {
+			req, err = http.NewRequest(method, path, nil)
+		}
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		ts.handler.ServeHTTP(w, req)
+		return w
+	}
+
+	// Pre-wipe state: one push, then wipe the account (server gen -> 1).
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 42), 42, 1000)
+	if w := do(http.MethodPost, "/v1/sync/push", map[string]any{
+		"deviceId": "dev-test", "cursor": 0, "ops": []PushOp{op},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("push = %d, want 200", w.Code)
+	}
+	w := do(http.MethodDelete, "/v1/userdata", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("wipe = %d, want 200", w.Code)
+	}
+	var wipeRes WipeResult
+	if err := json.Unmarshal(w.Body.Bytes(), &wipeRes); err != nil {
+		t.Fatalf("decode wipe response: %v", err)
+	}
+	if wipeRes.Generation != 1 {
+		t.Fatalf("wipe response generation = %d, want 1", wipeRes.Generation)
+	}
+
+	pull := func(query string) *httptest.ResponseRecorder {
+		t.Helper()
+		return do(http.MethodGet, "/v1/sync/pull?"+query, nil)
+	}
+
+	// Stale generation (and absent generation == 0): 409 FULL_RESYNC_REQUIRED.
+	w = pull("cursor=0&generation=0")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("pull generation=0 = %d, want 409", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "FULL_RESYNC_REQUIRED") {
+		t.Fatalf("pull generation=0 body = %q, want FULL_RESYNC_REQUIRED", w.Body.String())
+	}
+	if w := pull("cursor=0"); w.Code != http.StatusConflict {
+		t.Fatalf("pull without generation = %d, want 409", w.Code)
+	}
+
+	// Current generation: 200 and the response carries the generation back.
+	w = pull("cursor=0&generation=1")
+	if w.Code != http.StatusOK {
+		t.Fatalf("pull generation=1 = %d, want 200", w.Code)
+	}
+	var pullRes PullResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &pullRes); err != nil {
+		t.Fatalf("decode pull response: %v", err)
+	}
+	if pullRes.Generation != 1 {
+		t.Fatalf("pull response generation = %d, want 1", pullRes.Generation)
+	}
+
+	// Garbage/negative generation: 400 invalid_generation, not 500/409.
+	for _, q := range []string{"generation=abc", "generation=-1"} {
+		w := pull(q)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("pull %s = %d, want 400", q, w.Code)
+		}
+		if !strings.Contains(w.Body.String(), "invalid_generation") {
+			t.Fatalf("pull %s body = %q, want invalid_generation", q, w.Body.String())
+		}
 	}
 }
