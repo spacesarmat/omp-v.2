@@ -96,7 +96,7 @@ describe('two-device sync simulations (task 3.3)', () => {
     await store.init('acc1');
     const api: SyncApi = {
       push: (req) => server.push(req),
-      pull: (cursor, limit) => server.pull(cursor, limit),
+      pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
       bootstrap: () => server.bootstrap(),
     };
     return { store, api, deviceId };
@@ -224,7 +224,7 @@ describe('two-device sync simulations (task 3.3)', () => {
         await server.push(req);
         throw new Error('response lost');
       },
-      pull: (cursor, limit) => server.pull(cursor, limit),
+      pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
       bootstrap: () => server.bootstrap(),
     };
     await deviceA.store.enqueue({

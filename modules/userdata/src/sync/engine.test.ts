@@ -70,7 +70,7 @@ describe('SyncEngine (task 3.4: triggers)', () => {
     store = await setupStore();
     api = {
       push: (req) => server.push(req),
-      pull: (cursor, limit) => server.pull(cursor, limit),
+      pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
       bootstrap: () => server.bootstrap(),
     };
   }
@@ -86,6 +86,7 @@ describe('SyncEngine (task 3.4: triggers)', () => {
     await server.push({
       deviceId: 'dev-b',
       cursor: 0,
+      generation: 0,
       ops: [
         {
           opId: 'seed-1',
@@ -176,11 +177,11 @@ describe('SyncEngine (task 3.4: triggers)', () => {
         }
         return server.push(req);
       },
-      async pull(cursor, limit) {
+      async pull(cursor, limit, generation) {
         if (transportDown) {
           throw new Error('network down');
         }
-        return server.pull(cursor, limit);
+        return server.pull(cursor, limit, generation);
       },
       bootstrap: () => server.bootstrap(),
     };
@@ -212,12 +213,12 @@ describe('SyncEngine (task 3.4: triggers)', () => {
     let pullAttempts = 0;
     const flakyApi: SyncApi = {
       push: (req) => server.push(req),
-      async pull(cursor, limit) {
+      async pull(cursor, limit, generation) {
         pullAttempts += 1;
         if (pullAttempts === 1) {
           throw new Error('transient');
         }
-        return server.pull(cursor, limit);
+        return server.pull(cursor, limit, generation);
       },
       bootstrap: () => server.bootstrap(),
     };

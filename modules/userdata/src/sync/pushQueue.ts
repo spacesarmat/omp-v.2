@@ -266,11 +266,14 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   }
 
   const cursor = await store.getCursor();
+  // Wipe generation (ADR-029): the server gate rejects a mismatch with
+  // 409 FULL_RESYNC_REQUIRED, so a push never applies to a wiped account.
+  const generation = await store.getGeneration();
   const ops = batch.map(toWireOp);
 
   let response: PushResponse;
   try {
-    response = await api.push({ deviceId, cursor, ops });
+    response = await api.push({ deviceId, cursor, generation, ops });
   } catch {
     // Network/transport failure: every sent op stays; attempts++ and the
     // retry window grows exponentially (capped) — durable, restart-safe.

@@ -156,8 +156,14 @@ export class SyncServerSim implements SyncApi {
     return { results, cursor: this.#seq };
   }
 
-  async pull(cursor: number, limit: number): Promise<PullResponse> {
+  async pull(cursor: number, limit: number, generation: number): Promise<PullResponse> {
     this.pullCalls += 1;
+    // ADR-029: the simulation has NO wipe state - the account's wipe_generation
+    // is always 0 and the pull response omits `generation` (the client's
+    // tolerant read normalizes it to 0, so the stored value stays 0). The
+    // parameter is accepted for the SyncApi contract only; the real backend's
+    // 409 gating on a mismatch is out of scope for this utility.
+    void generation;
     const changes: PullChange[] = [];
     for (const log of this.#logs.values()) {
       for (const revision of log.revisions) {

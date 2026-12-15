@@ -146,6 +146,12 @@ export interface PushRequest {
   deviceId: string;
   /** Last applied client seq; push with a stale cursor -> full_resync_required. */
   cursor: number;
+  /**
+   * Last wipe_generation observed by this device (ADR-029). The server gate
+   * rejects a mismatch with 409 FULL_RESYNC_REQUIRED, so a push never applies
+   * to a wiped account.
+   */
+  generation: number;
   ops: PushOp[];
 }
 
@@ -169,6 +175,13 @@ export interface PushResponse {
    * client cursor only advances via pull/bootstrap responses (spec).
    */
   cursor: number;
+  /**
+   * Server wipe_generation (ADR-029). Tolerant read: missing == 0. The push
+   * gate guarantees request == response generation, so the client does NOT
+   * persist this one (persisting it without an applied snapshot would mask
+   * a wipe; the next pull's cursor gate catches any divergence).
+   */
+  generation?: number;
 }
 
 export interface PullChange {
@@ -183,17 +196,29 @@ export interface PullResponse {
   changes: PullChange[];
   nextCursor: number;
   hasMore: boolean;
+  /**
+   * Server wipe_generation (ADR-029). Tolerant read: missing == 0. The applied
+   * page persists it atomically with the cursor.
+   */
+  generation?: number;
 }
 
 export interface BootstrapResponse {
   snapshot: Record<string, Record<string, unknown>[]>;
   cursor: number;
+  /**
+   * Server wipe_generation (ADR-029). Tolerant read: missing == 0. A
+   * generation DIFFERENT from the stored one marks a wipe: the snapshot is
+   * applied with a cursor RESET and the outbox cleared (owner decision
+   * 2026-12-16).
+   */
+  generation?: number;
 }
 
 /** Transport interface the SyncEngine drives (tests inject fakes). */
 export interface SyncApi {
   push(req: PushRequest): Promise<PushResponse>;
-  pull(cursor: number, limit: number): Promise<PullResponse>;
+  pull(cursor: number, limit: number, generation: number): Promise<PullResponse>;
   bootstrap(): Promise<BootstrapResponse>;
 }
 

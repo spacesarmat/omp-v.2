@@ -24,7 +24,7 @@ import type {
 import { pullPending } from './pull.js';
 
 interface FakeSyncApi extends SyncApi {
-  pullCalls: Array<{ cursor: number; limit: number }>;
+  pullCalls: Array<{ cursor: number; limit: number; generation: number }>;
   pullResponses: PullResponse[];
   pullError: Error | null;
   bootstrapCalls: number;
@@ -41,8 +41,8 @@ function createFakeApi(): FakeSyncApi {
     async push(): Promise<PushResponse> {
       throw new Error('push is not used by task 3.2');
     },
-    async pull(cursor: number, limit: number): Promise<PullResponse> {
-      api.pullCalls.push({ cursor, limit });
+    async pull(cursor: number, limit: number, generation: number): Promise<PullResponse> {
+      api.pullCalls.push({ cursor, limit, generation });
       if (api.pullError !== null) {
         throw api.pullError;
       }
@@ -155,7 +155,38 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     const rows = await readAll<WatchlistItem>(store, 'watchlist');
     expect(rows.map((r) => r.tmdbId)).toEqual([1, 2]);
     expect(await store.getCursor()).toBe(2);
-    expect(api.pullCalls).toEqual([{ cursor: 0, limit: 200 }]);
+    expect(api.pullCalls).toEqual([{ cursor: 0, limit: 200, generation: 0 }]);
+  });
+
+  // Wipe generation (ADR-029): every pull carries the stored generation and
+  // the applied page persists the response's generation (missing == 0, the
+  // backward-compat convention).
+  it('pullPending sends the stored generation with every pull', async () => {
+    await store.setGeneration(3);
+    api.pullResponses = [{ changes: [], nextCursor: 0, hasMore: false }];
+
+    await pullPending(api, store);
+
+    expect(api.pullCalls).toEqual([{ cursor: 0, limit: 200, generation: 3 }]);
+  });
+
+  it('applied page persists the response generation', async () => {
+    api.pullResponses = [
+      { changes: [watchlistChange(1, 10, 1)], nextCursor: 1, hasMore: false, generation: 7 },
+    ];
+
+    const outcome = await pullPending(api, store);
+
+    expect(outcome.cursor).toBe(1);
+    expect(await store.getGeneration()).toBe(7);
+  });
+
+  it('response without generation is tolerated: stored generation stays 0', async () => {
+    api.pullResponses = [{ changes: [], nextCursor: 0, hasMore: false }];
+
+    await pullPending(api, store);
+
+    expect(await store.getGeneration()).toBe(0);
   });
 
   it('duplicate seq is idempotent: re-applying the same page changes nothing', async () => {
@@ -215,9 +246,9 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(outcome.applied).toBe(3);
     expect(outcome.cursor).toBe(3);
     expect(api.pullCalls).toEqual([
-      { cursor: 0, limit: 50 },
-      { cursor: 1, limit: 50 },
-      { cursor: 2, limit: 50 },
+      { cursor: 0, limit: 50, generation: 0 },
+      { cursor: 1, limit: 50, generation: 0 },
+      { cursor: 2, limit: 50, generation: 0 },
     ]);
     expect(await readAll(store, 'watchlist')).toHaveLength(3);
   });

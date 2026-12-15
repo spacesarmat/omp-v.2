@@ -41,6 +41,7 @@ import {
   recordAppliedWipeEpochsInTx,
   recordRecoveryBoundaryInTx,
   setCursorInTx,
+  setGenerationInTx,
   type TombstoneCandidateIdentity,
   type UserDataStore,
 } from '../store.js';
@@ -325,6 +326,11 @@ export interface ApplyPullPageOptions {
    * boundary is never replaced (CodeRabbit Major+Minor, PR #41 rounds 7-8).
    */
   boundaryCounter?: number;
+  /**
+   * Server wipe_generation carried by the pull response (ADR-029). Persisted
+   * atomically with the page cursor (tolerant read: missing == 0).
+   */
+  generation?: number;
 }
 
 /** Stale rows + wipe epoch for one profile's wipe-marker wipe (applyPullPage). */
@@ -556,6 +562,11 @@ async function applyPullPage(
       );
       cursor = Math.max(cursorBefore, nextCursor, maxSeq);
       setCursorInTx(tx, cursor);
+      // Wipe generation (ADR-029) commits in the SAME transaction as the
+      // cursor: an interrupted apply can never pair the new generation with
+      // the old rows. Tolerant read: a response without generation (pre-
+      // generation backend) normalizes to 0.
+      setGenerationInTx(tx, options.generation ?? 0);
       applied = valid.length;
     };
 
@@ -820,6 +831,9 @@ export async function pullPending(
   // pending with its original boundary until a subsequent pass confirms it.
   let passCandidates: Map<string, TombstoneCandidateIdentity> | null = null;
   let confirming = false;
+  // Wipe generation (ADR-029): read ONCE per run - it can only change via a
+  // bootstrap, which returns from this function (the 409 branch below).
+  const generation = await store.getGeneration();
   const outcome: PullOutcome = {
     rounds: 0,
     applied: 0,
@@ -833,7 +847,7 @@ export async function pullPending(
     assertRunBound(store, boundDatabase); // re-init during the previous await
     let response: PullResponse;
     try {
-      response = await api.pull(outcome.cursor, limit);
+      response = await api.pull(outcome.cursor, limit, generation);
     } catch (err) {
       if (!isFullResyncRequired(err)) {
         throw err;
@@ -855,6 +869,7 @@ export async function pullPending(
     assertRunBound(store, boundDatabase); // response received: verify before writing
     const page = await applyPullPage(store, response.changes, response.nextCursor, {
       boundaryCounter: queueOrderBefore,
+      generation: response.generation ?? 0,
     });
     outcome.applied += page.applied;
     outcome.skipped += page.skipped;
