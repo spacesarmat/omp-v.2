@@ -106,6 +106,14 @@ export interface SyncState {
    * 16; the boundary is a counter, not a clock, and survives restart).
    */
   recoveryBoundaries: number[];
+  /**
+   * Per-profile last APPLIED wipe-marker epoch (plan: `appliedWipeEpochs`,
+   * keyed by profileId, device-local): a delivered profile carrying
+   * `progressHistoryWiped` applies its local activity wipe only when its
+   * `dataEpoch` is newer than the recorded one, so each wipe epoch applies
+   * exactly once even if the marker is re-delivered by later pulls/bootstrap.
+   */
+  appliedWipeEpochs: Record<string, string>;
 }
 
 // ---------- /v1/sync/* wire contract (spec «Контракт /v1/sync/*») ----------

@@ -21,7 +21,15 @@ export type UserDataErrorCode =
    * Raised by the sync transport on pull/push; the engine answers it with
    * POST /v1/sync/bootstrap.
    */
-  | 'FULL_RESYNC_REQUIRED';
+  | 'FULL_RESYNC_REQUIRED'
+  /**
+   * An in-flight sync run (pull/bootstrap) detected that the store's account
+   * database was re-bound (init to a different account / close) while its
+   * request was pending: the run is stale and is rejected BEFORE it writes,
+   * so account A's changes can never land in account B's database
+   * (CodeRabbit Major security, PR #41).
+   */
+  | 'ACCOUNT_REBOUND';
 
 export class UserDataError extends Error {
   readonly code: UserDataErrorCode;

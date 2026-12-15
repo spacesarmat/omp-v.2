@@ -1,6 +1,6 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { UserDataStore } from './store.js';
+import { mergePendingTombstoneCleanupInTx, UserDataStore } from './store.js';
 import type { UserDataDatabase } from './database.js';
 import type { HistoryEvent, OutboxOp, Progress } from './types.js';
 
@@ -495,5 +495,38 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
       dataEpoch: 'epoch-2',
     });
     expect(await store.isProfileDeleted('p2')).toBe(false); // live (restore flow keeps ops)
+  });
+
+  it('merge keeps existing per-profile boundaries; only new profiles take the supplied one', async () => {
+    const tx1 = store.database.db.transaction('meta', 'readwrite');
+    mergePendingTombstoneCleanupInTx(tx1, ['p1'], [], 1);
+    await txDone(tx1);
+
+    // An overlapping run supplies a LATER boundary: the persisted one wins -
+    // the boundary is fixed by the pull that FIRST delivered the tombstone
+    // (CodeRabbit Major, PR #41 round 8).
+    const tx2 = store.database.db.transaction('meta', 'readwrite');
+    mergePendingTombstoneCleanupInTx(tx2, ['p1', 'p2'], [], 5);
+    await txDone(tx2);
+
+    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p1: 1, p2: 5 });
+  });
+
+  it('targeted removal clears only the processed profiles; an empty list is a no-op', async () => {
+    const tx = store.database.db.transaction('meta', 'readwrite');
+    mergePendingTombstoneCleanupInTx(tx, ['p1', 'p2'], [], 1);
+    await txDone(tx);
+
+    // A completing run acknowledges ONLY its own candidates: another run's
+    // row survives, staying retryable (CodeRabbit Minor, PR #41 round 8).
+    await store.removePendingTombstoneCleanupProfiles(['p1']);
+    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 1 });
+
+    // A run with NO processed candidates writes nothing at all.
+    await store.removePendingTombstoneCleanupProfiles([]);
+    expect((await store.getPendingTombstoneCleanup())?.boundaries).toEqual({ p2: 1 });
+
+    await store.removePendingTombstoneCleanupProfiles(['p2']);
+    expect(await store.getPendingTombstoneCleanup()).toBeUndefined(); // row deleted when empty
   });
 });

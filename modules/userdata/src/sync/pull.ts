@@ -10,10 +10,14 @@
  *   row is not re-written (rule 1/LWW; the cursor is the applied mark).
  * - `hasMore` pages are drained in order, each page resuming from
  *   nextCursor, until hasMore=false.
- * - Rule 16: tombstone cleanup candidates (profiles + the original pre-pull
- *   cutoff) persist with each page cursor and are confirmed by one extra pull
- *   from the terminal cursor before any outbox deletion (CodeRabbit
+ * - Rule 16: tombstone cleanup candidates (per-profile recovery boundaries)
+ *   persist with each page cursor and are confirmed by one extra pull from
+ *   the terminal cursor before any outbox deletion (CodeRabbit
  *   Major+Minor, PR #41; spec rule 16 «подтверждающий pull»).
+ * - Account binding: a pull run is bound to the account database active when
+ *   it starts and is rejected with ACCOUNT_REBOUND before it writes if the
+ *   store is re-bound to another account mid-flight (CodeRabbit Major
+ *   security, PR #41).
  * - `full_resync_required` (rule 6, surfaced by the transport as a
  *   FULL_RESYNC_REQUIRED error) triggers POST /v1/sync/bootstrap: the
  *   snapshot replaces ALL local syncable data (EXCEPT the outbox, which
@@ -27,11 +31,14 @@
  *   the cursor.
  */
 
+import type { UserDataDatabase } from '../database.js';
 import { UserDataError } from '../errors.js';
 import {
   markProfilesRecoveryObservedInTx,
   mergePendingTombstoneCleanupInTx,
   readCursorInTx,
+  readSyncStateInTx,
+  recordAppliedWipeEpochInTx,
   recordRecoveryBoundaryInTx,
   setCursorInTx,
   type UserDataStore,
@@ -185,6 +192,98 @@ interface WipeTargets {
 }
 
 /**
+ * Wipe-epoch ordering for the wipe-marker flow (plan: `appliedWipeEpochs`).
+ * Server epochs are bigint counters serialized as decimal strings, so they
+ * compare numerically; for a non-numeric (opaque) epoch any DIFFERENT value
+ * counts as newer - each distinct epoch applies once, the same epoch never
+ * re-applies (CodeRabbit Major, PR #41 round 8).
+ */
+function isNewerWipeEpoch(epoch: string, applied: string | undefined): boolean {
+  if (applied === undefined) {
+    return true;
+  }
+  const e = Number(epoch);
+  const a = Number(applied);
+  if (Number.isFinite(e) && Number.isFinite(a)) {
+    return e > a;
+  }
+  return epoch !== applied;
+}
+
+/**
+ * True when a local progress/history row's epoch is strictly OLDER than the
+ * wipe epoch (the row is stale pre-deletion activity and must be removed; the
+ * plan keeps rows with epoch >= E, including rows pulled during the deferral
+ * window). Epoch-less rows are KEPT: they get stamped before the wipe applies
+ * (plan), and an unparseable epoch is never a reason to delete on a guess.
+ */
+function isStaleRowEpoch(rowEpoch: unknown, wipeEpoch: string): boolean {
+  if (typeof rowEpoch !== 'string' || rowEpoch === '') {
+    return false;
+  }
+  const r = Number(rowEpoch);
+  const e = Number(wipeEpoch);
+  if (Number.isFinite(r) && Number.isFinite(e)) {
+    return r < e;
+  }
+  return false;
+}
+
+/**
+ * Collects the primary keys of the profile's STALE rows (epoch < wipe epoch)
+ * with ONE cursor over the `byProfile` index, inside the caller's transaction;
+ * `onDone` fires from the cursor's terminal request so the transaction stays
+ * alive (chain further requests from there; an errored request aborts loudly).
+ */
+function collectStaleActivityKeys(
+  tx: IDBTransaction,
+  storeName: 'progress' | 'history',
+  profileId: string,
+  wipeEpoch: string,
+  keys: IDBValidKey[],
+  onDone: () => void,
+): void {
+  const request = tx.objectStore(storeName).index('byProfile').openCursor(profileId);
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (cursor === null) {
+      onDone();
+      return;
+    }
+    if (isStaleRowEpoch((cursor.value as { dataEpoch?: unknown }).dataEpoch, wipeEpoch)) {
+      // Index cursors expose the RECORD key via primaryKey (cursor.key is the
+      // index key value - profileId - and is NOT a valid delete key).
+      keys.push(cursor.primaryKey);
+    }
+    cursor.continue();
+  };
+}
+
+/**
+ * Account binding guard (CodeRabbit Major security, PR #41 round 8): the pull
+ * run captured the account database active at start; if the store was
+ * re-bound to another account (or closed) while a request was in flight, the
+ * run is stale and MUST be rejected before it writes - otherwise account A's
+ * changes would land in account B's database. The same-account cursor guard
+ * (readCursorInTx inside the page transaction) still handles concurrent work
+ * on one account.
+ */
+function assertRunBound(store: UserDataStore, boundDatabase: UserDataDatabase): void {
+  let current: UserDataDatabase | undefined;
+  try {
+    current = store.database;
+  } catch {
+    current = undefined; // store closed/uninitialized: the run is stale
+  }
+  if (current !== boundDatabase) {
+    throw new UserDataError(
+      'ACCOUNT_REBOUND',
+      'the account database was re-bound while the pull run was in flight; the stale run is rejected before it writes',
+    );
+  }
+}
+
+/**
  * Puts a server torrent revision while PRESERVING a locally pending
  * metadataConflict marker (CodeRabbit Minor, PR #41): the server never
  * stores metadataConflict=true (the client flags it on conflict and the UI
@@ -211,13 +310,21 @@ function putTorrentRevision(tx: IDBTransaction, row: Record<string, unknown>): v
 /** Options for one page apply (rule-16 pending cleanup candidate). */
 export interface ApplyPullPageOptions {
   /**
-   * The rule-16 pending tombstone cleanup candidate of the running pull:
-   * the ORIGINAL pre-pull cutoff plus the profiles observed so far. It is
-   * persisted atomically with the page cursor, so a transport failure between
-   * pages cannot lose the candidate set or the original boundary (CodeRabbit
-   * Minor, PR #41).
+   * Queue counter at the START of the running pull: the recovery boundary
+   * assigned to profiles whose tombstone this page delivers for the first
+   * time (plan: `recoveryBoundaries[profileId]` is fixed at tombstone
+   * delivery). Persisted atomically with the page cursor; an existing stored
+   * boundary is never replaced (CodeRabbit Major+Minor, PR #41 rounds 7-8).
    */
-  pendingCleanup?: { cutoff: number; profiles: ReadonlySet<string> };
+  boundaryCounter?: number;
+}
+
+/** Stale rows + wipe epoch for one profile's wipe-marker wipe (applyPullPage). */
+interface MarkerWipe {
+  profileId: string;
+  epoch: string;
+  progressKeys: IDBValidKey[];
+  historyKeys: IDBValidKey[];
 }
 
 /**
@@ -237,19 +344,24 @@ export interface ApplyPullPageOptions {
  *   progress/history rows are PHYSICALLY deleted (the server purged them -
  *   privacy) and activeProfileId is cleared when it points at the deleted
  *   profile. Cancelled if a later change on the same page revives it.
- * - `deletedProfiles` lists the profiles this page delivered as tombstones;
- *   `revivedProfiles` the ones it delivered alive (they cancel a pending
- *   cleanup candidate). pullPending confirms candidates after full pagination
- *   and a confirming pull, then runs the rule-16 outbox cleanup.
+ * - a profile delivered ALIVE with `progressHistoryWiped` gets the
+ *   wipe-marker flow: its stale pre-deletion rows (epoch < the delivered
+ *   dataEpoch) are removed once per epoch, keeping current-epoch rows and
+ *   unresolved outbox ops (CodeRabbit Major, PR #41 round 8; plan line 195).
+ * - cleanup candidates use the FINAL revision per profile (a page can carry
+ *   delete -> revive -> delete; only the last revision decides candidacy -
+ *   CodeRabbit Minor, PR #41 round 8). `deletedProfiles`/`revivedProfiles`
+ *   list them; pullPending confirms candidates after full pagination and a
+ *   confirming pull, then runs the rule-16 outbox cleanup.
  *
  * Atomic cursor guard (CodeRabbit Major, PR #41): the committed cursor is
  * read INSIDE the write transaction (readCursorInTx) and the page is filtered
  * and its new cursor computed from that value before any row change - a
  * bootstrap committing between a pre-transaction read and this transaction
- * can no longer be overwritten by older rows with a regressed cursor. The
- * wipe-target reads run in the SAME transaction (chained from the cursor
- * read; every request is issued synchronously, so no await gap can
- * auto-commit the transaction mid-apply).
+ * can no longer be overwritten by older rows with a regressed cursor. All
+ * target reads run in the SAME transaction (chained from the cursor read;
+ * every request is issued synchronously, so no await gap can auto-commit
+ * the transaction mid-apply).
  */
 async function applyPullPage(
   store: UserDataStore,
@@ -266,13 +378,17 @@ async function applyPullPage(
 }> {
   // Store superset: every entity store a change could touch (computed from the
   // UNFILTERED changes - filtering happens inside the transaction), plus
-  // progress/history when a profile tombstone can trigger the rule-16 cascade.
+  // progress/history when a profile tombstone or wipe marker can trigger the
+  // rule-16 cascade/wipe.
   const storeNames = new Set<string>(['meta']);
   for (const change of changes) {
     if (change.entity in ENTITY_STORES) {
       storeNames.add(ENTITY_STORES[change.entity]!);
     }
-    if (change.entity === 'profile' && change.deleted === true) {
+    if (
+      change.entity === 'profile' &&
+      (change.deleted === true || change.fields['progressHistoryWiped'] === true)
+    ) {
       storeNames.add('progress');
       storeNames.add('history');
     }
@@ -306,7 +422,16 @@ async function applyPullPage(
     // pre-deletion epoch-less ops stay held for the explicit keep/discard choice
     // instead of being auto-stamped with a restored epoch (CodeRabbit Major,
     // PR #41; spec: «если удаление обнаружено ... автоматически не штампуются»).
+    //
+    // Cleanup candidacy uses the FINAL revision per profile (CodeRabbit Minor,
+    // PR #41 round 8): one page can carry delete -> revive -> delete for the
+    // same profile, and only its last revision decides candidacy - the cursor
+    // advances past the final tombstone, so a later empty pull cannot recover
+    // a candidate lost to an intermediate revision. Observation still marks
+    // EVERY tombstone/wipe marker delivered on the page.
     const recoveryObserved = new Set<string>();
+    const finalStates = new Map<string, boolean>(); // true = deleted
+    const markerEpochs = new Map<string, string>(); // last alive revision with the marker
     for (const change of valid) {
       if (change.entity !== 'profile') {
         continue;
@@ -315,19 +440,43 @@ async function applyPullPage(
       if (profileId === undefined || profileId === FAMILY_PROFILE_ID) {
         continue;
       }
-      if (change.deleted === true) {
+      finalStates.set(profileId, change.deleted === true);
+      if (change.deleted === true || change.fields['progressHistoryWiped'] === true) {
+        recoveryObserved.add(profileId);
+      }
+      if (change.deleted !== true && change.fields['progressHistoryWiped'] === true) {
+        const epoch = change.fields['dataEpoch'];
+        if (typeof epoch === 'string' && epoch !== '') {
+          markerEpochs.set(profileId, epoch);
+        }
+      }
+    }
+    // Wipe-marker flow (CodeRabbit Major, PR #41 round 8): a profile delivered
+    // ALIVE with progressHistoryWiped gets the local activity wipe even when no
+    // tombstone arrives - otherwise cached pre-deletion history would keep
+    // showing in listHistory. Only final-alive profiles get it; a final
+    // tombstone already gets the full cascade.
+    const markerWipes = new Map<string, string>();
+    for (const [profileId, epoch] of markerEpochs) {
+      if (finalStates.get(profileId) === false) {
+        markerWipes.set(profileId, epoch);
+      }
+    }
+    for (const [profileId, deleted] of finalStates) {
+      if (deleted) {
         deletedProfiles.push(profileId);
       } else {
         revivedProfiles.push(profileId);
       }
-      if (change.deleted === true || change.fields['progressHistoryWiped'] === true) {
-        recoveryObserved.add(profileId);
-      }
     }
 
-    /** Writes every valid row, the wipe cascade, the observation markers, the
-     * pending cleanup candidate and the cursor - all in this transaction. */
-    const applyAll = (wipe: WipeTargets | undefined): void => {
+    /** Writes every valid row, the wipe cascade, the marker wipes, the
+     * observation markers, the pending cleanup candidate and the cursor - all
+     * in this transaction. */
+    const applyAll = (
+      tombstone: WipeTargets | undefined,
+      markers: readonly MarkerWipe[],
+    ): void => {
       let maxSeq = cursorBefore;
       for (const change of valid) {
         const storeName = ENTITY_STORES[change.entity]!;
@@ -352,37 +501,92 @@ async function applyPullPage(
       }
       // Rule-16 local cascade: delete the collected progress/history rows and
       // clear activeProfileId when it points at a deleted profile.
-      if (wipe !== undefined) {
+      if (tombstone !== undefined) {
         const progressOs = tx.objectStore('progress');
-        for (const key of wipe.progressKeys) {
+        for (const key of tombstone.progressKeys) {
           progressOs.delete(key);
         }
         const historyOs = tx.objectStore('history');
-        for (const key of wipe.historyKeys) {
+        for (const key of tombstone.historyKeys) {
           historyOs.delete(key);
         }
-        if (wipe.activeProfileId !== undefined && profileWipe.has(wipe.activeProfileId)) {
+        if (tombstone.activeProfileId !== undefined && profileWipe.has(tombstone.activeProfileId)) {
           tx.objectStore('meta').delete(ACTIVE_PROFILE_META_KEY);
         }
+      }
+      // Wipe-marker flow (CodeRabbit Major, PR #41 round 8): remove the stale
+      // pre-deletion rows and record the applied epoch so each wipe epoch
+      // applies exactly once. Unresolved outbox ops are NOT touched - they go
+      // through the explicit keep/discard flow (spec rule 16).
+      for (const marker of markers) {
+        for (const key of marker.progressKeys) {
+          tx.objectStore('progress').delete(key);
+        }
+        for (const key of marker.historyKeys) {
+          tx.objectStore('history').delete(key);
+        }
+        recordAppliedWipeEpochInTx(tx, marker.profileId, marker.epoch);
       }
       if (recoveryObserved.size > 0) {
         markProfilesRecoveryObservedInTx(tx, [...recoveryObserved]);
       }
       // Persist the rule-16 pending cleanup candidate atomically with the
-      // page cursor (CodeRabbit Minor, PR #41).
+      // page cursor (CodeRabbit Minor, PR #41): existing boundaries are never
+      // replaced (round 8 Major - an overlapping run must not widen them).
       mergePendingTombstoneCleanupInTx(
         tx,
         deletedProfiles,
         revivedProfiles,
-        options.pendingCleanup?.cutoff,
+        options.boundaryCounter,
       );
       cursor = Math.max(cursorBefore, nextCursor, maxSeq);
       setCursorInTx(tx, cursor);
       applied = valid.length;
     };
 
+    // Read tasks chained INSIDE the transaction (CodeRabbit Major, PR #41):
+    // tombstone cascade targets, then the wipe-marker stale rows (epoch gate
+    // first). Every request is issued synchronously from the previous
+    // callback; an errored request aborts the transaction loudly.
+    const markers: MarkerWipe[] = [];
+    let tombstoneTargets: WipeTargets | undefined;
+
+    const runMarkerReads = (): void => {
+      if (markerWipes.size === 0) {
+        applyAll(tombstoneTargets, markers);
+        return;
+      }
+      readSyncStateInTx(tx, (state) => {
+        const gated: Array<{ profileId: string; epoch: string }> = [];
+        for (const [profileId, epoch] of markerWipes) {
+          if (isNewerWipeEpoch(epoch, state.appliedWipeEpochs[profileId])) {
+            gated.push({ profileId, epoch });
+          }
+        }
+        if (gated.length === 0) {
+          applyAll(tombstoneTargets, markers); // every epoch already applied
+          return;
+        }
+        let remaining = gated.length;
+        const onProfileDone = (): void => {
+          remaining -= 1;
+          if (remaining === 0) {
+            applyAll(tombstoneTargets, markers);
+          }
+        };
+        for (const { profileId, epoch } of gated) {
+          const progressKeys: IDBValidKey[] = [];
+          const historyKeys: IDBValidKey[] = [];
+          markers.push({ profileId, epoch, progressKeys, historyKeys });
+          collectStaleActivityKeys(tx, 'progress', profileId, epoch, progressKeys, () => {
+            collectStaleActivityKeys(tx, 'history', profileId, epoch, historyKeys, onProfileDone);
+          });
+        }
+      });
+    };
+
     if (profileWipe.size === 0) {
-      applyAll(undefined);
+      runMarkerReads();
       return;
     }
 
@@ -398,7 +602,8 @@ async function applyPullPage(
     const doneOne = (): void => {
       remaining -= 1;
       if (remaining === 0) {
-        applyAll({ progressKeys, historyKeys, activeProfileId });
+        tombstoneTargets = { progressKeys, historyKeys, activeProfileId };
+        runMarkerReads();
       }
     };
     for (const profileId of profileWipe) {
@@ -530,18 +735,26 @@ async function applyBootstrap(
  * bootstrap and stops; other transport errors propagate unchanged (a lost
  * pull must never look like an empty one).
  *
- * Rule-16 tombstone cleanup (CodeRabbit Major+Minor, PR #41):
- * - the candidate set (tombstoned profiles) and the ORIGINAL pre-pull cutoff
- *   are persisted atomically with each page cursor, so a transport failure
- *   between pages cannot lose them; a retry resumes with the persisted
- *   candidate and its original boundary;
+ * Rule-16 tombstone cleanup (CodeRabbit Major+Minor, PR #41 rounds 7-8):
+ * - per-profile recovery boundaries are persisted atomically with each page
+ *   cursor, so a transport failure between pages cannot lose them; a retry
+ *   resumes with the persisted boundaries and assigns newly observed
+ *   profiles its own run-start counter;
  * - the first terminal response does NOT authorize deletion: a revival
  *   committed after the server read the tombstone response has a higher seq
  *   and is not in it, so a CONFIRMING pull runs from the terminal cursor
  *   (pull until hasMore=false); revivals delivered there cancel the
  *   candidate;
- * - only then are the still-deleted profiles' pre-cutoff progress/history
- *   ops removed (cleanConfirmedDeletions) and the candidate cleared.
+ * - only then are the still-deleted profiles' progress/history ops queued at
+ *   or below THEIR OWN boundary removed (cleanConfirmedDeletions), and the
+ *   run acknowledges ONLY the candidates it processed - candidates committed
+ *   by another overlapping run survive, staying retryable.
+ *
+ * Account binding (CodeRabbit Major security, PR #41 round 8): the run is
+ * bound to the account database active at start and every write phase (page
+ * apply, bootstrap, cleanup) asserts the binding before it writes, so a
+ * mid-flight re-init to another account rejects the stale run (ACCOUNT_REBOUND)
+ * instead of writing account A's changes into account B's database.
  */
 export async function pullPending(
   api: SyncApi,
@@ -549,18 +762,25 @@ export async function pullPending(
   options: PullPendingOptions = {},
 ): Promise<PullOutcome> {
   const limit = options.limit ?? DEFAULT_PULL_LIMIT;
-  // Rule-16 tombstone-cleanup threshold (CodeRabbit Minor, PR #41): the queue
-  // counter at the START of this run - or the persisted cutoff of an
-  // interrupted earlier run (the original boundary wins). Progress/history ops
-  // of confirmed-deleted profiles are removed from the outbox only when they
-  // were queued at or before this cutoff; ops written during/after the run
-  // stay for the explicit keep/discard choice (spec: «op'и, записанные после
+  const boundDatabase = store.database;
+  // Rule-16 per-profile recovery boundaries (plan: `recoveryBoundaries[profileId]`):
+  // the queue counter at the START of this run is the boundary assigned to
+  // profiles whose tombstone this run delivers for the FIRST time; profiles
+  // persisted by an interrupted earlier run keep their stored boundary (an
+  // existing boundary is never replaced - CodeRabbit Major, PR #41 round 8).
+  // Progress/history ops of confirmed-deleted profiles are removed only when
+  // queued at or below the profile's OWN boundary; ops written after it stay
+  // for the explicit keep/discard choice (spec: «op'и, записанные после
   // начала первого pull ... очисткой не удаляются»).
   const queueOrderBefore = (await store.getSyncState()).queueCounter;
   const persisted = await store.getPendingTombstoneCleanup();
-  const cutoff = persisted?.cutoff ?? queueOrderBefore;
-  const deletedProfiles = new Set<string>(persisted?.profiles ?? []);
-  const pendingCleanup = { cutoff, profiles: deletedProfiles };
+  const candidates = new Map<string, number>(
+    Object.entries(persisted?.boundaries ?? {}),
+  );
+  // Profiles this run processed (delivered as tombstone/revival on any page,
+  // or confirmed at cleanup): the ONLY ones removed from the persisted record
+  // (CodeRabbit Minor, PR #41 round 8 - targeted acknowledgement).
+  const processed = new Set<string>();
   let confirming = false;
   const outcome: PullOutcome = {
     rounds: 0,
@@ -572,6 +792,7 @@ export async function pullPending(
   };
 
   for (let round = 0; round < MAX_PULL_ROUNDS; round += 1) {
+    assertRunBound(store, boundDatabase); // re-init during the previous await
     let response: PullResponse;
     try {
       response = await api.pull(outcome.cursor, limit);
@@ -581,31 +802,42 @@ export async function pullPending(
       }
       // Rule 6: the cursor is below retained_seq -> full bootstrap once.
       const snapshot = await api.bootstrap();
+      assertRunBound(store, boundDatabase); // before the bootstrap writes
       outcome.resynced = await applyBootstrap(store, snapshot);
       outcome.rounds += 1;
       outcome.cursor = await store.getCursor();
       return outcome;
     }
     outcome.rounds += 1;
+    assertRunBound(store, boundDatabase); // response received: verify before writing
     const page = await applyPullPage(store, response.changes, response.nextCursor, {
-      pendingCleanup,
+      boundaryCounter: queueOrderBefore,
     });
     outcome.applied += page.applied;
     outcome.skipped += page.skipped;
     outcome.invalidDropped += page.invalidDropped;
     outcome.cursor = page.cursor;
     for (const profileId of page.deletedProfiles) {
-      deletedProfiles.add(profileId);
+      if (!candidates.has(profileId)) {
+        candidates.set(profileId, queueOrderBefore); // first delivery: run-start counter
+      }
+      processed.add(profileId);
     }
     for (const profileId of page.revivedProfiles) {
-      deletedProfiles.delete(profileId); // revival cancels the candidate
+      candidates.delete(profileId); // revival cancels the candidate
+      processed.add(profileId);
     }
     if (!response.hasMore || response.changes.length === 0) {
-      if (deletedProfiles.size === 0 || confirming) {
+      if (candidates.size === 0 || confirming) {
         // Pagination complete and (when candidates exist) confirmed by the
-        // confirming pull: run the rule-16 cleanup and clear the candidate.
-        await cleanConfirmedDeletions(store, deletedProfiles, cutoff);
-        await store.clearPendingTombstoneCleanup();
+        // confirming pull: run the rule-16 cleanup with each profile's own
+        // boundary, then acknowledge ONLY the processed candidates.
+        for (const profileId of candidates.keys()) {
+          processed.add(profileId);
+        }
+        assertRunBound(store, boundDatabase); // before the cleanup writes
+        await cleanConfirmedDeletions(store, candidates, boundDatabase);
+        await store.removePendingTombstoneCleanupProfiles([...processed]);
         return outcome;
       }
       // Rule 16 confirmation (CodeRabbit Major, PR #41): pull once more from
@@ -621,21 +853,23 @@ export async function pullPending(
 
 /**
  * Rule-16 tombstone cleanup after pagination AND the confirming pull
- * completed (CodeRabbit Major+Minor, PR #41): for each candidate profile the
- * local row state is the confirmation - a revival (delivered by any page or
- * the wipe-marker restore flow) leaves the row alive, so the profile's
- * pending ops are KEPT for the explicit keep/discard choice; a profile that
- * still reads as deleted gets its pre-cutoff progress/history ops removed
- * (the store re-checks liveness inside the cleanup transaction).
+ * completed (CodeRabbit Major+Minor, PR #41 rounds 7-8): for each candidate
+ * profile the local row state is the confirmation - a revival (delivered by
+ * any page or the wipe-marker restore flow) leaves the row alive, so the
+ * profile's pending ops are KEPT for the explicit keep/discard choice; a
+ * profile that still reads as deleted gets its progress/history ops queued at
+ * or below its OWN recovery boundary removed (the store re-checks liveness
+ * inside the cleanup transaction).
  */
 async function cleanConfirmedDeletions(
   store: UserDataStore,
-  deletedProfiles: ReadonlySet<string>,
-  cutoff: number,
+  candidates: ReadonlyMap<string, number>,
+  boundDatabase: UserDataDatabase,
 ): Promise<void> {
-  for (const profileId of deletedProfiles) {
+  for (const [profileId, boundary] of candidates) {
+    assertRunBound(store, boundDatabase); // re-init during the previous await
     if (await store.isProfileDeleted(profileId)) {
-      await store.deleteProfileOpsForConfirmedDeletion(profileId, cutoff);
+      await store.deleteProfileOpsForConfirmedDeletion(profileId, boundary);
     }
   }
 }

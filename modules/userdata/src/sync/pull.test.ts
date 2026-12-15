@@ -710,7 +710,7 @@ describe('pull stale-bootstrap rejection and tombstone cleanup', () => {
     expect(await readAll(store, 'outbox')).toHaveLength(1); // kept for keep/discard
   });
 
-  it('a transport failure between pages keeps the candidate; the retry reuses the original cutoff', async () => {
+  it('a transport failure between pages keeps the candidate; the retry reuses the stored per-profile boundary', async () => {
     await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') }); // queueOrder 1
 
     const basePull = api.pull.bind(api);
@@ -728,15 +728,16 @@ describe('pull stale-bootstrap rejection and tombstone cleanup', () => {
       hasMore: true,
     });
 
-    // Run 1: the tombstone page commits (cursor 5 + persisted candidate), the
-    // next request fails -> the run rejects, the candidate SURVIVES.
+    // Run 1: the tombstone page commits (cursor 5 + persisted candidate with
+    // boundary 1), the next request fails -> the run rejects, the candidate SURVIVES.
     await expect(pullPending(api, store)).rejects.toThrow('transient network failure');
 
     // An op written between the runs (higher queueOrder) must survive.
     await store.enqueue({ entity: 'progress', entityKey: 'k2', fields: activityOp('p1') }); // queueOrder 2
 
     // Run 2: empty terminal pages (fake api default) -> confirm -> cleanup
-    // with the ORIGINAL cutoff (1): k1 removed, k2 kept.
+    // with the STORED boundary (1), not run 2's later start counter: k1
+    // removed, k2 kept.
     await pullPending(api, store);
 
     const ops = await readAll<OutboxOp>(store, 'outbox');
@@ -778,5 +779,215 @@ describe('pull stale-bootstrap rejection and tombstone cleanup', () => {
     await pullPending(api, store);
 
     expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+});
+
+// ---- round-8 fixes (CodeRabbit PR #41): account binding, final revision,
+// wipe-marker local wipe, per-profile recovery boundaries, targeted clear ----
+
+describe('pull round-8 fixes', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+  let api: FakeSyncApi;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    store = new UserDataStore({ factory });
+    await store.init('acc1');
+    api = createFakeApi();
+  });
+
+  it('a mid-flight account re-init rejects the stale pull run before it writes (ACCOUNT_REBOUND)', async () => {
+    // CodeRabbit Major security: api.pull for acc1 is pending when the store
+    // re-binds to acc2; acc1's response must NOT land in acc2's database.
+    const basePull = api.pull.bind(api);
+    let rebound = false;
+    api.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      if (!rebound) {
+        rebound = true;
+        await store.init('acc2');
+      }
+      return basePull(cursor, limit);
+    };
+    api.pullResponses.push({
+      changes: [watchlistChange(550, 10, 7)],
+      nextCursor: 10,
+      hasMore: false,
+    });
+
+    await expect(pullPending(api, store)).rejects.toMatchObject({ code: 'ACCOUNT_REBOUND' });
+
+    expect(await readAll<WatchlistItem>(store, 'watchlist')).toEqual([]); // acc2 untouched
+  });
+
+  it('a mid-flight account re-init rejects the bootstrap apply too (ACCOUNT_REBOUND)', async () => {
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'cursor below retained_seq');
+    const baseBootstrap = api.bootstrap.bind(api);
+    api.bootstrap = async (): Promise<BootstrapResponse> => {
+      const response = await baseBootstrap();
+      await store.init('acc2'); // re-bind while the snapshot request is in flight
+      return response;
+    };
+    api.bootstrapResponse = { snapshot: { watchlist: [watchlistRow(550, 1)] }, cursor: 3 };
+
+    await expect(pullPending(api, store)).rejects.toMatchObject({ code: 'ACCOUNT_REBOUND' });
+
+    expect(await readAll<WatchlistItem>(store, 'watchlist')).toEqual([]); // acc2 untouched
+  });
+
+  it('delete -> revive -> delete on one page: the FINAL tombstone decides candidacy', async () => {
+    // CodeRabbit Minor: one page can carry delete -> revive -> delete for the
+    // same profile; only the LAST revision decides cleanup candidacy, so the
+    // candidate is not lost to the intermediate revival.
+    await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: activityOp('p1') }); // queueOrder 1
+
+    api.pullResponses.push({
+      changes: [
+        profileChange('p1', 1, { deleted: true }),
+        profileChange('p1', 2, { deleted: false, dataEpoch: 'epoch-2' }),
+        profileChange('p1', 3, { deleted: true }),
+      ],
+      nextCursor: 3,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    // Final revision is a tombstone: confirmed after the confirming pull,
+    // boundary = run-start counter (1) -> the pre-boundary op is removed.
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+    expect(await store.listRecoveryObservedProfiles()).toEqual(new Set(['p1']));
+  });
+
+  it('wipe-marker profile: cached pre-deletion activity is removed once per epoch; ops kept', async () => {
+    // CodeRabbit Major: a LIVE profile with progressHistoryWiped (no tombstone)
+    // must still get the local activity wipe - otherwise listHistory keeps
+    // returning cached pre-deletion history.
+    const historyRow = (eventId: string, dataEpoch: string): Record<string, unknown> => ({
+      eventId,
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 1,
+      durationMs: 10,
+      completed: false,
+      updatedAt: 1,
+      startedAt: 1,
+      deviceId: 'dev-1',
+      dataEpoch,
+    });
+    await putRow(store, 'history', historyRow('ev-old', '1')); // stale: epoch < wipe epoch
+    await putRow(store, 'history', historyRow('ev-new', '3')); // current epoch: kept
+    await store.enqueue({
+      entity: 'history',
+      entityKey: 'ev-op',
+      fields: { eventId: 'ev-op', ...activityOp('p1'), startedAt: 1, deviceId: 'dev-1' },
+    });
+
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { dataEpoch: '3', progressHistoryWiped: true })],
+      nextCursor: 5,
+      hasMore: false,
+    });
+
+    await pullPending(api, store);
+
+    const rows = await readAll<{ eventId: string }>(store, 'history');
+    expect(rows.map((r) => r.eventId)).toEqual(['ev-new']);
+    expect((await store.getSyncState()).appliedWipeEpochs['p1']).toBe('3');
+    expect(await readAll(store, 'outbox')).toHaveLength(1); // unresolved op kept (rule 16)
+
+    // The SAME epoch re-delivered does not re-apply the wipe (once per epoch):
+    // a row with an older epoch that appeared after the first wipe survives.
+    await putRow(store, 'history', historyRow('ev-late', '1'));
+    api.pullResponses.push({
+      changes: [profileChange('p1', 6, { dataEpoch: '3', progressHistoryWiped: true })],
+      nextCursor: 6,
+      hasMore: false,
+    });
+    await pullPending(api, store);
+
+    const rows2 = await readAll<{ eventId: string }>(store, 'history');
+    expect(rows2.map((r) => r.eventId).sort()).toEqual(['ev-late', 'ev-new']);
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+
+  it('a retry assigns its own start counter to a profile FIRST reported by the retry', async () => {
+    // CodeRabbit Minor: per-profile recovery boundaries (plan line 197). Run 1
+    // reports p1 (boundary = its start counter 0) and fails; the retry FIRST
+    // reports p2, so p2 gets the RETRY's start counter (1), not p1's stored
+    // boundary (0) - p2's op queued before the retry is cleaned up.
+    const basePull = api.pull.bind(api);
+    let calls = 0;
+    api.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      calls += 1;
+      if (calls === 2) {
+        throw new Error('transient network failure');
+      }
+      return basePull(cursor, limit);
+    };
+    api.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: true,
+    });
+    await expect(pullPending(api, store)).rejects.toThrow('transient network failure');
+
+    // p2's op is queued AFTER run 1 started but BEFORE the retry (queueOrder 1).
+    await store.enqueue({ entity: 'progress', entityKey: 'k-p2', fields: activityOp('p2') });
+
+    api.pull = basePull;
+    api.pullResponses.push({
+      changes: [profileChange('p2', 6, { deleted: true })],
+      nextCursor: 6,
+      hasMore: false,
+    });
+    await pullPending(api, store);
+
+    // p2's boundary (1) covers k-p2 (queueOrder 1 <= 1): removed. p1 keeps its
+    // stored boundary (no p1 ops exist). Both candidates acknowledged.
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+    expect(await store.getPendingTombstoneCleanup()).toBeUndefined();
+  });
+
+  it('a completing run with no candidates preserves a candidate another run committed mid-flight', async () => {
+    // CodeRabbit Minor: run B commits p1's tombstone + candidate, then fails
+    // between pages (its cleanup stays retryable). Run A is mid-flight with NO
+    // candidates when B commits; A's completion must not erase B's row.
+    const bApi = createFakeApi();
+    const bBase = bApi.pull.bind(bApi);
+    let bCalls = 0;
+    bApi.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      bCalls += 1;
+      if (bCalls === 2) {
+        throw new Error('transient network failure');
+      }
+      return bBase(cursor, limit);
+    };
+    bApi.pullResponses.push({
+      changes: [profileChange('p1', 5, { deleted: true })],
+      nextCursor: 5,
+      hasMore: true,
+    });
+
+    // Run A: mid-flight (inside its own pull request) when B commits and fails.
+    const aBase = api.pull.bind(api);
+    let injected = false;
+    api.pull = async (cursor: number, limit: number): Promise<PullResponse> => {
+      if (!injected) {
+        injected = true;
+        await expect(pullPending(bApi, store)).rejects.toThrow('transient network failure');
+      }
+      return aBase(cursor, limit);
+    };
+
+    // Run A completes: empty terminal page, no candidates of its own -> its
+    // acknowledgement writes NOTHING.
+    await pullPending(api, store);
+
+    // B's interrupted candidate survives (targeted acknowledgement only).
+    expect((await store.getPendingTombstoneCleanup())?.boundaries['p1']).toBe(0);
   });
 });
