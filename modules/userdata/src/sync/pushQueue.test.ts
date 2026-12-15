@@ -8,6 +8,7 @@
 
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { UserDataError } from '../errors.js';
 import { UserDataStore } from '../store.js';
 import type {
   OutboxOp,
@@ -479,6 +480,47 @@ describe('push queue (task 3.1: idempotent push)', () => {
     expect(done.applied).toEqual(['op-1']);
     expect(api.pushCalls).toHaveLength(5);
     expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  // Wipe generation (ADR-029): push carries the stored generation, and a 409
+  // FULL_RESYNC_REQUIRED is a RESYNC SIGNAL, not a network error: the ops
+  // keep their attempts/backoff state (the pull phase of the same round
+  // bootstraps; the next round re-pushes with the refreshed generation).
+
+  it('push carries the stored wipe generation', async () => {
+    await store.setGeneration(2);
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",1]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 1, addedAt: 10 },
+    });
+
+    await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(api.pushCalls).toHaveLength(1);
+    expect(api.pushCalls[0]!.generation).toBe(2);
+  });
+
+  it('409 FULL_RESYNC_REQUIRED is a resync signal: ops stay WITHOUT backoff inflation', async () => {
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",1]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 1, addedAt: 10 },
+    });
+    api.failWith = new UserDataError('FULL_RESYNC_REQUIRED', 'generation mismatch');
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.resyncRequired).toBe(true);
+    expect(outcome.networkError).toBe(false);
+    expect(outcome.pushed).toBe(1);
+    // The ops are untouched: no attempts/backoff inflation - a resync is not
+    // a network failure, so the next round re-pushes immediately after the
+    // bootstrap instead of waiting out an exponential window.
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.attempts).toBeUndefined();
+    expect(ops[0]!.nextAttemptAt).toBeUndefined();
   });
 
   it('batchSize caps one push; the remainder waits for the next push', async () => {

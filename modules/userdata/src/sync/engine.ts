@@ -212,7 +212,13 @@ export class SyncEngine {
       }
     }
 
-    const ok = error === null && push !== null && !push.networkError;
+    // A push 409 resync signal (ADR-029 / rule 6) fails the round too: the
+    // push did not deliver its ops. The pull phase still ran above (that is
+    // where the bootstrap recovery happens), but the round is marked not-ok
+    // so a started engine schedules the retry that re-pushes with the
+    // refreshed generation.
+    const ok =
+      error === null && push !== null && !push.networkError && !push.resyncRequired;
     if (ok) {
       this.#clearRetry();
     } else if (this.#started) {

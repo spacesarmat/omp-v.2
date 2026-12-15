@@ -44,6 +44,7 @@ import type {
   SyncApi,
 } from '../types.js';
 import { applyServerState, hasConfirmedTombstone } from './conflicts.js';
+import { isFullResyncRequired } from './pull.js';
 
 /** Batch limit per push (spec contract example: 200 ops). */
 export const DEFAULT_PUSH_BATCH_SIZE = 200;
@@ -95,6 +96,13 @@ export interface PushOutcome {
   unanswered: string[];
   /** True when api.push threw (network/transport failure). */
   networkError: boolean;
+  /**
+   * True when api.push rejected with 409 FULL_RESYNC_REQUIRED (rule 6 /
+   * ADR-029 generation gate): a RESYNC SIGNAL, not a network failure - the
+   * sent ops keep their attempts/backoff state and the next round re-pushes
+   * them after the pull phase's bootstrap.
+   */
+  resyncRequired: boolean;
 }
 
 function emptyOutcome(): PushOutcome {
@@ -108,6 +116,7 @@ function emptyOutcome(): PushOutcome {
     rejected: [],
     unanswered: [],
     networkError: false,
+    resyncRequired: false,
   };
 }
 
@@ -274,7 +283,20 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   let response: PushResponse;
   try {
     response = await api.push({ deviceId, cursor, generation, ops });
-  } catch {
+  } catch (err) {
+    if (isFullResyncRequired(err)) {
+      // 409 FULL_RESYNC_REQUIRED (rule 6 cursor gate / ADR-029 generation
+      // gate): a RESYNC SIGNAL, not a network failure. The sent ops stay
+      // EXACTLY as they were - no attempts/backoff inflation: the pull phase
+      // of the same round bootstraps, and the next round re-pushes with the
+      // refreshed generation (waiting out an exponential window would only
+      // delay the recovery).
+      const outcome = emptyOutcome();
+      outcome.pushed = ops.length;
+      outcome.resyncRequired = true;
+      outcome.held.push(...stampHolds);
+      return outcome;
+    }
     // Network/transport failure: every sent op stays; attempts++ and the
     // retry window grows exponentially (capped) — durable, restart-safe.
     for (const op of batch) {
