@@ -400,6 +400,7 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	mux.HandleFunc("POST /v1/sync/push", h.handlePush)
 	mux.HandleFunc("GET /v1/sync/pull", h.handlePull)
 	mux.HandleFunc("POST /v1/sync/bootstrap", h.handleBootstrap)
+	mux.HandleFunc("GET /v1/sync/state", h.handleSyncState)
 	mux.HandleFunc("DELETE /v1/userdata", h.handleWipeUserData)
 	mux.HandleFunc("GET /v1/events", h.handleEvents)
 	h.mux = mux
@@ -633,6 +634,29 @@ func (h *Handler) handleWipeUserData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// handleSyncState serves GET /v1/sync/state: the account's current sync
+// cursor, the number of live WS connections (devices) and the server time.
+// Informational only - clients must NOT use the cursor here for sync
+// decisions (spec: pull/push/bootstrap remain the source of truth). No rate
+// limit: a cheap indexed read, like pull.
+func (h *Handler) handleSyncState(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	cursor, err := h.svc.CurrentSeq(r.Context(), accountID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, SyncStateResponse{
+		Cursor:     cursor,
+		Devices:    h.hub.LiveConnections(accountID),
+		ServerTime: nowFn(),
+	})
 }
 
 const wsWriteTimeout = 10 * time.Second

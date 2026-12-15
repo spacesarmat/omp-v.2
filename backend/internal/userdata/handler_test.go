@@ -84,6 +84,22 @@ func (ts *testServer) post(t *testing.T, path, token string, body any) *http.Res
 	return resp
 }
 
+func (ts *testServer) get(t *testing.T, path, token string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, ts.srv.URL+path, nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	return resp
+}
+
 func pushBodyWithForeignAccount(t *testing.T, op PushOp, foreign uuid.UUID) map[string]any {
 	t.Helper()
 	return map[string]any{
@@ -108,6 +124,7 @@ func TestSyncSurfacesRequireSession(t *testing.T) {
 		{http.MethodPost, "/v1/sync/push"},
 		{http.MethodGet, "/v1/sync/pull?cursor=0"},
 		{http.MethodPost, "/v1/sync/bootstrap"},
+		{http.MethodGet, "/v1/sync/state"},
 		{http.MethodGet, "/v1/events"},
 	} {
 		req, err := http.NewRequest(tc.method, ts.srv.URL+tc.path, nil)
@@ -957,5 +974,98 @@ func TestDeletionAuditSinkFailureStillPublishesNotice(t *testing.T) {
 	}
 	if ev.Event != EventUserDataChanged || ev.Seq != 2 {
 		t.Fatalf("ws event = %+v, want userdata.changed seq 2 (committed cursor)", ev)
+	}
+}
+
+// ---- GET /v1/sync/state (follow-up после PR #48) ----
+
+// The state endpoint answers with the account's current sync cursor, the
+// number of live WS connections (devices) and the server time. It is
+// informational: the cursor here is NOT what clients use for sync decisions.
+func TestSyncStateResponseShape(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	acc := newUUID()
+	token := ts.token(t, acc)
+
+	resp := ts.get(t, "/v1/sync/state", token)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/sync/state = %d, want 200", resp.StatusCode)
+	}
+	var body struct {
+		Cursor     int64  `json:"cursor"`
+		Devices    int    `json:"devices"`
+		ServerTime string `json:"serverTime"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Cursor != 0 {
+		t.Fatalf("fresh account cursor = %d, want 0", body.Cursor)
+	}
+	if body.Devices != 0 {
+		t.Fatalf("fresh account devices = %d, want 0", body.Devices)
+	}
+	if _, err := time.Parse(time.RFC3339, body.ServerTime); err != nil {
+		t.Fatalf("serverTime %q not RFC3339: %v", body.ServerTime, err)
+	}
+
+	// After a push the state cursor equals the committed last_seq.
+	profile := newUUID()
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 21), 21, 1000)
+	pushResp, err := ts.svc.Push(context.Background(), acc,
+		PushRequest{DeviceID: "dev-test", Ops: []PushOp{op}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2 := ts.get(t, "/v1/sync/state", token)
+	defer resp2.Body.Close()
+	var body2 struct {
+		Cursor  int64 `json:"cursor"`
+		Devices int   `json:"devices"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&body2); err != nil {
+		t.Fatal(err)
+	}
+	if body2.Cursor != pushResp.Cursor || body2.Cursor <= 0 {
+		t.Fatalf("state cursor after push = %d, want push cursor %d (> 0)", body2.Cursor, pushResp.Cursor)
+	}
+}
+
+// devices counts the account's live WS connections: it follows the hub
+// subscription, not the session.
+func TestSyncStateDevices(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	acc := newUUID()
+	token := ts.token(t, acc)
+
+	_, unsub, err := ts.hub.Subscribe(acc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp := ts.get(t, "/v1/sync/state", token)
+	defer resp.Body.Close()
+	var body struct {
+		Devices int `json:"devices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Devices != 1 {
+		t.Fatalf("devices with one live WS sub = %d, want 1", body.Devices)
+	}
+
+	unsub()
+	resp2 := ts.get(t, "/v1/sync/state", token)
+	defer resp2.Body.Close()
+	var body2 struct {
+		Devices int `json:"devices"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&body2); err != nil {
+		t.Fatal(err)
+	}
+	if body2.Devices != 0 {
+		t.Fatalf("devices after unsub = %d, want 0", body2.Devices)
 	}
 }

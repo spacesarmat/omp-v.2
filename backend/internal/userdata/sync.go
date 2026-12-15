@@ -84,6 +84,16 @@ type PullResponse struct {
 	Generation int64        `json:"generation"`
 }
 
+// SyncStateResponse is the GET /v1/sync/state response: the account's
+// current sync cursor, the number of live WS connections (devices) and the
+// server time. Informational only: clients must NOT use Cursor for sync
+// decisions - pull/push/bootstrap remain the source of truth (spec).
+type SyncStateResponse struct {
+	Cursor     int64     `json:"cursor"`
+	Devices    int       `json:"devices"`
+	ServerTime time.Time `json:"serverTime"`
+}
+
 // BootstrapResponse is the POST /v1/sync/bootstrap response: one
 // transactional snapshot slice (latest revision per entity key) + cursor.
 // Generation is the account's current wipe_generation (ADR-029): the

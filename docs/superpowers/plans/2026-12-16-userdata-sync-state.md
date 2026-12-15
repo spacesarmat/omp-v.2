@@ -12,8 +12,8 @@ tags: [plan, backend, userdata, phase-4, sync, follow-up]
 | Задача | Статус | Детали |
 |---|---|---|
 | Task 1: Hub.LiveConnections | ✅ сделано | коммит `5393c11`; TDD RED→GREEN; новый файл `hub_test.go` + метод в `handler.go`; прогон без -race (gcc нет локально; CI без -race) |
-| Task 2: Service.CurrentSeq | ✅ сделано | TDD RED→GREEN; `Service.CurrentSeq` (один QueryRow из пула, ErrNoRows→0) + `TestServiceCurrentSeq`; gofmt чист на LF-нормализованной копии (CRLF-флаг — артефакт Windows worktree) |
-| Task 3: GET /v1/sync/state | ⬜ | |
+| Task 2: Service.CurrentSeq | ✅ сделано | коммит `8c4f10f`; TDD RED→GREEN; `Service.CurrentSeq` (один QueryRow из пула, ErrNoRows→0) + `TestServiceCurrentSeq`; gofmt чист на LF-нормализованной копии (CRLF-флаг — артефакт Windows worktree) |
+| Task 3: GET /v1/sync/state | ✅ сделано | TDD RED→GREEN; `SyncStateResponse` + `handleSyncState` + маршрут; 401-таблица расширена, хелпер `ts.get`, тесты shape+devices; полный прогон пакета PASS, gofmt/vet чистые |
 | Task 4: Спека | ⬜ | |
 | Task 5: Финальные проверки | ⬜ | |
 | push/PR | ⬜ | ждёт явного разрешения владельца |
