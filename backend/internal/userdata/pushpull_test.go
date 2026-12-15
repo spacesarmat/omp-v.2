@@ -710,12 +710,32 @@ func TestEpochStaleBeforeCachedResult(t *testing.T) {
 		t.Fatalf("stored data_epoch = %d, want 1", stored)
 	}
 
-	// Profile deletion bumps the generation: replay of the CACHED op is now
-	// stale and must be rejected, not acknowledged (rule 2 exception).
-	if _, err := testPool.Exec(ctx,
-		`UPDATE profiles SET data_epoch = 5 WHERE account_id = $1 AND profile_id = $2`,
-		account, profile); err != nil {
+	// Profile deletion bumps the generation IN THE COMMIT ITSELF (re-review:
+	// the client sends its existing dataEpoch with the delete, so the server
+	// must not keep it). Replay of the CACHED op is now stale and must be
+	// rejected, not acknowledged (rule 2 exception).
+	delProf := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: profile.String(),
+		Fields:    map[string]any{"name": "Main", "kind": "adult", "dataEpoch": "1"},
+		Deleted:   ptr(true),
+	}
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{delProf}})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("profile delete = %+v, want applied", resp.Results[0])
+	}
+	var epochAfterDelete int64
+	if err := testPool.QueryRow(ctx,
+		`SELECT data_epoch FROM profiles WHERE account_id = $1 AND profile_id = $2`,
+		account, profile).Scan(&epochAfterDelete); err != nil {
+		t.Fatal(err)
+	}
+	if epochAfterDelete != 2 {
+		t.Fatalf("epoch after delete = %d, want 2 (client copy 1 + server bump)", epochAfterDelete)
 	}
 	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{op}})
 	if err != nil {
@@ -732,28 +752,29 @@ func TestEpochStaleBeforeCachedResult(t *testing.T) {
 	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeStaleEpoch {
 		t.Fatalf("fresh stale op = %+v, want rejected %s", r, CodeStaleEpoch)
 	}
-	// The current generation is accepted and stored.
-	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{mkProgress(uuid.NewString(), "5")}})
+	// The current generation (the bumped one) is accepted and stored.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{mkProgress(uuid.NewString(), "2")}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if resp.Results[0].Status != "applied" {
-		t.Fatalf("epoch 5 op = %+v, want applied", resp.Results[0])
+		t.Fatalf("epoch 2 op = %+v, want applied", resp.Results[0])
 	}
 	if err := testPool.QueryRow(ctx,
 		`SELECT data_epoch FROM user_progress WHERE account_id = $1 AND tmdb_id = 550`,
 		account).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored != 5 {
-		t.Fatalf("stored data_epoch = %d, want the validated 5", stored)
+	if stored != 2 {
+		t.Fatalf("stored data_epoch = %d, want the validated 2", stored)
 	}
 }
 
 // Finding 5: revival is gated against the CURRENT tombstone independently of
 // the generic row state: a revive without a matching live tombstone (absent,
 // live, or a stale baseSeq) is STALE_REVIVAL, and add never bypasses a
-// tombstone.
+// tombstone. Revival is an explicit re-add WITHIN intent "add": any other
+// intent stays TOMBSTONED even with a matching baseSeq.
 func TestReviveGating(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
@@ -810,9 +831,26 @@ func TestReviveGating(t *testing.T) {
 		t.Fatalf("revive on absent key = %+v, want rejected %s", r, CodeStaleRevival)
 	}
 
-	// Correct revive: bound to the tombstone seq -> applied, row live again.
+	// Revive with a non-add intent is not an explicit re-add: even bound to
+	// the current tombstone it stays TOMBSTONED (re-review: revival only
+	// within intent "add").
+	revUpdate := mkWatchlistOp(uuid.NewString(), keyA, 21, 550)
+	revUpdate.Revive = ptr(true)
+	revUpdate.Intent = "update"
+	revUpdate.BaseSeq = ptr(tombSeq)
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{revUpdate}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeTombstoned {
+		t.Fatalf("revive with update intent = %+v, want rejected %s", r, CodeTombstoned)
+	}
+
+	// Correct revive: explicit add bound to the tombstone seq -> applied,
+	// row live again.
 	revOK := mkWatchlistOp(uuid.NewString(), keyA, 21, 600)
 	revOK.Revive = ptr(true)
+	revOK.Intent = "add"
 	revOK.BaseSeq = ptr(tombSeq)
 	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{revOK}})
 	if err != nil {
@@ -1163,6 +1201,261 @@ func TestBootstrapTorrentRowsCarrySeq(t *testing.T) {
 	}
 	if got, ok := lrows[0]["seq"].(int64); !ok || got != resp.Results[1].Seq {
 		t.Fatalf("link bootstrap seq = %v (%T), want %d", lrows[0]["seq"], lrows[0]["seq"], resp.Results[1].Seq)
+	}
+}
+
+// Re-review (YRCW-C): the profile data generation is server-owned - an edit
+// never replaces data_epoch or progress_history_wiped (a device queuing an
+// edit with an older epoch copy must not lower the stored generation); the
+// INSERT path keeps the client's values.
+func TestProfileEditKeepsServerEpoch(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	// Insert path keeps the client's values.
+	profOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: profile.String(),
+		Fields: map[string]any{
+			"name": "Main", "kind": "adult",
+			"dataEpoch": "3", "progressHistoryWiped": false,
+		},
+	}
+	if _, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{profOp}}); err != nil {
+		t.Fatal(err)
+	}
+	var storedEpoch int64
+	if err := testPool.QueryRow(ctx,
+		`SELECT data_epoch FROM profiles WHERE account_id = $1 AND profile_id = $2`,
+		account, profile).Scan(&storedEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if storedEpoch != 3 {
+		t.Fatalf("inserted data_epoch = %d, want the client's 3", storedEpoch)
+	}
+
+	// Simulate the server generation ahead of this device's copy: a
+	// deletion bumped it elsewhere (the shipped client does not raise
+	// epochs yet, so the edit below carries a stale copy).
+	if _, err := testPool.Exec(ctx,
+		`UPDATE profiles SET data_epoch = 7, progress_history_wiped = true
+		 WHERE account_id = $1 AND profile_id = $2`, account, profile); err != nil {
+		t.Fatal(err)
+	}
+
+	// A visibility edit with the OLD epoch applies but must not lower the
+	// stored generation or clear the wipe marker.
+	edit := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: profile.String(),
+		Fields: map[string]any{
+			"name": "Renamed", "kind": "adult", "familyVisible": false,
+			"dataEpoch": "1", "progressHistoryWiped": false,
+		},
+	}
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{edit}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("profile edit = %+v, want applied", resp.Results[0])
+	}
+	var (
+		epoch   int64
+		wiped   bool
+		name    string
+		visible bool
+	)
+	if err := testPool.QueryRow(ctx,
+		`SELECT data_epoch, progress_history_wiped, name, family_visible
+		 FROM profiles WHERE account_id = $1 AND profile_id = $2`,
+		account, profile).Scan(&epoch, &wiped, &name, &visible); err != nil {
+		t.Fatal(err)
+	}
+	if epoch != 7 {
+		t.Fatalf("stored data_epoch = %d, want 7 (server-owned, an edit must not lower it)", epoch)
+	}
+	if !wiped {
+		t.Fatal("progress_history_wiped was cleared by the edit; want true (server-owned)")
+	}
+	if name != "Renamed" || visible {
+		t.Fatalf("edit not applied: name=%q familyVisible=%v", name, visible)
+	}
+}
+
+// Re-review (YRCW-A): history/lists store the PARSED owner UUID - a
+// urn:uuid: spelling must not fail the uuid column write (which would roll
+// back the whole batch); the stored owner is the canonical UUID and pull
+// delivers it in canonical form.
+func TestHistoryAndListsOwnerUrnUuid(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+	urn := "urn:uuid:" + profile.String()
+
+	histOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "history",
+		EntityKey: newUUID().String(),
+		Fields: map[string]any{
+			"profileId":  urn,
+			"mediaType":  "movie",
+			"tmdbId":     float64(603),
+			"season":     float64(0),
+			"episode":    float64(0),
+			"positionMs": float64(1000),
+			"durationMs": float64(60000),
+			"completed":  false,
+			"startedAt":  float64(1),
+			"endedAt":    float64(2),
+			"dataEpoch":  "1",
+		},
+		ProfileDataEpoch: ptr("1"),
+	}
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{histOp}})
+	if err != nil {
+		t.Fatalf("urn:uuid history push must not fail the batch: %v", err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("urn:uuid history op = %+v, want applied", resp.Results[0])
+	}
+
+	listOp := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "lists",
+		EntityKey: newUUID().String(),
+		Fields: map[string]any{
+			"profileId": urn,
+			"name":      "Wishlist",
+			"createdAt": float64(500),
+		},
+	}
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{listOp}})
+	if err != nil {
+		t.Fatalf("urn:uuid lists push must not fail the batch: %v", err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("urn:uuid lists op = %+v, want applied", resp.Results[0])
+	}
+
+	// Both rows store the canonical owner UUID.
+	var stored uuid.UUID
+	if err := testPool.QueryRow(ctx,
+		`SELECT profile_id FROM user_history WHERE account_id = $1`,
+		account).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != profile {
+		t.Fatalf("history owner = %s, want %s", stored, profile)
+	}
+	if err := testPool.QueryRow(ctx,
+		`SELECT profile_id FROM user_lists WHERE account_id = $1`,
+		account).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != profile {
+		t.Fatalf("lists owner = %s, want %s", stored, profile)
+	}
+
+	// Pull round-trip: the canonical owner reaches the wire.
+	pull, err := svc.Pull(ctx, account, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenHistory, seenList := false, false
+	for _, ch := range pull.Changes {
+		switch ch.Entity {
+		case "history":
+			seenHistory = true
+			if ch.Fields["profileId"] != profile.String() {
+				t.Fatalf("pull history profileId = %v, want %s", ch.Fields["profileId"], profile.String())
+			}
+		case "lists":
+			seenList = true
+			if ch.Fields["profileId"] != profile.String() {
+				t.Fatalf("pull lists profileId = %v, want %s", ch.Fields["profileId"], profile.String())
+			}
+		}
+	}
+	if !seenHistory || !seenList {
+		t.Fatalf("pull delivered history=%v lists=%v, want both", seenHistory, seenList)
+	}
+}
+
+// Re-review (YRCI): rule 6 - a cursor below retained_seq forces a full
+// resync. Push rejects the WHOLE batch with ErrFullResyncRequired (nothing
+// applied, no seq allocated); Pull signals inside its snapshot; a cursor
+// equal to retained_seq proceeds on both. The purge job (rule 10) does not
+// exist yet, so the test raises retained_seq directly.
+func TestRetentionCursorGate(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	profile := newUUID()
+
+	// One applied op: last_seq = 1, retention horizon still 0.
+	add := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 41), 41, 100)
+	resp, err := svc.Push(ctx, account, PushRequest{Cursor: 0, Ops: []PushOp{add}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("add = %+v, want applied", resp.Results[0])
+	}
+
+	// Purge simulation (rule 10): retained_seq rises to 1.
+	if _, err := testPool.Exec(ctx,
+		`UPDATE sync_seq SET retained_seq = 1 WHERE account_id = $1`, account); err != nil {
+		t.Fatal(err)
+	}
+
+	// Push with a stale cursor applies NOTHING.
+	stale := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 42), 42, 200)
+	_, err = svc.Push(ctx, account, PushRequest{Cursor: 0, Ops: []PushOp{stale}})
+	if !errors.Is(err, ErrFullResyncRequired) {
+		t.Fatalf("stale-cursor push err = %v, want ErrFullResyncRequired", err)
+	}
+	var rows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1`, account).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("watchlist rows = %d, want 1 (the stale push must apply nothing)", rows)
+	}
+	var lastSeq int64
+	if err := testPool.QueryRow(ctx,
+		`SELECT last_seq FROM sync_seq WHERE account_id = $1`, account).Scan(&lastSeq); err != nil {
+		t.Fatal(err)
+	}
+	if lastSeq != 1 {
+		t.Fatalf("last_seq = %d, want 1 (the stale push must not allocate a seq)", lastSeq)
+	}
+
+	// Push with cursor == retained_seq proceeds.
+	resp, err = svc.Push(ctx, account, PushRequest{Cursor: 1, Ops: []PushOp{stale}})
+	if err != nil {
+		t.Fatalf("cursor == retained_seq push must proceed: %v", err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("cursor == retained_seq push = %+v, want applied", resp.Results[0])
+	}
+
+	// Pull below the horizon -> full resync; at the horizon -> normal page.
+	if _, err := svc.Pull(ctx, account, 0, 100); !errors.Is(err, ErrFullResyncRequired) {
+		t.Fatalf("stale-cursor pull err = %v, want ErrFullResyncRequired", err)
+	}
+	pull, err := svc.Pull(ctx, account, 1, 100)
+	if err != nil {
+		t.Fatalf("cursor == retained_seq pull must proceed: %v", err)
+	}
+	if len(pull.Changes) == 0 {
+		t.Fatal("pull at retained_seq returned no changes, want the newer revision")
 	}
 }
 

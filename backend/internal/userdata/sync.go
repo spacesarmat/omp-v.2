@@ -108,6 +108,13 @@ var (
 	ErrBatchTooLarge = errors.New("userdata: push batch too large")
 	// ErrBodyTooLarge: serialized push payload over MaxPushBodyBytes.
 	ErrBodyTooLarge = errors.New("userdata: push body too large")
+	// ErrFullResyncRequired: rule 6 - the client cursor sits below
+	// retained_seq, so purged revisions can no longer be delivered by pull.
+	// Push applies nothing; the transport surfaces the sentinel as the
+	// full-resync signal (HTTP 409 + code FULL_RESYNC_REQUIRED; the client
+	// accepts any error carrying that code - modules/userdata/src/sync/
+	// pull.ts isFullResyncRequired).
+	ErrFullResyncRequired = errors.New("userdata: client cursor below retained_seq; full resync required")
 )
 
 // Service is the server-side sync engine: seq allocation, op commit with
@@ -599,10 +606,25 @@ func reconstructFields(spec entitySpec, keyValues []any, cols []any) map[string]
 
 // ---- Push ----
 
+// retainedSeqFor reads the account's retained_seq (rules 6/10): the oldest
+// seq pull still delivers. A missing sync_seq row means nothing was ever
+// allocated for the account, so the horizon is 0 and the gate never fires.
+func retainedSeqFor(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) (int64, error) {
+	var retained int64
+	err := tx.QueryRow(ctx,
+		`SELECT retained_seq FROM sync_seq WHERE account_id = $1`, accountID).Scan(&retained)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return retained, err
+}
+
 // Push commits a batch of ops in one transaction. Per-op outcomes:
 // applied (new seq), conflict (LWW loser / append-only violation, with the
 // server state) or rejected (with a code). opId idempotence (rule 2): a
 // cached applied op returns its stored seq without a second revision.
+// Rule 6: a request whose cursor is below retained_seq is rejected WHOLE
+// with ErrFullResyncRequired - no op is applied.
 func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest) (PushResponse, error) {
 	if len(req.Ops) > MaxPushOps {
 		return PushResponse{}, ErrBatchTooLarge
@@ -632,6 +654,20 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 		int32(binary.BigEndian.Uint32(accountID[0:4])),
 		int32(binary.BigEndian.Uint32(accountID[4:8]))); err != nil {
 		return PushResponse{}, err
+	}
+
+	// Rule 6: a push whose cursor is below retained_seq sits behind purged
+	// revisions - the client can never reconcile them by pulling, so the
+	// WHOLE batch is rejected with the full-resync signal instead of being
+	// applied. A cursor equal to retained_seq still proceeds. Read inside
+	// the lock: the purge job raises retained_seq together with the
+	// physical removal, and the gate must see one consistent horizon.
+	retained, err := retainedSeqFor(ctx, tx, accountID)
+	if err != nil {
+		return PushResponse{}, err
+	}
+	if req.Cursor < retained {
+		return PushResponse{}, ErrFullResyncRequired
 	}
 
 	results := make([]PushResultItem, 0, len(req.Ops))
@@ -855,6 +891,14 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 			op.BaseSeq == nil || *op.BaseSeq != st.seq {
 			return rejected(op.OpID, CodeStaleRevival), nil
 		}
+		// Wire contract (spec: revival is an explicit re-add WITHIN
+		// intent "add"): an update (or defaulted) intent writing into a
+		// tombstone is not a revival and stays TOMBSTONED, matching
+		// baseSeq or not. The shipped clients always send intent "add"
+		// with revive.
+		if op.Intent != "add" {
+			return rejected(op.OpID, CodeTombstoned), nil
+		}
 		// Revival falls through to the upsert below (deleted=false).
 		isDelete = false
 	} else if st.hasRow && spec.hasDelete && st.deleted {
@@ -912,13 +956,31 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	for _, f := range spec.fields {
 		cols = append(cols, f.col)
 		placeholders = append(placeholders, fmt.Sprintf("$%d", n))
-		if epochScoped && f.col == "data_epoch" {
+		switch {
+		case epochScoped && f.col == "data_epoch":
 			// Rule 16: the validated op epoch is what gets written.
 			valArgs = append(valArgs, opEpoch)
-		} else {
+		case (op.Entity == "history" || op.Entity == "lists") && f.col == "profile_id":
+			// Rule 8: store the PARSED owner UUID by value. uuid.Parse
+			// accepts urn:uuid: spellings that PostgreSQL rejects
+			// verbatim, which would fail the write and roll back the
+			// whole batch.
+			valArgs = append(valArgs, owner)
+		default:
 			valArgs = append(valArgs, wireValue(f, op.Fields[f.wire]))
 		}
-		updates = append(updates, fmt.Sprintf("%s = EXCLUDED.%s", f.col, f.col))
+		// The profile data generation is server-owned (spec «Профили»:
+		// the server dataEpoch rises with every profile deletion): an
+		// edit must never replace data_epoch or the wipe marker - a
+		// device queuing an edit with an older epoch copy must not
+		// lower the stored generation (its epoch-1 progress/history
+		// ops would then pass the stale check). The INSERT path keeps
+		// the client's values.
+		serverOwned := spec.entity == "profile" &&
+			(f.col == "data_epoch" || f.col == "progress_history_wiped")
+		if !serverOwned {
+			updates = append(updates, fmt.Sprintf("%s = EXCLUDED.%s", f.col, f.col))
+		}
 		n++
 	}
 	if spec.hasDelete {
@@ -975,6 +1037,22 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		}
 	}
 
+	// Spec «Профили» / rule 16: committing a profile deletion advances the
+	// server data generation IN THE SAME transaction as the tombstone. The
+	// shipped client sends its own (stale) dataEpoch with the delete, so
+	// the stored generation would otherwise stay behind and queued epoch-1
+	// progress/history ops from other devices would pass the stale check.
+	// Idempotent replays never reach here (the sync_ops cache returns
+	// first), so the bump happens exactly once per deletion.
+	if spec.entity == "profile" && isDelete {
+		if _, err := tx.Exec(ctx,
+			`UPDATE profiles SET data_epoch = data_epoch + 1
+			 WHERE account_id = $1 AND profile_id = $2`,
+			accountID, owner); err != nil {
+			return PushResultItem{}, err
+		}
+	}
+
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO sync_ops (account_id, op_id, applied_seq) VALUES ($1, $2, $3)`,
 		accountID, op.OpID, seq); err != nil {
@@ -1019,6 +1097,8 @@ func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushRe
 // READ READ-ONLY snapshot: a Push committing between two table queries can
 // no longer make the page skip a revision while advancing NextCursor past
 // it (the skipped item would then be lost for every later page).
+// Rule 6: a cursor below retained_seq signals ErrFullResyncRequired (the
+// purged revisions are gone); a cursor equal to retained_seq proceeds.
 func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, limit int) (PullResponse, error) {
 	if limit <= 0 {
 		limit = MaxPushOps
@@ -1031,6 +1111,17 @@ func (s *Service) Pull(ctx context.Context, accountID uuid.UUID, cursor int64, l
 		return PullResponse{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Rule 6, inside the SAME repeatable-read snapshot as the page: a
+	// cursor below the retention horizon sits behind purged revisions no
+	// page can deliver - signal full resync instead of paging.
+	retained, err := retainedSeqFor(ctx, tx, accountID)
+	if err != nil {
+		return PullResponse{}, err
+	}
+	if cursor < retained {
+		return PullResponse{}, ErrFullResyncRequired
+	}
 
 	all := make([]PullChange, 0, 64)
 	for _, spec := range entitySpecs {
