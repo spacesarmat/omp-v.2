@@ -213,7 +213,15 @@ QR (ADR-021).
   Rate limit на аккаунт (строже push-бюджета, по умолчанию 10/мин;
   bootstrap - полное сканирование аккаунта, Greptile PR #43): превышение
   -> `429` + `Retry-After`.
-- `GET /v1/sync/state` - `{ cursor, devices, serverTime }`.
+- `GET /v1/sync/state` - `{ cursor, devices, serverTime }`:
+  информационный статус, не участвует в sync-решениях;
+  - `cursor` - текущий `last_seq` аккаунта; клиентский sync-cursor хранится
+    отдельно и обновляется только pull/bootstrap (см. bootstrap выше);
+  - `devices` - число живых WS-соединений аккаунта (per-process счётчик
+    Hub; согласованно с лимитами соединений хаба);
+  - `serverTime` - время сервера, RFC3339 UTC.
+  Требует bearer-сессию (401 без неё); rate limit не добавлен (дешёвое
+  чтение, как pull).
 - `WS /v1/events` - только уведомление `userdata.changed { seq }`;
   источник истины - pull, WS данные не доставляет.
   Сессия проверяется на handshake; лимит живых WS-сокетов на аккаунт (8) и
