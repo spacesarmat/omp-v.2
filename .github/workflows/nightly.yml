@@ -1,0 +1,62 @@
+name: nightly
+
+# Nightly contract tests against a real TorrServer instance (plan task 1.3).
+# NOT run on every PR: requires a Docker container and a few minutes.
+on:
+  schedule:
+    - cron: "17 3 * * *" # 03:17 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  torrserver-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      # Same policy as ci.yml: no third-party action-setup; corepack ships
+      # with Node and installs the version pinned in packageManager.
+      - name: Enable pnpm via corepack
+        run: |
+          corepack enable
+          corepack prepare "$(node -p 'require("./package.json").packageManager')" --activate
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages (contract tests import built dist)
+        run: pnpm --filter @omp/torrserver build
+
+      - name: Start TorrServer container
+        run: |
+          docker run --rm -d --name torrserver-contract -p 8090:8090 ghcr.io/yourok/torrserver:latest
+          # Wait for /echo to answer (container start can take a moment).
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8090/echo >/dev/null 2>&1; then
+              echo "TorrServer is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "TorrServer did not become ready in 60s" >&2
+          docker logs torrserver-contract >&2 || true
+          exit 1
+
+      - name: Run contract tests
+        run: pnpm --filter @omp/tests-torrserver-contract test:contract
+
+      - name: Stop TorrServer container
+        if: always()
+        run: docker rm -f torrserver-contract >/dev/null 2>&1 || true

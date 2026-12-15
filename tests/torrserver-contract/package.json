@@ -1,0 +1,12 @@
+{
+  "name": "@omp/tests-torrserver-contract",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:contract": "vitest run"
+  },
+  "dependencies": {
+    "@omp/torrserver": "workspace:*"
+  }
+}

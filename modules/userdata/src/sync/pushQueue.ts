@@ -1,0 +1,379 @@
+/**
+ * Push queue (plan 3, task 3.1): idempotent push of the durable outbox.
+ *
+ * Spec authority: docs/knowledge/06-Backend/User Data and Sync.md
+ * («Контракт /v1/sync/*», правила 2, 3, 6, 15, 16).
+ *
+ * Result handling per op:
+ * - `applied`  -> ack (op removed from the outbox);
+ * - `conflict` -> apply the server's winning revision locally, then ack.
+ *   Exception: a TORRENT_METADATA_MISMATCH conflict applies the server
+ *   state WITH `metadataConflict: true` (the server keeps its metadata;
+ *   the UI confirms the conflict later - spec «Дубликаты торрентов»).
+ *   Exception (rule 16): ops the user explicitly saved during profile
+ *   recovery are DEFERRED — they stay in the outbox for an explicit user
+ *   resolution instead of being overwritten silently;
+ * - `rejected PROFILE_VISIBLE_REQUIRES_CONSENT` -> durable hold until a
+ *   fresh consent token attaches (POST /v1/sync/consent, rule 15);
+ * - `rejected PROFILE_DATA_STALE_EPOCH` -> resolved by the persistent
+ *   recovery boundary (rule 16): a pre-recovery op against a confirmed
+ *   local tombstone is dropped; everything else is held for the explicit
+ *   keep/discard user choice;
+ * - progress/history ops WITHOUT `profileDataEpoch` are NEVER pushed: the
+ *   server stores them epoch-scoped and rejects an op without the epoch
+ *   (PROFILE_DATA_EPOCH_REQUIRED), and a plain rejection would drop the op
+ *   (data loss). They stay queued until the profile's epoch is locally
+ *   known, then get stamped and go out (spec «Прогресс/история»);
+ * - other `rejected` -> op removed with a persisted reason log. Revival
+ *   ops rejected with STALE_REVIVAL are dropped the same way: the server
+ *   confirmed a NEWER tombstone, so the deletion stands;
+ * - network failure -> ops stay; attempts++ and the retry window grows
+ *   exponentially (capped), so a flaky network cannot hammer the server.
+ *
+ * The informational push-response cursor NEVER moves the safe pull cursor
+ * (spec: the cursor advances via pull/bootstrap responses only, rule 6).
+ */
+
+import type { UserDataStore } from '../store.js';
+import type {
+  OpHold,
+  OutboxOp,
+  PushOp,
+  PushResponse,
+  PushResultItem,
+  SyncApi,
+} from '../types.js';
+import { applyServerState, hasConfirmedTombstone } from './conflicts.js';
+
+/** Batch limit per push (spec contract example: 200 ops). */
+export const DEFAULT_PUSH_BATCH_SIZE = 200;
+/** Base exponential backoff after a network failure. */
+export const DEFAULT_BACKOFF_MS = 1_000;
+/** Backoff cap (5 minutes). */
+export const DEFAULT_MAX_BACKOFF_MS = 5 * 60_000;
+/**
+ * Upper bound for the outbox scan (the outbox is bounded in practice; the
+ * value stays inside the IDB getAll count range that fake-indexeddb
+ * enforces). Ops beyond it are picked up by the next push round.
+ */
+const PUSH_SCAN_LIMIT = 2 ** 31 - 1;
+
+/** Rejection codes with dedicated client-side handling (spec rules 15-16). */
+const CONSENT_REJECTION = 'PROFILE_VISIBLE_REQUIRES_CONSENT';
+const STALE_EPOCH_REJECTION = 'PROFILE_DATA_STALE_EPOCH';
+
+export interface PushQueueOptions {
+  store: UserDataStore;
+  api: SyncApi;
+  deviceId: string;
+  /** Epoch-ms clock; injectable for deterministic tests. */
+  now?: () => number;
+  /** Max ops per push request; default DEFAULT_PUSH_BATCH_SIZE. */
+  batchSize?: number;
+  /** Base backoff; default DEFAULT_BACKOFF_MS. */
+  backoffMs?: number;
+  /** Backoff cap; default DEFAULT_MAX_BACKOFF_MS. */
+  maxBackoffMs?: number;
+}
+
+export interface PushOutcome {
+  /** Ops sent in this call (0 when nothing was pushable or on a skip). */
+  pushed: number;
+  /** Op ids acked as applied. */
+  applied: string[];
+  /** Op ids whose conflict applied the server state and were acked. */
+  conflicts: string[];
+  /** userSaved conflicts kept in the outbox for explicit resolution (rule 16). */
+  deferred: string[];
+  /** Ops put on a durable hold, waiting for an explicit resolution. */
+  held: Array<{ opId: string; hold: OpHold }>;
+  /** Pre-recovery stale-epoch ops dropped against confirmed tombstones. */
+  staleDropped: string[];
+  /** Ops removed after a plain rejection (reason logged persistently). */
+  rejected: Array<{ opId: string; code: string }>;
+  /** Ops sent but missing from the response (kept, not acked). */
+  unanswered: string[];
+  /** True when api.push threw (network/transport failure). */
+  networkError: boolean;
+}
+
+function emptyOutcome(): PushOutcome {
+  return {
+    pushed: 0,
+    applied: [],
+    conflicts: [],
+    deferred: [],
+    held: [],
+    staleDropped: [],
+    rejected: [],
+    unanswered: [],
+    networkError: false,
+  };
+}
+
+/** Strips device-local metadata; only wire fields leave the device. */
+function toWireOp(op: OutboxOp): PushOp {
+  const wire: PushOp = {
+    opId: op.opId,
+    entity: op.entity,
+    entityKey: op.entityKey,
+    fields: op.fields,
+  };
+  if (op.deleted !== undefined) wire.deleted = op.deleted;
+  if (op.intent !== undefined) wire.intent = op.intent;
+  if (op.revive !== undefined) wire.revive = op.revive;
+  if (op.consentToken !== undefined) wire.consentToken = op.consentToken;
+  if (op.profileDataEpoch !== undefined) wire.profileDataEpoch = op.profileDataEpoch;
+  if (op.clientTime !== undefined) wire.clientTime = op.clientTime;
+  if (op.baseSeq !== undefined) wire.baseSeq = op.baseSeq;
+  return wire;
+}
+
+function isPushable(op: OutboxOp, now: number): boolean {
+  if (op.hold !== undefined) {
+    return false; // durable hold: explicit resolution required first
+  }
+  if (awaitingProfileEpoch(op)) {
+    return false; // epoch-scoped entity without an epoch: held in the outbox
+  }
+  return op.nextAttemptAt === undefined || op.nextAttemptAt <= now;
+}
+
+/**
+ * Entities the server stores in a data-epoch-scoped table: it REJECTS an op
+ * without `profileDataEpoch` (PROFILE_DATA_EPOCH_REQUIRED), and a plain
+ * rejection drops the op — so such ops must never reach the wire until they
+ * carry the profile's current epoch (CodeRabbit Major, PR #41).
+ */
+const EPOCH_SCOPED_ENTITIES: ReadonlySet<string> = new Set(['progress', 'history']);
+
+/** True when an epoch-scoped op is not ready to go on the wire yet. */
+function awaitingProfileEpoch(op: OutboxOp): boolean {
+  return EPOCH_SCOPED_ENTITIES.has(op.entity) && op.profileDataEpoch === undefined;
+}
+
+/**
+ * Stamps the epoch-less progress/history ops with their profile's current
+ * data epoch before the batch is built (spec: «клиент выставляет epoch
+ * профиля до отправки»). The epoch is read from the local profile row,
+ * which is only known once the profile exists server-side (sync delivers
+ * it) or the profile-confirmation flow sets it; until then the op stays
+ * queued. Ops that already carry an epoch are NEVER re-stamped: the queued
+ * value is the one confirmed with the op - EXCEPT the generation check
+ * below, which never stamps but only re-holds.
+ *
+ * Rule-16 guard (CodeRabbit Major, PR #41): a profile whose deletion (tombstone)
+ * or wipe marker (progressHistoryWiped) this device OBSERVED is never
+ * auto-stamped — a restored epoch would bypass the STALE_EPOCH protection and
+ * auto-revive data that predates the deletion (spec: «если удаление
+ * обнаружено ... op'и, созданные до удаления, автоматически не штампуются»).
+ * Their epoch-less ops stay held in the outbox for the explicit keep/discard
+ * choice; an explicitly saved op (`userSaved`, set by the resolution flow) is
+ * the user's own decision and is stamped normally.
+ *
+ * A kept op whose generation changed after the approval (its bound
+ * `userSavedEpoch` differs from the profile's current epoch) is held AGAIN
+ * for a new explicit decision - whether it still awaits its epoch or already
+ * carries the approved one (CodeRabbit Major, PR #41 rounds 13-14). Newly
+ * created holds are returned so pushPending can report them on EVERY outcome
+ * path, including an empty batch (CodeRabbit Minor, PR #41 round 14).
+ */
+async function stampAwaitingProfileEpochs(
+  store: UserDataStore,
+  ops: OutboxOp[],
+): Promise<Array<{ opId: string; hold: OpHold }>> {
+  const newHolds: Array<{ opId: string; hold: OpHold }> = [];
+  const waiting = ops.filter(
+    (op) => awaitingProfileEpoch(op) || (op.userSaved === true && op.profileDataEpoch !== undefined),
+  );
+  if (waiting.length === 0) {
+    return newHolds;
+  }
+  const epochs = new Map<string, string | undefined>();
+  for (const op of waiting) {
+    const profileId = op.fields['profileId'];
+    if (typeof profileId !== 'string' || profileId === '') {
+      continue; // rule-8 territory: cannot resolve the profile
+    }
+    if (!epochs.has(profileId)) {
+      epochs.set(profileId, await store.getProfileDataEpoch(profileId));
+    }
+    const epoch = epochs.get(profileId);
+    if (epoch === undefined) {
+      continue;
+    }
+    if (op.userSaved === true && op.userSavedEpoch !== epoch) {
+      // Generation changed AFTER/OUTSIDE the keep approval (CodeRabbit Major,
+      // PR #41 rounds 13-14): stamping the newer epoch would bypass the
+      // observed-deletion check - hold the op again for a new explicit
+      // decision. The op's epoch is NEVER re-stamped here.
+      //
+      // The hold write re-checks the CURRENT approval inside its own tx
+      // (CodeRabbit Minor, PR #41 round 15): engine coalescing does not
+      // serialize resolveHeldOp with push, so a keep approval completed
+      // after this snapshot must not be overwritten by the stale check -
+      // the hold is written only while the approval still belongs to the
+      // snapshot generation.
+      const held = await store.holdOpForNewDecision(op.opId, 'staleEpoch', op.userSavedEpoch);
+      if (held) {
+        newHolds.push({ opId: op.opId, hold: 'staleEpoch' });
+      }
+      op.hold = 'staleEpoch'; // in-memory: not pushable in this round either way
+      continue;
+    }
+    if (op.userSaved !== true && (await store.isEpochStampBlocked(profileId))) {
+      continue; // deletion/wipe observed: hold for the explicit choice
+    }
+    op.profileDataEpoch = epoch;
+    await store.updateOutboxOp(op.opId, { profileDataEpoch: epoch });
+  }
+  return newHolds;
+}
+
+/** queueOrder (persistent counter) defines replay order; createdAt breaks ties. */
+function byQueueOrder(a: OutboxOp, b: OutboxOp): number {
+  return (a.queueOrder ?? 0) - (b.queueOrder ?? 0) || a.createdAt - b.createdAt;
+}
+
+/**
+ * One push round: sends up to `batchSize` pushable ops and applies the
+ * per-op results. Safe to call repeatedly; the outbox is the single source
+ * of truth and every state change is durable before the next call.
+ */
+export async function pushPending(options: PushQueueOptions): Promise<PushOutcome> {
+  const { store, api, deviceId } = options;
+  const now = options.now ?? (() => Date.now());
+  const batchSize = options.batchSize ?? DEFAULT_PUSH_BATCH_SIZE;
+  const backoffMs = options.backoffMs ?? DEFAULT_BACKOFF_MS;
+  const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+  const nowMs = now();
+
+  const all = await store.pendingOps(PUSH_SCAN_LIMIT);
+  // Stamp epoch-less progress/history ops with the profile's now-known data
+  // epoch BEFORE filtering, so a released epoch does not wait for the next
+  // push round (spec: «клиент выставляет epoch профиля до отправки»). Holds
+  // created by the generation check are reported on EVERY outcome path
+  // below, including an empty batch and a network failure.
+  const stampHolds = await stampAwaitingProfileEpochs(store, all);
+  const batch = all
+    .filter((op) => isPushable(op, nowMs))
+    .sort(byQueueOrder)
+    .slice(0, batchSize);
+  if (batch.length === 0) {
+    const outcome = emptyOutcome();
+    outcome.held.push(...stampHolds);
+    return outcome;
+  }
+
+  const cursor = await store.getCursor();
+  const ops = batch.map(toWireOp);
+
+  let response: PushResponse;
+  try {
+    response = await api.push({ deviceId, cursor, ops });
+  } catch {
+    // Network/transport failure: every sent op stays; attempts++ and the
+    // retry window grows exponentially (capped) — durable, restart-safe.
+    for (const op of batch) {
+      const attempts = (op.attempts ?? 0) + 1;
+      const delay = Math.min(maxBackoffMs, backoffMs * 2 ** (attempts - 1));
+      await store.updateOutboxOp(op.opId, {
+        attempts,
+        nextAttemptAt: nowMs + delay,
+      });
+    }
+    const outcome = emptyOutcome();
+    outcome.pushed = ops.length;
+    outcome.networkError = true;
+    outcome.held.push(...stampHolds);
+    return outcome;
+  }
+
+  const outcome = emptyOutcome();
+  outcome.pushed = ops.length;
+  outcome.held.push(...stampHolds);
+  const results = new Map<string, PushResultItem>();
+  for (const item of response.results) {
+    results.set(item.opId, item);
+  }
+  const ackIds: string[] = [];
+
+  for (const op of batch) {
+    const result = results.get(op.opId);
+    if (result === undefined) {
+      // No explicit server outcome: the op is kept and retried (rule 12:
+      // an op is dropped only by an explicit server result).
+      outcome.unanswered.push(op.opId);
+      continue;
+    }
+    if (result.status === 'applied') {
+      ackIds.push(op.opId);
+      outcome.applied.push(op.opId);
+      continue;
+    }
+    if (result.status === 'conflict') {
+      if (op.userSaved === true) {
+        // Rule 16 exception: the user explicitly saved this offline value
+        // during profile recovery. Show both values; overwrite only after
+        // an explicit user action — the op stays in the outbox.
+        await store.updateOutboxOp(op.opId, { lastError: 'conflict' });
+        outcome.deferred.push(op.opId);
+        continue;
+      }
+      // TORRENT_METADATA_MISMATCH (spec «Дубликаты торрентов»): the server
+      // preserves its metadata; the client applies it AND flags the local
+      // record as conflicted so the UI can ask the user to confirm.
+      const serverState =
+        result.code === 'TORRENT_METADATA_MISMATCH' && result.server !== undefined
+          ? { ...result.server, metadataConflict: true }
+          : result.server;
+      await applyServerState(store, op.entity, serverState);
+      ackIds.push(op.opId);
+      outcome.conflicts.push(op.opId);
+      continue;
+    }
+    // rejected
+    const code = result.code ?? 'UNKNOWN_REJECTION';
+    if (code === CONSENT_REJECTION) {
+      // Rule 15: hold until the user confirms visibility and a fresh token
+      // attaches (attachConsentToken releases the hold).
+      await store.updateOutboxOp(op.opId, { hold: 'consent', lastError: code });
+      outcome.held.push({ opId: op.opId, hold: 'consent' });
+      continue;
+    }
+    if (code === STALE_EPOCH_REJECTION) {
+      // Rule 16: pre-recovery ops (written before the recovery boundary)
+      // against a confirmed local tombstone are dropped; everything else
+      // (post-recovery edits, recovered profiles, no tombstone) waits for
+      // the explicit keep/discard choice.
+      const state = await store.getSyncState();
+      const queueOrder = op.queueOrder ?? 0;
+      const preRecovery = state.recoveryBoundaries.some((boundary) => queueOrder < boundary);
+      if (preRecovery && (await hasConfirmedTombstone(store, op.entity, op.entityKey))) {
+        ackIds.push(op.opId);
+        outcome.staleDropped.push(op.opId);
+        continue;
+      }
+      await store.updateOutboxOp(op.opId, { hold: 'staleEpoch', lastError: code });
+      outcome.held.push({ opId: op.opId, hold: 'staleEpoch' });
+      continue;
+    }
+    // Plain rejection: drop the op and persist the reason. STALE_REVIVAL
+    // means the server confirmed a newer tombstone — the deletion stands,
+    // so the revival op is dropped the same way (rule 11).
+    await store.logRejection({
+      opId: op.opId,
+      entity: op.entity,
+      entityKey: op.entityKey,
+      code,
+      at: nowMs,
+    });
+    ackIds.push(op.opId);
+    outcome.rejected.push({ opId: op.opId, code });
+  }
+
+  if (ackIds.length > 0) {
+    await store.ackOps(ackIds);
+  }
+  return outcome;
+}

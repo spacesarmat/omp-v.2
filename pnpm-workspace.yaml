@@ -1,6 +1,7 @@
 packages:
   - "contracts/*"
   - "core/*"
+  - "modules/*"
   - "tests/*"
   - "apps/*"
 

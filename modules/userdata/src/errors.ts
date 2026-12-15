@@ -1,0 +1,42 @@
+/**
+ * User Data module errors (plan 2).
+ *
+ * Codes are stable strings for the UI/telemetry; messages never embed user
+ * data.
+ */
+
+export type UserDataErrorCode =
+  | 'SCHEMA_VERSION_UNKNOWN'
+  | 'SCHEMA_DOWNGRADE'
+  | 'OPEN_FAILED'
+  | 'INVALID_INPUT'
+  | 'QUOTA_EXCEEDED'
+  | 'PROFILE_NAME_TAKEN'
+  | 'PROFILE_LIMIT_REACHED'
+  | 'PROFILE_FAMILY_READONLY'
+  | 'PROFILE_NOT_FOUND'
+  /**
+   * Server signal (spec rule 6): the client cursor is below retained_seq,
+   * so incremental sync cannot replay missed changes -> full bootstrap.
+   * Raised by the sync transport on pull/push; the engine answers it with
+   * POST /v1/sync/bootstrap.
+   */
+  | 'FULL_RESYNC_REQUIRED'
+  /**
+   * An in-flight sync run (pull/bootstrap) detected that the store's account
+   * database was re-bound (init to a different account / close) while its
+   * request was pending: the run is stale and is rejected BEFORE it writes,
+   * so account A's changes can never land in account B's database
+   * (CodeRabbit Major security, PR #41).
+   */
+  | 'ACCOUNT_REBOUND';
+
+export class UserDataError extends Error {
+  readonly code: UserDataErrorCode;
+
+  constructor(code: UserDataErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'UserDataError';
+    this.code = code;
+  }
+}

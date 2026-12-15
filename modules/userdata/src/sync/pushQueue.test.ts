@@ -1,0 +1,1171 @@
+/**
+ * Task 3.1: push queue with idempotent result handling.
+ *
+ * Spec authority: docs/knowledge/06-Backend/User Data and Sync.md
+ * («Контракт /v1/sync/*», правила 2, 3, 11, 15, 16; «Прогресс/история»:
+ * progress/history ops carry the profile dataEpoch - fixtures below set it).
+ */
+
+import { IDBFactory } from 'fake-indexeddb';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { UserDataStore } from '../store.js';
+import type {
+  OutboxOp,
+  Progress,
+  PushRequest,
+  PushResponse,
+  SyncApi,
+} from '../types.js';
+import { pushPending } from './pushQueue.js';
+
+interface FakeSyncApi extends SyncApi {
+  pushCalls: PushRequest[];
+  respondWith: (req: PushRequest) => PushResponse;
+  failWith: Error | null;
+}
+
+function createFakeApi(): FakeSyncApi {
+  const api: FakeSyncApi = {
+    pushCalls: [],
+    respondWith: () => ({ results: [], cursor: 0 }),
+    failWith: null,
+    async push(req) {
+      api.pushCalls.push(req);
+      if (api.failWith !== null) {
+        throw api.failWith;
+      }
+      return api.respondWith(req);
+    },
+    async pull() {
+      throw new Error('pull is not used by task 3.1');
+    },
+    async bootstrap() {
+      throw new Error('bootstrap is not used by task 3.1');
+    },
+  };
+  return api;
+}
+
+async function readAll<T>(store: UserDataStore, name: string): Promise<T[]> {
+  const tx = store.database.db.transaction(name, 'readonly');
+  const request = tx.objectStore(name).getAll();
+  const rows = await new Promise<T[]>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result as T[]);
+    request.onerror = () => reject(request.error);
+  });
+  return rows;
+}
+
+async function putRow(store: UserDataStore, name: string, record: unknown): Promise<void> {
+  const tx = store.database.db.transaction(name, 'readwrite');
+  tx.objectStore(name).put(record);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function allApplied(req: PushRequest, seq = 1): PushResponse {
+  return {
+    results: req.ops.map((op) => ({ opId: op.opId, status: 'applied' as const, seq })),
+    cursor: seq,
+  };
+}
+
+describe('push queue (task 3.1: idempotent push)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+  let api: FakeSyncApi;
+  let now: number;
+  let idCounter: number;
+  const nowFn = (): number => now;
+  const randomId = (): string => `op-${(idCounter += 1)}`;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    now = 1000;
+    idCounter = 0;
+    store = new UserDataStore({ factory, now: nowFn, randomId });
+    await store.init('acc1');
+    api = createFakeApi();
+  });
+
+  it('sends 3 ops in ONE push; applied -> ack and remove from outbox; wire shape strips local metadata', async () => {
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",1]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 1, addedAt: 10 },
+    });
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",2]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 2, addedAt: 11 },
+    });
+    await store.enqueue({
+      entity: 'ratings',
+      entityKey: '["p1","movie",3]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 3, rating: 8 },
+    });
+    api.respondWith = (req) => allApplied(req, 7);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(api.pushCalls).toHaveLength(1);
+    const req = api.pushCalls[0]!;
+    expect(req.deviceId).toBe('dev-1');
+    expect(req.cursor).toBe(0);
+    expect(req.ops).toHaveLength(3);
+    for (const wire of req.ops) {
+      // Device-local push metadata never leaves the device.
+      expect(wire).not.toHaveProperty('queueOrder');
+      expect(wire).not.toHaveProperty('attempts');
+      expect(wire).not.toHaveProperty('nextAttemptAt');
+      expect(wire).not.toHaveProperty('hold');
+      expect(wire).not.toHaveProperty('userSaved');
+      expect(wire).not.toHaveProperty('lastError');
+      expect(wire).not.toHaveProperty('createdAt');
+    }
+    expect(outcome.pushed).toBe(3);
+    expect(outcome.applied).toEqual(['op-1', 'op-2', 'op-3']);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('conflict -> applies the server state locally and removes the op', async () => {
+    await store.putProgress({
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 100,
+      durationMs: 1000,
+      completed: false,
+      dataEpoch: 'epoch-1',
+      updatedAt: 1,
+    });
+    api.respondWith = (req) => ({
+      results: [
+        {
+          opId: req.ops[0]!.opId,
+          status: 'conflict',
+          server: {
+            profileId: 'p1',
+            mediaType: 'movie',
+            tmdbId: 550,
+            season: 0,
+            episode: 0,
+            positionMs: 900,
+            durationMs: 1000,
+            completed: true,
+            updatedAt: 500,
+          },
+        },
+      ],
+      cursor: 3,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.conflicts).toEqual(['op-1']);
+    const rows = await readAll<Progress>(store, 'progress');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.positionMs).toBe(900);
+    expect(rows[0]!.completed).toBe(true);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+    // The informational push cursor must NOT move the safe pull cursor.
+    expect(await store.getCursor()).toBe(0);
+  });
+
+  it('conflict on a userSaved op (profile recovery, rule 16) -> op stays for explicit resolution', async () => {
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",7]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 7, addedAt: 5 },
+      userSaved: true,
+    });
+    api.respondWith = (req) => ({
+      results: [
+        {
+          opId: req.ops[0]!.opId,
+          status: 'conflict',
+          server: { profileId: 'p1', mediaType: 'movie', tmdbId: 7, addedAt: 99 },
+        },
+      ],
+      cursor: 1,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.deferred).toEqual(['op-1']);
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.userSaved).toBe(true);
+    // The server value was NOT applied and the op was NOT removed.
+    expect(await readAll(store, 'watchlist')).toHaveLength(0);
+  });
+
+  it('rejected PROFILE_VISIBLE_REQUIRES_CONSENT -> durable hold; token attaches; then pushed with consentToken', async () => {
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+      profileDataEpoch: 'epoch-1',
+    });
+    let phase = 0;
+    api.respondWith = (req) => {
+      if (phase === 0) {
+        return {
+          results: [
+            {
+              opId: req.ops[0]!.opId,
+              status: 'rejected' as const,
+              code: 'PROFILE_VISIBLE_REQUIRES_CONSENT',
+            },
+          ],
+          cursor: 0,
+        };
+      }
+      return allApplied(req, 2);
+    };
+
+    const held = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(held.held).toEqual([{ opId: 'op-1', hold: 'consent' }]);
+    const heldOps = await readAll<OutboxOp>(store, 'outbox');
+    expect(heldOps[0]!.hold).toBe('consent');
+
+    // Held ops are not retried until resolved.
+    const skipped = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(skipped.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(1);
+
+    // User confirmed visibility -> token from POST /v1/sync/consent attaches.
+    await store.attachConsentToken('op-1', 'tok-abc');
+    phase = 1;
+    const done = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(api.pushCalls).toHaveLength(2);
+    expect(api.pushCalls[1]!.ops[0]!.consentToken).toBe('tok-abc');
+    expect(done.applied).toEqual(['op-1']);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('rejected PROFILE_DATA_STALE_EPOCH after a recovery boundary -> hold for the explicit keep/discard choice', async () => {
+    await store.recordRecoveryBoundary(); // boundary = 1 (queueCounter 0 + 1)
+    // The keep approval binds to the profile generation observed at approval:
+    // the fixture carries the profile row with its epoch (CodeRabbit Major,
+    // PR #41 round 14 - a keep without a known generation stays held).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.putProgress({
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 100,
+      durationMs: 1000,
+      completed: false,
+      dataEpoch: 'epoch-1',
+      updatedAt: 1,
+    }); // queueOrder 1 -> written AFTER the boundary
+    api.respondWith = (req) => ({
+      results: [
+        {
+          opId: req.ops[0]!.opId,
+          status: 'rejected' as const,
+          code: 'PROFILE_DATA_STALE_EPOCH',
+        },
+      ],
+      cursor: 0,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(outcome.held).toEqual([{ opId: 'op-1', hold: 'staleEpoch' }]);
+    expect((await readAll<OutboxOp>(store, 'outbox'))[0]!.hold).toBe('staleEpoch');
+
+    // Explicit user choice: keep -> op stays pushable, marked userSaved.
+    await store.resolveHeldOp('op-1', 'keep');
+    const kept = await readAll<OutboxOp>(store, 'outbox');
+    expect(kept[0]!.hold).toBeUndefined();
+    expect(kept[0]!.userSaved).toBe(true);
+
+    // And discard removes it.
+    await store.resolveHeldOp('op-1', 'discard');
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('rejected PROFILE_DATA_STALE_EPOCH before a recovery boundary with a confirmed tombstone -> op dropped', async () => {
+    await store.putProgress({
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 100,
+      durationMs: 1000,
+      completed: false,
+      dataEpoch: 'epoch-1',
+      updatedAt: 1,
+    }); // queueOrder 1
+    // The deletion was confirmed and observed locally (tombstone row).
+    const tx = store.database.db.transaction('progress', 'readwrite');
+    tx.objectStore('progress').put({
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 100,
+      durationMs: 1000,
+      completed: false,
+      updatedAt: 1,
+      deleted: true,
+    });
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    // Recovery pull boundary: ops with queueOrder < 2 are pre-recovery.
+    await store.recordRecoveryBoundary();
+    api.respondWith = (req) => ({
+      results: [
+        {
+          opId: req.ops[0]!.opId,
+          status: 'rejected' as const,
+          code: 'PROFILE_DATA_STALE_EPOCH',
+        },
+      ],
+      cursor: 0,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(outcome.staleDropped).toEqual(['op-1']);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+    // The tombstone stays.
+    const rows = await readAll<Progress>(store, 'progress');
+    expect(rows[0]!.deleted).toBe(true);
+  });
+
+  it('rejected PROFILE_DATA_STALE_EPOCH before a boundary WITHOUT a tombstone -> hold (explicit choice)', async () => {
+    await store.putProgress({
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 100,
+      durationMs: 1000,
+      completed: false,
+      dataEpoch: 'epoch-1',
+      updatedAt: 1,
+    });
+    await store.recordRecoveryBoundary(); // boundary = 2 -> op queueOrder 1 is pre-recovery
+    api.respondWith = (req) => ({
+      results: [
+        {
+          opId: req.ops[0]!.opId,
+          status: 'rejected' as const,
+          code: 'PROFILE_DATA_STALE_EPOCH',
+        },
+      ],
+      cursor: 0,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(outcome.held).toEqual([{ opId: 'op-1', hold: 'staleEpoch' }]);
+    expect(outcome.staleDropped).toEqual([]);
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+
+  it('other rejected codes -> op removed with a persisted reason log', async () => {
+    await store.enqueue({
+      entity: 'lists',
+      entityKey: 'list-1',
+      fields: { listId: 'list-1', profileId: 'p1', name: 'Watched', createdAt: 1 },
+    });
+    api.respondWith = (req) => ({
+      results: [
+        { opId: req.ops[0]!.opId, status: 'rejected' as const, code: 'ENTITY_NOT_FOUND' },
+      ],
+      cursor: 0,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(outcome.rejected).toEqual([{ opId: 'op-1', code: 'ENTITY_NOT_FOUND' }]);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+
+    const log = await store.listRejectedLog();
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({
+      opId: 'op-1',
+      entity: 'lists',
+      entityKey: 'list-1',
+      code: 'ENTITY_NOT_FOUND',
+    });
+  });
+
+  it('network failure -> ops stay, attempts++, exponential backoff; window respected; success clears', async () => {
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",1]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 1, addedAt: 10 },
+    });
+    api.failWith = new Error('network down');
+    const opts = {
+      store,
+      api,
+      deviceId: 'dev-1',
+      now: nowFn,
+      backoffMs: 1000,
+      maxBackoffMs: 2500,
+    };
+
+    // Attempt 1 at t=1000 -> backoff 1000 (next allowed 2000).
+    const first = await pushPending(opts);
+    expect(first.networkError).toBe(true);
+    let op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.attempts).toBe(1);
+    expect(op.nextAttemptAt).toBe(2000);
+
+    // t=1500: inside the backoff window -> nothing sent.
+    now = 1500;
+    const skipped = await pushPending(opts);
+    expect(skipped.pushed).toBe(0);
+    expect(skipped.networkError).toBe(false);
+    expect(api.pushCalls).toHaveLength(1);
+
+    // t=2000: attempt 2 -> backoff doubles to 2000 (next allowed 4000).
+    now = 2000;
+    await pushPending(opts);
+    op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.attempts).toBe(2);
+    expect(op.nextAttemptAt).toBe(4000);
+
+    // t=4000: attempt 3 -> capped at 2500 (next allowed 6500).
+    now = 4000;
+    await pushPending(opts);
+    op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.attempts).toBe(3);
+    expect(op.nextAttemptAt).toBe(6500);
+
+    // t=6500: attempt 4 -> cap holds (next allowed 9000).
+    now = 6500;
+    await pushPending(opts);
+    op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.attempts).toBe(4);
+    expect(op.nextAttemptAt).toBe(9000);
+
+    // Recovery: the next attempt succeeds and the op is acked.
+    now = 9000;
+    api.failWith = null;
+    api.respondWith = (req) => allApplied(req, 1);
+    const done = await pushPending(opts);
+    expect(done.networkError).toBe(false);
+    expect(done.applied).toEqual(['op-1']);
+    expect(api.pushCalls).toHaveLength(5);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('batchSize caps one push; the remainder waits for the next push', async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      await store.enqueue({
+        entity: 'watchlist',
+        entityKey: `["p1","movie",${i}]`,
+        fields: { profileId: 'p1', mediaType: 'movie', tmdbId: i, addedAt: i },
+      });
+    }
+    api.respondWith = (req) => allApplied(req);
+
+    await pushPending({ store, api, deviceId: 'dev-1', now: nowFn, batchSize: 2 });
+    expect(api.pushCalls[0]!.ops).toHaveLength(2);
+    const rest = await readAll<OutboxOp>(store, 'outbox');
+    expect(rest).toHaveLength(1);
+    expect(rest[0]!.opId).toBe('op-3');
+
+    const second = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn, batchSize: 2 });
+    expect(second.applied).toEqual(['op-3']);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('queueOrder is a persistent monotonic counter and recovery boundaries survive a restart', async () => {
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",1]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 1, addedAt: 10 },
+    });
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",2]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 2, addedAt: 11 },
+    });
+    await store.recordRecoveryBoundary(); // boundary = 3 (queueCounter 2 + 1)
+    store.close();
+
+    // Simulated app restart: new store instance, same database.
+    const restarted = new UserDataStore({ factory, now: nowFn, randomId });
+    await restarted.init('acc1');
+    const state = await restarted.getSyncState();
+    expect(state.queueCounter).toBe(2);
+    expect(state.recoveryBoundaries).toEqual([3]);
+
+    const ops = await restarted.pendingOps(10);
+    expect(ops.map((o) => o.queueOrder).sort((a, b) => a - b)).toEqual([1, 2]);
+    restarted.close();
+  });
+
+  // ---- progress/history ops require profileDataEpoch (CodeRabbit Major, PR #41) ----
+  //
+  // The server stores progress/history in an epoch-scoped table and rejects
+  // an op without `profileDataEpoch` (PROFILE_DATA_EPOCH_REQUIRED); a plain
+  // rejection DROPS the op, so epoch-less ops must never reach the wire.
+  // They are held in the outbox and stamped once the profile's epoch is
+  // locally known (sync delivery or the profile-confirmation flow).
+
+  it('progress/history ops without profileDataEpoch are held until the profile epoch is known', async () => {
+    // Profile row exists, but its dataEpoch has not arrived yet.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+    });
+    await store.enqueue({
+      entity: 'history',
+      entityKey: 'evt-1',
+      fields: {
+        eventId: 'evt-1',
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        startedAt: 1,
+        deviceId: 'dev-1',
+      },
+    });
+
+    // Nothing is sent: the ops stay queued instead of being rejected+dropped.
+    const held = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(held.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect(await readAll(store, 'outbox')).toHaveLength(2);
+
+    // The profile epoch arrives -> the next push stamps both ops and sends
+    // them with the epoch (the stamp is durable, not just in memory).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+    const pushed = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(pushed.pushed).toBe(2);
+    for (const wire of api.pushCalls[0]!.ops) {
+      expect(wire.profileDataEpoch).toBe('epoch-1');
+    }
+    expect(pushed.applied).toEqual(['op-1', 'op-2']);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('a queued op keeps its confirmed profileDataEpoch: never re-stamped from a newer profile epoch', async () => {
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+      profileDataEpoch: 'epoch-1', // confirmed with the op at write time
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.applied).toEqual(['op-1']);
+    expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-1');
+  });
+
+  it('ops of a deleted profile stay queued: no epoch is served for a tombstoned profile', async () => {
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+      deleted: true,
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+
+  // ---- rule-16 stamp guard: observed deletions block auto-stamping (CodeRabbit Major, PR #41) ----
+  //
+  // A profile whose deletion (tombstone) or wipe marker (progressHistoryWiped)
+  // the device observed must never be auto-stamped with its restored epoch:
+  // that would bypass the STALE_EPOCH protection and silently re-push data
+  // that predates the deletion. Its epoch-less ops stay held for the explicit
+  // keep/discard choice; an explicitly saved op (userSaved) is the user's own
+  // decision and is stamped normally.
+
+  const PROGRESS_FIELDS = {
+    profileId: 'p1',
+    mediaType: 'movie',
+    tmdbId: 1,
+    season: 0,
+    episode: 0,
+    positionMs: 1,
+    durationMs: 10,
+    completed: false,
+    updatedAt: 1,
+  };
+
+  it('epoch-less ops of an observed-deleted profile stay held even when the restored epoch is known', async () => {
+    // Deleted + restored elsewhere; this device observed the tombstone and
+    // now holds the live restored row with a NEW epoch.
+    await store.markProfileRecoveryObserved('p1');
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]?.profileDataEpoch).toBeUndefined(); // never rebased to epoch-2
+  });
+
+  it('an explicitly saved (userSaved) op of an observed profile is stamped and pushed', async () => {
+    await store.markProfileRecoveryObserved('p1');
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+      userSaved: true, // explicit keep/discard resolution happened
+      userSavedEpoch: 'epoch-2', // approval bound to the observed generation
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.applied).toEqual(['op-1']);
+    expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-2');
+  });
+
+  it('a kept op is BOUND to the approval-time epoch: a newer generation re-holds it', async () => {
+    // CodeRabbit Major, PR #41 round 13: the keep decision binds to the
+    // generation observed at approval (userSavedEpoch). When a later deletion
+    // + revival changes the epoch BEFORE the op is pushed, stamping the newer
+    // epoch would bypass the observed-deletion check - the op must be held
+    // again for a new explicit decision instead. The approval ALSO stamps the
+    // op with the approved epoch (round 14: «сохранить» stamps E), and the
+    // re-hold guard catches the generation change on both epoch-less and
+    // stamped kept ops.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.markProfileRecoveryObserved('p1'); // deletion observed -> stamp blocked
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // approval at generation epoch-1
+    const afterKeep = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(afterKeep.userSavedEpoch).toBe('epoch-1');
+    expect(afterKeep.profileDataEpoch).toBe('epoch-1'); // approval stamps the epoch
+
+    // A revival with a NEWER generation arrives before the push.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0); // never stamped with epoch-2
+    const op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.profileDataEpoch).toBe('epoch-1'); // keeps the approved epoch, never rebased
+    expect(op.hold).toBe('staleEpoch'); // held again for a new decision
+    expect(outcome.held).toEqual([{ opId: 'op-1', hold: 'staleEpoch' }]);
+
+    // The user keeps again: the decision re-binds to epoch-2 and pushes.
+    await store.resolveHeldOp('op-1', 'keep');
+    expect((await readAll<OutboxOp>(store, 'outbox'))[0]?.userSavedEpoch).toBe('epoch-2');
+    const outcome2 = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(outcome2.applied).toEqual(['op-1']);
+    expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-2');
+  });
+
+  it('keep with no known profile epoch stays held: the approval does not survive a later generation change', async () => {
+    // CodeRabbit Major, PR #41 round 14: a keep approval cannot be bound to a
+    // generation the user never saw - the op stays held until the epoch is
+    // observed and the user decides again.
+    await store.markProfileRecoveryObserved('p1'); // deletion observed
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    // No profile row: the generation is unknown.
+    const unknown = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(unknown.pushed).toBe(0);
+    await store.resolveHeldOp('op-1', 'keep'); // approval without a known epoch
+    const op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.userSaved).toBeUndefined(); // the approval did NOT take effect
+    expect(op.userSavedEpoch).toBeUndefined();
+
+    // The generation arrives later (revival) - the stale approval must not
+    // stamp the op with it (deletion was observed -> stamp blocked).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+    const after = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(after.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect((await readAll<OutboxOp>(store, 'outbox'))[0]?.profileDataEpoch).toBeUndefined();
+
+    // The user decides again WITH the generation known: bound, stamped, pushed.
+    await store.resolveHeldOp('op-1', 'keep');
+    const kept = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(kept.userSavedEpoch).toBe('epoch-2');
+    expect(kept.profileDataEpoch).toBe('epoch-2');
+    const done = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(done.applied).toEqual(['op-1']);
+    expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-2');
+  });
+
+  it('explicit keep stamps the restored epoch onto ops that already carry one (progress AND history)', async () => {
+    // CodeRabbit Major, PR #41 round 14: a kept op carrying E1 must be
+    // stamped with the restored epoch E2 at approval - otherwise the next
+    // push sends E1 again (awaitingProfileEpoch only accepts epoch-less ops).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+      profileDataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'history',
+      entityKey: 'evt-1',
+      fields: {
+        eventId: 'evt-1',
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        startedAt: 1,
+        deviceId: 'dev-1',
+      },
+      profileDataEpoch: 'epoch-1',
+    });
+    api.respondWith = (req) => ({
+      results: req.ops.map((op) => ({
+        opId: op.opId,
+        status: 'rejected' as const,
+        code: 'PROFILE_DATA_STALE_EPOCH',
+      })),
+      cursor: 0,
+    });
+    const held = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(held.held).toHaveLength(2);
+
+    // The restored generation arrives.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.resolveHeldOp('op-1', 'keep');
+    await store.resolveHeldOp('op-2', 'keep');
+    for (const op of await readAll<OutboxOp>(store, 'outbox')) {
+      expect(op.userSavedEpoch).toBe('epoch-2');
+      expect(op.profileDataEpoch).toBe('epoch-2'); // stamped at approval
+      expect(op.hold).toBeUndefined();
+    }
+    api.respondWith = (req) => allApplied(req, 2);
+    const done = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(done.applied).toEqual(['op-1', 'op-2']);
+    for (const wire of api.pushCalls[1]!.ops) {
+      expect(wire.profileDataEpoch).toBe('epoch-2');
+    }
+  });
+
+  it('a generation-check re-hold is reported even when nothing is pushable', async () => {
+    // CodeRabbit Minor, PR #41 round 14: the re-hold persisted during stamping
+    // must appear in PushOutcome.held on EVERY path - including an empty batch.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // bound + stamped epoch-1
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    api.respondWith = (req) => allApplied(req, 1);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect(outcome.held).toEqual([{ opId: 'op-1', hold: 'staleEpoch' }]);
+  });
+
+  it('a generation-check re-hold survives a network-failure outcome', async () => {
+    // CodeRabbit Minor, PR #41 round 14: newly created stamping holds are
+    // preserved across every outcome path, including a network failure.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // bound + stamped epoch-1
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",7]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 7, addedAt: 5 },
+    });
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    api.failWith = new Error('network down');
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.networkError).toBe(true);
+    expect(outcome.pushed).toBe(1); // the watchlist op went on the wire
+    expect(outcome.held).toEqual([{ opId: 'op-1', hold: 'staleEpoch' }]);
+  });
+
+  it('keep restores the wiped activity row at the approved epoch (progress AND history)', async () => {
+    // CodeRabbit follow-up, PR #41 round 14: the wipe marker can remove the
+    // local activity row before the user chooses keep - the keep path must
+    // restore it at the approved epoch (spec rule 16 «сохранить»).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.enqueue({
+      entity: 'history',
+      entityKey: 'evt-1',
+      fields: {
+        eventId: 'evt-1',
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        startedAt: 1,
+        deviceId: 'dev-1',
+      },
+    });
+    await store.resolveHeldOp('op-1', 'keep');
+    await store.resolveHeldOp('op-2', 'keep');
+
+    const progressRows = await readAll<Progress>(store, 'progress');
+    expect(progressRows).toHaveLength(1);
+    expect(progressRows[0]!.dataEpoch).toBe('epoch-2');
+    expect(progressRows[0]!.positionMs).toBe(PROGRESS_FIELDS.positionMs);
+    const historyRows = await readAll(store, 'history');
+    expect(historyRows).toHaveLength(1);
+    expect((historyRows[0] as Record<string, unknown>)['dataEpoch']).toBe('epoch-2');
+  });
+
+  it('keep preserves a NEWER server-version activity row untouched', async () => {
+    // CodeRabbit follow-up, PR #41 round 14: a newer server version must
+    // never be overwritten by the kept offline value.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await putRow(store, 'progress', {
+      ...PROGRESS_FIELDS,
+      positionMs: 99,
+      dataEpoch: 'epoch-5',
+    });
+    await store.resolveHeldOp('op-1', 'keep');
+
+    const rows = await readAll<Progress>(store, 'progress');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.positionMs).toBe(99); // newer server version preserved
+    expect(rows[0]!.dataEpoch).toBe('epoch-5');
+  });
+
+  it('keep stamps an OLDER activity row at the approved epoch, preserving content', async () => {
+    // Spec rule 16 «сохранить»: the kept record is stamped with the restored
+    // epoch E so the cleanup for E preserves it - content stays the user's.
+    // Decimal epochs compare numerically (like the wipe flow); an opaque
+    // row epoch is never re-stamped on a guess (same rule as isStaleRowEpoch).
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: '2',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await putRow(store, 'progress', {
+      ...PROGRESS_FIELDS,
+      positionMs: 5,
+      dataEpoch: '1',
+    });
+    await store.resolveHeldOp('op-1', 'keep');
+
+    const rows = await readAll<Progress>(store, 'progress');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.positionMs).toBe(5); // content preserved
+    expect(rows[0]!.dataEpoch).toBe('2'); // stamped at the approved epoch
+  });
+
+  it('holdOpForNewDecision writes the hold only while the snapshot approval is current', async () => {
+    // CodeRabbit Minor, PR #41 round 15: engine coalescing does not serialize
+    // resolveHeldOp with push - a keep approval completed AFTER the push
+    // snapshot must not be overwritten by the stale generation check.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-1',
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // approval bound to epoch-1
+
+    // Unchanged approval -> the hold is written once.
+    expect(await store.holdOpForNewDecision('op-1', 'staleEpoch', 'epoch-1')).toBe(true);
+    expect((await readAll<OutboxOp>(store, 'outbox'))[0]!.hold).toBe('staleEpoch');
+    // Already held -> no duplicate write/report.
+    expect(await store.holdOpForNewDecision('op-1', 'staleEpoch', 'epoch-1')).toBe(false);
+
+    // The approval moves to epoch-2 AFTER the snapshot (the race): the stale
+    // epoch-1 snapshot must NOT overwrite the completed epoch-2 approval.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+    });
+    await store.resolveHeldOp('op-1', 'keep'); // re-approves at epoch-2, hold released
+    expect(await store.holdOpForNewDecision('op-1', 'staleEpoch', 'epoch-1')).toBe(false);
+    const op = (await readAll<OutboxOp>(store, 'outbox'))[0]!;
+    expect(op.hold).toBeUndefined(); // the completed approval stands
+    expect(op.userSavedEpoch).toBe('epoch-2');
+
+    // A missing op is never held.
+    expect(await store.holdOpForNewDecision('nope', 'staleEpoch', 'epoch-2')).toBe(false);
+  });
+
+  it('a restored profile row that still carries the wipe marker blocks auto-stamping', async () => {
+    // No observation marker (e.g. a database written before the marker
+    // existed): the live row's progressHistoryWiped flag blocks the stamp.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: 'epoch-2',
+      progressHistoryWiped: true,
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: PROGRESS_FIELDS,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+
+  it('empty outbox -> no push call', async () => {
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(outcome.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(0);
+  });
+});

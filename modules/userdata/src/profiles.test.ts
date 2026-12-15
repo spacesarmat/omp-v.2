@@ -1,0 +1,295 @@
+import { IDBFactory } from 'fake-indexeddb';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { UserDataStore } from './store.js';
+import { FAMILY_PROFILE_ID } from './types.js';
+import {
+  createProfile,
+  deleteProfile,
+  ensureFirstProfile,
+  getActiveProfileId,
+  listProfiles,
+  migrateLegacyRecords,
+  renameProfile,
+  setActiveProfile,
+  setFamilyVisible,
+} from './profiles.js';
+import type { Progress } from './types.js';
+
+const PROGRESS: Progress = {
+  profileId: 'p1',
+  mediaType: 'movie',
+  tmdbId: 550,
+  season: 0,
+  episode: 0,
+  positionMs: 60000,
+  durationMs: 5400000,
+  completed: false,
+  updatedAt: 1733900000000,
+};
+
+function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('aborted'));
+    tx.onerror = () => reject(tx.error ?? new Error('error'));
+  });
+}
+
+async function readAll<T>(store: UserDataStore, name: string): Promise<T[]> {
+  const tx = store.database.db.transaction(name, 'readonly');
+  const rows = await new Promise<T[]>((resolve, reject) => {
+    const req = tx.objectStore(name).getAll();
+    req.onsuccess = () => resolve(req.result as T[]);
+    req.onerror = () => reject(req.error);
+  });
+  await txDone(tx);
+  return rows;
+}
+
+async function putRaw(store: UserDataStore, name: string, record: unknown): Promise<void> {
+  const tx = store.database.db.transaction(name, 'readwrite');
+  tx.objectStore(name).put(record);
+  await txDone(tx);
+}
+
+interface ProfileRow {
+  profileId: string;
+  kind: 'adult' | 'kids';
+  name: string;
+  familyVisible: boolean;
+  deleted?: boolean;
+  createdAt: number;
+}
+
+describe('profiles (task 2.5: profiles and family screen)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    store = new UserDataStore({ factory });
+    await store.init('acc1');
+  });
+
+  it('first open creates "Мой профиль" (adult) and points activeProfileId at it; re-open does not duplicate', async () => {
+    const first = await ensureFirstProfile(store);
+    expect(first.kind).toBe('adult');
+    expect(first.name).toBe('Мой профиль');
+    expect(first.familyVisible).toBe(true);
+    expect(await getActiveProfileId(store)).toBe(first.profileId);
+    expect(await readAll(store, 'profiles')).toHaveLength(1);
+
+    // Re-open (simulated by a second store on the same factory/account).
+    const again = new UserDataStore({ factory });
+    await again.init('acc1');
+    const same = await ensureFirstProfile(again);
+    expect(same.profileId).toBe(first.profileId);
+    expect(await readAll(store, 'profiles')).toHaveLength(1);
+  });
+
+  it('creates adult/kids profiles with trimmed 1-40 char names; defaults familyVisible true (adult) / false (kids)', async () => {
+    const first = await ensureFirstProfile(store);
+    const adult = await createProfile(store, { kind: 'adult', name: '  Взрослый  ' });
+    const kids = await createProfile(store, { kind: 'kids', name: 'Дети' });
+    expect(adult.name).toBe('Взрослый'); // trimmed
+    expect(adult.familyVisible).toBe(true);
+    expect(kids.familyVisible).toBe(false);
+
+    await expect(createProfile(store, { kind: 'adult', name: '' })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(createProfile(store, { kind: 'adult', name: '   ' })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(createProfile(store, { kind: 'adult', name: 'x'.repeat(41) })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    expect(first.kind).toBe('adult');
+  });
+
+  it('rejects case-insensitive duplicate names', async () => {
+    await ensureFirstProfile(store); // "Мой профиль"
+    await createProfile(store, { kind: 'adult', name: 'Andy' });
+    await expect(createProfile(store, { kind: 'kids', name: 'andy' })).rejects.toMatchObject({ code: 'PROFILE_NAME_TAKEN' });
+    await expect(createProfile(store, { kind: 'adult', name: ' ANDY ' })).rejects.toMatchObject({ code: 'PROFILE_NAME_TAKEN' });
+    await expect(createProfile(store, { kind: 'adult', name: 'МОЙ ПРОФИЛЬ' })).rejects.toMatchObject({ code: 'PROFILE_NAME_TAKEN' });
+  });
+
+  it('enforces the 8 personal profile limit', async () => {
+    await ensureFirstProfile(store); // 1
+    for (let n = 2; n <= 8; n += 1) {
+      await createProfile(store, { kind: 'adult', name: `P${String(n)}` });
+    }
+    expect(await listProfiles(store)).toHaveLength(8);
+    await expect(createProfile(store, { kind: 'kids', name: 'Ninth' })).rejects.toMatchObject({ code: 'PROFILE_LIMIT_REACHED' });
+  });
+
+  it('family screen cannot be deleted, renamed, made active, or written to', async () => {
+    await ensureFirstProfile(store);
+    await expect(deleteProfile(store, FAMILY_PROFILE_ID)).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
+    await expect(renameProfile(store, FAMILY_PROFILE_ID, 'new')).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
+    await expect(setFamilyVisible(store, FAMILY_PROFILE_ID, true)).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
+    await expect(setActiveProfile(store, FAMILY_PROFILE_ID)).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
+    await expect(
+      store.putProgress({ ...PROGRESS, profileId: FAMILY_PROFILE_ID }),
+    ).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
+    await expect(
+      store.addHistory({
+        eventId: 'ev-fam',
+        profileId: FAMILY_PROFILE_ID,
+        mediaType: 'movie',
+        tmdbId: 550,
+        season: 0,
+        episode: 0,
+        positionMs: 0,
+        durationMs: 0,
+        completed: false,
+        startedAt: 1,
+        deviceId: 'dev-1',
+      }),
+    ).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
+    await expect(
+      store.enqueue({
+        entity: 'watchlist',
+        entityKey: 'w1',
+        fields: { profileId: FAMILY_PROFILE_ID, mediaType: 'movie', tmdbId: 550 },
+      }),
+    ).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
+  });
+
+  it('deleting a personal profile tombstones the profile and all its data', async () => {
+    const p = await ensureFirstProfile(store);
+    await store.putProgress({ ...PROGRESS, profileId: p.profileId });
+    await store.addHistory({
+      eventId: 'ev-1',
+      profileId: p.profileId,
+      mediaType: 'movie',
+      tmdbId: 550,
+      season: 0,
+      episode: 0,
+      positionMs: 1000,
+      durationMs: 100000,
+      completed: false,
+      startedAt: 1733800000000,
+      deviceId: 'dev-1',
+    });
+    await putRaw(store, 'watchlist', {
+      profileId: p.profileId, mediaType: 'movie', tmdbId: 550, addedAt: 1,
+    });
+    await putRaw(store, 'lists', { listId: 'l-1', profileId: p.profileId, name: 'L', createdAt: 1 });
+    await putRaw(store, 'listItems', { listId: 'l-1', mediaType: 'movie', tmdbId: 550, addedAt: 1 });
+
+    await deleteProfile(store, p.profileId);
+
+    const profiles = await readAll<ProfileRow>(store, 'profiles');
+    expect(profiles).toHaveLength(1);
+    expect(profiles[0]?.deleted).toBe(true); // tombstone, not removal
+    const progress = await readAll<Progress & { deleted?: boolean }>(store, 'progress');
+    expect(progress[0]?.deleted).toBe(true);
+    const history = await readAll<{ eventId: string; deleted?: boolean }>(store, 'history');
+    expect(history[0]?.deleted).toBe(true);
+    const watchlist = await readAll<{ tmdbId: number; deleted?: boolean }>(store, 'watchlist');
+    expect(watchlist[0]?.deleted).toBe(true);
+    const lists = await readAll<{ listId: string; deleted?: boolean }>(store, 'lists');
+    expect(lists[0]?.deleted).toBe(true);
+    const items = await readAll<{ listId: string; deleted?: boolean }>(store, 'listItems');
+    expect(items[0]?.deleted).toBe(true);
+    // Tombstone ops queued for sync.
+    const ops = await readAll<{ entity: string; deleted?: boolean }>(store, 'outbox');
+    expect(ops.some((o) => o.entity === 'profile' && o.deleted)).toBe(true);
+    // Queries exclude tombstoned data.
+    expect(await store.listContinueWatching(10)).toEqual([]);
+    const page = await store.listHistory(0, 10);
+    expect(page.events).toEqual([]);
+    expect(await store.listWatchlist(p.profileId)).toEqual([]);
+  });
+
+  it('toggling familyVisible updates the profile and never creates outbox records for the family screen', async () => {
+    await ensureFirstProfile(store);
+    const p = await createProfile(store, { kind: 'kids', name: 'Kids' });
+    await setFamilyVisible(store, p.profileId, true);
+    const rows = await readAll<ProfileRow>(store, 'profiles');
+    expect(rows.find((r) => r.profileId === p.profileId)?.familyVisible).toBe(true);
+    const ops = await readAll<{ entity: string; fields: Record<string, unknown> }>(store, 'outbox');
+    expect(ops.some((o) => o.fields['profileId'] === FAMILY_PROFILE_ID)).toBe(false);
+    expect(ops.some((o) => o.entity === 'profile')).toBe(true); // profile change is synced
+  });
+
+  it('switching the active profile changes progress/history/watchlist selections; torrent library stays shared; active profile never enters the outbox', async () => {
+    const p1 = await ensureFirstProfile(store);
+    const p2 = await createProfile(store, { kind: 'kids', name: 'Kids' });
+    await store.putProgress({ ...PROGRESS, profileId: p1.profileId, tmdbId: 550, durationMs: 100000, positionMs: 5000 });
+    await store.putProgress({ ...PROGRESS, profileId: p2.profileId, tmdbId: 100, durationMs: 100000, positionMs: 5000 });
+    await store.addHistory({
+      eventId: 'ev-1', profileId: p1.profileId, mediaType: 'movie', tmdbId: 550,
+      season: 0, episode: 0, positionMs: 0, durationMs: 0, completed: false,
+      startedAt: 1000, deviceId: 'dev-1',
+    });
+    await store.addHistory({
+      eventId: 'ev-2', profileId: p2.profileId, mediaType: 'movie', tmdbId: 100,
+      season: 0, episode: 0, positionMs: 0, durationMs: 0, completed: false,
+      startedAt: 2000, deviceId: 'dev-1',
+    });
+    await putRaw(store, 'watchlist', { profileId: p1.profileId, mediaType: 'movie', tmdbId: 550, addedAt: 1 });
+    await putRaw(store, 'watchlist', { profileId: p2.profileId, mediaType: 'movie', tmdbId: 100, addedAt: 2 });
+    await putRaw(store, 'torrents', {
+      infohash: 'a'.repeat(40), title: 'Shared', sizeBytes: 1,
+      addedAt: 1, lastUsedAt: 1, metadataConflict: false, deleted: false, seq: 1,
+    });
+
+    // Active = p1 -> selections show p1 only.
+    await setActiveProfile(store, p1.profileId);
+    expect((await store.listContinueWatching(10, { profileId: p1.profileId })).map((i) => i.tmdbId)).toEqual([550]);
+    expect((await store.listHistory(0, 10, { profileId: p1.profileId })).events.map((e) => e.eventId)).toEqual(['ev-1']);
+    expect((await store.listWatchlist(p1.profileId)).map((w) => w.tmdbId)).toEqual([550]);
+
+    // Switch active to p2 -> selections follow the active profile.
+    await setActiveProfile(store, p2.profileId);
+    expect(await getActiveProfileId(store)).toBe(p2.profileId);
+    expect((await store.listContinueWatching(10, { profileId: p2.profileId })).map((i) => i.tmdbId)).toEqual([100]);
+    expect((await store.listHistory(0, 10, { profileId: p2.profileId })).events.map((e) => e.eventId)).toEqual(['ev-2']);
+    expect((await store.listWatchlist(p2.profileId)).map((w) => w.tmdbId)).toEqual([100]);
+
+    // Torrent library is account-level: same records regardless of active profile.
+    const torrents = await readAll(store, 'torrents');
+    expect(torrents).toHaveLength(1);
+
+    // setActiveProfile itself writes nothing to the outbox (device-local meta).
+    const opsBefore = await store.pendingOps(100);
+    await setActiveProfile(store, p1.profileId);
+    const opsAfter = await store.pendingOps(100);
+    expect(opsAfter.map((o) => o.opId)).toEqual(opsBefore.map((o) => o.opId));
+  });
+
+  it('migrates legacy records with profile_id=null into the first personal profile without loss', async () => {
+    const legacy = [
+      {
+        profile_id: null,
+        mediaType: 'movie' as const,
+        tmdbId: 550,
+        season: 0,
+        episode: 0,
+        positionMs: 200000, // > 2% of 5400000 -> eligible for continue-watching
+        durationMs: 5400000,
+        completed: false,
+        updatedAt: 1733900000000,
+      },
+      {
+        profile_id: null,
+        mediaType: 'tv' as const,
+        tmdbId: 1399,
+        season: 1,
+        episode: 2,
+        positionMs: 100000, // > 2% of 2700000 -> eligible for continue-watching
+        durationMs: 2700000,
+        completed: false,
+        updatedAt: 1733900000001,
+      },
+    ];
+    const migrated = await migrateLegacyRecords(store, legacy);
+    expect(migrated).toBe(2);
+    const first = (await listProfiles(store))[0];
+    expect(first?.name).toBe('Мой профиль');
+    const rows = await readAll<Progress>(store, 'progress');
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.profileId === first?.profileId)).toBe(true);
+    // Family screen stays empty (virtual): no stored profile row for it.
+    expect((await readAll(store, 'profiles')).every((r) => (r as ProfileRow).profileId !== FAMILY_PROFILE_ID)).toBe(true);
+    // Migrated progress is queryable.
+    expect(await store.listContinueWatching(10)).toHaveLength(2);
+  });
+});
