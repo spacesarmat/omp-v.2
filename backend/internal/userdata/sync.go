@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -123,6 +125,12 @@ const (
 	CodeEntityNotFound = "ENTITY_NOT_FOUND"
 	// Rule 16 (rule 2 exception): a progress/history op with a stale epoch.
 	CodeStaleEpoch = "PROFILE_DATA_STALE_EPOCH"
+	// Spec «Профили» (plan task 4.5): server-side profile field format
+	// validation - one code per invalid field.
+	CodeProfileNameInvalid     = "PROFILE_NAME_INVALID"
+	CodeProfileKindInvalid     = "PROFILE_KIND_INVALID"
+	CodeProfileMaturityInvalid = "PROFILE_MATURITY_INVALID"
+	CodeProfilePinHashInvalid  = "PROFILE_PIN_HASH_INVALID"
 )
 
 var (
@@ -976,6 +984,70 @@ func ownerProfileID(spec entitySpec, op PushOp, keyValues []any) (uuid.UUID, err
 	return uuid.UUID{}, nil // listItems/torrents: no profile owner
 }
 
+// Spec «Профили»: maturityRating allowlist (owner decision 2026-12-16):
+// Russian age ratings; NULL/absent = no restriction.
+var profileMaturityRatings = map[string]bool{"0+": true, "6+": true, "12+": true, "16+": true, "18+": true}
+
+// Argon2id PHC string, format check only (no Argon2 library - the server
+// never computes hashes; Dependency Control). v=19 is the current standard.
+var profilePinHashPHC = regexp.MustCompile(`^\$argon2id\$v=19\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]+=*\$[A-Za-z0-9+/]+=*$`)
+
+// validateProfileFields enforces the spec «Профили» field formats on a
+// non-delete profile op (plan task 4.5). It returns the rejection code, or
+// "" when every present field is valid. Rules:
+//   - name: string, 1..40 runes after trimming; the trimmed value is written
+//     back into op.Fields (the server stores the trimmed name). Rune count,
+//     not UTF-16 units - the client counts UTF-16 code units and is always
+//     stricter, so no client-accepted name can be server-rejected.
+//   - kind: exactly "adult" or "kids".
+//   - maturityRating: allowlisted Russian age rating (absent/null skipped).
+//   - pinHash: Argon2id PHC format (absent/null skipped).
+//
+// name/kind are NOT NULL columns: an explicit null rejects per-op instead of
+// reaching the upsert as a batch-rollback error. Non-string values reject
+// strictly - no asString coercion. Absent keys are skipped; for the two
+// nullable columns the upsert's own semantics decide absent vs null.
+func validateProfileFields(op PushOp) string {
+	if v, ok := op.Fields["name"]; ok {
+		if v == nil {
+			return CodeProfileNameInvalid // NOT NULL column: never a batch error
+		}
+		s, isStr := v.(string)
+		if !isStr {
+			return CodeProfileNameInvalid
+		}
+		s = strings.TrimSpace(s)
+		if n := utf8.RuneCountInString(s); n < 1 || n > 40 {
+			return CodeProfileNameInvalid
+		}
+		op.Fields["name"] = s // store the trimmed name
+	}
+	if v, ok := op.Fields["kind"]; ok {
+		if v == nil {
+			return CodeProfileKindInvalid // NOT NULL column: never a batch error
+		}
+		s, isStr := v.(string)
+		if !isStr || (s != "adult" && s != "kids") {
+			return CodeProfileKindInvalid
+		}
+	}
+	// Nullable columns: absent or explicit null is skipped (null clears the
+	// column through the generic upsert).
+	if v, ok := op.Fields["maturityRating"]; ok && v != nil {
+		s, isStr := v.(string)
+		if !isStr || !profileMaturityRatings[s] {
+			return CodeProfileMaturityInvalid
+		}
+	}
+	if v, ok := op.Fields["pinHash"]; ok && v != nil {
+		s, isStr := v.(string)
+		if !isStr || !profilePinHashPHC.MatchString(s) {
+			return CodeProfilePinHashInvalid
+		}
+	}
+	return ""
+}
+
 // commitOp applies one op and caches applied ops in sync_ops (rule 2).
 // Validation order (spec rules 2/7/11/16): entity -> family owner -> epoch
 // format -> key parts -> owner UUID -> current row -> epoch staleness ->
@@ -1124,6 +1196,16 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	// Rule 3: stale baseSeq -> conflict with the server winner (LWW).
 	if op.BaseSeq != nil && st.hasRow && *op.BaseSeq != st.seq {
 		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
+	}
+
+	// Plan task 4.5: profile field validation. Runs after the state checks
+	// (idempotence/tombstone/intent/baseSeq) and only for non-delete ops - a
+	// tombstone write carries no data to validate. Replays already returned
+	// above, so they are never re-validated.
+	if op.Entity == "profile" && !isDelete {
+		if code := validateProfileFields(op); code != "" {
+			return rejected(op.OpID, code), false, nil
+		}
 	}
 
 	seq, err := nextSeqInTx(ctx, tx, accountID)
