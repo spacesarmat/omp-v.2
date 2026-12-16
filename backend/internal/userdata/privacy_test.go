@@ -155,9 +155,12 @@ func TestWipeUserDataClearsAllTablesAndResetsSeq(t *testing.T) {
 		t.Fatalf("audit row = (%q,%d), want (%q,7)", entity, seq, AuditEntityUserData)
 	}
 
-	// Pull and bootstrap are empty after the wipe (any cursor; the pull
-	// carries the post-wipe generation - a stale one is a 409, tested in
-	// generation_test.go).
+	// Pull stays empty after the wipe (any cursor; the pull carries the
+	// post-wipe generation - a stale one is a 409, tested in
+	// generation_test.go). Bootstrap is NO LONGER empty: the task 4.5
+	// guarantee recreates the first personal profile («Мой профиль») in its
+	// own transaction before the snapshot, so the wipe left exactly that one
+	// live profile at seq 1.
 	pull, err := svc.Pull(ctx, account, 0, 100, 1)
 	if err != nil {
 		t.Fatalf("pull after wipe: %v", err)
@@ -173,8 +176,12 @@ func TestWipeUserDataClearsAllTablesAndResetsSeq(t *testing.T) {
 	for _, rows := range bs.Snapshot {
 		total += len(rows)
 	}
-	if total != 0 || bs.Cursor != 0 {
-		t.Fatalf("bootstrap after wipe = %d rows cursor %d, want 0/0", total, bs.Cursor)
+	if total != 1 || bs.Cursor != 1 {
+		t.Fatalf("bootstrap after wipe = %d rows cursor %d, want 1/1 (only the recreated first profile)", total, bs.Cursor)
+	}
+	profRows := bs.Snapshot["profiles"]
+	if len(profRows) != 1 || profRows[0]["name"] != FirstProfileName {
+		t.Fatalf("bootstrap after wipe profiles = %v, want exactly the recreated %q", profRows, FirstProfileName)
 	}
 
 	// The other account is untouched.

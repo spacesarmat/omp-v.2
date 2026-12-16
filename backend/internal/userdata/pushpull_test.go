@@ -377,8 +377,10 @@ func TestBootstrapSnapshotLatestPerKey(t *testing.T) {
 	if rows[0]["deleted"] != true {
 		t.Fatalf("bootstrap latest deleted = %v, want true (tombstone is latest)", rows[0]["deleted"])
 	}
-	if bs.Cursor != 2 {
-		t.Fatalf("bootstrap cursor = %d, want 2", bs.Cursor)
+	// Cursor 3, not 2: the task 4.5 bootstrap guarantee created the
+	// account's first profile («Мой профиль») after the two watchlist ops.
+	if bs.Cursor != 3 {
+		t.Fatalf("bootstrap cursor = %d, want 3 (2 watchlist ops + the guaranteed first profile)", bs.Cursor)
 	}
 }
 
@@ -1411,7 +1413,11 @@ func TestProfileDeletionWipesProgressHistory(t *testing.T) {
 	}
 
 	// Bootstrap never redelivers the wiped rows; the profile tombstone
-	// carries the marker.
+	// carries the marker. TWO profile rows now: the tombstone AND the task
+	// 4.5 first profile («Мой профиль») - the account's only profile is
+	// tombstoned, so the bootstrap guarantee recreates one (the
+	// zero-live-profiles condition counts live rows only). Identify the
+	// tombstone by profileId, not by position.
 	bs, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatal(err)
@@ -1423,12 +1429,21 @@ func TestProfileDeletionWipesProgressHistory(t *testing.T) {
 		t.Fatalf("bootstrap history rows = %d, want 0 (wiped)", len(bs.Snapshot["history"]))
 	}
 	profRows := bs.Snapshot["profiles"]
-	if len(profRows) != 1 {
-		t.Fatalf("bootstrap profile rows = %d, want 1 (tombstone)", len(profRows))
+	if len(profRows) != 2 {
+		t.Fatalf("bootstrap profile rows = %d, want 2 (tombstone + recreated first profile)", len(profRows))
 	}
-	if profRows[0]["progressHistoryWiped"] != true {
+	var tombstone map[string]any
+	for _, row := range profRows {
+		if row["profileId"] == profile.String() {
+			tombstone = row
+		}
+	}
+	if tombstone == nil {
+		t.Fatal("bootstrap snapshot lost the profile tombstone")
+	}
+	if tombstone["progressHistoryWiped"] != true {
 		t.Fatalf("bootstrap profile progressHistoryWiped = %v, want true",
-			profRows[0]["progressHistoryWiped"])
+			tombstone["progressHistoryWiped"])
 	}
 
 	// Revival: an explicit re-add WITHIN intent "add" bound to the

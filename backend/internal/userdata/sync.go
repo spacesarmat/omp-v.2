@@ -1883,8 +1883,17 @@ func (s *Service) CurrentSeq(ctx context.Context, accountID uuid.UUID) (int64, e
 // Rows and cursor are read from a single REPEATABLE READ READ-ONLY
 // snapshot: a write committed after the snapshot started cannot appear in
 // the cursor while missing from the rows (the client would then pull past
-// the missing item forever).
+// the missing item forever). Before the snapshot, the account is guaranteed
+// its first personal profile («Мой профиль», plan task 4.5), so a fresh
+// account bootstraps into exactly one live profile.
 func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (BootstrapResponse, error) {
+	// Plan task 4.5: every account is guaranteed a first personal profile
+	// («Мой профиль») - idempotent, advisory-locked (service.go). The write
+	// lands in its own transaction before the read-only snapshot.
+	if err := EnsureFirstProfile(ctx, s.pool, accountID); err != nil {
+		return BootstrapResponse{}, err
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,

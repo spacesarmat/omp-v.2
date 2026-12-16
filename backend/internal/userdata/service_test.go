@@ -208,6 +208,196 @@ func TestEnsureFirstProfileConcurrent(t *testing.T) {
 	}
 }
 
+// Task 5 (plan 4.5): Bootstrap guarantees the first personal profile - a
+// fresh account bootstraps into exactly one live profile («Мой профиль»).
+// EnsureFirstProfile runs BEFORE the read-only snapshot transaction, so the
+// snapshot always carries at least one personal profile.
+func TestBootstrapCreatesFirstProfile(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	resp, err := svc.Bootstrap(ctx, account)
+	if err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+
+	// Snapshot map: exactly one profile row - the first profile.
+	rows := resp.Snapshot["profiles"]
+	if len(rows) != 1 {
+		t.Fatalf("bootstrap snapshot profiles = %d rows, want exactly 1 (guaranteed first profile)", len(rows))
+	}
+	row := rows[0]
+	if row["name"] != FirstProfileName {
+		t.Fatalf("profile name = %v, want %q", row["name"], FirstProfileName)
+	}
+	if row["kind"] != "adult" {
+		t.Fatalf("profile kind = %v, want adult", row["kind"])
+	}
+	if row["familyVisible"] != true {
+		t.Fatalf("profile familyVisible = %v, want true", row["familyVisible"])
+	}
+	if row["deleted"] != false {
+		t.Fatalf("profile deleted = %v, want false (live profile)", row["deleted"])
+	}
+
+	// Response cursor/generation stay sane: the first profile took seq 1 and
+	// a fresh account has never been wiped.
+	if resp.Cursor != 1 {
+		t.Fatalf("bootstrap cursor = %d, want 1 (the first profile's seq)", resp.Cursor)
+	}
+	if resp.Generation != 0 {
+		t.Fatalf("bootstrap generation = %d, want 0 (fresh account)", resp.Generation)
+	}
+
+	// Direct SQL: exactly one stored row, matching the snapshot.
+	var count int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("profiles = %d, want exactly 1", count)
+	}
+	var profileID, name, kind string
+	var familyVisible, deleted bool
+	if err := testPool.QueryRow(ctx,
+		`SELECT profile_id::text, name, kind, family_visible, deleted FROM profiles WHERE account_id = $1`,
+		account).Scan(&profileID, &name, &kind, &familyVisible, &deleted); err != nil {
+		t.Fatalf("scan profile: %v", err)
+	}
+	if row["profileId"] != profileID {
+		t.Fatalf("snapshot profileId = %v, stored = %q", row["profileId"], profileID)
+	}
+	if name != FirstProfileName {
+		t.Fatalf("stored name = %q, want %q", name, FirstProfileName)
+	}
+	if kind != "adult" {
+		t.Fatalf("stored kind = %q, want adult", kind)
+	}
+	if !familyVisible {
+		t.Fatalf("stored family_visible = false, want true for the adult first profile")
+	}
+	if deleted {
+		t.Fatalf("stored deleted = true, want false (live profile)")
+	}
+}
+
+// Task 5 (plan 4.5): the bootstrap guarantee is idempotent and counts LIVE
+// profiles only - an existing custom profile is kept untouched (nothing is
+// added), and an account whose only profile is TOMBstoned gets a fresh
+// «Мой профиль» recreated (the zero-live-profiles condition counts
+// non-deleted rows only; the tombstone itself is never revived).
+func TestBootstrapFirstProfileIdempotent(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("bootstrap twice keeps exactly one profile", func(t *testing.T) {
+		svc := newSvc(t)
+		account := newUUID()
+
+		if _, err := svc.Bootstrap(ctx, account); err != nil {
+			t.Fatalf("first bootstrap: %v", err)
+		}
+		resp, err := svc.Bootstrap(ctx, account)
+		if err != nil {
+			t.Fatalf("second bootstrap: %v", err)
+		}
+		rows := resp.Snapshot["profiles"]
+		if len(rows) != 1 {
+			t.Fatalf("second bootstrap snapshot profiles = %d rows, want exactly 1 (no duplicate)", len(rows))
+		}
+		if rows[0]["name"] != FirstProfileName {
+			t.Fatalf("profile name = %v, want %q", rows[0]["name"], FirstProfileName)
+		}
+		var count int
+		if err := testPool.QueryRow(ctx,
+			`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&count); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("profiles = %d, want exactly 1 after two bootstraps", count)
+		}
+	})
+
+	t.Run("custom profile is kept, nothing added", func(t *testing.T) {
+		svc := newSvc(t)
+		account := newUUID()
+		seedProfile(t, svc, account, map[string]any{"name": "Kids Room"})
+
+		resp, err := svc.Bootstrap(ctx, account)
+		if err != nil {
+			t.Fatalf("bootstrap: %v", err)
+		}
+		rows := resp.Snapshot["profiles"]
+		if len(rows) != 1 {
+			t.Fatalf("bootstrap snapshot profiles = %d rows, want 1 (existing profile kept, none added)", len(rows))
+		}
+		if rows[0]["name"] != "Kids Room" {
+			t.Fatalf("profile name = %v, want the custom %q (first profile NOT created)", rows[0]["name"], "Kids Room")
+		}
+		var count int
+		if err := testPool.QueryRow(ctx,
+			`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&count); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("profiles = %d, want exactly 1 (bootstrap added nothing)", count)
+		}
+	})
+
+	t.Run("tombstoned-only profile is recreated", func(t *testing.T) {
+		svc := newSvc(t)
+		account := newUUID()
+		gone := newUUID()
+		// The account's ONLY profile is a tombstone (deleted = true) at seq 1;
+		// the sync_seq horizon matches so the recreated profile gets seq 2.
+		mustExec(t, `INSERT INTO profiles (account_id, profile_id, name, kind, deleted, seq) VALUES ($1, $2, 'Gone', 'adult', true, 1)`,
+			account, gone)
+		mustExec(t, `INSERT INTO sync_seq (account_id, last_seq) VALUES ($1, 1)`, account)
+
+		resp, err := svc.Bootstrap(ctx, account)
+		if err != nil {
+			t.Fatalf("bootstrap: %v", err)
+		}
+		// Snapshot carries BOTH rows: the tombstone AND the recreated first
+		// profile (the zero-live-profiles condition counts live rows only).
+		rows := resp.Snapshot["profiles"]
+		if len(rows) != 2 {
+			t.Fatalf("bootstrap snapshot profiles = %d rows, want 2 (tombstone + recreated first profile)", len(rows))
+		}
+		// Exactly one LIVE profile, named «Мой профиль» (QueryRow fails
+		// cleanly when nothing was recreated).
+		var liveID, liveName string
+		if err := testPool.QueryRow(ctx,
+			`SELECT profile_id::text, name FROM profiles WHERE account_id = $1 AND deleted = false`,
+			account).Scan(&liveID, &liveName); err != nil {
+			t.Fatalf("live profile scan (recreation failed?): %v", err)
+		}
+		if liveName != FirstProfileName {
+			t.Fatalf("live profile name = %q, want %q (recreated over the tombstone)", liveName, FirstProfileName)
+		}
+		var sawFirst bool
+		for _, row := range rows {
+			if row["profileId"] == liveID {
+				sawFirst = true
+			}
+		}
+		if !sawFirst {
+			t.Fatal("bootstrap snapshot lost the recreated first profile")
+		}
+		// The tombstone itself survives untouched.
+		var tombDeleted bool
+		if err := testPool.QueryRow(ctx,
+			`SELECT deleted FROM profiles WHERE account_id = $1 AND profile_id = $2`, account, gone).
+			Scan(&tombDeleted); err != nil {
+			t.Fatalf("tombstone scan: %v", err)
+		}
+		if !tombDeleted {
+			t.Fatal("tombstoned profile was revived; want deleted = true kept")
+		}
+	})
+}
+
 func TestFamilyProfileIDRejectsDataOwnership(t *testing.T) {
 	if err := ValidateDataProfileID(FamilyProfileID); !errors.Is(err, ErrFamilyProfileReadOnly) {
 		t.Fatalf("family profile id: err = %v, want ErrFamilyProfileReadOnly", err)
