@@ -15,6 +15,7 @@ package userdata
 import (
 	"context"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -775,5 +776,304 @@ func TestBackendProductionCodeHasNoTorrServerClient(t *testing.T) {
 	}
 	if len(hits) > 0 {
 		t.Fatalf("backend production code references the external torrent client: %v", hits)
+	}
+}
+
+// ---- numeric column bounds (Greptile PR #52 G1/G2, CodeRabbit PR #52) ----
+
+// Wire numbers decode as float64: a JSON whole number representable in
+// float64 but beyond the storage column (size_bytes bigint, file_index int4)
+// would make PostgreSQL fail the whole batch. The validators bound-check with
+// an EXCLUSIVE upper bound - sizeBytes < 2^63, fileIndex < 2^31 - so the op
+// is rejected per-op and the rest of the batch commits.
+func TestTorrentOutOfRangeNumbersRejectedPerOp(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	twoPow63 := math.Pow(2, 63) // exactly representable in float64
+	ops := []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("Far", 1e300), "add"),
+		torrentOp(uuid.NewString(), hashB, map[string]any{
+			"title": "Overflow", "sizeBytes": twoPow63, "addedAt": float64(1),
+		}, "add"),
+		torrentOp(uuid.NewString(), hashC, torrentFields("Above int64", 1e19), "add"),
+		torrentOp(uuid.NewString(), hashC, torrentFields("Within int64", 8e18), "add"),
+		torrentLinkOp(uuid.NewString(), hashC, "movie", 10, 0, 0, map[string]any{
+			// fileIndex 2^31: representable in float64, beyond int4 max.
+			"fileIndex": float64(2147483648), "preferred": false, "addedAt": float64(1),
+		}, "add"),
+		torrentLinkOp(uuid.NewString(), hashC, "tv", 11, 0, 0,
+			linkFields(2147483647, true), "add"), // int4 max: valid
+	}
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: ops})
+	if err != nil {
+		t.Fatalf("mixed batch must survive per-op rejections: %v", err)
+	}
+	if len(resp.Results) != len(ops) {
+		t.Fatalf("results = %d, want %d", len(resp.Results), len(ops))
+	}
+	wantStatus := []string{"rejected", "rejected", "rejected", "applied", "rejected", "applied"}
+	wantCodes := []string{
+		CodeTorrentSizeInvalid, CodeTorrentSizeInvalid, CodeTorrentSizeInvalid, "",
+		CodeTorrentFileIndexInvalid, "",
+	}
+	for i, r := range resp.Results {
+		if r.Status != wantStatus[i] || r.Code != wantCodes[i] {
+			t.Fatalf("op %d result = (%q, %q), want (%q, %q)",
+				i, r.Status, r.Code, wantStatus[i], wantCodes[i])
+		}
+	}
+	if n := countTorrents(t, account); n != 1 {
+		t.Fatalf("torrents = %d, want 1 (only the in-range add)", n)
+	}
+	_, size, _, _, _, _ := torrentRow(t, account, hashC)
+	if size != 8000000000000000000 {
+		t.Fatalf("stored sizeBytes = %d, want 8000000000000000000", size)
+	}
+	var fileIndex int
+	if err := testPool.QueryRow(ctx,
+		`SELECT file_index FROM torrent_media_links
+		 WHERE account_id = $1 AND infohash = $2 AND media_type = 'tv' AND tmdb_id = 11`,
+		account, hashC).Scan(&fileIndex); err != nil {
+		t.Fatalf("read stored link: %v", err)
+	}
+	if fileIndex != 2147483647 {
+		t.Fatalf("stored fileIndex = %d, want 2147483647", fileIndex)
+	}
+	var rejectedLinks int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM torrent_media_links
+		 WHERE account_id = $1 AND infohash = $2 AND media_type = 'movie'`,
+		account, hashC).Scan(&rejectedLinks); err != nil {
+		t.Fatal(err)
+	}
+	if rejectedLinks != 0 {
+		t.Fatalf("out-of-range fileIndex op created %d link rows, want 0", rejectedLinks)
+	}
+}
+
+// ---- NUL bytes in strings (CodeRabbit PR #52) ----
+
+// PostgreSQL text cannot store NUL (invalid byte sequence): an unchecked NUL
+// in title or category would fail the write and abort the WHOLE batch instead
+// of a per-op rejection. Both string validators must reject NUL before the
+// upsert; every other storable string stays unrestricted.
+func TestTorrentNulStringsRejectedPerOp(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	badTitle := torrentOp(uuid.NewString(), hashA, map[string]any{
+		"title": "Bad\x00Title", "sizeBytes": float64(1), "addedAt": float64(1),
+	}, "add")
+	badCategory := torrentOp(uuid.NewString(), hashB, torrentFields("Good", 2), "add")
+	badCategory.Fields["category"] = "cat\x00egory"
+	good := torrentOp(uuid.NewString(), hashC, torrentFields("Fine", 3), "add")
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{badTitle, badCategory, good}})
+	if err != nil {
+		t.Fatalf("NUL ops must be rejected per-op, not abort the batch: %v", err)
+	}
+	if len(resp.Results) != 3 {
+		t.Fatalf("results = %d, want 3", len(resp.Results))
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeTorrentTitleInvalid {
+		t.Fatalf("NUL title = (%q, %q), want (rejected, %s)", r.Status, r.Code, CodeTorrentTitleInvalid)
+	}
+	if r := resp.Results[1]; r.Status != "rejected" || r.Code != CodeTorrentCategoryInvalid {
+		t.Fatalf("NUL category = (%q, %q), want (rejected, %s)", r.Status, r.Code, CodeTorrentCategoryInvalid)
+	}
+	if r := resp.Results[2]; r.Status != "applied" {
+		t.Fatalf("valid op in the same batch = %+v, want applied", r)
+	}
+	if n := countTorrents(t, account); n != 1 {
+		t.Fatalf("torrents = %d, want 1 (only the valid add)", n)
+	}
+	title, _, _, _, _, _ := torrentRow(t, account, hashC)
+	if title != "Fine" {
+		t.Fatalf("stored title = %q, want %q", title, "Fine")
+	}
+}
+
+// ---- metadata_conflict is server-owned (CodeRabbit PR #52) ----
+
+// The flag is raised only by the server conflict-raise path: a client-sent
+// metadataConflict:true on a fresh insert must NOT set it, and an identical
+// add (merge) over a conflicted row must PRESERVE the stored flag instead of
+// overwriting it with the client's (always false) copy. Revival resets it
+// (covered by TestTorrentMetadataMismatchConflict).
+func TestTorrentMetadataConflictFlagServerOwned(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	insert := torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add")
+	insert.Fields["metadataConflict"] = true
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{insert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("insert = %+v, want applied", resp.Results[0])
+	}
+	if _, _, _, conflict, _, _ := torrentRow(t, account, hashA); conflict {
+		t.Fatal("insert honored a client-sent metadataConflict:true; want the server-owned false")
+	}
+
+	// Raise the conflict (diverging title), then merge (identical add).
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("Different", 200), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "conflict" || r.Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("diverging add = %+v, want conflict %s", r, CodeTorrentMetadataMismatch)
+	}
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "applied" {
+		t.Fatalf("identical add over a conflicted row = %+v, want applied (merge)", r)
+	}
+	if _, _, _, conflict, _, _ := torrentRow(t, account, hashA); !conflict {
+		t.Fatal("merge cleared the server-owned metadata_conflict flag; want it preserved")
+	}
+}
+
+// ---- parent liveness for link ops (CodeRabbit PR #52) ----
+
+// A non-delete link op whose parent torrent is TOMBSTONED is rejected
+// CodeTombstoned in the same transaction: the cascade already removed the
+// links with the torrent, so a late/stale link write must not recreate a
+// link under a dead parent and must not trigger preferred demotion. A link
+// revival under a dead parent is rejected too - a link cannot outlive its
+// torrent. (A MISSING parent is deliberately not gated here: the FK abort is
+// a documented follow-up, out of task 4.6 scope.)
+func TestTorrentLinkUnderTombstonedParentRejected(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	pushApplied := func(op PushOp) {
+		t.Helper()
+		resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{op}})
+		if err != nil {
+			t.Fatalf("push %s: %v", op.OpID, err)
+		}
+		if resp.Results[0].Status != "applied" {
+			t.Fatalf("push %s = %+v, want applied", op.OpID, resp.Results[0])
+		}
+	}
+
+	// Parent A (movie link preferred) and parent B (movie link preferred).
+	pushApplied(torrentOp(uuid.NewString(), hashA, torrentFields("A", 100), "add"))
+	pushApplied(torrentLinkOp(uuid.NewString(), hashA, "movie", 10, 0, 0, linkFields(0, true), "add"))
+	pushApplied(torrentOp(uuid.NewString(), hashB, torrentFields("B", 200), "add"))
+	pushApplied(torrentLinkOp(uuid.NewString(), hashB, "movie", 10, 0, 0, linkFields(0, true), "add"))
+
+	// Delete A: the cascade tombstones A's movie link.
+	del := torrentOp(uuid.NewString(), hashA, torrentFields("A", 100), "")
+	del.Deleted = ptr(true)
+	pushApplied(del)
+
+	// A late non-delete link write under the tombstoned parent is rejected.
+	late := torrentLinkOp(uuid.NewString(), hashA, "tv", 20, 0, 0, linkFields(0, true), "add")
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{late}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeTombstoned {
+		t.Fatalf("late link under tombstoned parent = (%q, %q), want (rejected, %s)",
+			r.Status, r.Code, CodeTombstoned)
+	}
+
+	// B keeps its preferred link (no demotion ran); the rejected link row
+	// does not exist.
+	if preferred, deleted, _ := linkRow(t, account, hashB, "movie", 10, 0, 0); !preferred || deleted {
+		t.Fatalf("B movie link = (preferred=%v, deleted=%v), want (true, false)", preferred, deleted)
+	}
+	var lateRows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM torrent_media_links
+		 WHERE account_id = $1 AND infohash = $2 AND media_type = 'tv'`,
+		account, hashA).Scan(&lateRows); err != nil {
+		t.Fatal(err)
+	}
+	if lateRows != 0 {
+		t.Fatalf("rejected late link created %d rows, want 0", lateRows)
+	}
+
+	// Reviving the cascaded link under the dead parent is rejected too.
+	var tombstoneSeq int64
+	if err := testPool.QueryRow(ctx,
+		`SELECT seq FROM torrent_media_links
+		 WHERE account_id = $1 AND infohash = $2 AND media_type = 'movie' AND tmdb_id = 10`,
+		account, hashA).Scan(&tombstoneSeq); err != nil {
+		t.Fatal(err)
+	}
+	revive := torrentLinkOp(uuid.NewString(), hashA, "movie", 10, 0, 0, linkFields(0, true), "add")
+	revive.Revive = ptr(true)
+	revive.BaseSeq = ptr(tombstoneSeq)
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{revive}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeTombstoned {
+		t.Fatalf("link revival under tombstoned parent = (%q, %q), want (rejected, %s)",
+			r.Status, r.Code, CodeTombstoned)
+	}
+	if preferred, deleted, _ := linkRow(t, account, hashB, "movie", 10, 0, 0); !preferred || deleted {
+		t.Fatalf("B movie link after revival attempt = (preferred=%v, deleted=%v), want (true, false)",
+			preferred, deleted)
+	}
+}
+
+// ---- conflict-raise dataChanged (Greptile PR #52 G3, CodeRabbit PR #52) ----
+
+// The conflict-raise path WRITES the server row (the metadata_conflict flip)
+// even though no op comes back "applied": dataChanged marks that write so the
+// handler still publishes userdata.changed for other devices. A repeat
+// conflict changes nothing (no flag flip, no seq bump) and stays silent.
+func TestTorrentConflictRaiseDataChanged(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("seed add = %+v, want applied", resp.Results[0])
+	}
+
+	conflictOp := torrentOp(uuid.NewString(), hashA, torrentFields("X", 999), "add")
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{conflictOp}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "conflict" || r.Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("first mismatched add = %+v, want conflict %s", r, CodeTorrentMetadataMismatch)
+	}
+	if !resp.Results[0].dataChanged {
+		t.Fatal("first conflict raise: dataChanged=false, want true (the flag flip is a data change)")
+	}
+
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{conflictOp}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "conflict" {
+		t.Fatalf("repeat conflict = %+v, want conflict", r)
+	}
+	if resp.Results[0].dataChanged {
+		t.Fatal("repeat conflict: dataChanged=true, want false (nothing changed, no notice)")
 	}
 }

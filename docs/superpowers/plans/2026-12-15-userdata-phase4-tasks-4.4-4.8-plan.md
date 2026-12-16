@@ -235,6 +235,26 @@ tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration,
 
 - Гонка «wipe <-> bootstrap»: параллельный DELETE /v1/userdata (task 4.4), закоммиченный между EnsureFirstProfile и snapshot-транзакцией bootstrap, может на один ответ вернуть пустой snapshot. Self-healing: wipe поднимает generation и сбрасывает cursor -> клиент переходит в FULL_RESYNC и повторяет bootstrap, где гарантия выполняется. Окно — миллисекунды и требует параллельных операций на разных устройствах; действий не требует.
 
+## Реестр follow-up (задача 4.6, раунд ревью PR #52, 2026-12-16)
+
+Ветка `feat/phase4-task-4.6-torrents-duplicates`: батч-фикс review-findings (Greptile G1-G3, CodeRabbit CR2-CR8) — TDD (RED→GREEN), детали в тредах PR #52 и в commit-сообщении батча.
+
+### OPEN
+
+1. **FK-гейт (links без родителя):** link-op для несуществующего родителя-торрента роняет весь батч FK-нарушением (pre-existing поведение миграции 0002). Раунд PR #52 (CR4) гейтит только tombstone-родителя; отсутствие родителя намеренно НЕ гейтится — per-op reject требует решения по семантике ошибки (ENTITY_UNKNOWN vs обрыв батча).
+2. **Idempotent link-delete over tombstone:** удаление уже tombstone-нутой связи отклоняется TOMBSTONED вместо идемпотентного применения — тот же класс вопросов, что и для tombstone-профилей; нужно решение владельца по единой семантике.
+3. **Точность float64 (CR6) — ОТЛОЖЕНО (решение владельца, 2026-12-16):** декодер парсит все wire-числа как float64 — большие целые теряют точность (pre-existing для всех сущностей, предшествовало 4.6). Полный фикс (json.Number через весь decoder) — изменение wire-контракта всех сущностей → высокий риск; владелец подтвердил отложение. 4.6 защищена исключающими границами column-диапазонов (см. CLOSED 1).
+4. **Uppercase infohash в БД (CR1) — РЕШЕНО миграцией 0006 (решение владельца, 2026-12-16):** сервер до 4.6 принимал произвольные строковые ключи (включая верхний регистр); после нормализации такие строки перестают соответствовать каноническому ключу. Клиент всегда шлёт lowercase (normalizeInfohash, задача 2.6), поэтому строки могли появиться только от pre-4.6 сервера / прямого API. Миграция `0006_canonical_infohash.sql`: lower-case всех хэшей + детерминированный merge дублей (survivor — канонический lowercase, иначе минимальный seq; связи консолидируются per-identity с сохранением preferred/live; связи под tombstone-родителем tombstone-атся; FK drop/re-add). Тест: `TestMigration0006CanonicalizesInfohash` (seed аномалий + re-apply миграции + post-merge push). Ограничение (задокументировано в файле миграции): merge не поднимает seq — инкрементальный pull не ре-доставляет состояние, устройства сходятся при bootstrap/FULL_RESYNC.
+
+### CLOSED (исправлено в раунде ревью PR #52)
+
+1. **Границы чисел (Greptile G1/G2, CR7):** `validWholeNonNeg(v, bound)` с исключающей верхней границей: sizeBytes < 2^63 (float64(math.MaxInt64) == ровно 2^63), fileIndex < 2^31 (принимает 2147483647) — per-op reject вместо падения батча на CHECK-ограничении PostgreSQL. Тест: `TestTorrentOutOfRangeNumbersRejectedPerOp` (mixed-batch).
+2. **Notice при conflict-raise (Greptile G3, CR3):** внутренний маркер `PushResultItem.dataChanged` (unexported, wire-контракт не меняется) ставится при RowsAffected > 0 переворота флага; предикат `anyApplied` расширен (`applied || dataChanged`) — `userdata.changed` публикуется один раз, повторный конфликт молчит. Тесты: `TestTorrentConflictRaiseDataChanged`, `TestPushTorrentConflictRaisePublishesChangedOnce`.
+3. **Server-owned флаг (CR2):** insert всегда начинает с false (клиентское значение игнорируется), merge не затирает поднятый сервером флаг копией клиента, revive сбрасывает флаг. Тест: `TestTorrentMetadataConflictFlagServerOwned` (+ существующий revive-тест в `TestTorrentMetadataMismatchConflict`).
+4. **Parent-liveness (CR4):** non-delete link-op с tombstone-родителем отклоняется TOMBSTONED в той же транзакции (без воскрешения связи и без запуска preferred-демotion); revive связи под мёртвым родителем отклоняется. Тест: `TestTorrentLinkUnderTombstonedParentRejected`.
+5. **NUL в строках (CR5):** title/category с NUL отклоняются до записи (PostgreSQL text не хранит NUL — запись уронила бы весь батч). Тест: `TestTorrentNulStringsRejectedPerOp`.
+6. **Формулировка в spec (CR8):** «op повторяется после подтверждения в UI» заменено фактическим потоком: клиент при conflict применяет серверную строку с флагом metadataConflict и ack-ит op (pushQueue.ts); в outbox остаются только userSaved-op'ы (правило 16).
+
 ## Реестр отклонений
 
 - Argon2-библиотека НЕ добавляется: сервер проверяет только формат `pinHash` (PHC-строка), вычисление/сверка — на клиенте. Обоснование: Dependency Control + Repository-First.

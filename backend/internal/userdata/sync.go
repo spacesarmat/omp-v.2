@@ -56,6 +56,13 @@ type PushResultItem struct {
 	Seq    int64          `json:"seq,omitempty"`
 	Server map[string]any `json:"server,omitempty"`
 	Code   string         `json:"code,omitempty"`
+	// dataChanged is an INTERNAL marker (unexported: encoding/json ignores
+	// it, the wire contract is unchanged): the op's result is not "applied",
+	// but the transaction DID write the account's data - the torrent
+	// conflict-raise flips metadata_conflict at a fresh seq. The handler owes
+	// a userdata.changed notice when anyApplied sees it (CodeRabbit PR #52 /
+	// Greptile PR #52 G3: a repeat conflict leaves it false - silent).
+	dataChanged bool
 }
 
 // PushResponse is the push response. Cursor is the informational server seq
@@ -1350,6 +1357,29 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		// strict default-update reading would reject every client create).
 	}
 
+	// CodeRabbit PR #52 (parent liveness): a non-delete link op whose parent
+	// torrent is TOMBSTONED is rejected in the same transaction - the delete
+	// cascade already tombstoned the links with the torrent, so a late or
+	// stale link write must not recreate a link under a dead parent and must
+	// not trigger preferred demotion. A link revival is a non-delete write
+	// too: a link cannot outlive its torrent. A MISSING parent is
+	// deliberately not gated here - the FK abort (a link without its parent
+	// fails the batch) stays a documented follow-up, out of task 4.6 scope.
+	if spec.entity == "torrentMediaLinks" && !isDelete {
+		var parentDeleted bool
+		scanErr := tx.QueryRow(ctx,
+			`SELECT deleted FROM torrents WHERE account_id = $1 AND infohash = $2`,
+			accountID, keyValues[0]).Scan(&parentDeleted)
+		switch {
+		case errors.Is(scanErr, pgx.ErrNoRows):
+			// no parent row: fall through (the FK gate rejects at insert)
+		case scanErr != nil:
+			return PushResultItem{}, false, scanErr
+		case parentDeleted:
+			return rejected(op.OpID, CodeTombstoned), false, nil
+		}
+	}
+
 	// Append-only (history): an existing event row is never overwritten.
 	if st.hasRow && spec.appendOK {
 		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
@@ -1408,18 +1438,25 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	if op.Entity == "torrent" && !isDelete && !wasRevive && st.hasRow && !st.deleted &&
 		torrentMetadataDiverges(st, op.Fields) {
 		infohash, _ := keyValues[0].(string)
+		dataChanged := false
 		if set, _ := st.payload[3].(bool); !set {
 			flagSeq, err := nextSeqInTx(ctx, tx, accountID)
 			if err != nil {
 				return PushResultItem{}, false, err
 			}
-			if _, err := tx.Exec(ctx,
+			tag, err := tx.Exec(ctx,
 				`UPDATE torrents SET metadata_conflict = true, seq = $3
 				 WHERE account_id = $1 AND infohash = $2
 				   AND deleted = false AND metadata_conflict = false`,
-				accountID, infohash, flagSeq); err != nil {
+				accountID, infohash, flagSeq)
+			if err != nil {
 				return PushResultItem{}, false, err
 			}
+			// RowsAffected > 0: the flag flip is a committed data change -
+			// the handler still owes a userdata.changed notice even though
+			// no op is "applied" (CodeRabbit PR #52 / Greptile PR #52 G3).
+			// A concurrent raiser would make it 0 (repeat conflict: silent).
+			dataChanged = tag.RowsAffected() > 0
 		}
 		// Re-read the preserved server state (metadata_conflict = true now) and
 		// report it as the conflict winner with the dedicated code.
@@ -1429,6 +1466,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		}
 		res := conflictResult(op.OpID, spec, winner.keys, winner.payload)
 		res.Code = CodeTorrentMetadataMismatch
+		res.dataChanged = dataChanged
 		return res, false, nil
 	}
 
@@ -1462,6 +1500,11 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 			// verbatim, which would fail the write and roll back the
 			// whole batch.
 			valArgs = append(valArgs, owner)
+		case spec.entity == "torrent" && f.col == "metadata_conflict":
+			// Server-owned flag (CodeRabbit PR #52): a fresh insert always
+			// starts at false regardless of the client payload; only the
+			// conflict-raise path raises it and a revival resets it.
+			valArgs = append(valArgs, false)
 		default:
 			valArgs = append(valArgs, wireValue(f, op.Fields[f.wire]))
 		}
@@ -1470,12 +1513,22 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		// edit must never replace data_epoch or the wipe marker - a
 		// device queuing an edit with an older epoch copy must not
 		// lower the stored generation (its epoch-1 progress/history
-		// ops would then pass the stale check). The INSERT path keeps
-		// the client's values.
-		serverOwned := spec.entity == "profile" &&
-			(f.col == "data_epoch" || f.col == "progress_history_wiped")
+		// ops would then pass the stale check). The profile INSERT path
+		// keeps the client's values.
+		//
+		// The torrent metadata-conflict flag is server-owned too
+		// (CodeRabbit PR #52): its INSERT value is forced false (the
+		// switch case above) and a merge must never overwrite the flag
+		// the server raised - the client always sends its own copy
+		// (false), so writing it would silently clear a real conflict.
+		// Only a revival resets it (an explicit re-add starts clean).
+		serverOwned := (spec.entity == "profile" &&
+			(f.col == "data_epoch" || f.col == "progress_history_wiped")) ||
+			(spec.entity == "torrent" && f.col == "metadata_conflict")
 		if !serverOwned {
 			updates = append(updates, fmt.Sprintf("%s = EXCLUDED.%s", f.col, f.col))
+		} else if spec.entity == "torrent" && f.col == "metadata_conflict" && wasRevive {
+			updates = append(updates, "metadata_conflict = false")
 		}
 		n++
 	}
@@ -1928,11 +1981,18 @@ func validateTorrentFields(fields map[string]any) string {
 	if n := len([]rune(strings.TrimSpace(title))); n < 1 || n > 300 {
 		return CodeTorrentTitleInvalid
 	}
-	if !validWholeNonNeg(fields["sizeBytes"]) {
+	if strings.ContainsRune(title, 0) {
+		// PostgreSQL text cannot store NUL (invalid byte sequence): the write
+		// would fail and abort the WHOLE batch, so reject per-op first
+		// (CodeRabbit PR #52).
+		return CodeTorrentTitleInvalid
+	}
+	if !validWholeNonNeg(fields["sizeBytes"], float64(math.MaxInt64)) {
 		return CodeTorrentSizeInvalid
 	}
 	if v, present := fields["category"]; present && v != nil {
-		if _, ok := v.(string); !ok {
+		s, ok := v.(string)
+		if !ok || strings.ContainsRune(s, 0) {
 			return CodeTorrentCategoryInvalid
 		}
 	}
@@ -1945,21 +2005,27 @@ func validateTorrentFields(fields map[string]any) string {
 // when the op is valid.
 func validateTorrentLinkFields(fields map[string]any) string {
 	if v, present := fields["fileIndex"]; present && v != nil {
-		if !validWholeNonNeg(v) {
+		if !validWholeNonNeg(v, float64(math.MaxInt32)+1) {
 			return CodeTorrentFileIndexInvalid
 		}
 	}
 	return ""
 }
 
-// validWholeNonNeg reports whether v is a JSON whole number >= 0 (wire numbers
-// decode as float64).
-func validWholeNonNeg(v any) bool {
+// validWholeNonNeg reports whether v is a JSON whole number in [0, bound) -
+// wire numbers decode as float64, so a value representable in float64 but
+// beyond the storage column (size_bytes bigint, file_index int4) would make
+// PostgreSQL fail the whole batch; the EXCLUSIVE upper bound rejects it
+// per-op instead (Greptile PR #52 G1/G2, CodeRabbit PR #52). The bounds are
+// chosen so float64 represents them exactly: float64(math.MaxInt64) == 2^63
+// (excludes the 2^63 value that overflows bigint) and float64(math.MaxInt32)+1
+// == 2^31 (accepts the int4 max 2147483647).
+func validWholeNonNeg(v any, bound float64) bool {
 	n, ok := v.(float64)
 	if !ok {
 		return false
 	}
-	return n == math.Trunc(n) && n >= 0
+	return n == math.Trunc(n) && n >= 0 && n < bound
 }
 
 // torrentMetadataDiverges reports whether an incoming torrent op's synced
