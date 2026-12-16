@@ -107,10 +107,14 @@ type BootstrapResponse struct {
 	Generation int64                       `json:"generation"`
 }
 
-// Service limits (plan task 4.2: batch limit 200, body limit 256 KiB).
+// Service limits (plan task 4.2: batch limit 200, body limit 256 KiB;
+// plan task 4.5: personal profile limit - spec «Профили»: до 8 на аккаунт).
 const (
 	MaxPushOps       = 200
 	MaxPushBodyBytes = 256 * 1024
+	// MaxPersonalProfiles: live (non-deleted) profiles per account; a
+	// tombstoned profile frees its slot.
+	MaxPersonalProfiles = 8
 )
 
 // Rejection codes (spec rules; the client drops plain rejections with a
@@ -131,6 +135,11 @@ const (
 	CodeProfileKindInvalid     = "PROFILE_KIND_INVALID"
 	CodeProfileMaturityInvalid = "PROFILE_MATURITY_INVALID"
 	CodeProfilePinHashInvalid  = "PROFILE_PIN_HASH_INVALID"
+	// Spec «Профили» (plan task 4.5, task 2): profile create requirements -
+	// case-insensitive name uniqueness among live profiles and the
+	// per-account personal profile limit (MaxPersonalProfiles).
+	CodeProfileNameTaken = "PROFILE_NAME_TAKEN"
+	CodeProfileLimit     = "PROFILE_LIMIT"
 )
 
 var (
@@ -1048,6 +1057,88 @@ func validateProfileFields(op PushOp) string {
 	return ""
 }
 
+// validateProfileCommit runs the DB-backed profile checks on a non-delete
+// profile op (plan task 4.5, task 2): first the field-format rules
+// (validateProfileFields), then the create requirements, the per-account
+// limit and the case-insensitive name uniqueness. Returns the rejection code
+// ("" = no rejection) or the transaction error.
+//
+//   - Create (no existing row) requires name and kind: both are NOT NULL
+//     columns, so the check rejects per-op instead of letting the upsert hit
+//     the constraint and roll the whole batch back (owner decision 4b).
+//   - familyVisible defaults BY KIND when absent on a create (spec
+//     «Профили»: adult true / kids false); an explicit value always wins.
+//   - At most MaxPersonalProfiles LIVE profiles per account. The limit covers
+//     every op that makes a row live: a create (insert) and a revive (a
+//     tombstoned row flipped back via deleted=false) - gating on creates alone
+//     would let tombstone-one + revive-one exceed the limit without any race.
+//     The per-account advisory lock (lockAccount) serializes pushes, so the
+//     check-then-write is race-free within a batch and across concurrent
+//     devices.
+//   - Name uniqueness is case-insensitive among live profiles, self excluded.
+//     The check uses PostgreSQL's own lower() in SQL, in the same transaction
+//     under the per-account advisory lock - engine-equivalent to the
+//     profiles_name_unique index predicate, which stays the DB-level final
+//     arbiter; a violation reaching it would mean a bug weakening this check
+//     and surfaces as an honest batch error.
+func validateProfileCommit(ctx context.Context, tx pgx.Tx, accountID, owner uuid.UUID,
+	op PushOp, st rowState) (string, error) {
+	if code := validateProfileFields(op); code != "" {
+		return code, nil
+	}
+	creating := !st.hasRow
+	if creating {
+		// Create requires name + kind (owner decision 4b: per-op reject,
+		// never a NOT NULL batch rollback).
+		if v, ok := op.Fields["name"]; !ok || v == nil {
+			return CodeProfileNameInvalid, nil
+		}
+		if v, ok := op.Fields["kind"]; !ok || v == nil {
+			return CodeProfileKindInvalid, nil
+		}
+		// familyVisible default by kind (spec: adult true / kids false) when absent.
+		if v, ok := op.Fields["familyVisible"]; !ok || v == nil {
+			op.Fields["familyVisible"] = op.Fields["kind"] == "adult"
+		}
+	}
+	// Limit 8 live profiles per account: EVERY op that makes a row live
+	// counts - a create inserts one, a revive flips a tombstoned row back
+	// (deleted=false). Gating on creates alone would leave a sequential
+	// bypass: fill to 8, tombstone one, create a replacement, revive the
+	// tombstoned row -> 9 live. The advisory lock makes the check-then-write
+	// race-free within a batch and across concurrent devices.
+	if !st.hasRow || st.deleted {
+		var live int
+		if err := tx.QueryRow(ctx,
+			`SELECT count(*) FROM profiles WHERE account_id = $1 AND deleted = false`,
+			accountID).Scan(&live); err != nil {
+			return "", err
+		}
+		if live >= MaxPersonalProfiles {
+			return CodeProfileLimit, nil
+		}
+	}
+	// Case-insensitive uniqueness against live profiles (self excluded).
+	// This check IS the authoritative app-level gate: PostgreSQL's own
+	// lower() in the same transaction under the advisory lock (see doc
+	// above); profiles_name_unique remains the DB-level final arbiter.
+	if v, ok := op.Fields["name"]; ok && v != nil {
+		name, _ := v.(string)
+		var taken bool
+		if err := tx.QueryRow(ctx,
+			`SELECT true FROM profiles
+			  WHERE account_id = $1 AND lower(name) = lower($2)
+			    AND deleted = false AND profile_id <> $3 LIMIT 1`,
+			accountID, name, owner).Scan(&taken); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+		if taken {
+			return CodeProfileNameTaken, nil
+		}
+	}
+	return "", nil
+}
+
 // commitOp applies one op and caches applied ops in sync_ops (rule 2).
 // Validation order (spec rules 2/7/11/16): entity -> family owner -> epoch
 // format -> key parts -> owner UUID -> current row -> epoch staleness ->
@@ -1198,12 +1289,17 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
 	}
 
-	// Plan task 4.5: profile field validation. Runs after the state checks
-	// (idempotence/tombstone/intent/baseSeq) and only for non-delete ops - a
-	// tombstone write carries no data to validate. Replays already returned
-	// above, so they are never re-validated.
+	// Plan task 4.5: profile commit validation - field formats (task 1) plus
+	// the DB-backed create requirements, limit and name uniqueness (task 2).
+	// Runs after the state checks (idempotence/tombstone/intent/baseSeq) and
+	// only for non-delete ops - a tombstone write carries no data to validate.
+	// Replays already returned above, so they are never re-validated.
 	if op.Entity == "profile" && !isDelete {
-		if code := validateProfileFields(op); code != "" {
+		code, err := validateProfileCommit(ctx, tx, accountID, owner, op, st)
+		if err != nil {
+			return PushResultItem{}, false, err
+		}
+		if code != "" {
 			return rejected(op.OpID, code), false, nil
 		}
 	}

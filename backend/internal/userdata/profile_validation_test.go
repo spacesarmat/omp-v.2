@@ -8,8 +8,11 @@ package userdata
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -293,4 +296,385 @@ func TestProfilePinHashRules(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ---- Plan task 4.5, task 2: create requirements, familyVisible defaults,
+// the 8-profile limit and case-insensitive name uniqueness on the push path.
+
+// pushProfileCreate pushes a full-field profile CREATE op under a fresh
+// profile UUID and fresh opId; unlike seedProfile it returns the per-op
+// result instead of requiring "applied" (the limit/uniqueness tests assert
+// rejection results).
+func pushProfileCreate(t *testing.T, svc *Service, account uuid.UUID, name string) (PushResultItem, uuid.UUID) {
+	t.Helper()
+	op := mkProfileOp(map[string]any{"name": name, "kind": "adult", "familyVisible": true})
+	got := pushOne(t, svc, account, op)
+	return got, uuid.MustParse(op.EntityKey)
+}
+
+// tombstoneProfile pushes a delete op for an existing profile and requires
+// it applied (the limit/uniqueness tests free a slot/name this way). It
+// returns the delete result so the revive-limit tests can bind the revive
+// op's baseSeq to the tombstone's seq.
+func tombstoneProfile(t *testing.T, svc *Service, account uuid.UUID, profile uuid.UUID, name string) PushResultItem {
+	t.Helper()
+	op := mkProfileOp(map[string]any{"name": name, "kind": "adult"})
+	op.EntityKey = profile.String()
+	op.Deleted = ptr(true)
+	got := pushOne(t, svc, account, op)
+	if got.Status != "applied" {
+		t.Fatalf("tombstone %s = %+v, want applied", profile, got)
+	}
+	return got
+}
+
+// TestProfileCreateRequiresNameAndKind: a create op (new entity key, no
+// existing row) requires name and kind - NOT NULL columns; the per-op check
+// rejects instead of letting the upsert hit the constraint and roll the whole
+// batch back (owner decision 4b).
+func TestProfileCreateRequiresNameAndKind(t *testing.T) {
+	cases := []struct {
+		name   string
+		fields map[string]any
+		reject string // expected rejection code; "" = applied
+	}{
+		{"missing name", map[string]any{"kind": "adult", "familyVisible": true}, CodeProfileNameInvalid},
+		{"missing kind", map[string]any{"name": "NoKind", "familyVisible": true}, CodeProfileKindInvalid},
+		{"both present", map[string]any{"name": "Full", "kind": "adult", "familyVisible": true}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newSvc(t)
+			account := newUUID()
+
+			op := mkProfileOp(tc.fields)
+			got := pushOne(t, svc, account, op)
+
+			if tc.reject != "" {
+				if got.Status != "rejected" || got.Code != tc.reject {
+					t.Fatalf("result = %+v, want rejected %s", got, tc.reject)
+				}
+				// A rejected create writes no row.
+				var rows int
+				if err := testPool.QueryRow(context.Background(),
+					`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&rows); err != nil {
+					t.Fatal(err)
+				}
+				if rows != 0 {
+					t.Fatalf("profiles = %d, want 0 after a rejected create", rows)
+				}
+				return
+			}
+			if got.Status != "applied" {
+				t.Fatalf("result = %+v, want applied", got)
+			}
+			if name, kind, _, _ := storedProfile(t, account, uuid.MustParse(op.EntityKey)); name != "Full" || kind != "adult" {
+				t.Fatalf("stored profile = (%q, %q), want (Full, adult)", name, kind)
+			}
+		})
+	}
+}
+
+// TestProfileFamilyVisibleDefaultsOnCreate: familyVisible defaults BY KIND
+// when absent on a create (spec «Профили»: adult true / kids false); an
+// explicit value always wins. Asserted via direct SQL on the stored row.
+func TestProfileFamilyVisibleDefaultsOnCreate(t *testing.T) {
+	cases := []struct {
+		name     string
+		kind     string
+		explicit bool // familyVisible present in the op
+		value    bool
+		want     bool
+	}{
+		{"kids, absent -> false", "kids", false, false, false},
+		{"adult, absent -> true", "adult", false, false, true},
+		{"kids, explicit true wins", "kids", true, true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newSvc(t)
+			account := newUUID()
+
+			fields := map[string]any{"name": "Fam", "kind": tc.kind}
+			if tc.explicit {
+				fields["familyVisible"] = tc.value
+			}
+			op := mkProfileOp(fields)
+			if got := pushOne(t, svc, account, op); got.Status != "applied" {
+				t.Fatalf("result = %+v, want applied", got)
+			}
+
+			var familyVisible bool
+			if err := testPool.QueryRow(context.Background(),
+				`SELECT family_visible FROM profiles WHERE account_id = $1 AND profile_id = $2`,
+				account, uuid.MustParse(op.EntityKey)).Scan(&familyVisible); err != nil {
+				t.Fatal(err)
+			}
+			if familyVisible != tc.want {
+				t.Fatalf("family_visible = %v, want %v", familyVisible, tc.want)
+			}
+		})
+	}
+}
+
+// TestProfileLimitOfEight: at most MaxPersonalProfiles (8) LIVE profiles per
+// account (spec «Профили»: до 8 на аккаунт); a tombstoned profile frees its
+// slot. The per-account advisory lock makes the check-then-insert race-free
+// (pinned by TestProfileCreateConcurrentLimit).
+func TestProfileLimitOfEight(t *testing.T) {
+	svc := newSvc(t)
+	account := newUUID()
+
+	// Seed 7 live profiles; the names must be unique (profiles_name_unique).
+	seeds := make([]uuid.UUID, 0, MaxPersonalProfiles-1)
+	for i := 0; i < MaxPersonalProfiles-1; i++ {
+		_, profile := seedProfile(t, svc, account, map[string]any{"name": fmt.Sprintf("Seed%d", i)})
+		seeds = append(seeds, profile)
+	}
+
+	// The 8th create fills the last slot.
+	if got, _ := pushProfileCreate(t, svc, account, "Eighth"); got.Status != "applied" {
+		t.Fatalf("8th create = %+v, want applied", got)
+	}
+	// The 9th create is rejected: the account is full.
+	if got, _ := pushProfileCreate(t, svc, account, "Ninth"); got.Status != "rejected" || got.Code != CodeProfileLimit {
+		t.Fatalf("9th create = %+v, want rejected %s", got, CodeProfileLimit)
+	}
+
+	// Delete one profile (tombstone): its slot frees.
+	tombstoneProfile(t, svc, account, seeds[0], "Seed0")
+
+	// After the deletion a new create fits again.
+	if got, _ := pushProfileCreate(t, svc, account, "Tenth"); got.Status != "applied" {
+		t.Fatalf("create after delete = %+v, want applied", got)
+	}
+
+	// Final state: 8 live (6 seeds + Eighth + Tenth); 9 rows total
+	// (Seed0 tombstoned; Ninth rejected - no row).
+	var live, total int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FILTER (WHERE deleted = false), count(*) FROM profiles WHERE account_id = $1`,
+		account).Scan(&live, &total); err != nil {
+		t.Fatal(err)
+	}
+	if live != MaxPersonalProfiles || total != MaxPersonalProfiles+1 {
+		t.Fatalf("profiles = %d live / %d total, want %d live / %d total",
+			live, total, MaxPersonalProfiles, MaxPersonalProfiles+1)
+	}
+}
+
+// TestProfileNameUniqueCaseInsensitive: profile names are unique
+// case-insensitively among the account's LIVE profiles (spec «Профили»;
+// profiles_name_unique is the final gate). Renaming into a profile's OWN
+// name is always allowed; a tombstoned profile frees its name.
+func TestProfileNameUniqueCaseInsensitive(t *testing.T) {
+	svc := newSvc(t)
+	account := newUUID()
+
+	_, alice := seedProfile(t, svc, account, map[string]any{"name": "Alice"})
+	_, bob := seedProfile(t, svc, account, map[string]any{"name": "Bob"})
+
+	// A create whose name differs from Alice's only in case is taken.
+	if got, _ := pushProfileCreate(t, svc, account, "alice"); got.Status != "rejected" || got.Code != CodeProfileNameTaken {
+		t.Fatalf("case-duplicate create = %+v, want rejected %s", got, CodeProfileNameTaken)
+	}
+
+	// Rename Alice into Bob's name: taken.
+	rename := mkProfileOp(map[string]any{"name": "Bob", "kind": "adult", "familyVisible": true})
+	rename.EntityKey = alice.String()
+	rename.Intent = "update"
+	if got := pushOne(t, svc, account, rename); got.Status != "rejected" || got.Code != CodeProfileNameTaken {
+		t.Fatalf("rename into a taken name = %+v, want rejected %s", got, CodeProfileNameTaken)
+	}
+
+	// Rename Alice into her OWN name: applied (self excluded).
+	selfRename := mkProfileOp(map[string]any{"name": "Alice", "kind": "adult", "familyVisible": true})
+	selfRename.EntityKey = alice.String()
+	selfRename.Intent = "update"
+	if got := pushOne(t, svc, account, selfRename); got.Status != "applied" {
+		t.Fatalf("rename into own name = %+v, want applied", got)
+	}
+
+	// Delete Bob: his name frees.
+	tombstoneProfile(t, svc, account, bob, "Bob")
+
+	// Alice renames into Bob's old name: applied.
+	takeover := mkProfileOp(map[string]any{"name": "Bob", "kind": "adult", "familyVisible": true})
+	takeover.EntityKey = alice.String()
+	takeover.Intent = "update"
+	if got := pushOne(t, svc, account, takeover); got.Status != "applied" {
+		t.Fatalf("rename into a freed name = %+v, want applied", got)
+	}
+}
+
+// TestProfileCreateConcurrentLimit: two concurrent creates racing for the
+// 8th slot serialize on the per-account advisory lock: exactly one is
+// applied and the other rejected PROFILE_LIMIT - never a 500, never a 9th
+// profile (spec: up to 8 personal profiles per account).
+func TestProfileCreateConcurrentLimit(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	// Seed 7 live profiles: the racers compete for the 8th slot.
+	for i := 0; i < MaxPersonalProfiles-1; i++ {
+		seedProfile(t, svc, account, map[string]any{"name": fmt.Sprintf("Seed%d", i)})
+	}
+
+	ops := []PushOp{
+		mkProfileOp(map[string]any{"name": "RacerA", "kind": "adult", "familyVisible": true}),
+		mkProfileOp(map[string]any{"name": "RacerB", "kind": "adult", "familyVisible": true}),
+	}
+	const n = 2
+	results := make([]PushResultItem, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{ops[i]}})
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			results[i] = resp.Results[0]
+		}(i)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("concurrent push did not finish (advisory lock deadlock?)")
+	}
+	for i := range errs {
+		if errs[i] != nil {
+			t.Fatalf("push %d: %v", i, errs[i])
+		}
+	}
+
+	applied, limited := 0, 0
+	for _, r := range results {
+		switch {
+		case r.Status == "applied":
+			applied++
+		case r.Status == "rejected" && r.Code == CodeProfileLimit:
+			limited++
+		default:
+			t.Fatalf("result = %+v, want applied or rejected %s", r, CodeProfileLimit)
+		}
+	}
+	if applied != 1 || limited != 1 {
+		t.Fatalf("results = %+v, want exactly 1 applied and 1 rejected %s", results, CodeProfileLimit)
+	}
+
+	// Final state: exactly 8 live profiles, no 9th row.
+	var live int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM profiles WHERE account_id = $1 AND deleted = false`, account).
+		Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	if live != MaxPersonalProfiles {
+		t.Fatalf("live profiles = %d, want %d", live, MaxPersonalProfiles)
+	}
+}
+
+// ---- Plan task 4.5 review ruling: the per-account profile limit covers
+// REVIVES too. A revive flips a tombstoned row live (deleted=false), so
+// gating the limit on creates alone allowed a sequential bypass: fill to 8,
+// tombstone one, create a replacement, revive the tombstoned row -> 9 live.
+
+// reviveProfile pushes the explicit profile re-add the shipped clients send:
+// intent "add" bound to the tombstone seq (revive gating, spec rules 11-13),
+// carrying the full field set - the generic upsert writes EVERY wire field
+// (zero-overwrite quirk, registered follow-up #3).
+func reviveProfile(t *testing.T, svc *Service, account uuid.UUID,
+	profile uuid.UUID, name string, tombSeq int64) PushResultItem {
+	t.Helper()
+	op := mkProfileOp(map[string]any{"name": name, "kind": "adult", "familyVisible": true})
+	op.EntityKey = profile.String()
+	op.Intent = "add"
+	op.Revive = ptr(true)
+	op.BaseSeq = ptr(tombSeq)
+	return pushOne(t, svc, account, op)
+}
+
+// TestProfileReviveLimit: the limit covers every op that makes a row live -
+// create (insert) AND revive (tombstoned row flipped back).
+func TestProfileReviveLimit(t *testing.T) {
+	t.Run("revive at the limit is rejected", func(t *testing.T) {
+		svc := newSvc(t)
+		account := newUUID()
+
+		// 8 live profiles P0..P7: the limit is reached.
+		profiles := make([]uuid.UUID, 0, MaxPersonalProfiles+1)
+		for i := 0; i < MaxPersonalProfiles; i++ {
+			_, profile := pushProfileCreate(t, svc, account, fmt.Sprintf("P%d", i))
+			profiles = append(profiles, profile)
+		}
+
+		// Tombstone P0 (7 live + 1 tombstoned), then fill the freed slot
+		// with P8 -> 8 live again, P0 stays tombstoned.
+		tomb := tombstoneProfile(t, svc, account, profiles[0], "P0")
+		if got, _ := pushProfileCreate(t, svc, account, "P8"); got.Status != "applied" {
+			t.Fatalf("P8 create = %+v, want applied", got)
+		}
+
+		// Revive P0 bound to its tombstone seq: live would become 9 ->
+		// per-op PROFILE_LIMIT; live stays 8 and P0 stays deleted.
+		got := reviveProfile(t, svc, account, profiles[0], "P0", tomb.Seq)
+		if got.Status != "rejected" || got.Code != CodeProfileLimit {
+			t.Fatalf("revive at the limit = %+v, want rejected %s", got, CodeProfileLimit)
+		}
+
+		var live int
+		if err := testPool.QueryRow(context.Background(),
+			`SELECT count(*) FROM profiles WHERE account_id = $1 AND deleted = false`,
+			account).Scan(&live); err != nil {
+			t.Fatal(err)
+		}
+		if live != MaxPersonalProfiles {
+			t.Fatalf("live profiles = %d, want %d", live, MaxPersonalProfiles)
+		}
+		var p0Deleted bool
+		if err := testPool.QueryRow(context.Background(),
+			`SELECT deleted FROM profiles WHERE account_id = $1 AND profile_id = $2`,
+			account, profiles[0]).Scan(&p0Deleted); err != nil {
+			t.Fatal(err)
+		}
+		if !p0Deleted {
+			t.Fatal("P0 is live after a rejected revive")
+		}
+	})
+
+	t.Run("revive below the limit is applied", func(t *testing.T) {
+		svc := newSvc(t)
+		account := newUUID()
+
+		// 8 profiles, tombstone one -> 7 live + 1 tombstoned (below the
+		// limit: the revive fits).
+		profiles := make([]uuid.UUID, 0, MaxPersonalProfiles)
+		for i := 0; i < MaxPersonalProfiles; i++ {
+			_, profile := pushProfileCreate(t, svc, account, fmt.Sprintf("P%d", i))
+			profiles = append(profiles, profile)
+		}
+		tomb := tombstoneProfile(t, svc, account, profiles[0], "P0")
+
+		got := reviveProfile(t, svc, account, profiles[0], "P0", tomb.Seq)
+		if got.Status != "applied" {
+			t.Fatalf("revive below the limit = %+v, want applied", got)
+		}
+
+		var live int
+		if err := testPool.QueryRow(context.Background(),
+			`SELECT count(*) FROM profiles WHERE account_id = $1 AND deleted = false`,
+			account).Scan(&live); err != nil {
+			t.Fatal(err)
+		}
+		if live != MaxPersonalProfiles {
+			t.Fatalf("live profiles = %d, want %d", live, MaxPersonalProfiles)
+		}
+	})
 }
