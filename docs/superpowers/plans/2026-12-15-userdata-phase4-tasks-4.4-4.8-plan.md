@@ -230,6 +230,10 @@ tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration,
 
 - После wipe bootstrap теперь возвращает свежий «Мой профиль» (cursor 1) вместо пустого snapshot — намеренное поведение по плану (безусловная гарантия первого личного профиля), закреплено тестами.
 
+### Заметка видимости (final review, 2026-12-16)
+
+- Гонка «wipe <-> bootstrap»: параллельный DELETE /v1/userdata (task 4.4), закоммиченный между EnsureFirstProfile и snapshot-транзакцией bootstrap, может на один ответ вернуть пустой snapshot. Self-healing: wipe поднимает generation и сбрасывает cursor -> клиент переходит в FULL_RESYNC и повторяет bootstrap, где гарантия выполняется. Окно — миллисекунды и требует параллельных операций на разных устройствах; действий не требует.
+
 ## Реестр отклонений
 
 - Argon2-библиотека НЕ добавляется: сервер проверяет только формат `pinHash` (PHC-строка), вычисление/сверка — на клиенте. Обоснование: Dependency Control + Repository-First.

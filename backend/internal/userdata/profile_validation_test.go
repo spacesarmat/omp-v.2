@@ -41,7 +41,7 @@ func mkProfileOp(fields map[string]any) PushOp {
 // wire field of the profile spec, so every case op must carry the full field
 // set {name, kind, familyVisible} plus the field under test: omitting
 // name/kind sends NULL into the NOT NULL columns and rolls the WHOLE batch
-// back (pre-existing latent quirk, registered follow-up #3 - not fixed
+// back (pre-existing latent quirk, registered follow-up #2 - not fixed
 // here). extra seeds the nullable fields (maturityRating, pinHash) a case
 // needs preserved or cleared.
 func seedProfile(t *testing.T, svc *Service, account uuid.UUID, extra map[string]any) (PushOp, uuid.UUID) {
@@ -208,7 +208,7 @@ func TestProfileMaturityRatingRules(t *testing.T) {
 		{"explicit null clears", nil, false, "", sql.NullString{}},
 		// Absent key: skipped by validation - not an error. The stored value
 		// becomes NULL because the generic upsert clears omitted nullable
-		// fields (test helper contract, follow-up #3); the pin for this case
+		// fields (test helper contract, follow-up #2); the pin for this case
 		// is that an absent maturityRating is NOT a validation rejection.
 		{"absent (no key)", nil, true, "", sql.NullString{}},
 	}
@@ -589,7 +589,7 @@ func TestProfileCreateConcurrentLimit(t *testing.T) {
 // reviveProfile pushes the explicit profile re-add the shipped clients send:
 // intent "add" bound to the tombstone seq (revive gating, spec rules 11-13),
 // carrying the full field set - the generic upsert writes EVERY wire field
-// (zero-overwrite quirk, registered follow-up #3).
+// (zero-overwrite quirk, registered follow-up #2).
 func reviveProfile(t *testing.T, svc *Service, account uuid.UUID,
 	profile uuid.UUID, name string, tombSeq int64) PushResultItem {
 	t.Helper()
