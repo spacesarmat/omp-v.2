@@ -1415,9 +1415,11 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	// devices would pass the stale check; (c) persist the wipe marker on
 	// the profile record - it is server-owned (edits and revival never
 	// clear it), so a device that pulls only AFTER a revival still sees
-	// progressHistoryWiped=true and schedules the local wipe. Idempotent
-	// replays never reach here (the sync_ops cache returns first), so
-	// wipe/bump/marker happen exactly once per deletion.
+	// progressHistoryWiped=true and schedules the local wipe; (d) cascade -
+	// tombstone every LIVE record the profile owns in the tombstone-capable
+	// tables, stamped with cascade_deleted_by (the rule 16 revival marker).
+	// Idempotent replays never reach here (the sync_ops cache returns
+	// first), so wipe/bump/marker/cascade happen exactly once per deletion.
 	if spec.entity == "profile" && isDelete {
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM user_progress WHERE account_id = $1 AND profile_id = $2`,
@@ -1436,6 +1438,9 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 			accountID, owner); err != nil {
 			return PushResultItem{}, false, err
 		}
+		if err := cascadeProfileDelete(ctx, tx, accountID, owner); err != nil {
+			return PushResultItem{}, false, err
+		}
 	}
 
 	if _, err := tx.Exec(ctx,
@@ -1446,6 +1451,146 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	// wasDeletion: this op committed a deletion (fresh, non-revival; tables
 	// without a deleted column never tombstone).
 	return PushResultItem{OpID: op.OpID, Status: "applied", Seq: seq}, spec.hasDelete && isDelete, nil
+}
+
+// cascadeProfileDelete tombstones every LIVE row the deleted profile owns in
+// the tombstone-capable tables (spec rule 16; the client reference is the sim
+// contract modules/userdata/src/sync/simServer.testutil.ts CASCADE_ENTITIES:
+// watchlist, favorites, ratings, prefs, lists, listItems). progress/history
+// were physically purged by the caller - no tombstones (the rule 16 privacy
+// exception). Only LIVE rows are touched: a row tombstoned earlier keeps its
+// own seq and cascade_deleted_by = NULL, so a later profile revival can
+// resurrect exactly the rows this cascade stamps - and no earlier individual
+// deletions. Each tombstone is a fresh revision (its own seq from the
+// per-account sync sequence), so pull delivers it; the deleted profile's id
+// is stamped as cascade_deleted_by (migration 0005), the marker a revival
+// binds to. Wire exposure of the marker and the revival cascade itself are
+// registered follow-ups.
+func cascadeProfileDelete(ctx context.Context, tx pgx.Tx, accountID, profileID uuid.UUID) error {
+	// user_list_items owns no profile_id (schema 0002): ownership follows the
+	// parent list. The profile's LIVE list ids are collected BEFORE the lists
+	// themselves are tombstoned below.
+	var liveLists []uuid.UUID
+	rows, err := tx.Query(ctx,
+		`SELECT list_id FROM user_lists
+		 WHERE account_id = $1 AND profile_id = $2 AND deleted = false`,
+		accountID, profileID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		liveLists = append(liveLists, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	// Profile-scoped tables: the UPDATE scope keeps profile_id (in whereSQL)
+	// plus the row's full key, so it can never tombstone another profile's
+	// row with the same media key.
+	scoped := []struct {
+		table string
+		keys  []string
+	}{
+		{"user_watchlist", []string{"media_type", "tmdb_id"}},
+		{"user_favorites", []string{"media_type", "tmdb_id"}},
+		{"user_ratings", []string{"media_type", "tmdb_id"}},
+		{"user_prefs", []string{"pref_key"}},
+		{"user_lists", []string{"list_id"}},
+	}
+	for _, t := range scoped {
+		if err := cascadeTombstoneLiveRows(ctx, tx, accountID, profileID, t.table,
+			"account_id = $1 AND profile_id = $2",
+			[]any{accountID, profileID}, t.keys); err != nil {
+			return err
+		}
+	}
+
+	// List items: tombstone the live items of each profile list collected
+	// above (the lists themselves are already tombstoned; ownership was
+	// resolved through user_lists).
+	for _, listID := range liveLists {
+		if err := cascadeTombstoneLiveRows(ctx, tx, accountID, profileID, "user_list_items",
+			"account_id = $1 AND list_id = $2",
+			[]any{accountID, listID}, []string{"media_type", "tmdb_id"}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cascadeTombstoneLiveRows tombstones every LIVE row of one table selected by
+// whereSQL (the account/profile or account/list scope): per row it allocates
+// a fresh seq and sets deleted = true + cascade_deleted_by = profileID,
+// matching the row by the full identity (whereSQL scope + keyCols) so the
+// UPDATE can never escape the selection. The deleted = false re-filter keeps
+// an already-tombstoned row untouched (its own seq, no marker). The per-
+// account advisory lock Push holds serializes writers, so the selected set
+// is stable within the transaction.
+func cascadeTombstoneLiveRows(ctx context.Context, tx pgx.Tx, accountID, profileID uuid.UUID,
+	table, whereSQL string, whereArgs []any, keyCols []string) error {
+	rows, err := tx.Query(ctx,
+		fmt.Sprintf("SELECT %s FROM %s WHERE %s AND deleted = false",
+			strings.Join(keyCols, ", "), table, whereSQL),
+		whereArgs...)
+	if err != nil {
+		return err
+	}
+	var live [][]any
+	for rows.Next() {
+		// Typed destinations: uuid keys decode as uuid.UUID and pass back as
+		// query arguments; text keys as string; tmdb_id (integer) as int32.
+		ptrs := make([]any, len(keyCols))
+		for i, col := range keyCols {
+			switch col {
+			case "list_id":
+				ptrs[i] = new(uuid.UUID)
+			case "tmdb_id":
+				ptrs[i] = new(int32)
+			default: // media_type, pref_key (text)
+				ptrs[i] = new(string)
+			}
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			rows.Close()
+			return err
+		}
+		vals := make([]any, len(ptrs))
+		for i, p := range ptrs {
+			vals[i] = deref(p)
+		}
+		live = append(live, vals)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, kv := range live {
+		seq, err := nextSeqInTx(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		args := append(append([]any{}, whereArgs...), kv...)
+		keyConds := make([]string, len(keyCols))
+		for i, col := range keyCols {
+			keyConds[i] = fmt.Sprintf("%s = $%d", col, len(whereArgs)+i+1)
+		}
+		args = append(args, seq, profileID)
+		query := fmt.Sprintf(
+			"UPDATE %s SET deleted = true, seq = $%d, cascade_deleted_by = $%d WHERE %s AND %s AND deleted = false",
+			table, len(args)-1, len(args), whereSQL, strings.Join(keyConds, " AND "))
+		if _, err := tx.Exec(ctx, query, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func keyArg(kp keyPart, v any) any {
