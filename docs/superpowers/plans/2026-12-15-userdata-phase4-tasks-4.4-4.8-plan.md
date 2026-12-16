@@ -215,7 +215,7 @@ tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration,
 
 1. **Wire-экспорт маркера каскада (readOnlyFields):** колонка `cascade_deleted_by` пишется каскадным SQL, но НЕ рендерится в wire (механизм readOnlyFields: select+render при pull/bootstrap; generic upsert маркер НЕ пишет). Колонка-маркер существует с миграции 0005 (коммит 90c9062). Серверный revival-каскад сам закрыт — см. CLOSED ниже.
 2. **Частичный update (pre-existing, latent):** update-операция, опускающая NOT NULL-поля кроме name/kind, может обнулить `familyVisible`/`createdAt` через generic upsert; операция, опускающая name/kind, откатывает батч на NOT NULL-нарушении. Разосланные клиенты всегда шлют полные профили; per-op reject на отсутствующие поля решён ТОЛЬКО для CREATE (решение владельца 4b, 2026-12-16).
-3. **Коллизия имени «Мой профиль» до первого bootstrap:** клиент, создавший «Мой профиль» локально ДО своего первого bootstrap, может столкнуться с серверно созданным профилем (`PROFILE_NAME_TAKEN` при push); требуется клиентская реконсиляция имени при bootstrap.
+3. **Коллизия имени «Мой профиль» до первого bootstrap:** клиент, создавший «Мой профиль» локально ДО своего первого bootstrap, может столкнуться с серверно созданным профилем (`PROFILE_NAME_TAKEN` при push); требуется клиентская реконсиляция имени при bootstrap (см. ADR-030 «Offline-First Identity Model», proposed).
 
 ### CLOSED (решено в рамках задачи 4.5)
 
