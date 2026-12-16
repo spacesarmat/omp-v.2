@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -129,19 +130,25 @@ func TestEnsureFirstProfileIsIdempotentAndNeverFamily(t *testing.T) {
 	ctx := context.Background()
 	account := newUUID()
 
-	created, err := EnsureFirstProfile(ctx, testPool, account)
+	creation, err := EnsureFirstProfile(ctx, testPool, account)
 	if err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
-	if !created {
+	if !creation.Created {
 		t.Fatal("first ensure created = false, want true (fresh account)")
 	}
-	created, err = EnsureFirstProfile(ctx, testPool, account)
+	if creation.Seq != 1 {
+		t.Fatalf("first ensure seq = %d, want 1 (fresh account's first seq)", creation.Seq)
+	}
+	creation, err = EnsureFirstProfile(ctx, testPool, account)
 	if err != nil {
 		t.Fatalf("repeat ensure: %v", err)
 	}
-	if created {
+	if creation.Created {
 		t.Fatal("repeat ensure created = true, want false (a live profile exists)")
+	}
+	if creation.Seq != 0 {
+		t.Fatalf("repeat ensure seq = %d, want 0 (nothing created)", creation.Seq)
 	}
 
 	var count int
@@ -192,16 +199,16 @@ func TestEnsureFirstProfileConcurrent(t *testing.T) {
 	const callers = 8
 	var wg sync.WaitGroup
 	type ensureResult struct {
-		created bool
-		err     error
+		creation ProfileCreation
+		err      error
 	}
 	results := make([]ensureResult, callers)
 	for i := 0; i < callers; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			created, err := EnsureFirstProfile(ctx, testPool, account)
-			results[i] = ensureResult{created: created, err: err}
+			creation, err := EnsureFirstProfile(ctx, testPool, account)
+			results[i] = ensureResult{creation: creation, err: err}
 		}(i)
 	}
 	wg.Wait()
@@ -213,8 +220,11 @@ func TestEnsureFirstProfileConcurrent(t *testing.T) {
 		if res.err != nil {
 			t.Fatalf("concurrent ensure %d: %v", i, res.err)
 		}
-		if res.created {
+		if res.creation.Created {
 			createdCount++
+			if res.creation.Seq <= 0 {
+				t.Fatalf("concurrent ensure %d: creation seq = %d, want a positive seq", i, res.creation.Seq)
+			}
 		}
 	}
 	if createdCount != 1 {
@@ -240,12 +250,15 @@ func TestBootstrapCreatesFirstProfile(t *testing.T) {
 	svc := newSvc(t)
 	account := newUUID()
 
-	resp, created, err := svc.Bootstrap(ctx, account)
+	resp, creation, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
-	if !created {
+	if !creation.Created {
 		t.Fatal("bootstrap created = false, want true (fresh account: the first profile was created)")
+	}
+	if creation.Seq != 1 {
+		t.Fatalf("bootstrap creation seq = %d, want 1 (the first profile's seq)", creation.Seq)
 	}
 
 	// Snapshot map: exactly one profile row - the first profile.
@@ -321,18 +334,18 @@ func TestBootstrapFirstProfileIdempotent(t *testing.T) {
 		svc := newSvc(t)
 		account := newUUID()
 
-		_, created, err := svc.Bootstrap(ctx, account)
+		_, creation, err := svc.Bootstrap(ctx, account)
 		if err != nil {
 			t.Fatalf("first bootstrap: %v", err)
 		}
-		if !created {
+		if !creation.Created {
 			t.Fatal("first bootstrap created = false, want true")
 		}
-		resp, created, err := svc.Bootstrap(ctx, account)
+		resp, creation, err := svc.Bootstrap(ctx, account)
 		if err != nil {
 			t.Fatalf("second bootstrap: %v", err)
 		}
-		if created {
+		if creation.Created {
 			t.Fatal("second bootstrap created = true, want false (profile exists, nothing created)")
 		}
 		rows := resp.Snapshot["profiles"]
@@ -357,11 +370,11 @@ func TestBootstrapFirstProfileIdempotent(t *testing.T) {
 		account := newUUID()
 		seedProfile(t, svc, account, map[string]any{"name": "Kids Room"})
 
-		resp, created, err := svc.Bootstrap(ctx, account)
+		resp, creation, err := svc.Bootstrap(ctx, account)
 		if err != nil {
 			t.Fatalf("bootstrap: %v", err)
 		}
-		if created {
+		if creation.Created {
 			t.Fatal("bootstrap created = true, want false (a live profile already exists)")
 		}
 		rows := resp.Snapshot["profiles"]
@@ -391,12 +404,15 @@ func TestBootstrapFirstProfileIdempotent(t *testing.T) {
 			account, gone)
 		mustExec(t, `INSERT INTO sync_seq (account_id, last_seq) VALUES ($1, 1)`, account)
 
-		resp, created, err := svc.Bootstrap(ctx, account)
+		resp, creation, err := svc.Bootstrap(ctx, account)
 		if err != nil {
 			t.Fatalf("bootstrap: %v", err)
 		}
-		if !created {
+		if !creation.Created {
 			t.Fatal("bootstrap created = false, want true (the only profile was tombstoned: recreated)")
+		}
+		if creation.Seq != 2 {
+			t.Fatalf("bootstrap creation seq = %d, want 2 (recreated over the seq-1 tombstone)", creation.Seq)
 		}
 		// Snapshot carries BOTH rows: the tombstone AND the recreated first
 		// profile (the zero-live-profiles condition counts live rows only).
@@ -435,6 +451,140 @@ func TestBootstrapFirstProfileIdempotent(t *testing.T) {
 			t.Fatal("tombstoned profile was revived; want deleted = true kept")
 		}
 	})
+}
+
+// ---- bounded bootstrap retry (CodeRabbit/Greptile PR #51, round-2 B+D) ----
+//
+// The retry loop lives in bootstrapWithRetries(ctx, accountID, attempt): the
+// attempt function is the seam these tests swap for a deterministic fake, so
+// the exhaustion / mid-flight-creation paths are testable without an
+// adversarial concurrent deleter. The REAL attempt (bootstrapOnce) is covered
+// end-to-end by TestBootstrapCreatesFirstProfile and friends above.
+
+// Finding D: when every attempt delivers a tombstone-only snapshot, Bootstrap
+// must NOT answer success - it exhausts the bounded attempts and reports
+// ErrBootstrapNoLiveProfile (the transport maps it to 503 + Retry-After).
+func TestBootstrapWithRetriesExhaustsOnTombstoneOnly(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(testPool)
+	var calls int
+	resp, creation, err := svc.bootstrapWithRetries(ctx, newUUID(),
+		func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
+			calls++
+			return BootstrapResponse{}, ProfileCreation{}, ErrBootstrapNoLiveProfile
+		})
+	if !errors.Is(err, ErrBootstrapNoLiveProfile) {
+		t.Fatalf("err = %v, want ErrBootstrapNoLiveProfile", err)
+	}
+	if calls != 3 {
+		t.Fatalf("attempts = %d, want exactly 3 (bounded retry)", calls)
+	}
+	if resp.Snapshot != nil {
+		t.Fatal("exhausted bootstrap must not deliver a snapshot")
+	}
+	if creation.Created {
+		t.Fatal("creation reported although no attempt created a profile")
+	}
+}
+
+// Finding D («Preserve the first-pass success»): a successful attempt ends the
+// retry immediately - no extra attempts, and the attempt's result and
+// creation are returned as-is.
+func TestBootstrapWithRetriesStopsAtFirstSuccess(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(testPool)
+	want := BootstrapResponse{
+		Snapshot: map[string][]map[string]any{
+			"profiles": {{"profileId": "p-1", "deleted": false}},
+		},
+		Cursor: 7,
+	}
+	var calls int
+	resp, creation, err := svc.bootstrapWithRetries(ctx, newUUID(),
+		func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
+			calls++
+			if calls == 1 {
+				return BootstrapResponse{}, ProfileCreation{}, ErrBootstrapNoLiveProfile
+			}
+			return want, ProfileCreation{Created: true, Seq: 3}, nil
+		})
+	if err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("attempts = %d, want 2 (first success ends the retry)", calls)
+	}
+	if resp.Cursor != want.Cursor || len(resp.Snapshot["profiles"]) != 1 {
+		t.Fatalf("resp = %+v, want the second attempt's result", resp)
+	}
+	if !creation.Created || creation.Seq != 3 {
+		t.Fatalf("creation = %+v, want {Created:true Seq:3}", creation)
+	}
+}
+
+// Finding B: a creation committed by an EARLIER attempt must survive into the
+// returned ProfileCreation - the handler publishes the userdata.changed
+// notice for it even when a later attempt succeeds, or the retries exhaust.
+func TestBootstrapWithRetriesKeepsCreationAcrossAttempts(t *testing.T) {
+	t.Run("creation survives into a later success", func(t *testing.T) {
+		ctx := context.Background()
+		svc := NewService(testPool)
+		var calls int
+		_, creation, err := svc.bootstrapWithRetries(ctx, newUUID(),
+			func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
+				calls++
+				switch calls {
+				case 1:
+					// The ensure committed, then a concurrent deleter
+					// tombstoned the profile before the snapshot.
+					return BootstrapResponse{}, ProfileCreation{Created: true, Seq: 5}, ErrBootstrapNoLiveProfile
+				default:
+					return BootstrapResponse{Cursor: 6}, ProfileCreation{}, nil
+				}
+			})
+		if err != nil {
+			t.Fatalf("bootstrap: %v", err)
+		}
+		if !creation.Created || creation.Seq != 5 {
+			t.Fatalf("creation = %+v, want {Created:true Seq:5} (committed by attempt 1)", creation)
+		}
+	})
+
+	t.Run("creation survives into exhaustion", func(t *testing.T) {
+		ctx := context.Background()
+		svc := NewService(testPool)
+		_, creation, err := svc.bootstrapWithRetries(ctx, newUUID(),
+			func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
+				return BootstrapResponse{}, ProfileCreation{Created: true, Seq: 9}, ErrBootstrapNoLiveProfile
+			})
+		if !errors.Is(err, ErrBootstrapNoLiveProfile) {
+			t.Fatalf("err = %v, want ErrBootstrapNoLiveProfile", err)
+		}
+		if !creation.Created || creation.Seq != 9 {
+			t.Fatalf("creation = %+v, want {Created:true Seq:9} (the notice is still owed)", creation)
+		}
+	})
+}
+
+// Any error OTHER than ErrBootstrapNoLiveProfile aborts the retry immediately:
+// the race is bounded-best-effort, not a hard guarantee against an
+// adversarial concurrent deleter (CodeRabbit PR #51 round-1 design).
+func TestBootstrapWithRetriesPropagatesOtherErrorsImmediately(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(testPool)
+	boom := errors.New("snapshot boom")
+	var calls int
+	_, _, err := svc.bootstrapWithRetries(ctx, newUUID(),
+		func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
+			calls++
+			return BootstrapResponse{}, ProfileCreation{}, boom
+		})
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the attempt's error as-is", err)
+	}
+	if calls != 1 {
+		t.Fatalf("attempts = %d, want 1 (non-sentinel errors do not retry)", calls)
+	}
 }
 
 func TestFamilyProfileIDRejectsDataOwnership(t *testing.T) {

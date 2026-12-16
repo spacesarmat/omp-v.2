@@ -616,25 +616,28 @@ func TestProfileRevivalCascadeRestoresMarkedRows(t *testing.T) {
 
 	// Every cascade table: the marked rows are LIVE again, marker cleared,
 	// fresh seqs above the profile tombstone (pull delivers each restore).
+	// Restored seqs must be DISTINCT across ALL tables (CodeRabbit PR #51):
+	// a shared seq would make pull paging skip rows.
+	seenSeqs := make(map[int64]string)
 	assertCascadeRestored(t, "user_watchlist live row (155)",
 		selectCascadeRows(t, "user_watchlist",
 			"account_id = $1 AND profile_id = $2 AND tmdb_id = $3",
-			account, seed.profile, 155), del.Seq)
+			account, seed.profile, 155), del.Seq, seenSeqs)
 	assertCascadeRestored(t, "user_favorites",
 		selectCascadeRows(t, "user_favorites",
-			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq)
+			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq, seenSeqs)
 	assertCascadeRestored(t, "user_ratings",
 		selectCascadeRows(t, "user_ratings",
-			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq)
+			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq, seenSeqs)
 	assertCascadeRestored(t, "user_prefs",
 		selectCascadeRows(t, "user_prefs",
-			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq)
+			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq, seenSeqs)
 	assertCascadeRestored(t, "user_lists",
 		selectCascadeRows(t, "user_lists",
-			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq)
+			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq, seenSeqs)
 	assertCascadeRestored(t, "user_list_items",
 		selectCascadeRows(t, "user_list_items",
-			"account_id = $1 AND list_id = $2", account, seed.listID), del.Seq)
+			"account_id = $1 AND list_id = $2", account, seed.listID), del.Seq, seenSeqs)
 
 	// The EARLIER individual deletion stays deleted: watchlist 550 was
 	// tombstoned BEFORE the profile delete (no cascade marker), so the
@@ -677,11 +680,277 @@ func TestProfileRevivalCascadeRestoresMarkedRows(t *testing.T) {
 	}
 }
 
+// TestExplicitChildWriteClearsCascadeMarker (Greptile PR #51 P1 / CodeRabbit
+// PR #51): an explicit write to a cascade tombstone must not keep inheriting
+// the cascade marker. Attack: the profile delete stamps a live watchlist
+// row; the client explicitly revives the row (the server accepts it while
+// the profile is still tombstoned); the user deletes the row AGAIN; a later
+// profile revival must NOT restore it - the individual deletion stands.
+// Before the fix the generic upsert never cleared cascade_deleted_by, so
+// the revival cascade resurrected the row the user had deleted twice.
+// Untouched cascade tombstones keep their marker and are still restored.
+func TestExplicitChildWriteClearsCascadeMarker(t *testing.T) {
+	svc := newSvc(t)
+	account := newUUID()
+	seed := seedCascadeData(t, svc, account)
+
+	// Delete the profile: watchlist rows 550 and 155 are cascade-tombstoned
+	// with the marker.
+	del := pushOne(t, svc, account, mkProfileDeleteOp(seed.profile))
+	if del.Status != "applied" {
+		t.Fatalf("profile delete = %+v, want applied", del)
+	}
+	marked := selectCascadeRows(t, "user_watchlist",
+		"account_id = $1 AND profile_id = $2 AND tmdb_id = $3",
+		account, seed.profile, 155)
+	if len(marked) != 1 || marked[0].marker != seed.profile.String() {
+		t.Fatalf("watchlist 155 after profile delete = %+v, want one cascade-marked row", marked)
+	}
+	tombstoneSeq := marked[0].seq
+
+	// Explicit revival of the row: intent "add" + revive bound to the
+	// tombstone seq (the shipped-client shape; accepted while the profile
+	// is still tombstoned).
+	revive := mkWatchlistOp(uuid.NewString(), watchlistKey(seed.profile, 155), 155, 2000)
+	revive.Intent = "add"
+	revive.Revive = ptr(true)
+	revive.BaseSeq = ptr(tombstoneSeq)
+	rev := pushOne(t, svc, account, revive)
+	if rev.Status != "applied" {
+		t.Fatalf("child revival = %+v, want applied", rev)
+	}
+
+	// The explicit write CLEARS the marker: the row is no longer a cascade
+	// tombstone awaiting the profile revival.
+	after := selectCascadeRows(t, "user_watchlist",
+		"account_id = $1 AND profile_id = $2 AND tmdb_id = $3",
+		account, seed.profile, 155)
+	if len(after) != 1 {
+		t.Fatalf("watchlist 155 rows = %d, want 1", len(after))
+	}
+	if after[0].deleted {
+		t.Fatal("explicitly revived row deleted = true, want false")
+	}
+	if after[0].marker != "" {
+		t.Fatalf("explicitly revived row cascade_deleted_by = %q, want NULL (a stale marker lets a later profile revival restore rows the user deleted)",
+			after[0].marker)
+	}
+
+	// The user deletes the row AGAIN (individual deletion bound to the
+	// revival seq).
+	again := mkWatchlistOp(uuid.NewString(), watchlistKey(seed.profile, 155), 155, 3000)
+	again.Deleted = ptr(true)
+	again.BaseSeq = ptr(rev.Seq)
+	redel := pushOne(t, svc, account, again)
+	if redel.Status != "applied" {
+		t.Fatalf("re-delete = %+v, want applied", redel)
+	}
+
+	// Revive the profile: row 155 must STAY deleted - the individual
+	// deletion stands; the untouched cascade tombstone (550) IS restored.
+	pRevive := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: seed.profile.String(),
+		Intent:    "add",
+		Revive:    ptr(true),
+		BaseSeq:   ptr(del.Seq),
+		Fields: map[string]any{
+			"name": "Seed", "kind": "adult", "familyVisible": true, "dataEpoch": "1",
+		},
+	}
+	if r := pushOne(t, svc, account, pRevive); r.Status != "applied" {
+		t.Fatalf("profile revival = %+v, want applied", r)
+	}
+
+	kept := selectCascadeRows(t, "user_watchlist",
+		"account_id = $1 AND profile_id = $2 AND tmdb_id = $3",
+		account, seed.profile, 155)
+	if len(kept) != 1 {
+		t.Fatalf("watchlist 155 rows = %d, want 1", len(kept))
+	}
+	if !kept[0].deleted {
+		t.Fatal("row the user deleted individually was restored by the profile revival (stale cascade marker)")
+	}
+	if kept[0].seq != redel.Seq {
+		t.Fatalf("row seq = %d, want the individual deletion seq %d (the revival must not touch it)",
+			kept[0].seq, redel.Seq)
+	}
+	if kept[0].marker != "" {
+		t.Fatalf("row cascade_deleted_by = %q, want NULL", kept[0].marker)
+	}
+
+	// The untouched cascade tombstone (550) IS restored by the revival.
+	other := selectCascadeRows(t, "user_watchlist",
+		"account_id = $1 AND profile_id = $2 AND tmdb_id = $3",
+		account, seed.profile, 550)
+	if len(other) != 1 {
+		t.Fatalf("watchlist 550 rows = %d, want 1", len(other))
+	}
+	if other[0].deleted {
+		t.Fatal("untouched cascade tombstone was not restored by the profile revival")
+	}
+	if other[0].marker != "" {
+		t.Fatalf("restored row cascade_deleted_by = %q, want NULL", other[0].marker)
+	}
+}
+
+// TestCascadeRestoreSkipsItemsOfRelistedList (CodeRabbit PR #51): item
+// restoration must check the CURRENT parent-list ownership. If a list is
+// explicitly revived under a DIFFERENT live profile (the list key is
+// unchanged; fields.profileId carries the new owner), its items keep the OLD
+// profile's cascade marker; reviving the old profile must NOT make those
+// items live again - they now belong to the new owner's list.
+func TestCascadeRestoreSkipsItemsOfRelistedList(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	seed := seedCascadeData(t, svc, account)
+
+	// Delete profile A: its list and the list's items are cascade-tombstoned
+	// with the marker.
+	del := pushOne(t, svc, account, mkProfileDeleteOp(seed.profile))
+	if del.Status != "applied" {
+		t.Fatalf("profile delete = %+v, want applied", del)
+	}
+	lists := selectCascadeRows(t, "user_lists",
+		"account_id = $1 AND list_id = $2", account, seed.listID)
+	if len(lists) != 1 || lists[0].marker != seed.profile.String() {
+		t.Fatalf("list after profile delete = %+v, want one cascade-marked row", lists)
+	}
+
+	// Explicitly revive the list UNDER THE SIBLING PROFILE: the list key is
+	// unchanged and fields.profileId carries the new owner, so the upsert
+	// makes the same list live under B (the server accepts the revival while
+	// A is still tombstoned).
+	relist := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "lists",
+		EntityKey: seed.listID.String(),
+		Intent:    "add",
+		Revive:    ptr(true),
+		BaseSeq:   ptr(lists[0].seq),
+		Fields: map[string]any{
+			"profileId": seed.sibling.String(),
+			"name":      "Relisted",
+		},
+	}
+	if r := pushOne(t, svc, account, relist); r.Status != "applied" {
+		t.Fatalf("list relist = %+v, want applied", r)
+	}
+	var owner uuid.UUID
+	if err := testPool.QueryRow(ctx,
+		`SELECT profile_id FROM user_lists WHERE account_id = $1 AND list_id = $2`,
+		account, seed.listID).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if owner != seed.sibling {
+		t.Fatalf("relisted list owner = %s, want sibling %s", owner, seed.sibling)
+	}
+
+	// Revive profile A: the items (still marked with A) must STAY deleted -
+	// their parent list is now owned by B.
+	pRevive := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: seed.profile.String(),
+		Intent:    "add",
+		Revive:    ptr(true),
+		BaseSeq:   ptr(del.Seq),
+		Fields: map[string]any{
+			"name": "Seed", "kind": "adult", "familyVisible": true, "dataEpoch": "1",
+		},
+	}
+	if r := pushOne(t, svc, account, pRevive); r.Status != "applied" {
+		t.Fatalf("profile revival = %+v, want applied", r)
+	}
+
+	items := selectCascadeRows(t, "user_list_items",
+		"account_id = $1 AND list_id = $2", account, seed.listID)
+	if len(items) != 2 {
+		t.Fatalf("list items = %d, want 2", len(items))
+	}
+	for _, it := range items {
+		if !it.deleted {
+			t.Fatal("item of B's relisted list was restored by A's revival (parent ownership not checked)")
+		}
+	}
+}
+
+// TestCascadeRestoreItemsOfEarlierDeletedList (CodeRabbit PR #51 control):
+// the parent-owner check must NOT require the parent list to be LIVE. A list
+// deleted BEFORE its profile keeps its own tombstone (no marker); the
+// profile delete cascade still stamps the list's items. Reviving the profile
+// restores those items - they belong to the same profile even though the
+// parent list is a tombstone.
+func TestCascadeRestoreItemsOfEarlierDeletedList(t *testing.T) {
+	svc := newSvc(t)
+	account := newUUID()
+	seed := seedCascadeData(t, svc, account)
+
+	// Delete the list BEFORE the profile (individual deletion: only the list
+	// row is tombstoned, no marker; the items stay live).
+	listDel := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "lists",
+		EntityKey: seed.listID.String(),
+		Deleted:   ptr(true),
+		Fields: map[string]any{
+			"profileId": seed.profile.String(), "name": "Wishlist",
+		},
+	}
+	if r := pushOne(t, svc, account, listDel); r.Status != "applied" {
+		t.Fatalf("list delete = %+v, want applied", r)
+	}
+
+	// Delete the profile: the items are cascade-tombstoned with the marker
+	// (the list itself keeps its own earlier deletion).
+	del := pushOne(t, svc, account, mkProfileDeleteOp(seed.profile))
+	if del.Status != "applied" {
+		t.Fatalf("profile delete = %+v, want applied", del)
+	}
+
+	// Revive the profile: the items ARE restored even though the parent list
+	// is a tombstone (the ownership check does not require a live parent).
+	pRevive := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: seed.profile.String(),
+		Intent:    "add",
+		Revive:    ptr(true),
+		BaseSeq:   ptr(del.Seq),
+		Fields: map[string]any{
+			"name": "Seed", "kind": "adult", "familyVisible": true, "dataEpoch": "1",
+		},
+	}
+	if r := pushOne(t, svc, account, pRevive); r.Status != "applied" {
+		t.Fatalf("profile revival = %+v, want applied", r)
+	}
+
+	items := selectCascadeRows(t, "user_list_items",
+		"account_id = $1 AND list_id = $2", account, seed.listID)
+	if len(items) != 2 {
+		t.Fatalf("list items = %d, want 2", len(items))
+	}
+	for _, it := range items {
+		if it.deleted {
+			t.Fatal("item of an earlier-deleted list was not restored by the profile revival (parent-owner check wrongly requires a live parent)")
+		}
+		if it.marker != "" {
+			t.Fatalf("restored item cascade_deleted_by = %q, want NULL", it.marker)
+		}
+	}
+}
+
 // assertCascadeRestored pins the revival contract for every selected row:
 // deleted = false, cascade_deleted_by = NULL (the marker is cleared - it
 // marks tombstones AWAITING revival only), and a fresh seq above the
-// profile's tombstone seq (pull delivers each restored row).
-func assertCascadeRestored(t *testing.T, what string, rows []cascadeRowState, tombstoneSeq int64) {
+// profile's tombstone seq (pull delivers each restored row). seen records
+// every restored seq across ALL tables (CodeRabbit PR #51): seqs must be
+// distinct - a shared seq makes pull paging skip rows (a page ending inside
+// a shared-seq group sets nextCursor to that seq, and the next request asks
+// for seq > cursor, dropping the rest of the group).
+func assertCascadeRestored(t *testing.T, what string, rows []cascadeRowState, tombstoneSeq int64, seen map[int64]string) {
 	t.Helper()
 	if len(rows) == 0 {
 		t.Fatalf("%s: no rows found", what)
@@ -696,5 +965,9 @@ func assertCascadeRestored(t *testing.T, what string, rows []cascadeRowState, to
 		if r.seq <= tombstoneSeq {
 			t.Fatalf("%s: row seq %d <= profile tombstone seq %d, want a fresh revision", what, r.seq, tombstoneSeq)
 		}
+		if prev, dup := seen[r.seq]; dup {
+			t.Fatalf("%s: restored row seq %d was already restored by %s (restored seqs must be distinct across tables - a shared seq makes pull paging skip rows)", what, r.seq, prev)
+		}
+		seen[r.seq] = what
 	}
 }

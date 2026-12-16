@@ -600,8 +600,26 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited")
 		return
 	}
-	resp, created, err := h.svc.Bootstrap(r.Context(), accountID)
+	resp, creation, err := h.svc.Bootstrap(r.Context(), accountID)
 	if err != nil {
+		// Round-2 finding B: an attempt may have COMMITTED the first-profile
+		// creation (the ensure transaction commits before the snapshot) and
+		// then fail. The committed seq is durable and other devices never
+		// observe it through this bootstrap, so the notice is still owed -
+		// publish BEFORE answering the error (precedent: PostCommitAuditError
+		// in handlePush).
+		if creation.Created {
+			h.hub.Publish(accountID, Event{Event: EventUserDataChanged, Seq: creation.Seq})
+		}
+		if errors.Is(err, ErrBootstrapNoLiveProfile) {
+			// Round-2 finding D: every attempt delivered only tombstones -
+			// nothing live to bootstrap into. 503 + Retry-After marks the
+			// failure RETRYABLE (the client bootstraps again later;
+			// bootstrap is idempotent), unlike a generic 500.
+			w.Header().Set("Retry-After", "60")
+			writeError(w, http.StatusServiceUnavailable, "bootstrap_no_live_profile")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal")
 		return
 	}
@@ -612,7 +630,7 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	// for the periodic sync (default interval 5 min). An unchanged account
 	// (a live profile already existed) publishes nothing: the seq cursor
 	// did not move, so no notice is owed.
-	if created {
+	if creation.Created {
 		h.hub.Publish(accountID, Event{Event: EventUserDataChanged, Seq: resp.Cursor})
 	}
 	writeJSON(w, http.StatusOK, resp)
