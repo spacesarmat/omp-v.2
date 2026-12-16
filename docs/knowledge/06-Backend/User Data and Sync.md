@@ -153,11 +153,62 @@ QR (ADR-021).
 - Точный дубликат: `xt=urn:btih` + SHA-256 `.torrent` (локально).
 - Fuzzy (название + год + размер ±2%) - только предупреждение, без
   автослияния.
-- Конфликт метаданных при sync (разные sizeBytes/title) -> `conflict
+- Конфликт метаданных при sync (расходятся title/sizeBytes, либо category
+  задан у обеих сторон и не совпадает) -> `conflict
   TORRENT_METADATA_MISMATCH`, серверное значение сохраняется,
   `metadataConflict=true`, UI подтверждает.
 - Удаление из библиотеки не удаляет торрент с TorrServer (отдельное явное
   действие). Tombstone воскрешается повторным добавлением.
+
+### Серверная реализация (plan task 4.6, ADR-019)
+
+- Infohash (единая точка доверия, ADR-019 decision 1): каноническая форма -
+  40 символов lowercase hex SHA-1. Upper-case hex - ТОТ ЖЕ хэш, сервер
+  нормализует (приводит к нижнему регистру) и сливает с канонической
+  записью (НЕ rejected). Прочие значения (иная длина, не-hex символы,
+  base32-форма) - неканонический ключ -> `rejected ENTITY_UNKNOWN`
+  (правило 7). Base32 сервером НЕ принимается: клиент конвертирует
+  base32 -> hex до push (решение владельца п.9, 2026-12-16; 32-символьный
+  base32-ключ отклоняется правилом длины).
+- Серверная валидация полей на push (только non-delete op'и): `title` -
+  обязателен, строка, 1-300 рун после trim -> `rejected
+  TORRENT_TITLE_INVALID`; `sizeBytes` - обязателен, целое >= 0 ->
+  `TORRENT_SIZE_INVALID`; `category` - свободная строка без серверного
+  allowlist (решение владельца п.4: в клиентской модели нет энумерации
+  категорий), если задан и не строка -> `TORRENT_CATEGORY_INVALID`;
+  `fileIndex` у links - опционален (колонка по умолчанию 0), если задан -
+  целое >= 0 -> `TORRENT_FILE_INDEX_INVALID`. Валидация смотрит на сырые
+  wire-поля (generic-коэрсия типов молча превратила бы невалидный op в
+  валидный). Delete-op'и полями не валидируются (tombstone не несёт
+  данных).
+- Неизвестные поля (year, magnet, trackers) игнорируются декодером -
+  единое поведение с прочими сущностями (статус-кво, зафиксировано).
+- Слияние: add существующего infohash - обычный upsert (правило 7): одна
+  запись, оба opId получают `applied` со своими seq. Сравниваются только
+  title (после trim) / sizeBytes / category (конфликт только если задан у
+  обеих сторон); addedAt/lastUsedAt при расхождении перезаписываются LWW
+  по seq (задокументированное отступление от sim: его
+  SYNCED_TORRENT_FIELDS включает year, но year здесь - не
+  синхронизируемая колонка).
+- Конфликт метаданных (ADR-019 decision 6, без intent-гейта - update с
+  расходящимися метаданными тоже конфликт): серверные поля НЕ
+  перезаписываются; `metadata_conflict = true` выставляется ОДНАЖДЫ на
+  свежем seq (повторный конфликт seq не поднимает - идемпотентно, одна
+  ревизия); conflict-op НЕ кэшируется в sync_ops (op повторяется после
+  подтверждения в UI). Revive проверкой конфликта не покрыт: он
+  перезаписывает поля и сбрасывает флаг.
+- Каскад удаления: tombstone торрента в той же транзакции tombstone-ит
+  все его живые media links (каждая строка со своим свежим seq;
+  `torrent_media_links` не имеет `cascade_deleted_by` - отдельный
+  каскад, в отличие от правила 16 для профилей). Revive торрента links
+  НЕ воскрешает (клиент ре-линкует явно с baseSeq). Аудит удаления - одна
+  запись на op (торрент), не на каждую каскадную строку.
+- Демotion preferred (preferred-by-seq): коммит `preferred = true` на
+  связи демотит другие живые preferred-связи того же медиа (`mediaType,
+  tmdbId, season, episode`) с ДРУГИМ infohash на более поздних seq; связи
+  других медиа и не-preferred связи не трогаются.
+- Удаление не трогает TorrServer: в backend нет TorrServer-клиента
+  (фиксируется grep-гейтом в тестах пакета).
 
 ## Контракт `/v1/sync/*`
 
@@ -350,7 +401,21 @@ QR (ADR-021).
     ADR-019 - на сервере сливаются media links, дубль не создаётся;
     source-ссылки (`torrentSources`) device-local и на сервере не
     меняются (CodeRabbit PR #8 round 21); конфликт метаданных -
-    `TORRENT_METADATA_MISMATCH`. `torrentMediaLinks`: exact duplicate
+    `TORRENT_METADATA_MISMATCH` (расходятся title/sizeBytes/category:
+    серверные поля не перезаписываются, `metadata_conflict` выставляется
+    один раз на свежем seq, повторный конфликт seq не поднимает,
+    conflict-op не кэшируется в sync_ops, revive проверкой не покрыт;
+    детали - «Дубликаты торрентов», plan task 4.6). Infohash
+    нормализуется до проверки ключа: 40-символьный lowercase hex -
+    канон; upper-case hex - тот же хэш (понижается и сливается, НЕ
+    rejected); прочие значения (длина, не-hex, base32-форма) ->
+    `rejected ENTITY_UNKNOWN`; base32 сервером не принимается (клиент
+    конвертирует - решение владельца п.9). Серверная валидация полей
+    non-delete op'ов: `title` (1-300 рун после trim) ->
+    `TORRENT_TITLE_INVALID`, `sizeBytes` (целое >= 0) ->
+    `TORRENT_SIZE_INVALID`, `category` (свободная строка; allowlist
+    отсутствует - решение владельца п.4) -> `TORRENT_CATEGORY_INVALID`;
+    delete-op'и полями не валидируются. `torrentMediaLinks`: exact duplicate
     add (все поля связи совпадают) идемпотентен - вторая запись не
     создаётся, conflict не возвращается; add с изменёнными
     синхронизируемыми полями связи (`preferred`, `fileIndex`) обновляет
@@ -359,7 +424,11 @@ QR (ADR-021).
     неустаревший add (без `baseSeq` или `baseSeq` == текущему seq на
     момент коммита) обновляет связь (LWW по seq; `preferred` между
     торрентами одного медиа разрешается по seq, ADR-019) (CodeRabbit
-    PR #8 round 22); tombstone-защита правила 11 сохраняется
+    PR #8 round 22); `fileIndex`, если задан, - целое >= 0, иначе ->
+    `TORRENT_FILE_INDEX_INVALID`; удаление торрента каскадно
+    tombstone-ит его media links в той же транзакции (revive их не
+    воскрешает); коммит `preferred = true` демотит другие живые
+    preferred-связи того же медиа (preferred-by-seq); tombstone-защита правила 11 сохраняется
     (CodeRabbit PR #8 round 21). create-if-absent с кодом
     `conflict` сохраняется для всех прочих сущностей, включая
     progress/history (восстановление профиля) (CodeRabbit PR #8

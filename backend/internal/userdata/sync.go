@@ -140,6 +140,15 @@ const (
 	// per-account personal profile limit (MaxPersonalProfiles).
 	CodeProfileNameTaken = "PROFILE_NAME_TAKEN"
 	CodeProfileLimit     = "PROFILE_LIMIT"
+	// Spec «Дубликаты торрентов» (plan task 4.6, ADR-019): torrent field
+	// format validation - one code per invalid field, mirroring the profile
+	// codes above - and the metadata-conflict result for a duplicate infohash
+	// whose synced metadata diverges (decision 6: no intent qualifier).
+	CodeTorrentTitleInvalid     = "TORRENT_TITLE_INVALID"
+	CodeTorrentSizeInvalid      = "TORRENT_SIZE_INVALID"
+	CodeTorrentCategoryInvalid  = "TORRENT_CATEGORY_INVALID"
+	CodeTorrentFileIndexInvalid = "TORRENT_FILE_INDEX_INVALID"
+	CodeTorrentMetadataMismatch = "TORRENT_METADATA_MISMATCH"
 )
 
 var (
@@ -497,6 +506,21 @@ func validateKeyPart(kp keyPart, v any) (any, error) {
 		if kp.col == "media_type" && s != "movie" && s != "tv" {
 			return nil, fmt.Errorf("outside the media_type CHECK")
 		}
+		if kp.col == "infohash" {
+			// ADR-019 decision 1: the canonical infohash is a 40-char
+			// lowercase hex SHA-1. Upper-case hex is the SAME hash, so it is
+			// normalized (lower-cased) and merged into the canonical record -
+			// never rejected. Anything else (wrong length, non-hex chars,
+			// base32-shaped) is a noncanonical key: the caller rejects the op
+			// ENTITY_UNKNOWN (spec rule 7) instead of letting PostgreSQL fail
+			// the whole batch. The server does NOT accept base32 - the client
+			// converts base32 -> hex before pushing, and a 32-char base32 key
+			// fails the length rule here.
+			s = strings.ToLower(s)
+			if len(s) != 40 || !isHex(s) {
+				return nil, fmt.Errorf("not a 40-char hex infohash")
+			}
+		}
 		return s, nil
 	}
 	n, ok := v.(float64)
@@ -510,6 +534,22 @@ func validateKeyPart(kp keyPart, v any) (any, error) {
 		return nil, fmt.Errorf("outside int4 range")
 	}
 	return int64(n), nil
+}
+
+// isHex reports whether s is composed solely of lowercase hexadecimal digits.
+// Infohashes are lower-cased before this check (normalization), so upper-case
+// letters are deliberately NOT accepted; any non-hex byte (including multi-byte
+// UTF-8) fails. An empty string is trivially hex - the caller enforces the
+// 40-char length separately.
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // buildEntityKey renders the canonical entityKey from typed key values.
@@ -1261,6 +1301,10 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	}
 
 	isDelete := (op.Deleted != nil && *op.Deleted) || asString(op.Fields["deleted"]) == "true"
+	// Task 4.6: a revival is exempt from the torrent metadata-conflict check
+	// (it overwrites the fields and resets the flag); the revive branch below
+	// forces isDelete = false, so wasRevive is what distinguishes it there.
+	wasRevive := op.Revive != nil && *op.Revive
 
 	// Rules 11-13: revival is bound to the tombstone the user saw and is
 	// checked INDEPENDENTLY of hasRow: a revive without a current matching
@@ -1329,6 +1373,63 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		if code != "" {
 			return rejected(op.OpID, code), false, nil
 		}
+	}
+
+	// Plan task 4.6 (spec «Дубликаты торрентов», ADR-019): torrent field
+	// format validation and the duplicate-infohash metadata-conflict contract.
+	// Both run after the state checks and only for non-delete ops - a tombstone
+	// write carries no new data to validate or merge (the shipped client always
+	// sends the full tombstoned record). Replays already returned above (the
+	// sync_ops cache), so they are never re-validated. Validation inspects the
+	// RAW op.Fields: wireValue would silently coerce a non-string title to its
+	// string form and a non-number sizeBytes to 0, hiding the invalid op.
+	if (op.Entity == "torrent" || op.Entity == "torrentMediaLinks") && !isDelete {
+		code := ""
+		if op.Entity == "torrent" {
+			code = validateTorrentFields(op.Fields)
+		} else {
+			code = validateTorrentLinkFields(op.Fields)
+		}
+		if code != "" {
+			return rejected(op.OpID, code), false, nil
+		}
+	}
+
+	// ADR-019 decision 6 / spec «Дубликаты торрентов»: a duplicate infohash
+	// whose synced metadata diverges is a TORRENT_METADATA_MISMATCH conflict -
+	// the server record is preserved (the diverging fields are NOT written) and
+	// metadata_conflict is raised. No intent qualifier (an update with different
+	// metadata conflicts too); a revival is exempt (it overwrites and resets the
+	// flag). Only a live, non-revive, non-delete torrent op reaches here with a
+	// live row; identical metadata falls through to the plain upsert below
+	// (merge: one record, both opIds applied). The flag is raised at a fresh seq
+	// once; a repeat conflict bumps nothing (one revision). Conflict ops are not
+	// cached in sync_ops (the early return below skips the cache insert).
+	if op.Entity == "torrent" && !isDelete && !wasRevive && st.hasRow && !st.deleted &&
+		torrentMetadataDiverges(st, op.Fields) {
+		infohash, _ := keyValues[0].(string)
+		if set, _ := st.payload[3].(bool); !set {
+			flagSeq, err := nextSeqInTx(ctx, tx, accountID)
+			if err != nil {
+				return PushResultItem{}, false, err
+			}
+			if _, err := tx.Exec(ctx,
+				`UPDATE torrents SET metadata_conflict = true, seq = $3
+				 WHERE account_id = $1 AND infohash = $2
+				   AND deleted = false AND metadata_conflict = false`,
+				accountID, infohash, flagSeq); err != nil {
+				return PushResultItem{}, false, err
+			}
+		}
+		// Re-read the preserved server state (metadata_conflict = true now) and
+		// report it as the conflict winner with the dedicated code.
+		winner, err := readRow(ctx, tx, spec, accountID, keyValues)
+		if err != nil {
+			return PushResultItem{}, false, err
+		}
+		res := conflictResult(op.OpID, spec, winner.keys, winner.payload)
+		res.Code = CodeTorrentMetadataMismatch
+		return res, false, nil
 	}
 
 	seq, err := nextSeqInTx(ctx, tx, accountID)
@@ -1440,6 +1541,28 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 			spec.table, strings.Join(cols, ", "), strings.Join(placeholders, ", "),
 			strings.Join(conflictKeys, ", "), strings.Join(updates, ", "))
 		if _, err := tx.Exec(ctx, upsert, valArgs...); err != nil {
+			return PushResultItem{}, false, err
+		}
+	}
+
+	// Plan task 4.6 (spec «Дубликаты торрентов»): a torrent deletion
+	// tombstones its media links in the SAME transaction (a dedicated cascade -
+	// torrent_media_links owns no cascade_deleted_by marker), and a non-delete
+	// link op committing preferred = true demotes the other live preferred
+	// links of the same media (preferred-by-seq, ADR-019). Both run after the
+	// row's own upsert and before the op is cached as applied, so idempotent
+	// replays never re-run them. A torrent revival does NOT resurrect links.
+	if spec.entity == "torrent" && isDelete {
+		infohash, _ := keyValues[0].(string)
+		if err := cascadeTorrentLinksDelete(ctx, tx, accountID, infohash); err != nil {
+			return PushResultItem{}, false, err
+		}
+	}
+	if spec.entity == "torrentMediaLinks" && !isDelete && preferredTrue(op.Fields) {
+		infohash, _ := keyValues[0].(string)
+		mediaType, _ := keyValues[1].(string)
+		if err := demoteOtherPreferredLinks(ctx, tx, accountID, infohash, mediaType,
+			toNum(keyValues[2]), toNum(keyValues[3]), toNum(keyValues[4])); err != nil {
 			return PushResultItem{}, false, err
 		}
 	}
@@ -1784,6 +1907,197 @@ func keyCols(spec entitySpec) []string {
 		cols = append(cols, kp.col)
 	}
 	return cols
+}
+
+// ---- Torrent library (plan task 4.6, spec «Дубликаты торрентов») ----
+
+// validateTorrentFields checks the RAW fields of a non-delete torrent op
+// against the column contracts (migrations/0002_userdata.sql): title is a
+// required string of 1-300 runes after trim, sizeBytes is a required whole
+// number >= 0, and category is an optional free-form string (the client-side
+// torrent model carries no category enumeration - owner open question p.4, so
+// there is NO server-side allowlist). It inspects op.Fields directly, NOT the
+// wireValue-coerced values: wireValue would turn a non-string title into its
+// string form and a non-number sizeBytes into 0, hiding the invalid op.
+// Returns the rejection code, or "" when the op is valid.
+func validateTorrentFields(fields map[string]any) string {
+	title, ok := fields["title"].(string)
+	if !ok {
+		return CodeTorrentTitleInvalid
+	}
+	if n := len([]rune(strings.TrimSpace(title))); n < 1 || n > 300 {
+		return CodeTorrentTitleInvalid
+	}
+	if !validWholeNonNeg(fields["sizeBytes"]) {
+		return CodeTorrentSizeInvalid
+	}
+	if v, present := fields["category"]; present && v != nil {
+		if _, ok := v.(string); !ok {
+			return CodeTorrentCategoryInvalid
+		}
+	}
+	return ""
+}
+
+// validateTorrentLinkFields checks the RAW fields of a non-delete
+// torrentMediaLinks op: fileIndex is optional (the column defaults to 0) and,
+// when present, must be a whole number >= 0. Returns the rejection code, or ""
+// when the op is valid.
+func validateTorrentLinkFields(fields map[string]any) string {
+	if v, present := fields["fileIndex"]; present && v != nil {
+		if !validWholeNonNeg(v) {
+			return CodeTorrentFileIndexInvalid
+		}
+	}
+	return ""
+}
+
+// validWholeNonNeg reports whether v is a JSON whole number >= 0 (wire numbers
+// decode as float64).
+func validWholeNonNeg(v any) bool {
+	n, ok := v.(float64)
+	if !ok {
+		return false
+	}
+	return n == math.Trunc(n) && n >= 0
+}
+
+// torrentMetadataDiverges reports whether an incoming torrent op's synced
+// metadata (title, sizeBytes, category) differs from the stored live row - the
+// ADR-019 decision 6 duplicate condition. Title is compared trimmed; category
+// conflicts only when BOTH sides carry one and they differ (a missing category
+// never conflicts - client rule, torrents.ts upsertTorrent). addedAt /
+// lastUsedAt are NOT compared: a merge overwrites them LWW, and the sim's
+// SYNCED_TORRENT_FIELDS "year" is not a synced column here.
+func torrentMetadataDiverges(st rowState, fields map[string]any) bool {
+	storedTitle := ""
+	if p, ok := st.payload[0].(*string); ok && p != nil {
+		storedTitle = *p
+	}
+	inTitle, _ := fields["title"].(string)
+	if strings.TrimSpace(storedTitle) != strings.TrimSpace(inTitle) {
+		return true
+	}
+	if toNum(st.payload[1]) != toNum(fields["sizeBytes"]) {
+		return true
+	}
+	storedCat := (*string)(nil)
+	if p, ok := st.payload[2].(*string); ok {
+		storedCat = p
+	}
+	if v, present := fields["category"]; present && v != nil && storedCat != nil {
+		if inCat, ok := v.(string); ok && *storedCat != inCat {
+			return true
+		}
+	}
+	return false
+}
+
+// preferredTrue reports whether a link op commits preferred = true (the raw
+// wire value; absent or non-true means no demotion).
+func preferredTrue(fields map[string]any) bool {
+	b, _ := fields["preferred"].(bool)
+	return b
+}
+
+// cascadeTorrentLinksDelete tombstones every LIVE media link of a deleted
+// torrent in the SAME transaction (spec «Дубликаты торрентов»: removing a
+// torrent removes its library links). torrent_media_links owns no
+// cascade_deleted_by column, so this is a dedicated helper rather than
+// cascadeTombstoneLiveRows: each row is stamped deleted = true at its OWN
+// fresh seq (pull delivers every tombstone; seq stays unique per account,
+// matching the cascadeTombstoneLiveRows pattern). A torrent revival does NOT
+// resurrect these links - the client re-links explicitly with baseSeq
+// (rule 11). The deletion audit records ONE entry per op (the torrent), not
+// per cascaded link.
+func cascadeTorrentLinksDelete(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, infohash string) error {
+	rows, err := tx.Query(ctx,
+		`SELECT media_type, tmdb_id, season, episode FROM torrent_media_links
+		 WHERE account_id = $1 AND infohash = $2 AND deleted = false`,
+		accountID, infohash)
+	if err != nil {
+		return err
+	}
+	type linkKey struct {
+		mediaType               string
+		tmdbID, season, episode int32
+	}
+	var keys []linkKey
+	for rows.Next() {
+		var k linkKey
+		if err := rows.Scan(&k.mediaType, &k.tmdbID, &k.season, &k.episode); err != nil {
+			rows.Close()
+			return err
+		}
+		keys = append(keys, k)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		seq, err := nextSeqInTx(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE torrent_media_links SET deleted = true, seq = $7
+			 WHERE account_id = $1 AND infohash = $2 AND media_type = $3
+			   AND tmdb_id = $4 AND season = $5 AND episode = $6
+			   AND deleted = false`,
+			accountID, infohash, k.mediaType, k.tmdbID, k.season, k.episode, seq); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// demoteOtherPreferredLinks implements the preferred-by-seq resolution
+// (spec rule 7 / ADR-019): committing preferred = true on one media link
+// demotes every OTHER live preferred link for the SAME media
+// (media_type, tmdb_id, season, episode) at a LATER seq, so the newest
+// preferred write wins. Links on other media and non-preferred links are
+// untouched. Each demoted row gets its own fresh seq (pull delivery; seq
+// uniqueness per account).
+func demoteOtherPreferredLinks(ctx context.Context, tx pgx.Tx, accountID uuid.UUID,
+	infohash, mediaType string, tmdbID, season, episode int64) error {
+	rows, err := tx.Query(ctx,
+		`SELECT infohash FROM torrent_media_links
+		 WHERE account_id = $1 AND media_type = $2 AND tmdb_id = $3
+		   AND season = $4 AND episode = $5 AND preferred = true
+		   AND deleted = false AND infohash <> $6`,
+		accountID, mediaType, tmdbID, season, episode, infohash)
+	if err != nil {
+		return err
+	}
+	var others []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return err
+		}
+		others = append(others, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, h := range others {
+		seq, err := nextSeqInTx(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE torrent_media_links SET preferred = false, seq = $7
+			 WHERE account_id = $1 AND infohash = $2 AND media_type = $3
+			   AND tmdb_id = $4 AND season = $5 AND episode = $6
+			   AND deleted = false`,
+			accountID, h, mediaType, tmdbID, season, episode, seq); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func rejected(opID, code string) PushResultItem {

@@ -977,7 +977,7 @@ func TestIntentGates(t *testing.T) {
 	torrentOp := PushOp{
 		OpID:      uuid.NewString(),
 		Entity:    "torrent",
-		EntityKey: "abc123infohash",
+		EntityKey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		Intent:    "update",
 		Fields: map[string]any{
 			"title": "T", "sizeBytes": float64(10), "addedAt": float64(1),
@@ -995,7 +995,7 @@ func TestIntentGates(t *testing.T) {
 	linkOp := PushOp{
 		OpID:      uuid.NewString(),
 		Entity:    "torrentMediaLinks",
-		EntityKey: composite("abc123infohash", "movie", 550, 0, 0),
+		EntityKey: composite("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "movie", 550, 0, 0),
 		Intent:    "update",
 		Fields: map[string]any{
 			"fileIndex": float64(0), "preferred": false, "addedAt": float64(1),
@@ -1173,7 +1173,7 @@ func TestBootstrapTorrentRowsCarrySeq(t *testing.T) {
 	torrentOp := PushOp{
 		OpID:      uuid.NewString(),
 		Entity:    "torrent",
-		EntityKey: "deadbeefinfohash",
+		EntityKey: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		Intent:    "add",
 		Fields: map[string]any{
 			"title": "T", "sizeBytes": float64(1024), "addedAt": float64(1),
@@ -1182,7 +1182,7 @@ func TestBootstrapTorrentRowsCarrySeq(t *testing.T) {
 	linkOp := PushOp{
 		OpID:      uuid.NewString(),
 		Entity:    "torrentMediaLinks",
-		EntityKey: composite("deadbeefinfohash", "movie", 550, 0, 0),
+		EntityKey: composite("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "movie", 550, 0, 0),
 		Intent:    "add",
 		Fields: map[string]any{
 			"fileIndex": float64(0), "preferred": false, "addedAt": float64(1),
