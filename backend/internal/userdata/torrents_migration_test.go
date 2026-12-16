@@ -28,6 +28,8 @@ const (
 	migLoC = "cccccccccccccccccccccccccccccccccccccccc" // tombstoned survivor (canonical)
 	migUpC = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC" // loser (upper, live)
 	migLoD = "dddddddddddddddddddddddddddddddddddddddd" // clean control
+	migLoE = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" // singleton TOMBSTONED (round 2)
+	migLoF = "9999999999999999999999999999999999999999" // singleton live (round 2 control)
 )
 
 func seedTorrentRow(t *testing.T, account uuid.UUID, infohash, title string, size int64, deleted bool, seq int64) {
@@ -223,5 +225,64 @@ func TestMigration0006CanonicalizesInfohash(t *testing.T) {
 	}
 	if n := torrentRowCount(t, acc1); n != 2 {
 		t.Fatalf("acc1 torrents after push = %d, want 2 (no row was recreated)", n)
+	}
+}
+
+// TestMigration0006TombstonesLinksUnderSingletonDeletedTorrent covers the
+// CodeRabbit PR #52 round-2 finding: the duplicate-group repair (step 4) is
+// scoped to HAVING count(*) > 1, so a SOLO deleted torrent kept its live
+// links. The base upsert had no parent check or cascade, and a cross-device
+// ordering (a link write queued before the delete, pushed after it) could
+// store a live link under an already-deleted torrent; bootstrap then
+// delivered it as live. Step 6b tombstones EVERY live link whose parent
+// torrent is deleted, after the hash rename. Live parents are untouched.
+func TestMigration0006TombstonesLinksUnderSingletonDeletedTorrent(t *testing.T) {
+	ctx := context.Background()
+	acc := uuid.New()
+
+	defer func() {
+		for _, q := range []string{
+			`DELETE FROM torrent_media_links WHERE account_id = $1`,
+			`DELETE FROM torrents WHERE account_id = $1`,
+		} {
+			if _, err := testPool.Exec(ctx, q, acc); err != nil {
+				t.Errorf("cleanup: %v", err)
+			}
+		}
+	}()
+
+	// A solo TOMBSTONED torrent with a live link (the anomaly) and a solo
+	// LIVE torrent with a live link (control - must stay live).
+	seedTorrentRow(t, acc, migLoE, "DeadSolo", 100, true, 1)
+	seedLinkRow(t, acc, migLoE, "movie", 50, 0, false, false, 2)
+	seedTorrentRow(t, acc, migLoF, "LiveSolo", 200, false, 3)
+	seedLinkRow(t, acc, migLoF, "movie", 60, 0, true, false, 4)
+
+	// Re-apply the migration on top of the seeded anomaly (TestMain already
+	// applied it to the empty schema; the re-run must be safe).
+	sqlBytes, err := os.ReadFile(filepath.Join("..", "..", "migrations", "0006_canonical_infohash.sql"))
+	if err != nil {
+		t.Fatalf("read migration 0006: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, string(sqlBytes)); err != nil {
+		t.Fatalf("re-apply migration 0006: %v", err)
+	}
+
+	_, ldeleted, _ := linkRow(t, acc, migLoE, "movie", 50, 0, 0)
+	if !ldeleted {
+		t.Fatal("link under a solo deleted torrent stayed live, want deleted=true (step 6b)")
+	}
+	_, ldeleted, _ = linkRow(t, acc, migLoF, "movie", 60, 0, 0)
+	if ldeleted {
+		t.Fatal("link under a live torrent was tombstoned, want deleted=false (step 6b must not touch live parents)")
+	}
+	// The repair touches links only: the solo torrent keeps its own flags.
+	_, _, _, _, deleted, _ := torrentRow(t, acc, migLoE)
+	if !deleted {
+		t.Fatal("solo deleted torrent lost its tombstone")
+	}
+	_, _, _, _, deleted, _ = torrentRow(t, acc, migLoF)
+	if deleted {
+		t.Fatal("solo live torrent was tombstoned")
 	}
 }

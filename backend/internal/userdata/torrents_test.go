@@ -1077,3 +1077,95 @@ func TestTorrentConflictRaiseDataChanged(t *testing.T) {
 		t.Fatal("repeat conflict: dataChanged=true, want false (nothing changed, no notice)")
 	}
 }
+
+// ---- delete ops carry the same field validation (CodeRabbit PR #52 round 2) ----
+
+// The upsert writes the op's field values EVEN for a tombstone write, so a
+// delete op carrying a NUL title, a missing title or an out-of-range
+// sizeBytes/fileIndex would make PostgreSQL fail the WHOLE batch (the same
+// class of hole the round-1 validators close for non-delete ops). Deletes
+// are validated per op instead (CodeRabbit PR #52 round-2 follow-ups on
+// CR5/CR7): the shipped client always sends the full tombstoned record, so a
+// valid delete is unaffected - asserted here by the final applied delete.
+func TestTorrentDeleteOpsValidateFieldsPerOp(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	// 0: valid add of the control torrent (must be applied).
+	addC := torrentOp(uuid.NewString(), hashC, torrentFields("Fine", 3), "add")
+
+	// 1: delete carrying a NUL title -> would abort the batch on the wire
+	// value (PostgreSQL text cannot store NUL).
+	delNul := torrentOp(uuid.NewString(), hashA, map[string]any{
+		"title": "Bad\x00Title", "sizeBytes": float64(1), "addedAt": float64(1),
+	}, "")
+	delNul.Deleted = ptr(true)
+
+	// 2: minimal delete (no fields) -> title NULL would violate NOT NULL.
+	delEmpty := torrentOp(uuid.NewString(), hashB, map[string]any{}, "")
+	delEmpty.Deleted = ptr(true)
+
+	// 3: link delete with fileIndex 2^31 -> beyond the int4 column range.
+	delFIHigh := torrentLinkOp(uuid.NewString(), hashC, "movie", 70, 0, 0,
+		linkFields(0, false), "")
+	delFIHigh.Fields["fileIndex"] = float64(2147483648)
+	delFIHigh.Deleted = ptr(true)
+
+	// 4: link delete with a negative fileIndex -> CHECK (file_index >= 0).
+	delFILow := torrentLinkOp(uuid.NewString(), hashC, "tv", 80, 0, 0,
+		linkFields(0, false), "")
+	delFILow.Fields["fileIndex"] = float64(-1)
+	delFILow.Deleted = ptr(true)
+
+	// 5: delete with a negative sizeBytes -> CHECK (size_bytes >= 0).
+	delSize := torrentOp(uuid.NewString(), hashA, torrentFields("A", -5), "")
+	delSize.Deleted = ptr(true)
+
+	// 6: VALID delete of the control torrent (full tombstone record) -
+	// validation must not break legitimate deletes.
+	delC := torrentOp(uuid.NewString(), hashC, torrentFields("Fine", 3), "")
+	delC.Deleted = ptr(true)
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		addC, delNul, delEmpty, delFIHigh, delFILow, delSize, delC,
+	}})
+	if err != nil {
+		t.Fatalf("malformed delete ops must be rejected per-op, not abort the batch: %v", err)
+	}
+	if len(resp.Results) != 7 {
+		t.Fatalf("results = %d, want 7", len(resp.Results))
+	}
+	wantStatus := []string{
+		"applied", "rejected", "rejected", "rejected", "rejected", "rejected", "applied",
+	}
+	wantCodes := []string{
+		"", CodeTorrentTitleInvalid, CodeTorrentTitleInvalid,
+		CodeTorrentFileIndexInvalid, CodeTorrentFileIndexInvalid,
+		CodeTorrentSizeInvalid, "",
+	}
+	for i, r := range resp.Results {
+		if r.Status != wantStatus[i] || r.Code != wantCodes[i] {
+			t.Fatalf("op %d result = (%q, %q), want (%q, %q)",
+				i, r.Status, r.Code, wantStatus[i], wantCodes[i])
+		}
+	}
+	// Only the control torrent exists, and the valid delete tombstoned it.
+	if n := countTorrents(t, account); n != 1 {
+		t.Fatalf("torrents = %d, want 1 (only the valid add; the valid delete tombstoned it)", n)
+	}
+	_, _, _, _, deleted, _ := torrentRow(t, account, hashC)
+	if !deleted {
+		t.Fatal("the valid delete did not tombstone the control torrent")
+	}
+	// No link rows were created by the rejected link deletes.
+	var linkRows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM torrent_media_links WHERE account_id = $1`,
+		account).Scan(&linkRows); err != nil {
+		t.Fatal(err)
+	}
+	if linkRows != 0 {
+		t.Fatalf("rejected link deletes created %d rows, want 0", linkRows)
+	}
+}

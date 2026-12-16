@@ -20,20 +20,33 @@
 -- uses delete-then-insert through a temp table because an in-place UPDATE of
 -- the child key cannot resolve a PK collision with an existing survivor-side
 -- row. Links consolidated under a TOMBSTONED survivor are tombstoned too -
--- a link cannot outlive its torrent (4.6 parent-liveness rule). The
--- (account_id, infohash) FK is immediate and cannot survive an in-place
--- parent-key change: it is dropped for the duration and re-added at the end
--- (the re-add re-validates every row).
+-- a link cannot outlive its torrent (4.6 parent-liveness rule); step 6b
+-- extends the same rule to EVERY live link under a deleted torrent,
+-- singleton groups included (the base upsert had no parent check or
+-- cascade). The (account_id, infohash) FK is immediate and cannot survive an
+-- in-place parent-key change: it is dropped for the duration and re-added at
+-- the end (the re-add re-validates every row).
 --
 -- Limitations (accepted, see the plan follow-up register):
--- - The repair changes rows WITHOUT allocating new seqs: incremental pulls
---   do not re-deliver the merged state. Devices reconcile at the next
---   bootstrap / FULL_RESYNC; because clients normalize hashes (task 2.6)
---   the canonical entity already lives under the same client key, so the
---   common case needs no client repair.
+-- - The repair changes rows WITHOUT allocating new seqs and does NOT touch
+--   wipe_generation/retained_seq, so a device already at last_seq is NOT
+--   forced to reconcile: normal pulls never re-deliver the repaired state
+--   and nothing triggers a FULL_RESYNC for it. Affected devices converge
+--   only at their next bootstrap or a FULL_RESYNC_REQUIRED (itself raised
+--   only on cursor loss or a generation mismatch); forcing the affected
+--   accounts through bootstrap (e.g. a wipe_generation bump) is an open
+--   rollout-policy decision, not implemented here. Because clients
+--   normalize hashes (task 2.6) the canonical entity already lives under
+--   the same client key, so the common case needs no client repair.
 -- - No deletion_audit rows are written: this is a deploy-time data repair
 --   of server-side anomalies, not a user-initiated deletion (the audit
 --   contract covers committed deletions through the sync API).
+--
+-- Deployment: the repo has no automated migration runner (the test harness
+-- applies backend/migrations in sorted filename order). Apply this
+-- migration AFTER stopping any pre-4.6 server and BEFORE starting the 4.6
+-- binary: a still-running pre-4.6 server could write new non-canonical keys
+-- (direct API) after the repair.
 --
 -- The statements are a no-op on clean data and safe to re-run.
 
@@ -142,6 +155,23 @@ WHERE t.account_id = lo.account_id AND t.infohash = lo.loser_hash;
 --    have existed while the FK held.
 UPDATE torrent_media_links SET infohash = lower(infohash) WHERE infohash <> lower(infohash);
 UPDATE torrents            SET infohash = lower(infohash) WHERE infohash <> lower(infohash);
+
+-- 6b) Tombstone EVERY live link whose parent torrent is deleted, including
+--     SINGLETON groups (CodeRabbit PR #52 round 2): a link cannot outlive
+--     its torrent (4.6 parent-liveness). Step 4 covers duplicate-group
+--     survivors only; the base upsert had no parent check or cascade, so a
+--     cross-device ordering (a link write queued before the delete, pushed
+--     after it) could leave a live link under a solo deleted torrent, and
+--     bootstrap would then deliver it as live. Runs after the rename, so
+--     both keys are lowercase and the join is exact; a no-op for links step
+--     4 already tombstoned and for links of live torrents.
+UPDATE torrent_media_links l
+SET deleted = true
+FROM torrents t
+WHERE t.account_id = l.account_id
+  AND t.infohash   = l.infohash
+  AND t.deleted    = true
+  AND l.deleted    = false;
 
 -- 7) Re-add the FK (validates every row; exactly one constraint, the
 --    original auto-generated name).

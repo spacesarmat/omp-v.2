@@ -1407,13 +1407,19 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 
 	// Plan task 4.6 (spec «Дубликаты торрентов», ADR-019): torrent field
 	// format validation and the duplicate-infohash metadata-conflict contract.
-	// Both run after the state checks and only for non-delete ops - a tombstone
-	// write carries no new data to validate or merge (the shipped client always
-	// sends the full tombstoned record). Replays already returned above (the
-	// sync_ops cache), so they are never re-validated. Validation inspects the
-	// RAW op.Fields: wireValue would silently coerce a non-string title to its
-	// string form and a non-number sizeBytes to 0, hiding the invalid op.
-	if (op.Entity == "torrent" || op.Entity == "torrentMediaLinks") && !isDelete {
+	// Validation runs after the state checks for EVERY torrent/torrentMediaLinks
+	// op, delete included: the upsert below writes the op's field values even
+	// for a tombstone write, so a delete carrying a NUL title or an
+	// out-of-range sizeBytes/fileIndex would make PostgreSQL fail the WHOLE
+	// batch - the same per-op rejection rationale as pushKey (spec rule 7;
+	// CodeRabbit PR #52 round-2 follow-ups on CR5/CR7). The shipped client
+	// always sends the full tombstoned record, so a valid delete is unaffected.
+	// Only the MERGE check below stays non-delete-only: a tombstone carries no
+	// metadata to merge. Replays already returned above (the sync_ops cache),
+	// so they are never re-validated. Validation inspects the RAW op.Fields:
+	// wireValue would silently coerce a non-string title to its string form
+	// and a non-number sizeBytes to 0, hiding the invalid op.
+	if op.Entity == "torrent" || op.Entity == "torrentMediaLinks" {
 		code := ""
 		if op.Entity == "torrent" {
 			code = validateTorrentFields(op.Fields)
@@ -1964,15 +1970,18 @@ func keyCols(spec entitySpec) []string {
 
 // ---- Torrent library (plan task 4.6, spec «Дубликаты торрентов») ----
 
-// validateTorrentFields checks the RAW fields of a non-delete torrent op
-// against the column contracts (migrations/0002_userdata.sql): title is a
-// required string of 1-300 runes after trim, sizeBytes is a required whole
-// number >= 0, and category is an optional free-form string (the client-side
-// torrent model carries no category enumeration - owner open question p.4, so
-// there is NO server-side allowlist). It inspects op.Fields directly, NOT the
-// wireValue-coerced values: wireValue would turn a non-string title into its
-// string form and a non-number sizeBytes into 0, hiding the invalid op.
-// Returns the rejection code, or "" when the op is valid.
+// validateTorrentFields checks the RAW fields of a torrent op against the
+// column contracts (migrations/0002_userdata.sql): title is a required string
+// of 1-300 runes after trim, sizeBytes is a required whole number >= 0, and
+// category is an optional free-form string (the client-side torrent model
+// carries no category enumeration - owner open question p.4, so there is NO
+// server-side allowlist). It runs for delete ops too: the upsert writes the
+// field values even for a tombstone write, so an unchecked value could make
+// PostgreSQL fail the whole batch (CodeRabbit PR #52 round 2). It inspects
+// op.Fields directly, NOT the wireValue-coerced values: wireValue would turn
+// a non-string title into its string form and a non-number sizeBytes into 0,
+// hiding the invalid op. Returns the rejection code, or "" when the op is
+// valid.
 func validateTorrentFields(fields map[string]any) string {
 	title, ok := fields["title"].(string)
 	if !ok {
@@ -1999,10 +2008,11 @@ func validateTorrentFields(fields map[string]any) string {
 	return ""
 }
 
-// validateTorrentLinkFields checks the RAW fields of a non-delete
-// torrentMediaLinks op: fileIndex is optional (the column defaults to 0) and,
-// when present, must be a whole number >= 0. Returns the rejection code, or ""
-// when the op is valid.
+// validateTorrentLinkFields checks the RAW fields of a torrentMediaLinks op
+// (delete ops too - the upsert writes the field values even for a tombstone
+// write, CodeRabbit PR #52 round 2): fileIndex is optional (the column
+// defaults to 0) and, when present, must be a whole number >= 0. Returns the
+// rejection code, or "" when the op is valid.
 func validateTorrentLinkFields(fields map[string]any) string {
 	if v, present := fields["fileIndex"]; present && v != nil {
 		if !validWholeNonNeg(v, float64(math.MaxInt32)+1) {
