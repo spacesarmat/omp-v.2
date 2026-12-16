@@ -678,3 +678,135 @@ func TestProfileReviveLimit(t *testing.T) {
 		}
 	})
 }
+
+// ---- Plan task 4.5, task 3: FAMILY_PROFILE_ID end-to-end rejection. The
+// virtual family screen (spec «Профили», rule 8) never stores data; commitOp
+// guards it twice: the fields.profileId check, and the parsed-owner
+// ValidateDataProfileID check (which catches every equivalent UUID spelling
+// even when fields.profileId is omitted). The five cases pin both guards
+// end-to-end through Push: profile create/update/delete under the family key,
+// a progress op whose FIELDS claim the family id, and a progress op whose KEY
+// embeds it - the latter carrying a VALID profileDataEpoch, because the
+// rule-16 epoch gate runs BEFORE owner validation and would otherwise reject
+// the op PROFILE_DATA_EPOCH_REQUIRED first, masking the family branch.
+// Fresh account per case; rejected ops never reach the upsert, so the seed
+// ops below carry the full field set while the rejected ones would not need
+// it (kept full for uniformity).
+
+func TestFamilyProfileOpsRejectedEndToEnd(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("create under the family key", func(t *testing.T) {
+		// (a) create: a valid full-field profile op whose entityKey IS the
+		// family id -> rejected at the parsed-owner guard (ValidateDataProfileID).
+		svc := newSvc(t)
+		account := newUUID()
+
+		op := mkProfileOp(map[string]any{"name": "Family", "kind": "adult", "familyVisible": true})
+		op.EntityKey = FamilyProfileID.String()
+		if got := pushOne(t, svc, account, op); got.Status != "rejected" || got.Code != CodeFamilyReadOnly {
+			t.Fatalf("create = %+v, want rejected %s", got, CodeFamilyReadOnly)
+		}
+	})
+
+	t.Run("update under the family key", func(t *testing.T) {
+		// (b) update/rename: first a real profile under a NORMAL key, then an
+		// op targeting the family key -> rejected at the parsed-owner guard;
+		// the seeded profile stays untouched (the rejected op writes nothing).
+		svc := newSvc(t)
+		account := newUUID()
+		_, profile := seedProfile(t, svc, account, map[string]any{"name": "Original"})
+
+		rename := mkProfileOp(map[string]any{"name": "Renamed", "kind": "adult", "familyVisible": true})
+		rename.EntityKey = FamilyProfileID.String()
+		rename.Intent = "update"
+		if got := pushOne(t, svc, account, rename); got.Status != "rejected" || got.Code != CodeFamilyReadOnly {
+			t.Fatalf("rename = %+v, want rejected %s", got, CodeFamilyReadOnly)
+		}
+		if name, _, _, _ := storedProfile(t, account, profile); name != "Original" {
+			t.Fatalf("stored name = %q, want %q - the rejected op must not write", name, "Original")
+		}
+	})
+
+	t.Run("delete under the family key", func(t *testing.T) {
+		// (c) delete: a tombstone op under the family key -> rejected at the
+		// parsed-owner guard, which runs BEFORE the tombstone/intent logic:
+		// the family screen can never even be tombstoned.
+		svc := newSvc(t)
+		account := newUUID()
+
+		op := mkProfileOp(map[string]any{"name": "Family", "kind": "adult", "familyVisible": true})
+		op.EntityKey = FamilyProfileID.String()
+		op.Deleted = ptr(true)
+		if got := pushOne(t, svc, account, op); got.Status != "rejected" || got.Code != CodeFamilyReadOnly {
+			t.Fatalf("delete = %+v, want rejected %s", got, CodeFamilyReadOnly)
+		}
+	})
+
+	t.Run("progress fields claim family ownership", func(t *testing.T) {
+		// (d) data ownership, FIELDS path: a progress op keyed under a NORMAL
+		// profile whose fields.profileId claims the family id -> rejected at
+		// the fields check. That check precedes the rule-16 epoch gate, so no
+		// epoch is carried here: were the fields guard ever removed, the epoch
+		// gate would answer PROFILE_DATA_EPOCH_REQUIRED instead and this case
+		// would fail - the pin is specific to the fields branch.
+		svc := newSvc(t)
+		account := newUUID()
+
+		op := PushOp{
+			OpID:      uuid.NewString(),
+			Entity:    "progress",
+			EntityKey: composite(newUUID().String(), "movie", 5, 0, 0),
+			Fields: map[string]any{
+				"positionMs": float64(5000), "durationMs": float64(60000), "completed": false,
+				"profileId": FamilyProfileID.String(),
+			},
+		}
+		if got := pushOne(t, svc, account, op); got.Status != "rejected" || got.Code != CodeFamilyReadOnly {
+			t.Fatalf("fields path = %+v, want rejected %s", got, CodeFamilyReadOnly)
+		}
+	})
+
+	t.Run("progress key embeds the family id", func(t *testing.T) {
+		// (e) data ownership, PARSED-OWNER path: a progress op whose entityKey
+		// embeds the family id but WITHOUT fields.profileId, AND a valid
+		// profileDataEpoch - the rule-16 epoch gate runs BEFORE owner
+		// validation, so without a valid epoch the op would be rejected
+		// PROFILE_DATA_EPOCH_REQUIRED first, masking the family branch. With
+		// the valid epoch it reaches ValidateDataProfileID -> the guard fires.
+		svc := newSvc(t)
+		account := newUUID()
+
+		op := PushOp{
+			OpID:      uuid.NewString(),
+			Entity:    "progress",
+			EntityKey: composite(FamilyProfileID.String(), "movie", 5, 0, 0),
+			Fields: map[string]any{
+				"positionMs": float64(5000), "durationMs": float64(60000), "completed": false,
+			},
+			ProfileDataEpoch: ptr("1"),
+		}
+		if got := pushOne(t, svc, account, op); got.Status != "rejected" || got.Code != CodeFamilyReadOnly {
+			t.Fatalf("parsed-owner path = %+v, want rejected %s", got, CodeFamilyReadOnly)
+		}
+	})
+
+	// Final assertion: nothing was EVER committed under the family id - no
+	// profiles row (cases a-c) and no progress row (cases d-e; progress data
+	// lives in user_progress, so a profiles-only check would not pin it).
+	var familyProfiles, familyProgress int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM profiles WHERE profile_id = $1`, FamilyProfileID).Scan(&familyProfiles); err != nil {
+		t.Fatal(err)
+	}
+	if familyProfiles != 0 {
+		t.Fatalf("profiles rows under FamilyProfileID = %d, want 0", familyProfiles)
+	}
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_progress WHERE profile_id = $1`, FamilyProfileID).Scan(&familyProgress); err != nil {
+		t.Fatal(err)
+	}
+	if familyProgress != 0 {
+		t.Fatalf("user_progress rows under FamilyProfileID = %d, want 0", familyProgress)
+	}
+}
