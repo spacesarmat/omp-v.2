@@ -1069,3 +1069,92 @@ func TestSyncStateDevices(t *testing.T) {
 		t.Fatalf("devices after unsub = %d, want 0", body2.Devices)
 	}
 }
+
+// CodeRabbit PR #51: bootstrap that CREATED the account's first personal
+// profile (fresh account, or the only profile was tombstoned) commits a new
+// sync revision - the handler must publish userdata.changed, so a device
+// that already consumed the deletion notice pulls the replacement instead
+// of waiting for the periodic sync (default interval 5 min). An unchanged
+// account (a live profile already exists) publishes nothing.
+func TestBootstrapPublishesChangedWhenFirstProfileCreated(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	account := newUUID()
+	token := ts.token(t, account)
+	wsURL := "ws://" + strings.TrimPrefix(ts.srv.URL, "http://") + "/v1/events"
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	readCtx, cancelRead := context.WithCancel(context.Background())
+	defer cancelRead()
+	events := make(chan Event, 4)
+	go func() {
+		for {
+			typ, data, err := conn.Read(readCtx)
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			var ev Event
+			if err := json.Unmarshal(data, &ev); err != nil {
+				continue
+			}
+			select {
+			case events <- ev:
+			default:
+			}
+		}
+	}()
+
+	// Wait for the server to register the subscription BEFORE bootstrapping:
+	// the publish is synchronous, an unregistered socket would silently drop
+	// the notice and flake the test.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ts.hub.mu.Lock()
+		n := len(ts.hub.subs[account])
+		ts.hub.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ws subscription not registered in time")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Fresh account: bootstrap creates the first profile -> notice owed.
+	resp := ts.post(t, "/v1/sync/bootstrap", token, map[string]any{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case ev := <-events:
+		if ev.Event != EventUserDataChanged || ev.Seq != 1 {
+			t.Fatalf("ws event = %+v, want userdata.changed seq 1 (the created profile's seq)", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no userdata.changed notice after bootstrap created the first profile")
+	}
+
+	// Second bootstrap: the profile exists -> nothing changed, no notice.
+	resp2 := ts.post(t, "/v1/sync/bootstrap", token, map[string]any{})
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap 2 = %d, want 200", resp2.StatusCode)
+	}
+	select {
+	case ev := <-events:
+		t.Fatalf("unexpected ws event after an unchanged bootstrap = %+v", ev)
+	case <-time.After(500 * time.Millisecond):
+	}
+}

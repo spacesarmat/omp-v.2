@@ -3,14 +3,16 @@ package userdata
 // Profile delete cascade (spec rule 16; plan task 4.5, task 4): committing a
 // profile deletion tombstones every LIVE row the profile owns in the
 // tombstone-capable tables (watchlist, favorites, ratings, prefs, lists and
-// the items of the profile's live lists) and stamps cascade_deleted_by with
-// the deleted profile's id (migration 0005), so a later profile revival can
-// resurrect exactly those rows - and no earlier individual deletions.
+// the items of ALL of the profile's lists - including lists deleted earlier,
+// whose live items must not escape the cascade) and stamps cascade_deleted_by
+// with the deleted profile's id (migration 0005), so a later profile revival
+// resurrects exactly those rows - and no earlier individual deletions.
 // progress/history are physically purged (existing behavior, pinned by
 // TestProfileDeletionWipesProgressHistory). The client reference contract is
 // the sim server's CASCADE_ENTITIES (modules/userdata/src/sync/simServer.
-// testutil.ts). Wire exposure of the marker and the revival cascade are
-// registered follow-ups - not tested here.
+// testutil.ts). The revival cascade (spec rule 16 / ADR-020 rule 13,
+// CodeRabbit PR #51) is implemented and tested below; the wire exposure of
+// the marker stays a registered follow-up.
 
 import (
 	"context"
@@ -478,5 +480,221 @@ func TestProfileDeleteCascadeIdempotent(t *testing.T) {
 	}
 	if epoch != 2 {
 		t.Fatalf("data_epoch after replay = %d, want 2 (wipe/bump ran exactly once)", epoch)
+	}
+}
+
+// TestProfileDeleteCascadeCoversItemsOfEarlierDeletedLists (Greptile PR #51
+// P1 / CodeRabbit PR #51): a list deleted BEFORE its profile only tombstones
+// the list row - its items stay live. The profile delete must still cascade
+// over those items (they belong to the profile's data lifecycle): the cascade
+// collects ALL of the profile's list ids, deleted ones included, while the
+// item updates keep the deleted = false filter. The already-tombstoned list
+// itself keeps its own deletion (no marker, its own seq).
+func TestProfileDeleteCascadeCoversItemsOfEarlierDeletedLists(t *testing.T) {
+	svc := newSvc(t)
+	account := newUUID()
+	seed := seedCascadeData(t, svc, account)
+
+	// The profile's list is deleted BEFORE the profile (a normal individual
+	// list deletion: only the list row is tombstoned, the items stay live).
+	listDel := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "lists",
+		EntityKey: seed.listID.String(),
+		Deleted:   ptr(true),
+		Fields: map[string]any{
+			"profileId": seed.profile.String(), "name": "Wishlist",
+		},
+	}
+	listRes := pushOne(t, svc, account, listDel)
+	if listRes.Status != "applied" {
+		t.Fatalf("list delete = %+v, want applied", listRes)
+	}
+
+	if r := pushOne(t, svc, account, mkProfileDeleteOp(seed.profile)); r.Status != "applied" {
+		t.Fatalf("profile delete = %+v, want applied", r)
+	}
+
+	// The list's items did NOT escape the cascade: tombstoned with the
+	// marker at fresh seqs.
+	assertCascadeTombstoned(t, "user_list_items of the earlier-deleted list",
+		selectCascadeRows(t, "user_list_items",
+			"account_id = $1 AND list_id = $2", account, seed.listID),
+		seed.profile, seed.preSeq)
+
+	// The list itself keeps its own earlier deletion: deleted, NO marker,
+	// its own deletion seq (the cascade never re-stamps a tombstoned row).
+	lists := selectCascadeRows(t, "user_lists",
+		"account_id = $1 AND list_id = $2", account, seed.listID)
+	if len(lists) != 1 {
+		t.Fatalf("list rows = %d, want 1", len(lists))
+	}
+	if !lists[0].deleted {
+		t.Fatal("earlier-deleted list deleted = false, want true")
+	}
+	if lists[0].marker != "" {
+		t.Fatalf("earlier-deleted list cascade_deleted_by = %q, want NULL (cascade re-stamped it)", lists[0].marker)
+	}
+	if lists[0].seq != listRes.Seq {
+		t.Fatalf("earlier-deleted list seq = %d, want its deletion seq %d", lists[0].seq, listRes.Seq)
+	}
+}
+
+// TestProfileRevivalCascadeRestoresMarkedRows (CodeRabbit PR #51 Major;
+// spec rule 16 / ADR-020 rule 13): reviving a profile resurrects EXACTLY
+// the tombstone rows its deletion cascade stamped (cascade_deleted_by =
+// profile) - live again at fresh seqs with the marker cleared. Earlier
+// individual deletions (no marker) stay deleted; progress/history stay
+// purged (rule 16 exception); the profile keeps the bumped epoch and the
+// wipe marker (server-owned).
+func TestProfileRevivalCascadeRestoresMarkedRows(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+	seed := seedCascadeData(t, svc, account)
+
+	// One watchlist row is tombstoned BEFORE the profile delete (an earlier
+	// individual deletion: marker NULL - must stay deleted after revival).
+	var wlSeq int64
+	if err := testPool.QueryRow(ctx,
+		`SELECT seq FROM user_watchlist
+		 WHERE account_id = $1 AND profile_id = $2 AND tmdb_id = $3`,
+		account, seed.profile, 550).Scan(&wlSeq); err != nil {
+		t.Fatal(err)
+	}
+	wlDel := mkWatchlistOp(uuid.NewString(), watchlistKey(seed.profile, 550), 550, 2000)
+	wlDel.Deleted = ptr(true)
+	wlDel.BaseSeq = ptr(wlSeq)
+	wlRes := pushOne(t, svc, account, wlDel)
+	if wlRes.Status != "applied" {
+		t.Fatalf("watchlist delete = %+v, want applied", wlRes)
+	}
+
+	// Delete the profile: the cascade tombstones the live rows with the marker.
+	del := pushOne(t, svc, account, mkProfileDeleteOp(seed.profile))
+	if del.Status != "applied" {
+		t.Fatalf("profile delete = %+v, want applied", del)
+	}
+
+	// Revive: explicit re-add within intent "add" bound to the tombstone seq
+	// (the shipped-client shape, mirrors TestProfileDeletionWipesProgress).
+	revive := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: seed.profile.String(),
+		Intent:    "add",
+		Revive:    ptr(true),
+		BaseSeq:   ptr(del.Seq),
+		Fields: map[string]any{
+			"name": "Seed", "kind": "adult", "familyVisible": true, "dataEpoch": "1",
+		},
+	}
+	rev := pushOne(t, svc, account, revive)
+	if rev.Status != "applied" {
+		t.Fatalf("profile revival = %+v, want applied", rev)
+	}
+
+	// The profile row: live, with the bumped epoch and the wipe marker kept
+	// (server-owned; the revival never replaces them).
+	var epoch int64
+	var wiped, deleted bool
+	if err := testPool.QueryRow(ctx,
+		`SELECT data_epoch, progress_history_wiped, deleted FROM profiles
+		 WHERE account_id = $1 AND profile_id = $2`,
+		account, seed.profile).Scan(&epoch, &wiped, &deleted); err != nil {
+		t.Fatal(err)
+	}
+	if deleted {
+		t.Fatal("revived profile still deleted")
+	}
+	if epoch != 2 {
+		t.Fatalf("data_epoch after revival = %d, want 2 (server-owned, the deletion bump survives)", epoch)
+	}
+	if !wiped {
+		t.Fatal("progress_history_wiped cleared by the revival, want true (server-owned)")
+	}
+
+	// Every cascade table: the marked rows are LIVE again, marker cleared,
+	// fresh seqs above the profile tombstone (pull delivers each restore).
+	assertCascadeRestored(t, "user_watchlist live row (155)",
+		selectCascadeRows(t, "user_watchlist",
+			"account_id = $1 AND profile_id = $2 AND tmdb_id = $3",
+			account, seed.profile, 155), del.Seq)
+	assertCascadeRestored(t, "user_favorites",
+		selectCascadeRows(t, "user_favorites",
+			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq)
+	assertCascadeRestored(t, "user_ratings",
+		selectCascadeRows(t, "user_ratings",
+			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq)
+	assertCascadeRestored(t, "user_prefs",
+		selectCascadeRows(t, "user_prefs",
+			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq)
+	assertCascadeRestored(t, "user_lists",
+		selectCascadeRows(t, "user_lists",
+			"account_id = $1 AND profile_id = $2", account, seed.profile), del.Seq)
+	assertCascadeRestored(t, "user_list_items",
+		selectCascadeRows(t, "user_list_items",
+			"account_id = $1 AND list_id = $2", account, seed.listID), del.Seq)
+
+	// The EARLIER individual deletion stays deleted: watchlist 550 was
+	// tombstoned BEFORE the profile delete (no cascade marker), so the
+	// revival never restores it - a user's individual deletion is not
+	// undone by reviving the profile (spec rule 16).
+	old := selectCascadeRows(t, "user_watchlist",
+		"account_id = $1 AND profile_id = $2 AND tmdb_id = $3",
+		account, seed.profile, 550)
+	if len(old) != 1 {
+		t.Fatalf("watchlist 550 rows = %d, want 1", len(old))
+	}
+	if !old[0].deleted {
+		t.Fatal("earlier individual deletion was restored by the revival, want deleted (spec rule 16)")
+	}
+	if old[0].marker != "" {
+		t.Fatalf("earlier individual deletion cascade_deleted_by = %q, want NULL", old[0].marker)
+	}
+	if old[0].seq != wlRes.Seq {
+		t.Fatalf("earlier individual deletion seq = %d, want its deletion seq %d", old[0].seq, wlRes.Seq)
+	}
+
+	// progress/history stay purged (rule 16 exception - never restored).
+	if n := countProfileRows(t, "user_progress", account, seed.profile); n != 0 {
+		t.Fatalf("user_progress rows after revival = %d, want 0 (stays wiped)", n)
+	}
+	if n := countProfileRows(t, "user_history", account, seed.profile); n != 0 {
+		t.Fatalf("user_history rows after revival = %d, want 0 (stays wiped)", n)
+	}
+
+	// Isolation: the sibling profile's watchlist row with the SAME media key
+	// stays live and unmarked (the restore never escapes the profile).
+	sib := selectCascadeRows(t, "user_watchlist",
+		"account_id = $1 AND profile_id = $2 AND tmdb_id = $3",
+		account, seed.sibling, 550)
+	if len(sib) != 1 {
+		t.Fatalf("sibling watchlist rows = %d, want 1", len(sib))
+	}
+	if sib[0].deleted || sib[0].marker != "" {
+		t.Fatalf("sibling watchlist row = %+v, want live and unmarked (restore isolation)", sib[0])
+	}
+}
+
+// assertCascadeRestored pins the revival contract for every selected row:
+// deleted = false, cascade_deleted_by = NULL (the marker is cleared - it
+// marks tombstones AWAITING revival only), and a fresh seq above the
+// profile's tombstone seq (pull delivers each restored row).
+func assertCascadeRestored(t *testing.T, what string, rows []cascadeRowState, tombstoneSeq int64) {
+	t.Helper()
+	if len(rows) == 0 {
+		t.Fatalf("%s: no rows found", what)
+	}
+	for _, r := range rows {
+		if r.deleted {
+			t.Fatalf("%s: row seq %d deleted = true, want false (revival cascade missed it)", what, r.seq)
+		}
+		if r.marker != "" {
+			t.Fatalf("%s: row seq %d cascade_deleted_by = %q, want NULL (marker cleared on restore)", what, r.seq, r.marker)
+		}
+		if r.seq <= tombstoneSeq {
+			t.Fatalf("%s: row seq %d <= profile tombstone seq %d, want a fresh revision", what, r.seq, tombstoneSeq)
+		}
 	}
 }

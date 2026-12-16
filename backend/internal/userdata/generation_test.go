@@ -291,7 +291,7 @@ func TestSyncResponsesCarryGeneration(t *testing.T) {
 		t.Fatalf("wipe generation = %d, want 1", wipeResp.Generation)
 	}
 
-	bootResp, err := svc.Bootstrap(ctx, account)
+	bootResp, _, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}

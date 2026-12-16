@@ -168,7 +168,7 @@ func TestWipeUserDataClearsAllTablesAndResetsSeq(t *testing.T) {
 	if len(pull.Changes) != 0 {
 		t.Fatalf("pull after wipe returned %d changes, want 0", len(pull.Changes))
 	}
-	bs, err := svc.Bootstrap(ctx, account)
+	bs, _, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatalf("bootstrap after wipe: %v", err)
 	}

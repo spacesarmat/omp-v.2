@@ -600,10 +600,20 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited")
 		return
 	}
-	resp, err := h.svc.Bootstrap(r.Context(), accountID)
+	resp, created, err := h.svc.Bootstrap(r.Context(), accountID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal")
 		return
+	}
+	// CodeRabbit PR #51: when this bootstrap CREATED the account's first
+	// personal profile, a new sync revision was committed - publish the WS
+	// notice so a device that already consumed the last-profile-deletion
+	// notice pulls the replacement profile immediately instead of waiting
+	// for the periodic sync (default interval 5 min). An unchanged account
+	// (a live profile already existed) publishes nothing: the seq cursor
+	// did not move, so no notice is owed.
+	if created {
+		h.hub.Publish(accountID, Event{Event: EventUserDataChanged, Seq: resp.Cursor})
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

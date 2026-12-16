@@ -129,11 +129,19 @@ func TestEnsureFirstProfileIsIdempotentAndNeverFamily(t *testing.T) {
 	ctx := context.Background()
 	account := newUUID()
 
-	if err := EnsureFirstProfile(ctx, testPool, account); err != nil {
+	created, err := EnsureFirstProfile(ctx, testPool, account)
+	if err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
-	if err := EnsureFirstProfile(ctx, testPool, account); err != nil {
+	if !created {
+		t.Fatal("first ensure created = false, want true (fresh account)")
+	}
+	created, err = EnsureFirstProfile(ctx, testPool, account)
+	if err != nil {
 		t.Fatalf("repeat ensure: %v", err)
+	}
+	if created {
+		t.Fatal("repeat ensure created = true, want false (a live profile exists)")
 	}
 
 	var count int
@@ -183,19 +191,34 @@ func TestEnsureFirstProfileConcurrent(t *testing.T) {
 
 	const callers = 8
 	var wg sync.WaitGroup
-	errs := make([]error, callers)
+	type ensureResult struct {
+		created bool
+		err     error
+	}
+	results := make([]ensureResult, callers)
 	for i := 0; i < callers; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = EnsureFirstProfile(ctx, testPool, account)
+			created, err := EnsureFirstProfile(ctx, testPool, account)
+			results[i] = ensureResult{created: created, err: err}
 		}(i)
 	}
 	wg.Wait()
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("concurrent ensure %d: %v", i, err)
+	// Exactly ONE caller created the profile: the created flag is the
+	// creation signal handleBootstrap turns into a userdata.changed notice,
+	// so it must never fire twice (nor zero times) for one account.
+	var createdCount int
+	for i, res := range results {
+		if res.err != nil {
+			t.Fatalf("concurrent ensure %d: %v", i, res.err)
 		}
+		if res.created {
+			createdCount++
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("concurrent ensure creators = %d, want exactly 1 (advisory lock serializes creation)", createdCount)
 	}
 
 	var count int
@@ -217,9 +240,12 @@ func TestBootstrapCreatesFirstProfile(t *testing.T) {
 	svc := newSvc(t)
 	account := newUUID()
 
-	resp, err := svc.Bootstrap(ctx, account)
+	resp, created, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatalf("bootstrap: %v", err)
+	}
+	if !created {
+		t.Fatal("bootstrap created = false, want true (fresh account: the first profile was created)")
 	}
 
 	// Snapshot map: exactly one profile row - the first profile.
@@ -295,12 +321,19 @@ func TestBootstrapFirstProfileIdempotent(t *testing.T) {
 		svc := newSvc(t)
 		account := newUUID()
 
-		if _, err := svc.Bootstrap(ctx, account); err != nil {
+		_, created, err := svc.Bootstrap(ctx, account)
+		if err != nil {
 			t.Fatalf("first bootstrap: %v", err)
 		}
-		resp, err := svc.Bootstrap(ctx, account)
+		if !created {
+			t.Fatal("first bootstrap created = false, want true")
+		}
+		resp, created, err := svc.Bootstrap(ctx, account)
 		if err != nil {
 			t.Fatalf("second bootstrap: %v", err)
+		}
+		if created {
+			t.Fatal("second bootstrap created = true, want false (profile exists, nothing created)")
 		}
 		rows := resp.Snapshot["profiles"]
 		if len(rows) != 1 {
@@ -324,9 +357,12 @@ func TestBootstrapFirstProfileIdempotent(t *testing.T) {
 		account := newUUID()
 		seedProfile(t, svc, account, map[string]any{"name": "Kids Room"})
 
-		resp, err := svc.Bootstrap(ctx, account)
+		resp, created, err := svc.Bootstrap(ctx, account)
 		if err != nil {
 			t.Fatalf("bootstrap: %v", err)
+		}
+		if created {
+			t.Fatal("bootstrap created = true, want false (a live profile already exists)")
 		}
 		rows := resp.Snapshot["profiles"]
 		if len(rows) != 1 {
@@ -355,9 +391,12 @@ func TestBootstrapFirstProfileIdempotent(t *testing.T) {
 			account, gone)
 		mustExec(t, `INSERT INTO sync_seq (account_id, last_seq) VALUES ($1, 1)`, account)
 
-		resp, err := svc.Bootstrap(ctx, account)
+		resp, created, err := svc.Bootstrap(ctx, account)
 		if err != nil {
 			t.Fatalf("bootstrap: %v", err)
+		}
+		if !created {
+			t.Fatal("bootstrap created = false, want true (the only profile was tombstoned: recreated)")
 		}
 		// Snapshot carries BOTH rows: the tombstone AND the recreated first
 		// profile (the zero-live-profiles condition counts live rows only).

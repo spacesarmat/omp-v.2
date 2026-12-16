@@ -366,7 +366,7 @@ func TestBootstrapSnapshotLatestPerKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bs, err := svc.Bootstrap(ctx, account)
+	bs, _, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1196,7 +1196,7 @@ func TestBootstrapTorrentRowsCarrySeq(t *testing.T) {
 		t.Fatalf("push results = %+v, want both applied", resp.Results)
 	}
 
-	bs, err := svc.Bootstrap(ctx, account)
+	bs, _, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1418,7 +1418,7 @@ func TestProfileDeletionWipesProgressHistory(t *testing.T) {
 	// tombstoned, so the bootstrap guarantee recreates one (the
 	// zero-live-profiles condition counts live rows only). Identify the
 	// tombstone by profileId, not by position.
-	bs, err := svc.Bootstrap(ctx, account)
+	bs, _, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatal(err)
 	}

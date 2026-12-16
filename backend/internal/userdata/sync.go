@@ -1443,6 +1443,24 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		}
 	}
 
+	// Spec rule 16 / ADR-020 rule 13 (CodeRabbit PR #51): committing a
+	// profile REVIVAL, in the SAME transaction and before the op is cached
+	// as applied, resurrects exactly the rows the profile's deletion cascade
+	// tombstoned (cascade_deleted_by = the revived profile): every such
+	// tombstone becomes live again at a fresh seq with the marker cleared.
+	// The gate is op.Revive, NOT isDelete (the revival branch above forces
+	// isDelete = false); idempotent replays never reach here (the sync_ops
+	// cache returns first), so the restore happens exactly once per revival.
+	// Rows purged before the revival no longer exist and are not restored;
+	// tombstones from earlier individual deletions carry no marker and stay
+	// deleted; progress/history are not touched (physically purged - the
+	// rule 16 privacy exception).
+	if spec.entity == "profile" && op.Revive != nil && *op.Revive {
+		if err := cascadeRestoreMarkedRows(ctx, tx, accountID, owner); err != nil {
+			return PushResultItem{}, false, err
+		}
+	}
+
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO sync_ops (account_id, op_id, applied_seq) VALUES ($1, $2, $3)`,
 		accountID, op.OpID, seq); err != nil {
@@ -1463,17 +1481,22 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 // resurrect exactly the rows this cascade stamps - and no earlier individual
 // deletions. Each tombstone is a fresh revision (its own seq from the
 // per-account sync sequence), so pull delivers it; the deleted profile's id
-// is stamped as cascade_deleted_by (migration 0005), the marker a revival
-// binds to. Wire exposure of the marker and the revival cascade itself are
-// registered follow-ups.
+// is stamped as cascade_deleted_by (migration 0005), the marker the revival
+// cascade binds to (cascadeRestoreMarkedRows). Wire exposure of the marker
+// stays a registered follow-up.
 func cascadeProfileDelete(ctx context.Context, tx pgx.Tx, accountID, profileID uuid.UUID) error {
 	// user_list_items owns no profile_id (schema 0002): ownership follows the
-	// parent list. The profile's LIVE list ids are collected BEFORE the lists
-	// themselves are tombstoned below.
+	// parent list. ALL of the profile's list ids are collected BEFORE the
+	// lists themselves are tombstoned below - DELETED ones included: an
+	// individual list delete tombstones only the list row and leaves its
+	// items live (Greptile PR #51 P1), so filtering the collection by
+	// deleted = false would let those live items escape the cascade. The
+	// item updates keep their own deleted = false filter (cascadeTombstoneLiveRows),
+	// so item tombstones stamped earlier are never re-stamped.
 	var liveLists []uuid.UUID
 	rows, err := tx.Query(ctx,
 		`SELECT list_id FROM user_lists
-		 WHERE account_id = $1 AND profile_id = $2 AND deleted = false`,
+		 WHERE account_id = $1 AND profile_id = $2`,
 		accountID, profileID)
 	if err != nil {
 		return err
@@ -1586,6 +1609,115 @@ func cascadeTombstoneLiveRows(ctx context.Context, tx pgx.Tx, accountID, profile
 		query := fmt.Sprintf(
 			"UPDATE %s SET deleted = true, seq = $%d, cascade_deleted_by = $%d WHERE %s AND %s AND deleted = false",
 			table, len(args)-1, len(args), whereSQL, strings.Join(keyConds, " AND "))
+		if _, err := tx.Exec(ctx, query, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cascadeRestoreMarkedRows resurrects exactly the rows the profile's deletion
+// cascade tombstoned (spec rule 16 / ADR-020 rule 13, CodeRabbit PR #51):
+// every tombstone-capable table row stamped cascade_deleted_by = profileID
+// becomes live again at a fresh seq, and the marker is cleared - the
+// invariant is that cascade_deleted_by is non-NULL only on tombstones
+// AWAITING revival. Rows purged before the revival no longer exist and are
+// not restored; tombstones from earlier individual deletions carry no marker
+// and stay deleted; progress/history are not touched (physically purged -
+// the rule 16 privacy exception).
+func cascadeRestoreMarkedRows(ctx context.Context, tx pgx.Tx, accountID, profileID uuid.UUID) error {
+	// Profile-scoped tables: the marker alone selects this profile's cascade
+	// tombstones; the UPDATE scope keeps profile_id (in whereSQL) plus the
+	// row's full key, so it can never restore another profile's row.
+	scoped := []struct {
+		table string
+		keys  []string
+	}{
+		{"user_watchlist", []string{"media_type", "tmdb_id"}},
+		{"user_favorites", []string{"media_type", "tmdb_id"}},
+		{"user_ratings", []string{"media_type", "tmdb_id"}},
+		{"user_prefs", []string{"pref_key"}},
+		{"user_lists", []string{"list_id"}},
+	}
+	for _, t := range scoped {
+		if err := cascadeRestoreRows(ctx, tx, accountID, t.table,
+			"account_id = $1 AND profile_id = $2 AND cascade_deleted_by = $3",
+			[]any{accountID, profileID, profileID}, t.keys); err != nil {
+			return err
+		}
+	}
+	// List items: user_list_items owns no profile_id (schema 0002), but the
+	// delete cascade stamped the items directly, so the marker alone selects
+	// exactly this profile's cascade tombstones.
+	if err := cascadeRestoreRows(ctx, tx, accountID, "user_list_items",
+		"account_id = $1 AND cascade_deleted_by = $2",
+		[]any{accountID, profileID}, []string{"list_id", "media_type", "tmdb_id"}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// cascadeRestoreRows resurrects every marker-stamped tombstone of one table
+// selected by whereSQL (which carries the cascade_deleted_by filter): per
+// row it allocates a fresh seq, sets deleted = false and clears
+// cascade_deleted_by, matching by the full identity (whereSQL scope +
+// keyCols) so the UPDATE can never escape the selection. The deleted = true
+// filter keeps live rows untouched. The per-account advisory lock Push
+// holds serializes writers, so the selected set is stable within the
+// transaction.
+func cascadeRestoreRows(ctx context.Context, tx pgx.Tx, accountID uuid.UUID,
+	table, whereSQL string, whereArgs []any, keyCols []string) error {
+	rows, err := tx.Query(ctx,
+		fmt.Sprintf("SELECT %s FROM %s WHERE %s AND deleted = true",
+			strings.Join(keyCols, ", "), table, whereSQL),
+		whereArgs...)
+	if err != nil {
+		return err
+	}
+	var marked [][]any
+	for rows.Next() {
+		// Typed destinations: uuid keys decode as uuid.UUID and pass back as
+		// query arguments; text keys as string; tmdb_id (integer) as int32.
+		ptrs := make([]any, len(keyCols))
+		for i, col := range keyCols {
+			switch col {
+			case "list_id":
+				ptrs[i] = new(uuid.UUID)
+			case "tmdb_id":
+				ptrs[i] = new(int32)
+			default: // media_type, pref_key (text)
+				ptrs[i] = new(string)
+			}
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			rows.Close()
+			return err
+		}
+		vals := make([]any, len(ptrs))
+		for i, p := range ptrs {
+			vals[i] = deref(p)
+		}
+		marked = append(marked, vals)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, kv := range marked {
+		seq, err := nextSeqInTx(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		args := append(append([]any{}, whereArgs...), kv...)
+		keyConds := make([]string, len(keyCols))
+		for i, col := range keyCols {
+			keyConds[i] = fmt.Sprintf("%s = $%d", col, len(whereArgs)+i+1)
+		}
+		args = append(args, seq)
+		query := fmt.Sprintf(
+			"UPDATE %s SET deleted = false, seq = $%d, cascade_deleted_by = NULL WHERE %s AND %s AND deleted = true",
+			table, len(args), whereSQL, strings.Join(keyConds, " AND "))
 		if _, err := tx.Exec(ctx, query, args...); err != nil {
 			return err
 		}
@@ -1886,12 +2018,48 @@ func (s *Service) CurrentSeq(ctx context.Context, accountID uuid.UUID) (int64, e
 // the missing item forever). Before the snapshot, the account is guaranteed
 // its first personal profile («Мой профиль», plan task 4.5), so a fresh
 // account bootstraps into exactly one live profile.
-func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (BootstrapResponse, error) {
+//
+// The second return value reports whether this bootstrap CREATED the
+// account's first personal profile (CodeRabbit PR #51): handleBootstrap
+// publishes userdata.changed only in that case, so a device that consumed
+// the last-profile-deletion notice pulls the replacement instead of waiting
+// for the periodic sync (default interval 5 min).
+func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (BootstrapResponse, bool, error) {
+	// CodeRabbit PR #51: the first-profile guarantee must hold in the
+	// DELIVERED snapshot, not only after the ensure write. EnsureFirstProfile
+	// commits in its own transaction before the read-only snapshot, so a
+	// concurrent profile deletion can tombstone the just-created profile in
+	// that gap and the snapshot would carry only tombstones. Retry the
+	// ensure+snapshot pair a bounded number of times while the snapshot has
+	// no live profile; each attempt re-ensures (recreating the profile when
+	// it is missing again). The last result is returned as-is - the retry is
+	// best-effort against the race, not a hard guarantee against an
+	// adversarial concurrent deleter.
+	const maxAttempts = 3
+	var resp BootstrapResponse
+	var created bool
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var once bool
+		resp, once, err = s.bootstrapOnce(ctx, accountID)
+		created = created || once
+		if err != nil || snapshotHasLiveProfile(resp.Snapshot) {
+			return resp, created, err
+		}
+	}
+	return resp, created, err
+}
+
+// bootstrapOnce runs one ensure+snapshot pass: EnsureFirstProfile commits in
+// its own transaction, then the snapshot is read. It returns the snapshot
+// and whether THIS pass created the first profile.
+func (s *Service) bootstrapOnce(ctx context.Context, accountID uuid.UUID) (BootstrapResponse, bool, error) {
 	// Plan task 4.5: every account is guaranteed a first personal profile
 	// («Мой профиль») - idempotent, advisory-locked (service.go). The write
 	// lands in its own transaction before the read-only snapshot.
-	if err := EnsureFirstProfile(ctx, s.pool, accountID); err != nil {
-		return BootstrapResponse{}, err
+	created, err := EnsureFirstProfile(ctx, s.pool, accountID)
+	if err != nil {
+		return BootstrapResponse{}, false, err
 	}
 
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
@@ -1899,7 +2067,7 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 		AccessMode: pgx.ReadOnly,
 	})
 	if err != nil {
-		return BootstrapResponse{}, err
+		return BootstrapResponse{}, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -1924,13 +2092,13 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 			strings.Join(keyList, ", "), sel, spec.table, strings.Join(keyList, ", "))
 		rows, err := tx.Query(ctx, query, accountID)
 		if err != nil {
-			return BootstrapResponse{}, err
+			return BootstrapResponse{}, false, err
 		}
 		for rows.Next() {
 			change, err := scanRow(spec, rows)
 			if err != nil {
 				rows.Close()
-				return BootstrapResponse{}, err
+				return BootstrapResponse{}, false, err
 			}
 			row := change.Fields
 			if spec.entity == "torrent" || spec.entity == "torrentMediaLinks" {
@@ -1948,14 +2116,29 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return BootstrapResponse{}, err
+			return BootstrapResponse{}, false, err
 		}
 	}
 
 	var cursor, generation int64
 	_ = tx.QueryRow(ctx, `SELECT last_seq, wipe_generation FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor, &generation)
 	if err := tx.Commit(ctx); err != nil {
-		return BootstrapResponse{}, err
+		return BootstrapResponse{}, false, err
 	}
-	return BootstrapResponse{Snapshot: snapshot, Cursor: cursor, Generation: generation}, nil
+	return BootstrapResponse{Snapshot: snapshot, Cursor: cursor, Generation: generation}, created, nil
+}
+
+// snapshotHasLiveProfile reports whether a bootstrap snapshot carries at
+// least one LIVE profile row - the first-profile guarantee (plan task 4.5)
+// must hold in the DELIVERED snapshot, so Bootstrap retries while it does
+// not. reconstructFields always sets "deleted" on profile rows; a row whose
+// deleted value is missing or undecodable counts as live (fail-safe: the
+// retry loop never spins on a snapshot that is merely unreadable).
+func snapshotHasLiveProfile(snapshot map[string][]map[string]any) bool {
+	for _, row := range snapshot["profiles"] {
+		if d, ok := row["deleted"].(bool); !ok || !d {
+			return true
+		}
+	}
+	return false
 }
