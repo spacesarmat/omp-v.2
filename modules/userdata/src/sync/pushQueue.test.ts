@@ -1608,3 +1608,98 @@ describe('push queue NAME_TAKEN reconciliation hold (ADR-030 D2.3/D6.2a, phase 1
     expect(sim.revisionCount('profile', 'p1')).toBe(0);
   });
 });
+
+describe('push queue awaitingEpoch status channel (ADR-030 D6.2b, phase 1 Task 8)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+  let api: FakeSyncApi;
+  let now: number;
+  let idCounter: number;
+  const nowFn = (): number => now;
+  const randomId = (): string => `op-${(idCounter += 1)}`;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    now = 1000;
+    idCounter = 0;
+    store = new UserDataStore({ factory, now: nowFn, randomId });
+    await store.init('acc1');
+    api = createFakeApi();
+  });
+
+  function push(): ReturnType<typeof pushPending> {
+    return pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+  }
+
+  async function seedEpochlessProgress(): Promise<void> {
+    // The profile row exists, but its dataEpoch has not arrived yet.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+    });
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+    });
+  }
+
+  it('epoch-less progress op -> opId in awaitingEpoch; op NOT sent; no hold', async () => {
+    await seedEpochlessProgress();
+
+    const outcome = await push();
+
+    expect(outcome.awaitingEpoch).toEqual(['op-1']);
+    expect(outcome.pushed).toBe(0);
+    expect(outcome.held).toEqual([]);
+    expect(api.pushCalls).toHaveLength(0);
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+  });
+
+  it('epoch appears -> op is stamped, sent, and NO LONGER in awaitingEpoch', async () => {
+    await seedEpochlessProgress();
+    expect((await push()).awaitingEpoch).toEqual(['op-1']);
+
+    // Sync delivers the profile with its dataEpoch.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      dataEpoch: 'epoch-1',
+      createdAt: 1,
+    });
+    api.respondWith = (req) => allApplied(req, 5);
+
+    const outcome = await push();
+
+    expect(outcome.awaitingEpoch).toEqual([]);
+    expect(outcome.applied).toEqual(['op-1']);
+    expect(api.pushCalls).toHaveLength(1);
+    expect(api.pushCalls[0]!.ops[0]!.profileDataEpoch).toBe('epoch-1');
+  });
+
+  it('held op (consent) is NOT duplicated into awaitingEpoch (its channel is held)', async () => {
+    await seedEpochlessProgress();
+    await store.updateOutboxOp('op-1', { hold: 'consent' });
+
+    const outcome = await push();
+
+    expect(outcome.awaitingEpoch).toEqual([]);
+    expect(outcome.held).toEqual([]); // pre-existing holds are not re-reported
+    expect(api.pushCalls).toHaveLength(0);
+  });
+});

@@ -93,6 +93,13 @@ export interface PushOutcome {
   deferred: string[];
   /** Ops put on a durable hold, waiting for an explicit resolution. */
   held: Array<{ opId: string; hold: OpHold }>;
+  /**
+   * Epoch-scoped ops (progress/history) that CANNOT be sent because the
+   * profile's dataEpoch is unknown: a user-visible status channel - silent
+   * infinite waiting is not acceptable (ADR-030 D6.2b). Held ops are NOT
+   * duplicated here (their channel is `held`).
+   */
+  awaitingEpoch: string[];
   /** Pre-recovery stale-epoch ops dropped against confirmed tombstones. */
   staleDropped: string[];
   /** Ops removed after a plain rejection (reason logged persistently). */
@@ -117,6 +124,7 @@ function emptyOutcome(): PushOutcome {
     conflicts: [],
     deferred: [],
     held: [],
+    awaitingEpoch: [],
     staleDropped: [],
     rejected: [],
     unanswered: [],
@@ -323,6 +331,14 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   // created by the generation check are reported on EVERY outcome path
   // below, including an empty batch and a network failure.
   const stampHolds = await stampAwaitingProfileEpochs(store, all);
+  // ADR-030 D6.2b: epoch-blocked ops get a VISIBLE status channel - silent
+  // infinite waiting is not acceptable. Computed AFTER stamping: an op
+  // stamped in this round goes on the wire (it is not awaiting). Push
+  // behavior is unchanged (isPushable already filters); held ops are not
+  // duplicated here (their channel is `held`).
+  const awaitingEpoch = all
+    .filter((op) => op.hold === undefined && awaitingProfileEpoch(op))
+    .map((op) => op.opId);
   const batch = all
     .filter((op) => isPushable(op, nowMs))
     .sort(byQueueOrder)
@@ -330,6 +346,7 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   if (batch.length === 0) {
     const outcome = emptyOutcome();
     outcome.held.push(...stampHolds);
+    outcome.awaitingEpoch = awaitingEpoch;
     return outcome;
   }
 
@@ -355,6 +372,7 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       outcome.pushed = ops.length;
       outcome.resyncRequired = true;
       outcome.held.push(...stampHolds);
+      outcome.awaitingEpoch = awaitingEpoch;
       return outcome;
     }
     // Network/transport failure: every sent op stays; attempts++ and the
@@ -371,12 +389,14 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
     outcome.pushed = ops.length;
     outcome.networkError = true;
     outcome.held.push(...stampHolds);
+    outcome.awaitingEpoch = awaitingEpoch;
     return outcome;
   }
 
   const outcome = emptyOutcome();
   outcome.pushed = ops.length;
   outcome.held.push(...stampHolds);
+  outcome.awaitingEpoch = awaitingEpoch;
   const results = new Map<string, PushResultItem>();
   for (const item of response.results) {
     results.set(item.opId, item);
