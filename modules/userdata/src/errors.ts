@@ -29,7 +29,30 @@ export type UserDataErrorCode =
    * so account A's changes can never land in account B's database
    * (CodeRabbit Major security, PR #41).
    */
-  | 'ACCOUNT_REBOUND';
+  | 'ACCOUNT_REBOUND'
+  /**
+   * A reconciliation resolve was requested while no reconciliation is pending
+   * (race or caller error; codes are stable for the UI/telemetry).
+   */
+  | 'RECONCILIATION_NOT_PENDING'
+  /**
+   * The pending reconciliation changed (consumed or replaced by another
+   * decision) between the resolve call's initial read and its write
+   * transaction (Greptile P1 / CodeRabbit Major, PR #55): the caller must
+   * re-read the context and ask the user again - the stale decision is
+   * rejected BEFORE any mutation.
+   */
+  | 'RECONCILIATION_STALE'
+  /**
+   * The map decision's local source profile turned out to be SERVER-
+   * CONFIRMED (its dataEpoch arrived) before the mapping transaction ran
+   * (CodeRabbit Major, PR #55): a successful sibling profile write created
+   * this UUID server-side, so the creation-only mapping is invalid - it
+   * would delete the local row of a profile that is live server-side. The
+   * pending record stays in place; the caller must re-read the context
+   * (the profile is no longer a creation-only candidate).
+   */
+  | 'RECONCILIATION_SUPERSEDED';
 
 export class UserDataError extends Error {
   readonly code: UserDataErrorCode;

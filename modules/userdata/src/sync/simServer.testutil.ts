@@ -13,6 +13,10 @@
  *   current revision seq -> conflict with the server state;
  * - family profile ops are rejected (PROFILE_FAMILY_READONLY): the family
  *   screen is virtual and never stores data («Профили и семейный экран»);
+ * - profile name uniqueness (the real backend's case-insensitive check,
+ *   sync.go): a non-delete profile op whose name collides with a DIFFERENT
+ *   live profile is rejected PROFILE_NAME_TAKEN; the first applied revision
+ *   of a profile is stamped with a server-assigned `dataEpoch` (rule 16);
  * - tombstone protection and revival (rules 11-13): a write op against a
  *   current tombstone without `revive: true` -> rejected TOMBSTONED; a
  *   revive op is applied only when its `baseSeq` equals the current
@@ -52,9 +56,9 @@
  * Not simulated (out of scope; follow-ups are logged in the task ledger):
  * retained_seq gating (full_resync_required), GENERIC rule-7 enforcement
  * (ENTITY_NOT_FOUND for update-to-nonexistent, create-if-absent conflict
- * for non-torrent entities), consent gates (rule 15), data epochs
- * (rule 16), rate limits, same-device revival send-gating (rule 13),
- * hide-op ordering (rule 14).
+ * for non-torrent entities), consent gates (rule 15), data-epoch semantics
+ * beyond the profile-creation stamp (rule 16), rate limits, same-device
+ * revival send-gating (rule 13), hide-op ordering (rule 14).
  *
  * TEST UTILITY: excluded from the package build (tsconfig exclude).
  */
@@ -89,6 +93,9 @@ const FAMILY_REJECTION = 'PROFILE_FAMILY_READONLY';
 const TOMBSTONED_REJECTION = 'TOMBSTONED';
 const STALE_REVIVAL_REJECTION = 'STALE_REVIVAL';
 const METADATA_MISMATCH_CONFLICT = 'TORRENT_METADATA_MISMATCH';
+/** Case-insensitive profile name uniqueness (the real backend enforces it;
+ * ADR-030 D2.3 reconciliation tests rely on this rejection). */
+const NAME_TAKEN_REJECTION = 'PROFILE_NAME_TAKEN';
 
 /** Entities whose live rows receive cascade tombstones on profile delete. */
 const CASCADE_ENTITIES: ReadonlySet<OutboxEntity> = new Set<OutboxEntity>([
@@ -125,6 +132,18 @@ export class SyncServerSim implements SyncApi {
   #logs = new Map<string, EntityLog>();
   /** opId -> first result (rule 2 idempotence cache). */
   #opResults = new Map<string, PushResultItem>();
+  /** Device ids accepted by the gate when rejectUnknownDevice is on (ADR-030 D5.2). */
+  readonly registeredDevices = new Set<string>();
+  readonly #rejectUnknownDevice: boolean;
+
+  constructor(opts: { rejectUnknownDevice?: boolean } = {}) {
+    this.#rejectUnknownDevice = opts.rejectUnknownDevice ?? false;
+  }
+
+  /** Registers a device id so gated pushes from it are accepted (phase 3 flow). */
+  registerDevice(id: string): void {
+    this.registeredDevices.add(id);
+  }
 
   pushCalls = 0;
   pullCalls = 0;
@@ -151,6 +170,20 @@ export class SyncServerSim implements SyncApi {
 
   async push(req: PushRequest): Promise<PushResponse> {
     this.pushCalls += 1;
+    // ADR-030 D5.2 (test gate): an unregistered device is rejected with
+    // DEVICE_UNKNOWN. Deliberately NOT cached in #opResults - the rejection
+    // commits nothing, so after registerDevice a retry re-evaluates freshly
+    // (rule 2 idempotence covers committed results only).
+    if (this.#rejectUnknownDevice && !this.registeredDevices.has(req.deviceId)) {
+      return {
+        results: req.ops.map((op) => ({
+          opId: op.opId,
+          status: 'rejected' as const,
+          code: 'DEVICE_UNKNOWN',
+        })),
+        cursor: this.#seq,
+      };
+    }
     const results: PushResultItem[] = [];
     for (const op of req.ops) {
       const cached = this.#opResults.get(op.opId);
@@ -227,6 +260,54 @@ export class SyncServerSim implements SyncApi {
       return { opId: op.opId, status: 'rejected', code: FAMILY_REJECTION };
     }
 
+    // Case-insensitive profile name uniqueness (the real backend enforces it;
+    // ADR-030 D2.3): a NON-delete profile op whose name collides with a
+    // DIFFERENT live server profile is rejected. The client holds the
+    // default profile's creation op for explicit reconciliation instead of
+    // dropping it silently.
+    //
+    // ORDER (CodeRabbit Minor, PR #55): on the main path this check runs
+    // AFTER the rule-3 stale-revision guard below, mirroring the real backend
+    // (sync.go: a stale baseSeq is answered with the revision conflict FIRST,
+    // and only a valid write reaches the uniqueness gate). Otherwise a
+    // simulated client would enter the rejection/reconciliation path on an op
+    // that production answers as a conflict.
+    //
+    // REVIVAL (Greptile P2, PR #55): a revival makes the row LIVE, and the
+    // backend's profile validation applies name uniqueness to EVERY op that
+    // makes a row live - a revive included (validateProfileCommit, sync.go).
+    // The revival branch therefore calls this check with effectiveDeleted=false
+    // BEFORE committing, so a revival whose name another live profile took is
+    // rejected instead of storing two live profiles with one name.
+    //
+    // `effectiveDeleted` is the op's EFFECTIVE delete state at the call site:
+    // isDelete on the main path, false on the revival branch (the revive
+    // forces deleted=false on the committed revision).
+    const checkNameUniqueness = (
+      effectiveDeleted: boolean,
+    ): PushResultItem | undefined => {
+      if (op.entity === 'profile' && !effectiveDeleted) {
+        const name = String(op.fields['name'] ?? '').toLowerCase();
+        const profileId = String(op.fields['profileId'] ?? op.entityKey);
+        for (const log of this.#logs.values()) {
+          if (log.entity !== 'profile') {
+            continue;
+          }
+          const live = log.revisions[log.revisions.length - 1];
+          if (live === undefined || live.deleted) {
+            continue;
+          }
+          if (String(live.fields['profileId'] ?? '') === profileId) {
+            continue;
+          }
+          if (String(live.fields['name'] ?? '').toLowerCase() === name) {
+            return { opId: op.opId, status: 'rejected', code: NAME_TAKEN_REJECTION };
+          }
+        }
+      }
+      return undefined;
+    };
+
     const logKey = this.#logKey(op.entity, op.entityKey);
     let log = this.#logs.get(logKey);
     if (log === undefined) {
@@ -242,6 +323,15 @@ export class SyncServerSim implements SyncApi {
     if (current !== undefined && current.deleted) {
       if (op.revive === true) {
         if (op.baseSeq !== undefined && op.baseSeq === current.seq) {
+          // A revival makes the row LIVE: the backend's name-uniqueness gate
+          // applies here too (validateProfileCommit covers every op that
+          // makes a row live, revive included), so a revival whose name
+          // another live profile took is rejected BEFORE any commit
+          // (Greptile P2, PR #55).
+          const nameTaken = checkNameUniqueness(false);
+          if (nameTaken !== undefined) {
+            return nameTaken;
+          }
           return this.#commitRevision(log, { ...op.fields, deleted: false }, false, op.opId);
         }
         return { opId: op.opId, status: 'rejected', code: STALE_REVIVAL_REJECTION };
@@ -305,6 +395,13 @@ export class SyncServerSim implements SyncApi {
       };
     }
 
+    // Name uniqueness gate: only a VALID (non-stale, non-tombstoned) write
+    // reaches it (CodeRabbit Minor, PR #55; production order sync.go).
+    const nameTaken = checkNameUniqueness(isDelete);
+    if (nameTaken !== undefined) {
+      return nameTaken;
+    }
+
     // The client-only ack marker is never persisted server-side (the real
     // backend's upsert writes spec fields only): strip it so delivered
     // revisions match the real wire shape. Same for the client-only torrent
@@ -326,12 +423,28 @@ export class SyncServerSim implements SyncApi {
     if (op.entity === 'torrent' && !isDelete && !isAck && op.revive !== true && current !== undefined) {
       committedFields['metadataConflict'] = current.fields['metadataConflict'] ?? false;
     }
-    const result = this.#commitRevision(
-      log,
-      op.entity === 'torrent' ? committedFields : op.fields,
-      isDelete,
-      op.opId,
-    );
+    // Server-assigned dataEpoch (spec rule 16; ADR-030 phase 1): the sim
+    // stamps the FIRST applied revision of a profile that carries none, so a
+    // pulled profile is server-confirmed (reconciliation candidates require
+    // dataEpoch). A client-provided dataEpoch (existing tests seed one) is
+    // preserved - the addition is purely additive.
+    //
+    // Carry-forward (CodeRabbit Minor, PR #55): a live-profile UPDATE whose
+    // payload carries no epoch (e.g. a rename queued before the creating
+    // device pulled its epoch) must not strip the server-assigned epoch -
+    // production preserves data_epoch on an update (sync.go). Without this,
+    // a bootstrapping peer would see an epoch-less profile and could not
+    // select it for reconciliation.
+    const commitFields = op.entity === 'torrent' ? committedFields : { ...op.fields };
+    if (op.entity === 'profile' && !isDelete && commitFields['dataEpoch'] === undefined) {
+      const carried = current?.fields['dataEpoch'];
+      if (typeof carried === 'string' && carried !== '') {
+        commitFields['dataEpoch'] = carried;
+      } else if (current === undefined) {
+        commitFields['dataEpoch'] = `epoch-${op.entityKey}`;
+      }
+    }
+    const result = this.#commitRevision(log, commitFields, isDelete, op.opId);
     if (op.entity === 'profile' && isDelete) {
       // Rule 16: profile delete cascade.
       this.#cascadeProfileDelete(String(op.fields['profileId'] ?? op.entityKey));

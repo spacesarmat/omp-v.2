@@ -9,8 +9,8 @@ tags: [backend, userdata, sync, pairing]
 
 Спецификация домена пользовательских данных и синхронизации. Решения:
 ADR-016 (device store), ADR-017 (sync protocol), ADR-019 (torrent dedup),
-ADR-020 (profiles), ADR-021 (QR pairing). Интеграция TorrServer:
-`07-Integrations/TorrServer Integration.md`.
+ADR-020 (profiles), ADR-021 (QR pairing), ADR-030 (offline-first identity).
+Интеграция TorrServer: `07-Integrations/TorrServer Integration.md`.
 
 ## Назначение
 
@@ -143,6 +143,92 @@ QR (ADR-021).
   профиль, сервер публикует `userdata.changed` - устройство, уже получившее
   уведомление об удалении последнего профиля, сразу подтягивает замещающий
   профиль вместо ожидания плановой синхронизации.
+
+## Клиентская identity-модель (ADR-030, фаза 1)
+
+Фаза 1 реализована в клиентском модуле `modules/userdata` (offline-first
+identity и reconciliation). Backend-фазы 2-3 ADR-030 (серверная регистрация
+устройств, scope device token) - следующие фазы.
+
+- UUIDv7 (`src/uuid.ts`): id сущностей (профили, устройства) по RFC 9562 -
+  48-бит timestamp + 74-битный счётчик, засеваемый CSPRNG-байтами при каждом
+  reseed (новая миллисекунда и переполнение счётчика); внутри миллисекунды
+  монотонность даёт инкремент счётчика. Два независимых генератора в одну
+  миллисекунду не коллидируют, id не являются функцией только настенных
+  часов; состояние генератора фиксируется только после успешного
+  randomSource (fail-closed). CSPRNG обязателен: без
+  `crypto.getRandomValues` генерация запрещена, `Math.random` не
+  используется никогда. `opId` outbox-операций остаются UUIDv4.
+- Первый профиль: `ensureFirstProfile` пишет `defaultProfileId` в той же
+  записи, что создаёт профиль и его op создания, - очередь создания не
+  остаётся без маркера по умолчанию (нет gap между двумя записями).
+- Push-очередь (`src/sync/pushQueue.ts`): durable holds - `consent`,
+  `staleEpoch`, `revivalConflict`, `deviceUnknown` (ожидает регистрации
+  устройства, D5.2/F4), `reconciliation` (ожидает явного map/rename
+  решения). Каналы статуса результата push: `held`, `rejected`,
+  `awaitingEpoch` (эпоха профиля ещё не известна: op'ы progress/history без
+  штампа И profile-dependent op'ы - watchlist/favorites/ratings/lists/prefs
+  - под профилем с неподтверждённой эпохой) и `recoveryBlocked`
+  (эпоха уже известна, но штампование заблокировано маркером восстановления
+  - нужно явное решение keep/discard, а не ожидание эпохи, которая уже
+  пришла).
+- Profile-dependent gate (CodeRabbit Major, PR #55): rejected создание
+  дефолтного профиля отвечает сервер PER-OP, поэтому profile-dependent
+  op'ы (watchlist/favorites/ratings/lists/prefs - записи, которые сервер
+  принимает без эпохи профиля) НЕ уходят на wire, пока строка профиля
+  существует локально, не tombstoned и её `dataEpoch` не подтверждён:
+  иначе такой op был бы закоммичен сервером под локальным UUID и
+  подтверждён локально - reconciliation (map) больше не смог бы его
+  ре-ключить. Op'ы остаются в outbox нетронутыми (без bump attempts) и
+  видны через канал `awaitingEpoch`; отсутствующая или tombstoned строка
+  профиля НЕ гейтится (op'ы под неизвестным profileId reconciliation
+  никогда не ре-ключит, а delete-op'ы удалённого профиля должны дойти до
+  сервера).
+- Epoch-штампование: progress/history op'ы не уходят на wire без
+  `profileDataEpoch` профиля; op'ы с уже установленным hold не
+  пересматриваются штампованием - регистрационный гейт переживает
+  восстановление эпохи, проверка поколения (`staleEpoch`) выполняется после
+  release hold и до отправки. При map переехавшие epoch-less строки
+  progress/history штампуются живой эпохой цели в той же транзакции
+  (CodeRabbit Major, PR #55): без штампа поздний live-wipe маркер ПРОПУСКАЛ
+  бы epoch-less строку (`isStaleRowEpoch` хранит строки без эпохи), пока
+  идентичная активность под эпохой цели удалялась бы - выжившая строка
+  противоречила бы серверу. Существующие эпохи сохраняются; строки,
+  выигранные сервером (branch server-wins), не трогаются.
+- Reconciliation (D2.3/D6.2a, ADR-020 §16): `PROFILE_NAME_TAKEN` на op
+  создания дефолтного профиля, создание которого не подтверждено сервером
+  (нет `dataEpoch`), ставит op в hold `reconciliation` и пишет pending-запись
+  ОДНОЙ транзакцией с повторной проверкой op'а (конкурентный ack не
+  оставляет висящий hold и фантомный pending). Sibling-исключение (CodeRabbit
+  Major, PR #55): queued sibling profile op того же UUID с результатом
+  `applied`/`conflict` в том же батче доказывает существование UUID на
+  сервере - rejected создание тогда является ПРАВКОЙ подтверждённого
+  профиля, а не creation-only коллизией, и идёт обычным путём reject (без
+  hold/pending). Решение map/rename
+  применяется в одной write-транзакции: pending перечитывается внутри
+  транзакции (конкурентное решение -> `RECONCILIATION_STALE`); цель map
+  перечитывается в транзакции (tombstone/нет эпохи -> `PROFILE_NOT_FOUND`,
+  данные не двигаются); смена `familyVisible` цели после подтверждения ->
+  результат `confirmation-required` (нужно свежее подтверждение). Правка
+  подтверждённого сервером профиля (например, офлайн-rename на занятое имя)
+  идёт обычным путём reject - map не может удалить профиль, который всё ещё
+  существует на сервере. Источник (локальный дефолтный профиль)
+  перечитывается внутри транзакции map И rename (CodeRabbit Major, PR #55,
+  TOCTOU): `deleteProfile` коммитит tombstone + deletion op НЕ очищая
+  pending, поэтому удаление может прийти между readonly-чтением и
+  транзакцией - tombstoned/отсутствующий источник отклоняет решение
+  (`PROFILE_NOT_FOUND`) до любой мутации, его deletion op выживает (rename
+  строит строку из ЖИВОЙ строки внутри транзакции, не из pre-tx снимка).
+  Источник, ставший серверно-подтверждённым (есть `dataEpoch` - успешная
+  sibling-запись создала этот UUID на сервере), отклоняет MAP
+  (`RECONCILIATION_SUPERSEDED`): creation-only маппинг больше не применим,
+  pending остаётся на месте для исправленного решения; RENAME
+  подтверждённого профиля - обычная update-flow (отклонение осиротило бы
+  pending).
+- Симулятор сервера для тестов (`src/sync/simServer.testutil.ts`) зеркалит
+  production-порядок: stale-revision guard ДО name-uniqueness гейта;
+  name-uniqueness применяется и к revival (любой op, делающий запись
+  живой); update живого профиля сохраняет назначенную сервером `dataEpoch`.
 
 ## Дубликаты торрентов
 
@@ -1041,7 +1127,7 @@ bootstrap доставляют её в `fields` каждой строки (вк�
 
 ## Related Documents
 
-- ADR-016, ADR-017, ADR-019, ADR-020, ADR-021, ADR-029
+- ADR-016, ADR-017, ADR-019, ADR-020, ADR-021, ADR-029, ADR-030
 - `07-Integrations/TorrServer Integration.md`
 - `15-Research/TorrServer Integration.md`
 - `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`

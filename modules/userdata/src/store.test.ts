@@ -1,5 +1,5 @@
 import { IDBFactory } from 'fake-indexeddb';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   mergePendingTombstoneCleanupInTx,
   readGenerationInTx,
@@ -680,5 +680,106 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
     await txDone(tx);
 
     expect((await store.getSyncState()).appliedWipeEpochs).toEqual({ p1: '2', p2: '3' });
+  });
+});
+
+describe('UserDataStore entity ids (ADR-030 D4.1, phase 1 Task 2)', () => {
+  const UUID7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it('nextEntityId returns the injected uuidProvider value', () => {
+    const store = new UserDataStore({
+      factory: new IDBFactory(),
+      uuidProvider: () => 'fixed-v7',
+    });
+    expect(store.nextEntityId()).toBe('fixed-v7');
+  });
+
+  it('default entity ids are UUIDv7', () => {
+    const store = new UserDataStore({ factory: new IDBFactory() });
+    expect(store.nextEntityId()).toMatch(UUID7_RE);
+  });
+
+  it('default entity ids fail closed without a CSPRNG', async () => {
+    // defaultUuid7() memoizes its generator, so a fresh module registry is
+    // required to observe the fail-closed path after another test cached it.
+    vi.resetModules();
+    vi.stubGlobal('crypto', undefined);
+    try {
+      const mod = await import('./store.js');
+      const store = new mod.UserDataStore({ factory: new IDBFactory() });
+      try {
+        store.nextEntityId();
+        throw new Error('expected nextEntityId to throw');
+      } catch (e) {
+        expect((e as Error).name).toBe('UserDataError');
+        expect((e as { code?: string }).code).toBe('INVALID_INPUT');
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it('entity ids never use Math.random', () => {
+    const spy = vi.spyOn(Math, 'random').mockImplementation(() => {
+      throw new Error('Math.random must not be used');
+    });
+    try {
+      const store = new UserDataStore({ factory: new IDBFactory() });
+      expect(store.nextEntityId()).toMatch(UUID7_RE);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('device UUID (ADR-030 D3.1, phase 1 Task 3)', () => {
+  const UUID7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it('ensureDeviceId generates a v7 id, persists it and is idempotent', async () => {
+    const factory = new IDBFactory();
+    const store = new UserDataStore({ factory });
+    await store.init('acc1');
+    const first = await store.ensureDeviceId();
+    expect(first).toMatch(UUID7_RE);
+    expect(await store.ensureDeviceId()).toBe(first);
+    const reopened = new UserDataStore({ factory });
+    await reopened.init('acc1');
+    expect(await reopened.ensureDeviceId()).toBe(first);
+  });
+
+  it('ensureDeviceId fails closed without a CSPRNG and writes nothing to meta', async () => {
+    // Fresh module registry: defaultUuid7() memoizes its generator (see Task 2 tests).
+    vi.resetModules();
+    vi.stubGlobal('crypto', undefined);
+    try {
+      const mod = await import('./store.js');
+      const store = new mod.UserDataStore({ factory: new IDBFactory() });
+      await store.init('acc1');
+      await store.ensureDeviceId().then(
+        () => {
+          throw new Error('expected ensureDeviceId to reject');
+        },
+        (e: unknown) => {
+          expect((e as Error).name).toBe('UserDataError');
+          expect((e as { code?: string }).code).toBe('INVALID_INPUT');
+        },
+      );
+      const metaRows = await readAll<{ key: string; value: unknown }>(store.database, 'meta');
+      expect(metaRows.some((r) => r.key === 'deviceId')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it('device id never leaves the device: meta is not part of the export bundle', async () => {
+    const factory = new IDBFactory();
+    const store = new UserDataStore({ factory });
+    await store.init('acc1');
+    const deviceId = await store.ensureDeviceId();
+    const bundle = await store.exportAll();
+    expect(Object.keys(bundle.stores)).not.toContain('meta');
+    expect(JSON.stringify(bundle)).not.toContain(deviceId);
   });
 });

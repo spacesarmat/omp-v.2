@@ -18,7 +18,11 @@
 
 import type { UserDataDatabase } from './database.js';
 import { UserDataError } from './errors.js';
-import { putOpWithQueueOrder, type UserDataStore } from './store.js';
+import {
+  DEFAULT_PROFILE_META_KEY,
+  putOpWithQueueOrder,
+  type UserDataStore,
+} from './store.js';
 import { FAMILY_PROFILE_ID, type OutboxOp, type Profile } from './types.js';
 
 /** Name of the first personal profile created on first open (spec). */
@@ -186,10 +190,23 @@ export async function ensureFirstProfile(store: UserDataStore): Promise<Profile>
   const existing = await listProfiles(store);
   const first = existing[0];
   if (first !== undefined) {
+    // Self-heal for installations created before the meta key existed: stamp
+    // ONLY when the marker is undefined (never overwrite a marker pointing at
+    // another profile). The creation path stamps the marker atomically inside
+    // the creation tx instead (ADR-030 D2.3; Greptile/CodeRabbit PR #55).
+    if ((await store.getDefaultProfileId()) === undefined) {
+      await store.setDefaultProfileId(first.profileId);
+    }
     return first;
   }
+  // Creation path: the default marker is written in the SAME transaction as
+  // the profile row and its creation op, so no gap exists in which sync can
+  // see a queued first-profile creation without its marker. It also
+  // overwrites a stale marker left by a deleted sole profile (a marker at
+  // this point can only point at a tombstone: no live profile exists).
   return createProfileInternal(store, 'adult', FIRST_PROFILE_NAME, {
     setActive: true,
+    markDefault: true,
   });
 }
 
@@ -207,7 +224,7 @@ async function createProfileInternal(
   store: UserDataStore,
   kindInput: string,
   nameInput: string,
-  opts: { setActive: boolean },
+  opts: { setActive: boolean; markDefault?: boolean },
 ): Promise<Profile> {
   const db = store.database;
   const kind = validateKind(kindInput);
@@ -230,7 +247,7 @@ async function createProfileInternal(
 
   const now = Date.now();
   const profile: Profile = {
-    profileId: randomId(),
+    profileId: store.nextEntityId(),
     kind,
     name,
     familyVisible: kind === 'adult',
@@ -246,6 +263,14 @@ async function createProfileInternal(
   if (opts.setActive) {
     tx.objectStore('meta').put({
       key: ACTIVE_PROFILE_META_KEY,
+      value: profile.profileId,
+    });
+  }
+  if (opts.markDefault === true) {
+    // Device default marker (ADR-030 D2.3): written in the creation tx so
+    // the profile, its creation op and the marker commit atomically.
+    tx.objectStore('meta').put({
+      key: DEFAULT_PROFILE_META_KEY,
       value: profile.profileId,
     });
   }

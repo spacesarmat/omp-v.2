@@ -13,6 +13,7 @@
 
 import { openUserDataDatabase, type UserDataDatabase } from './database.js';
 import { UserDataError } from './errors.js';
+import { defaultUuid7 } from './uuid.js';
 import {
   exportAll as exportAllFn,
   importAll as importAllFn,
@@ -29,6 +30,7 @@ import {
   type OpHold,
   type OutboxOp,
   type OutboxOpInput,
+  type PendingReconciliation,
   type Profile,
   type Progress,
   type RejectedLogEntry,
@@ -45,7 +47,25 @@ const CURSOR_META_KEY = 'syncCursor';
  */
 const GENERATION_META_KEY = 'syncGeneration';
 const SYNC_STATE_META_KEY = 'syncState';
-const REJECTED_LOG_META_KEY = 'rejectedLog';
+export const REJECTED_LOG_META_KEY = 'rejectedLog';
+/**
+ * Device UUID (v7) record key in `meta` (ADR-030 D3.1): device-local, never
+ * synced or exported (`meta` is in DEVICE_LOCAL_STORES); the same UUID means
+ * the same logical device (ADR-030 D3.4).
+ */
+const DEVICE_ID_META_KEY = 'deviceId';
+/**
+ * Id of the device DEFAULT profile (ADR-030 D2.3): device-local meta, never
+ * synced or exported; stamped idempotently by ensureFirstProfile (self-heal
+ * for installations created before the key existed).
+ */
+export const DEFAULT_PROFILE_META_KEY = 'defaultProfileId';
+/**
+ * Pending default-profile reconciliation (ADR-030 D2.3/D6.2a): device-local
+ * meta, never synced; set when the default profile's creation op is rejected
+ * PROFILE_NAME_TAKEN, consumed by resolveReconciliation (Tasks 6-7).
+ */
+export const PENDING_RECONCILIATION_META_KEY = 'pendingReconciliation';
 /**
  * Profile ids whose deletion (tombstone) or wipe marker (progressHistoryWiped)
  * this device OBSERVED via pull/bootstrap (spec rule 16: «если удаление
@@ -135,7 +155,7 @@ function parseCandidates(value: unknown): Record<string, TombstoneCandidateIdent
 }
 
 /** Rejection log cap: newest entries push the oldest ones out. */
-const REJECTED_LOG_MAX = 50;
+export const REJECTED_LOG_MAX = 50;
 
 /**
  * The profile's locally known data epoch: an existing, non-deleted profile
@@ -490,6 +510,11 @@ export interface UserDataStoreOptions {
   now?: () => number;
   /** Op id generator; injectable for deterministic tests. */
   randomId?: () => string;
+  /**
+   * Entity UUID (v7) generator; injected from the composition root; default —
+   * UUIDv7 over crypto.getRandomValues, fail-closed when absent (ADR-030 D4.1/F3).
+   */
+  uuidProvider?: () => string;
   /** History retention cap; default DEFAULT_HISTORY_MAX_EVENTS (5000). */
   historyMaxEvents?: number;
   /**
@@ -503,6 +528,7 @@ export class UserDataStore {
   readonly #factory: IDBFactory;
   readonly #now: () => number;
   readonly #randomId: () => string;
+  readonly #uuidProvider: () => string;
   readonly #historyMaxEvents: number;
   #database?: UserDataDatabase;
 
@@ -526,6 +552,59 @@ export class UserDataStore {
           'crypto.randomUUID is unavailable; pass randomId explicitly',
         );
       });
+    // Lazy default (ADR-030 D4.1/F3): throws on the first nextEntityId() call,
+    // not at construction — same pattern as the #randomId default above.
+    this.#uuidProvider = opts.uuidProvider ?? (() => defaultUuid7()());
+  }
+
+  /** Entity UUID (v7) for profile/device ids; see UserDataStoreOptions.uuidProvider. */
+  nextEntityId(): string {
+    return this.#uuidProvider();
+  }
+
+  /**
+   * A fresh OUTBOX op id (v4 by default - ADR-030 Q4: opId stays v4, only
+   * entity/device UUIDs are v7). Public so reconciliation can queue a
+   * replacement op inside its own transaction instead of via enqueue().
+   */
+  nextOpId(): string {
+    return this.#randomId();
+  }
+
+  /**
+   * Device UUID (v7), device-local (ADR-030 D3.1): generated once via
+   * nextEntityId() and persisted in `meta` under DEVICE_ID_META_KEY; never
+   * synced or exported. Idempotent — the same UUID means the same logical
+   * device (ADR-030 D3.4); a reinstall starts a fresh store and mints a new
+   * UUID. Fail-closed: without a CSPRNG the call rejects and nothing is
+   * written (ADR-030 D4.1/F3).
+   */
+  async ensureDeviceId(): Promise<string> {
+    const db = this.database;
+    return new Promise((resolve, reject) => {
+      // get + conditional put in ONE transaction: a concurrent ensureDeviceId()
+      // can never mint a second UUID for the same store (IDB serializes).
+      const tx = db.db.transaction('meta', 'readwrite');
+      const meta = tx.objectStore('meta');
+      const req = meta.get(DEVICE_ID_META_KEY);
+      req.onsuccess = () => {
+        try {
+          const existing = (req.result as { value?: unknown } | undefined)?.value;
+          if (typeof existing === 'string') {
+            done(tx).then(() => resolve(existing), reject);
+            return;
+          }
+          const id = this.nextEntityId();
+          meta.put({ key: DEVICE_ID_META_KEY, value: id });
+          done(tx).then(() => resolve(id), reject);
+        } catch (e) {
+          // Fail-closed (ADR-030 D4.1/F3): reject instead of leaving the
+          // promise pending; the transaction commits with no write.
+          reject(e);
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
   }
 
   /** Opens (or re-opens for the same account) the per-account database. */
@@ -693,6 +772,25 @@ export class UserDataStore {
   }
 
   /**
+   * All outbox op ids currently queued (CodeRabbit Major, PR #55): the push
+   * queue re-checks its snapshot against this right before the wire - a
+   * concurrent reconciliation can REWRITE (fresh identity) or DROP an op
+   * between the snapshot and the send, and a stale snapshot must never go
+   * out under the old key. One bounded read-only scan.
+   */
+  async listOpIds(): Promise<Set<string>> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readonly');
+    const request = tx.objectStore('outbox').getAllKeys();
+    const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as IDBValidKey[]);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    return new Set(keys.map((key) => String(key)));
+  }
+
+  /**
    * Deletes exactly the acknowledged ops. The sync engine calls this only
    * after the server accepted them; anything else stays for retry.
    */
@@ -771,6 +869,111 @@ export class UserDataStore {
    */
   async attachConsentToken(opId: string, token: string): Promise<void> {
     await this.updateOutboxOp(opId, { consentToken: token, hold: undefined });
+  }
+
+  /**
+   * Releases a DEVICE_UNKNOWN hold after the device registration succeeded
+   * (ADR-030 D5.2/F4): the next push round sends the op again. Mirrors
+   * attachConsentToken's hold release; a missing op is a no-op.
+   */
+  async releaseDeviceHold(opId: string): Promise<void> {
+    await this.updateOutboxOp(opId, { hold: undefined });
+  }
+
+  // ---------- ADR-030 D2.3: default profile + pending reconciliation (meta, device-local) ----------
+
+  /** Id of the device default profile (meta `defaultProfileId`; never synced). */
+  async getDefaultProfileId(): Promise<string | undefined> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(DEFAULT_PROFILE_META_KEY);
+    const record = await new Promise<{ key: string; value: unknown } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () =>
+          resolve(request.result as { key: string; value: unknown } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    const value = record?.value;
+    return typeof value === 'string' ? value : undefined;
+  }
+
+  /** Stamps the device default profile id (idempotent; ADR-030 D2.3). */
+  async setDefaultProfileId(profileId: string): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put({ key: DEFAULT_PROFILE_META_KEY, value: profileId });
+    await done(tx);
+  }
+
+  /** Pending default-profile reconciliation, or undefined when none (meta, device-local). */
+  async getPendingReconciliation(): Promise<PendingReconciliation | undefined> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(PENDING_RECONCILIATION_META_KEY);
+    const record = await new Promise<{ key: string; value: unknown } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () =>
+          resolve(request.result as { key: string; value: unknown } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    const value = record?.value;
+    return typeof value === 'object' && value !== null
+      ? (value as PendingReconciliation)
+      : undefined;
+  }
+
+  /** Records (or overwrites) the pending reconciliation for one op (D6.2a). */
+  async setPendingReconciliation(pending: PendingReconciliation): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put({ key: PENDING_RECONCILIATION_META_KEY, value: pending });
+    await done(tx);
+  }
+
+  /** Clears the pending reconciliation (consumed by resolveReconciliation). */
+  async clearPendingReconciliation(): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').delete(PENDING_RECONCILIATION_META_KEY);
+    await done(tx);
+  }
+
+  /**
+   * Holds a rejected default-profile creation op for reconciliation AND
+   * records the pending decision in ONE transaction (Greptile P1 /
+   * CodeRabbit Major, PR #55): separate writes could strand a held op
+   * without a pending record (later pushes skip it and resolveReconciliation
+   * refuses to run), or record a pending for an op already acked mid-request.
+   * The op is re-checked INSIDE the transaction; a missing op writes neither
+   * record and returns false - the caller reports the hold only after this
+   * commit, so a failed write leaves the op eligible for retry.
+   */
+  async holdForReconciliation(
+    opId: string,
+    pending: PendingReconciliation,
+    lastError: string,
+  ): Promise<boolean> {
+    const db = this.database;
+    const tx = db.db.transaction(['outbox', 'meta'], 'readwrite');
+    const rows = tx.objectStore('outbox');
+    let written = false;
+    const request = rows.get(opId);
+    request.onsuccess = () => {
+      const op = request.result as OutboxOp | undefined;
+      if (op === undefined) {
+        return; // gone (acked concurrently): neither record is written
+      }
+      rows.put({ ...op, hold: 'reconciliation', lastError });
+      tx.objectStore('meta').put({ key: PENDING_RECONCILIATION_META_KEY, value: pending });
+      written = true;
+    };
+    request.onerror = () => tx.abort();
+    await done(tx);
+    return written;
   }
 
   /**
@@ -923,6 +1126,38 @@ export class UserDataStore {
     });
     await done(tx);
     return knownProfileEpoch(profile);
+  }
+
+  /**
+   * True when the profile row EXISTS locally, is NOT tombstoned, and its
+   * dataEpoch is NOT confirmed yet (CodeRabbit Major, PR #55): the push
+   * queue keeps profile-dependent ops (watchlist/favorites/ratings/prefs/
+   * lists - writes the server accepts WITHOUT an epoch) OUT of the wire
+   * until the epoch arrives. A rejected default-profile creation is
+   * answered per-op, so a dependent op sent in the same batch would be
+   * committed server-side under the local UUID and acked locally - the
+   * reconciliation (map) could then never re-key it.
+   *
+   * A MISSING row is NOT "awaiting": ops under an unknown profileId can
+   * never be re-keyed by reconciliation (the local default profile row
+   * always exists while its creation op is unacked), and holding them
+   * would strand them forever. Tombstoned rows are not awaiting either -
+   * their queued deletion ops must reach the server.
+   */
+  async isProfileAwaitingEpoch(profileId: string): Promise<boolean> {
+    const db = this.database;
+    const tx = db.db.transaction('profiles', 'readonly');
+    const request = tx.objectStore('profiles').get(profileId);
+    const profile = await new Promise<Profile | undefined>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as Profile | undefined);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    return (
+      profile !== undefined &&
+      profile.deleted !== true &&
+      typeof profile.dataEpoch !== 'string'
+    );
   }
 
   /** Records a deletion/wipe observation for one profile (persistent meta). */
