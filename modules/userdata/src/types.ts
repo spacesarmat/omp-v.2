@@ -270,6 +270,22 @@ export interface WatchlistItem {
 }
 
 /**
+ * The diverging metadata a user attempted when a TORRENT_METADATA_MISMATCH
+ * conflict was raised (ADR-019 amendment). Persisted on the conflicted row so
+ * the confirm dialog can offer `keepLocal` (write this back, with an
+ * ackMetadataConflict op) vs `acceptServer` (keep the server's version).
+ * CLIENT-ONLY: never a stored server column; the server ignores it in op
+ * fields, and pull/bootstrap preserve it across delivered revisions
+ * (putTorrentRevision / bootstrap replacement).
+ */
+export interface TorrentConflictingMetadata {
+  title: string;
+  sizeBytes: number;
+  category?: string;
+  year?: number;
+}
+
+/**
  * Torrent library record; key = canonical lowercase hex infohash (spec).
  * Account-level: shared by all profiles. `seq` is assigned by the server.
  */
@@ -284,6 +300,30 @@ export interface Torrent {
   lastUsedAt: number;
   /** Set when sync delivered different metadata (spec: TORRENT_METADATA_MISMATCH). */
   metadataConflict: boolean;
+  /**
+   * The diverging local metadata saved at conflict time (ADR-019
+   * amendment): present while the confirmation is pending, cleared by
+   * resolveTorrentMetadataConflict. Its presence is what keeps a locally
+   * pending metadataConflict marker alive across pulls (the server now
+   * STORES the flag, so a delivered flag=false after a resolved ack must
+   * clear the marker).
+   */
+  conflictingMetadata?: TorrentConflictingMetadata;
+  /**
+   * Who raised the pending metadata conflict (ADR-019 amendment; CodeRabbit
+   * Minor, PR #52): 'local' = THIS device marked it when its own upsert
+   * diverged from the stored row (the server never saw that divergence);
+   * 'server' = the server raised metadata_conflict (observed via a
+   * TORRENT_METADATA_MISMATCH conflict response, a rule-3 conflict carrying
+   * a flagged row, or delivered by pull/bootstrap). CLIENT-ONLY
+   * discriminator for the confirm dialog: a server-raised flag tells the UI
+   * the conflict did not originate on this device (a conflictingMetadata
+   * snapshot may still be present when this device attempted diverging
+   * metadata too). Cleared together with the flag (resolve/revive); never a
+   * stored server column and never sent to the server (the server ignores
+   * it in op fields, like conflictingMetadata).
+   */
+  conflictOrigin?: 'server' | 'local';
   deleted?: boolean;
   seq?: number;
 }

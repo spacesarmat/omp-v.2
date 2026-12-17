@@ -1255,3 +1255,72 @@ func TestBootstrapNoLiveProfileMapsTo503Retryable(t *testing.T) {
 	default:
 	}
 }
+
+// CodeRabbit PR #52 / Greptile PR #52 G3: the torrent conflict-raise path
+// WRITES the server row (the metadata_conflict flag flip at a fresh seq) even
+// though no op comes back "applied" - the hub must still get the
+// userdata.changed notice so other devices pull the new revision. A repeat
+// conflict changes nothing (flag already raised, no seq bump) and stays
+// silent.
+func TestPushTorrentConflictRaisePublishesChangedOnce(t *testing.T) {
+	ts := newTestServer(t, DefaultPushLimitPerMin)
+	account := newUUID()
+	token := ts.token(t, account)
+	// Subscribe BEFORE the POSTs: Hub.Publish enqueues before the HTTP
+	// response is written, so the checks below are deterministic (the
+	// CodeRabbit PR #51 pattern).
+	hubSub, unsubHub, err := ts.hub.Subscribe(account)
+	if err != nil {
+		t.Fatalf("hub subscribe: %v", err)
+	}
+	defer unsubHub()
+
+	push := func(op PushOp) PushResponse {
+		t.Helper()
+		resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("push status = %d, want 200", resp.StatusCode)
+		}
+		var pr PushResponse
+		if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
+			t.Fatalf("decode push response: %v", err)
+		}
+		return pr
+	}
+
+	// 1. Applied push -> notice (baseline).
+	pr := push(torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"))
+	if len(pr.Results) != 1 || pr.Results[0].Status != "applied" {
+		t.Fatalf("seed push = %+v, want applied", pr.Results)
+	}
+	select {
+	case <-hubSub:
+	default:
+		t.Fatal("hub did not enqueue the notice for the applied push")
+	}
+
+	// 2. Conflict raise flips the server-owned flag -> notice owed.
+	conflictOp := torrentOp(uuid.NewString(), hashA, torrentFields("X", 999), "add")
+	pr = push(conflictOp)
+	if len(pr.Results) != 1 || pr.Results[0].Status != "conflict" ||
+		pr.Results[0].Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("mismatched push = %+v, want conflict %s", pr.Results, CodeTorrentMetadataMismatch)
+	}
+	select {
+	case <-hubSub:
+	default:
+		t.Fatal("hub did not enqueue the notice for the conflict raise that wrote the server row")
+	}
+
+	// 3. Repeat conflict (same op retried): silent.
+	pr = push(conflictOp)
+	if len(pr.Results) != 1 || pr.Results[0].Status != "conflict" {
+		t.Fatalf("repeat push = %+v, want conflict", pr.Results)
+	}
+	select {
+	case ev := <-hubSub:
+		t.Fatalf("hub enqueued a notice for a repeat conflict: %+v", ev)
+	default:
+	}
+}

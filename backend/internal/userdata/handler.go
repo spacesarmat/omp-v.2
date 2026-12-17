@@ -526,9 +526,14 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// anyApplied reports whether the push result owes a userdata.changed notice:
+// an applied op, OR an op that changed data without coming back "applied" -
+// the torrent conflict-raise flips metadata_conflict at a fresh seq (the
+// internal dataChanged marker; CodeRabbit PR #52 / Greptile PR #52 G3). A
+// repeat conflict leaves dataChanged false and stays silent.
 func anyApplied(resp PushResponse) bool {
 	for _, item := range resp.Results {
-		if item.Status == "applied" {
+		if item.Status == "applied" || item.dataChanged {
 			return true
 		}
 	}

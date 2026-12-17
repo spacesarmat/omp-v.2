@@ -22,7 +22,19 @@
  *   торрентов»): identical synced metadata (title/sizeBytes/category/year)
  *   merges deterministically - no second revision, no duplicate record;
  *   different metadata -> conflict TORRENT_METADATA_MISMATCH with the
- *   server state preserved;
+ *   server state preserved; the metadataConflict flag is raised ONCE at a
+ *   fresh seq (ADR-019 amendment: modelled as a raise revision) and the
+ *   conflict response carries the winner's seq;
+ * - torrent ackMetadataConflict (ADR-019 amendment): the ack op (intent
+ *   update) carries the CONFIRMED metadata with metadataConflict false; it
+ *   passes the rule-3 gate and commits as a fresh revision, clearing the
+ *   flag (the real backend's ackClears upsert). The client-only
+ *   ackMetadataConflict marker is stripped from the committed revision
+ *   (the server never persists it). The real backend additionally gates
+ *   every torrent op (update intent included) against the CURRENT flag and
+ *   raises the divergence conflict without an intent qualifier; this
+ *   simulation only gates intent-add ops - the update-intent raise and the
+ *   ack flag gate are pinned by the backend tests;
  * - torrentMediaLinks add against a LIVE record (rule 7): an exact
  *   duplicate (all synced link fields equal) is idempotent; changed
  *   synced fields (preferred/fileIndex) on a non-stale add update the
@@ -246,10 +258,25 @@ export class SyncServerSim implements SyncApi {
           return { opId: op.opId, status: 'applied', seq: current.seq };
         }
         // Different synced metadata -> conflict, server state preserved.
+        // The flag is raised ONCE at a fresh seq (the real backend's
+        // in-place UPDATE + seq bump, modelled as a raise revision); a
+        // repeat conflict bumps nothing. The conflict response carries
+        // the winner's seq (the real backend's stampWinnerSeq) so the
+        // client can bind a later revision-bound ack op (rule 3).
+        let winnerSeq = current.seq;
+        if (current.fields['metadataConflict'] !== true) {
+          this.#seq += 1;
+          log.revisions.push({
+            seq: this.#seq,
+            fields: { ...current.fields, metadataConflict: true },
+            deleted: false,
+          });
+          winnerSeq = this.#seq;
+        }
         return {
           opId: op.opId,
           status: 'conflict',
-          server: { ...current.fields },
+          server: { ...current.fields, metadataConflict: true, seq: winnerSeq },
           code: METADATA_MISMATCH_CONFLICT,
         };
       }
@@ -263,16 +290,48 @@ export class SyncServerSim implements SyncApi {
       }
     }
 
-    // Rule 3: stale baseSeq -> conflict with the server winner.
+    // Rule 3: stale baseSeq -> conflict with the server winner. Torrent
+    // conflict responses carry the winner's seq (the real backend's
+    // stampWinnerSeq, ADR-019 amendment) so a revision-bound ack op can
+    // rebind immediately after a stale conflict.
     if (op.baseSeq !== undefined && current !== undefined && current.seq !== op.baseSeq) {
       return {
         opId: op.opId,
         status: 'conflict',
-        server: { ...current.fields },
+        server:
+          op.entity === 'torrent'
+            ? { ...current.fields, seq: current.seq }
+            : { ...current.fields },
       };
     }
 
-    const result = this.#commitRevision(log, op.fields, isDelete, op.opId);
+    // The client-only ack marker is never persisted server-side (the real
+    // backend's upsert writes spec fields only): strip it so delivered
+    // revisions match the real wire shape. Same for the client-only torrent
+    // conflict fields - the diverging-metadata snapshot and its provenance
+    // discriminator (CodeRabbit Minor, PR #52): the real backend writes spec
+    // columns only, so a delivered revision NEVER carries them; the client
+    // re-derives both locally (preservedTorrentRow / the conflict branch).
+    const committedFields = { ...op.fields };
+    const isAck = committedFields['ackMetadataConflict'] === true;
+    delete committedFields['ackMetadataConflict'];
+    if (op.entity === 'torrent') {
+      delete committedFields['conflictingMetadata'];
+      delete committedFields['conflictOrigin'];
+    }
+    // Server-owned flag (the real backend never writes metadata_conflict on
+    // a merge - only a revival or an explicit ack resets it): a plain update
+    // commit carries the STORED flag value, not the client's copy - a device
+    // that never saw the raise would otherwise silently clear it.
+    if (op.entity === 'torrent' && !isDelete && !isAck && op.revive !== true && current !== undefined) {
+      committedFields['metadataConflict'] = current.fields['metadataConflict'] ?? false;
+    }
+    const result = this.#commitRevision(
+      log,
+      op.entity === 'torrent' ? committedFields : op.fields,
+      isDelete,
+      op.opId,
+    );
     if (op.entity === 'profile' && isDelete) {
       // Rule 16: profile delete cascade.
       this.#cascadeProfileDelete(String(op.fields['profileId'] ?? op.entityKey));

@@ -307,7 +307,31 @@ export async function upsertTorrent(
         existing.category !== undefined &&
         existing.category !== input.category);
     torrent = conflict
-      ? { ...existing, lastUsedAt: ts, metadataConflict: true }
+      ? {
+          ...existing,
+          lastUsedAt: ts,
+          metadataConflict: true,
+          // ADR-019 amendment: save the diverging input so the confirm
+          // dialog can offer keepLocal. This local-only conflict never
+          // reaches the server as a divergence (the op carries the
+          // PRESERVED fields), so conflictingMetadata is the durable
+          // record of the pending choice; pulls preserve it alongside the
+          // marker (putTorrentRevision).
+          // Provenance (CodeRabbit Minor, PR #52): a purely local raise
+          // (row not flagged yet) marks 'local' - THIS device raised the
+          // conflict, the server never saw the divergence. An already
+          // flagged row keeps its existing origin (the flag was raised
+          // earlier - by the server or by an earlier local raise; the
+          // invariant conflictOrigin <=> metadataConflict holds for every
+          // writer/clearer).
+          conflictOrigin: existing.conflictOrigin ?? 'local',
+          conflictingMetadata: {
+            title,
+            sizeBytes: input.sizeBytes,
+            ...(input.category !== undefined ? { category: input.category } : {}),
+            ...(input.year !== undefined ? { year: input.year } : {}),
+          },
+        }
       : {
           ...existing,
           lastUsedAt: ts,
@@ -315,8 +339,13 @@ export async function upsertTorrent(
         };
     intent = 'update';
   } else if (isRevive && existing !== undefined) {
+    // A revival starts clean: drop any pending-conflict state (the server
+    // resets the flag on revival too).
+    const revivable = { ...existing };
+    delete revivable.conflictingMetadata;
+    delete revivable.conflictOrigin;
     torrent = {
-      ...existing,
+      ...revivable,
       title,
       sizeBytes: input.sizeBytes,
       ...(input.category !== undefined ? { category: input.category } : {}),
@@ -513,4 +542,131 @@ export async function removeTorrent(
   }
   stampQueueOrders(tx, ops);
   await txDone(tx);
+}
+
+/**
+ * The two user choices for a pending metadataConflict (ADR-019 amendment,
+ * spec «Дубликаты торрентов»):
+ * - `keepLocal`: the diverging (locally saved) metadata wins - it is written
+ *   back to the server with an ackMetadataConflict op, which applies the
+ *   confirmed metadata and clears the server-side flag;
+ * - `acceptServer`: the server's preserved metadata wins - the ack op
+ *   carries the (identical) server metadata and clears the flag.
+ */
+export type TorrentConflictResolution = 'keepLocal' | 'acceptServer';
+
+/**
+ * Resolves a pending torrent metadata conflict after the user confirmed the
+ * choice in the UI (ADR-019 amendment). Clears the local pending state
+ * (metadataConflict + conflictingMetadata) optimistically and queues a
+ * revision-bound ack op: `ackMetadataConflict: true` + the CONFIRMED
+ * metadata + `baseSeq` = the last observed row seq (rule 3). On the server a
+ * stale ack (the row advanced since it was observed) conflicts instead of
+ * clobbering the newer revision; the client then applies the server state
+ * (the flag comes back) and the confirmation can be redone against the
+ * current revision. An ack on a server row whose flag is already false is
+ * inert (a plain write) - e.g. the local-only conflict path, where the
+ * diverging write first raises the server-side conflict and the ack is
+ * confirmed again after that.
+ *
+ * Throws INVALID_INPUT when the record is absent, tombstoned, carries no
+ * pending conflict, or `keepLocal` is requested without a saved
+ * conflictingMetadata snapshot (the divergence must be recorded to be
+ * kept).
+ */
+export async function resolveTorrentMetadataConflict(
+  store: UserDataStore,
+  infohashInput: string,
+  resolution: TorrentConflictResolution,
+  opts: UpsertOptions = {},
+): Promise<Torrent> {
+  const db = store.database;
+  const now = opts.now ?? (() => Date.now());
+  const infohash = normalizeInfohash(infohashInput);
+
+  // Single readwrite transaction: the re-read + validation + write are ATOMIC
+  // (CodeRabbit Major, PR #52). A separate read followed by a write allowed a
+  // pull tombstone committed BETWEEN them to be overwritten by the stale
+  // resolution write - a resurrected live row whose later ack the server
+  // rejected TOMBSTONED. The get->check->put now runs inside ONE transaction
+  // with request callbacks (no awaits inside; putTorrentRevision pattern): a
+  // tombstone or a flag change landing concurrently serializes against it, so
+  // the write only happens while the row is still live AND flagged. Errors are
+  // captured and rethrown AFTER the transaction settles (an uncaught throw in
+  // a request callback would only surface as an unhandled error, not a
+  // transaction abort).
+  const tx = db.db.transaction(['torrents', 'outbox', 'meta'], 'readwrite');
+  let failure: { error: unknown } | undefined;
+  let confirmed: Torrent | undefined;
+  const readRequest = tx.objectStore('torrents').get(infohash);
+  readRequest.onsuccess = () => {
+    try {
+      const existing = readRequest.result as Torrent | undefined;
+      if (existing === undefined) {
+        throw new UserDataError('INVALID_INPUT', 'torrent not found');
+      }
+      if (existing.deleted === true) {
+        throw new UserDataError('INVALID_INPUT', 'torrent is deleted; nothing to resolve');
+      }
+      if (existing.metadataConflict !== true) {
+        throw new UserDataError('INVALID_INPUT', 'torrent has no metadata conflict to resolve');
+      }
+
+      const ts = now();
+      const diverging = existing.conflictingMetadata;
+      const confirmedBase = { ...existing };
+      delete confirmedBase.conflictingMetadata;
+      // The confirmation is resolved: the flag (and its provenance) is
+      // cleared - the ack op carries neither (CodeRabbit Minor, PR #52).
+      delete confirmedBase.conflictOrigin;
+      let next: Torrent;
+      if (resolution === 'keepLocal') {
+        if (diverging === undefined) {
+          throw new UserDataError(
+            'INVALID_INPUT',
+            'no conflicting metadata was saved for this torrent',
+          );
+        }
+        // The confirmed record IS the diverging snapshot. category/year the
+        // snapshot does not carry are inherited from the row (an omitted field
+        // would be written as NULL server-side - an omission must never clear
+        // stored metadata).
+        next = {
+          ...confirmedBase,
+          title: diverging.title,
+          sizeBytes: diverging.sizeBytes,
+          ...(diverging.category !== undefined ? { category: diverging.category } : {}),
+          ...(diverging.year !== undefined ? { year: diverging.year } : {}),
+          metadataConflict: false,
+          lastUsedAt: ts,
+        };
+      } else {
+        next = { ...confirmedBase, metadataConflict: false, lastUsedAt: ts };
+      }
+
+      // Revision binding (rule 3): baseSeq = the last OBSERVED row seq
+      // (stamped by the conflict response / pull). Without an observed seq the
+      // op is unbound - the server applies it against the current state.
+      const op: OutboxOp = {
+        opId: randomId(),
+        entity: 'torrent',
+        entityKey: infohash,
+        fields: { ...next, ackMetadataConflict: true },
+        intent: 'update',
+        ...(existing.seq !== undefined ? { baseSeq: existing.seq } : {}),
+        createdAt: ts,
+      };
+      tx.objectStore('torrents').put(next);
+      stampQueueOrders(tx, [op]);
+      confirmed = next;
+    } catch (err) {
+      failure = { error: err };
+    }
+  };
+  await txDone(tx);
+  if (failure !== undefined) {
+    throw failure.error;
+  }
+  // The success path always assigns confirmed inside the callback.
+  return confirmed as Torrent;
 }

@@ -56,6 +56,13 @@ type PushResultItem struct {
 	Seq    int64          `json:"seq,omitempty"`
 	Server map[string]any `json:"server,omitempty"`
 	Code   string         `json:"code,omitempty"`
+	// dataChanged is an INTERNAL marker (unexported: encoding/json ignores
+	// it, the wire contract is unchanged): the op's result is not "applied",
+	// but the transaction DID write the account's data - the torrent
+	// conflict-raise flips metadata_conflict at a fresh seq. The handler owes
+	// a userdata.changed notice when anyApplied sees it (CodeRabbit PR #52 /
+	// Greptile PR #52 G3: a repeat conflict leaves it false - silent).
+	dataChanged bool
 }
 
 // PushResponse is the push response. Cursor is the informational server seq
@@ -140,6 +147,20 @@ const (
 	// per-account personal profile limit (MaxPersonalProfiles).
 	CodeProfileNameTaken = "PROFILE_NAME_TAKEN"
 	CodeProfileLimit     = "PROFILE_LIMIT"
+	// Spec «Дубликаты торрентов» (plan task 4.6, ADR-019): torrent field
+	// format validation - one code per invalid field, mirroring the profile
+	// codes above - and the metadata-conflict result for a duplicate infohash
+	// whose synced metadata diverges (decision 6: no intent qualifier).
+	CodeTorrentTitleInvalid     = "TORRENT_TITLE_INVALID"
+	CodeTorrentSizeInvalid      = "TORRENT_SIZE_INVALID"
+	CodeTorrentCategoryInvalid  = "TORRENT_CATEGORY_INVALID"
+	CodeTorrentFileIndexInvalid = "TORRENT_FILE_INDEX_INVALID"
+	CodeTorrentMetadataMismatch = "TORRENT_METADATA_MISMATCH"
+	// ADR-019 amendment (ackMetadataConflict): the ack field is an op-level
+	// instruction that must be a JSON boolean when present - a non-boolean is
+	// rejected per-op instead of being silently coerced (same raw-field
+	// rationale as the TORRENT_*_INVALID codes above).
+	CodeTorrentAckInvalid = "TORRENT_ACK_INVALID"
 )
 
 var (
@@ -497,6 +518,21 @@ func validateKeyPart(kp keyPart, v any) (any, error) {
 		if kp.col == "media_type" && s != "movie" && s != "tv" {
 			return nil, fmt.Errorf("outside the media_type CHECK")
 		}
+		if kp.col == "infohash" {
+			// ADR-019 decision 1: the canonical infohash is a 40-char
+			// lowercase hex SHA-1. Upper-case hex is the SAME hash, so it is
+			// normalized (lower-cased) and merged into the canonical record -
+			// never rejected. Anything else (wrong length, non-hex chars,
+			// base32-shaped) is a noncanonical key: the caller rejects the op
+			// ENTITY_UNKNOWN (spec rule 7) instead of letting PostgreSQL fail
+			// the whole batch. The server does NOT accept base32 - the client
+			// converts base32 -> hex before pushing, and a 32-char base32 key
+			// fails the length rule here.
+			s = strings.ToLower(s)
+			if len(s) != 40 || !isHex(s) {
+				return nil, fmt.Errorf("not a 40-char hex infohash")
+			}
+		}
 		return s, nil
 	}
 	n, ok := v.(float64)
@@ -510,6 +546,22 @@ func validateKeyPart(kp keyPart, v any) (any, error) {
 		return nil, fmt.Errorf("outside int4 range")
 	}
 	return int64(n), nil
+}
+
+// isHex reports whether s is composed solely of lowercase hexadecimal digits.
+// Infohashes are lower-cased before this check (normalization), so upper-case
+// letters are deliberately NOT accepted; any non-hex byte (including multi-byte
+// UTF-8) fails. An empty string is trivially hex - the caller enforces the
+// 40-char length separately.
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // buildEntityKey renders the canonical entityKey from typed key values.
@@ -1261,6 +1313,10 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	}
 
 	isDelete := (op.Deleted != nil && *op.Deleted) || asString(op.Fields["deleted"]) == "true"
+	// Task 4.6: a revival is exempt from the torrent metadata-conflict check
+	// (it overwrites the fields and resets the flag); the revive branch below
+	// forces isDelete = false, so wasRevive is what distinguishes it there.
+	wasRevive := op.Revive != nil && *op.Revive
 
 	// Rules 11-13: revival is bound to the tombstone the user saw and is
 	// checked INDEPENDENTLY of hasRow: a revive without a current matching
@@ -1306,14 +1362,39 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		// strict default-update reading would reject every client create).
 	}
 
+	// CodeRabbit PR #52 (parent liveness): a non-delete link op whose parent
+	// torrent is TOMBSTONED is rejected in the same transaction - the delete
+	// cascade already tombstoned the links with the torrent, so a late or
+	// stale link write must not recreate a link under a dead parent and must
+	// not trigger preferred demotion. A link revival is a non-delete write
+	// too: a link cannot outlive its torrent. A MISSING parent is
+	// deliberately not gated here - the FK abort (a link without its parent
+	// fails the batch) stays a documented follow-up, out of task 4.6 scope.
+	if spec.entity == "torrentMediaLinks" && !isDelete {
+		var parentDeleted bool
+		scanErr := tx.QueryRow(ctx,
+			`SELECT deleted FROM torrents WHERE account_id = $1 AND infohash = $2`,
+			accountID, keyValues[0]).Scan(&parentDeleted)
+		switch {
+		case errors.Is(scanErr, pgx.ErrNoRows):
+			// no parent row: fall through (the FK gate rejects at insert)
+		case scanErr != nil:
+			return PushResultItem{}, false, scanErr
+		case parentDeleted:
+			return rejected(op.OpID, CodeTombstoned), false, nil
+		}
+	}
+
 	// Append-only (history): an existing event row is never overwritten.
 	if st.hasRow && spec.appendOK {
 		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
 	}
 
-	// Rule 3: stale baseSeq -> conflict with the server winner (LWW).
+	// Rule 3: stale baseSeq -> conflict with the server winner (LWW). Torrent
+	// conflict responses also carry the winner's seq (ADR-019 amendment) so a
+	// revision-bound ack op can rebind immediately after a stale conflict.
 	if op.BaseSeq != nil && st.hasRow && *op.BaseSeq != st.seq {
-		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
+		return stampWinnerSeq(conflictResult(op.OpID, spec, st.keys, st.payload), spec, st.seq), false, nil
 	}
 
 	// Plan task 4.5: profile commit validation - field formats (task 1) plus
@@ -1329,6 +1410,111 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		if code != "" {
 			return rejected(op.OpID, code), false, nil
 		}
+	}
+
+	// Plan task 4.6 (spec «Дубликаты торрентов», ADR-019): torrent field
+	// format validation and the duplicate-infohash metadata-conflict contract.
+	// Validation runs after the state checks for EVERY torrent/torrentMediaLinks
+	// op, delete included: the upsert below writes the op's field values even
+	// for a tombstone write, so a delete carrying a NUL title or an
+	// out-of-range sizeBytes/fileIndex would make PostgreSQL fail the WHOLE
+	// batch - the same per-op rejection rationale as pushKey (spec rule 7;
+	// CodeRabbit PR #52 round-2 follow-ups on CR5/CR7). For deletes only the
+	// STORAGE SAFETY checks apply: the title length rule (1-300 runes) is a
+	// create rule, so a legacy torrent with a longer title stays deletable
+	// (Greptile PR #52 round-3 P1). The shipped client always sends the full
+	// tombstoned record, so a valid delete is unaffected. Only the MERGE check
+	// below stays non-delete-only: a tombstone carries no metadata to merge.
+	// Replays already returned above (the sync_ops cache), so they are never
+	// re-validated. Validation inspects the RAW op.Fields: wireValue would
+	// silently coerce a non-string title to its string form and a non-number
+	// sizeBytes to 0, hiding the invalid op.
+	if op.Entity == "torrent" || op.Entity == "torrentMediaLinks" {
+		code := ""
+		if op.Entity == "torrent" {
+			code = validateTorrentFields(op.Fields, isDelete)
+		} else {
+			code = validateTorrentLinkFields(op.Fields)
+		}
+		if code != "" {
+			return rejected(op.OpID, code), false, nil
+		}
+	}
+
+	// ackMetadataConflict (ADR-019 amendment, owner-approved 2026-12-17): the
+	// user confirmed the metadata conflict in the UI. On a live, non-revive,
+	// non-delete write to a row whose flag is SET, the op's metadata IS the
+	// confirmed version: it OVERWRITES the server's preserved metadata (the
+	// keep-local branch writes the diverging version back) and the flag is
+	// cleared at a fresh seq. An ack on an unflagged row is inert (a plain
+	// write); a stale ack never reaches here - the rule-3 baseSeq gate above
+	// rejects it with the CURRENT seq so the client can rebind.
+	//
+	// The ack MUST be revision-bound (BaseSeq): without the binding the
+	// device never observed the flagged revision, so it has no proof it saw
+	// the conflict it is confirming (CodeRabbit PR #52). An UNBOUND ack on a
+	// flagged row gets no exemption: diverging metadata falls through to the
+	// mismatch check below (the client rebinds to the winner's seq), identical
+	// metadata merges inertly and the flag SURVIVES - the next pull delivers
+	// the flag + seq so the confirmation can be redone bound.
+	ackClears := false
+	if op.Entity == "torrent" && !isDelete && !wasRevive && st.hasRow && !st.deleted &&
+		op.BaseSeq != nil {
+		if ack, _ := op.Fields["ackMetadataConflict"].(bool); ack {
+			if flag, _ := st.payload[3].(bool); flag { // payload[3] = metadata_conflict
+				ackClears = true
+			}
+		}
+	}
+
+	// ADR-019 decision 6 / spec «Дубликаты торрентов»: a duplicate infohash
+	// whose synced metadata diverges is a TORRENT_METADATA_MISMATCH conflict -
+	// the server record is preserved (the diverging fields are NOT written) and
+	// metadata_conflict is raised. No intent qualifier (an update with different
+	// metadata conflicts too); a revival is exempt (it overwrites and resets the
+	// flag); a user-confirmed ack (ackClears above) is exempt too - it applies
+	// the confirmed metadata and clears the flag. Only a live, non-revive,
+	// non-delete torrent op reaches here with a live row; identical metadata
+	// falls through to the plain upsert below (merge: one record, both opIds
+	// applied). The flag is raised at a fresh seq once; a repeat conflict bumps
+	// nothing (one revision). Conflict ops are not cached in sync_ops (the
+	// early return below skips the cache insert).
+	if op.Entity == "torrent" && !isDelete && !wasRevive && st.hasRow && !st.deleted &&
+		!ackClears && torrentMetadataDiverges(st, op.Fields) {
+		infohash, _ := keyValues[0].(string)
+		dataChanged := false
+		if set, _ := st.payload[3].(bool); !set {
+			flagSeq, err := nextSeqInTx(ctx, tx, accountID)
+			if err != nil {
+				return PushResultItem{}, false, err
+			}
+			tag, err := tx.Exec(ctx,
+				`UPDATE torrents SET metadata_conflict = true, seq = $3
+				 WHERE account_id = $1 AND infohash = $2
+				   AND deleted = false AND metadata_conflict = false`,
+				accountID, infohash, flagSeq)
+			if err != nil {
+				return PushResultItem{}, false, err
+			}
+			// RowsAffected > 0: the flag flip is a committed data change -
+			// the handler still owes a userdata.changed notice even though
+			// no op is "applied" (CodeRabbit PR #52 / Greptile PR #52 G3).
+			// A concurrent raiser would make it 0 (repeat conflict: silent).
+			dataChanged = tag.RowsAffected() > 0
+		}
+		// Re-read the preserved server state (metadata_conflict = true now) and
+		// report it as the conflict winner with the dedicated code. The server
+		// payload carries the winner's seq (ADR-019 amendment): the flag flip
+		// above advanced the row's seq, and the client needs the TRUE current
+		// seq to bind a later ackMetadataConflict op (rule 3).
+		winner, err := readRow(ctx, tx, spec, accountID, keyValues)
+		if err != nil {
+			return PushResultItem{}, false, err
+		}
+		res := stampWinnerSeq(conflictResult(op.OpID, spec, winner.keys, winner.payload), spec, winner.seq)
+		res.Code = CodeTorrentMetadataMismatch
+		res.dataChanged = dataChanged
+		return res, false, nil
 	}
 
 	seq, err := nextSeqInTx(ctx, tx, accountID)
@@ -1361,6 +1547,11 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 			// verbatim, which would fail the write and roll back the
 			// whole batch.
 			valArgs = append(valArgs, owner)
+		case spec.entity == "torrent" && f.col == "metadata_conflict":
+			// Server-owned flag (CodeRabbit PR #52): a fresh insert always
+			// starts at false regardless of the client payload; only the
+			// conflict-raise path raises it and a revival resets it.
+			valArgs = append(valArgs, false)
 		default:
 			valArgs = append(valArgs, wireValue(f, op.Fields[f.wire]))
 		}
@@ -1369,12 +1560,25 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		// edit must never replace data_epoch or the wipe marker - a
 		// device queuing an edit with an older epoch copy must not
 		// lower the stored generation (its epoch-1 progress/history
-		// ops would then pass the stale check). The INSERT path keeps
-		// the client's values.
-		serverOwned := spec.entity == "profile" &&
-			(f.col == "data_epoch" || f.col == "progress_history_wiped")
+		// ops would then pass the stale check). The profile INSERT path
+		// keeps the client's values.
+		//
+		// The torrent metadata-conflict flag is server-owned too
+		// (CodeRabbit PR #52): its INSERT value is forced false (the
+		// switch case above) and a merge must never overwrite the flag
+		// the server raised - the client always sends its own copy
+		// (false), so writing it would silently clear a real conflict.
+		// Two explicit transitions reset it: a revival (an explicit
+		// re-add starts clean) and a user-confirmed ack
+		// (ackMetadataConflict, ADR-019 amendment - the write carries
+		// the confirmed metadata and clears the flag at a fresh seq).
+		serverOwned := (spec.entity == "profile" &&
+			(f.col == "data_epoch" || f.col == "progress_history_wiped")) ||
+			(spec.entity == "torrent" && f.col == "metadata_conflict")
 		if !serverOwned {
 			updates = append(updates, fmt.Sprintf("%s = EXCLUDED.%s", f.col, f.col))
+		} else if spec.entity == "torrent" && f.col == "metadata_conflict" && (wasRevive || ackClears) {
+			updates = append(updates, "metadata_conflict = false")
 		}
 		n++
 	}
@@ -1440,6 +1644,28 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 			spec.table, strings.Join(cols, ", "), strings.Join(placeholders, ", "),
 			strings.Join(conflictKeys, ", "), strings.Join(updates, ", "))
 		if _, err := tx.Exec(ctx, upsert, valArgs...); err != nil {
+			return PushResultItem{}, false, err
+		}
+	}
+
+	// Plan task 4.6 (spec «Дубликаты торрентов»): a torrent deletion
+	// tombstones its media links in the SAME transaction (a dedicated cascade -
+	// torrent_media_links owns no cascade_deleted_by marker), and a non-delete
+	// link op committing preferred = true demotes the other live preferred
+	// links of the same media (preferred-by-seq, ADR-019). Both run after the
+	// row's own upsert and before the op is cached as applied, so idempotent
+	// replays never re-run them. A torrent revival does NOT resurrect links.
+	if spec.entity == "torrent" && isDelete {
+		infohash, _ := keyValues[0].(string)
+		if err := cascadeTorrentLinksDelete(ctx, tx, accountID, infohash); err != nil {
+			return PushResultItem{}, false, err
+		}
+	}
+	if spec.entity == "torrentMediaLinks" && !isDelete && preferredTrue(op.Fields) {
+		infohash, _ := keyValues[0].(string)
+		mediaType, _ := keyValues[1].(string)
+		if err := demoteOtherPreferredLinks(ctx, tx, accountID, infohash, mediaType,
+			toNum(keyValues[2]), toNum(keyValues[3]), toNum(keyValues[4])); err != nil {
 			return PushResultItem{}, false, err
 		}
 	}
@@ -1786,6 +2012,232 @@ func keyCols(spec entitySpec) []string {
 	return cols
 }
 
+// ---- Torrent library (plan task 4.6, spec «Дубликаты торрентов») ----
+
+// validateTorrentFields checks the RAW fields of a torrent op against the
+// column contracts (migrations/0002_userdata.sql): title is a required string
+// of 1-300 runes after trim, sizeBytes is a required whole number >= 0, and
+// category is an optional free-form string (the client-side torrent model
+// carries no category enumeration - owner open question p.4, so there is NO
+// server-side allowlist). It runs for delete ops too, but only the STORAGE
+// SAFETY checks apply to a tombstone: the upsert writes the field values even
+// for a tombstone write, so a missing/non-string title, a NUL, or an
+// out-of-range number would make PostgreSQL fail the whole batch (CodeRabbit
+// PR #52 round 2). The 1-300 rune length rule is a CREATE rule and is skipped
+// for deletes: a legacy torrent stored by the pre-release server may carry a
+// longer title (the column is unrestricted text), and such a row must remain
+// deletable - the client lays down a local tombstone and receives the ACK, so
+// a rejected delete would strand the server row as live forever (Greptile
+// PR #52 round-3 P1 / CodeRabbit Minor). It inspects op.Fields directly, NOT
+// the wireValue-coerced values: wireValue would turn a non-string title into
+// its string form and a non-number sizeBytes into 0, hiding the invalid op.
+// Returns the rejection code, or "" when the op is valid.
+func validateTorrentFields(fields map[string]any, isDelete bool) string {
+	title, ok := fields["title"].(string)
+	if !ok {
+		return CodeTorrentTitleInvalid
+	}
+	if !isDelete {
+		if n := len([]rune(strings.TrimSpace(title))); n < 1 || n > 300 {
+			return CodeTorrentTitleInvalid
+		}
+	}
+	if strings.ContainsRune(title, 0) {
+		// PostgreSQL text cannot store NUL (invalid byte sequence): the write
+		// would fail and abort the WHOLE batch, so reject per-op first
+		// (CodeRabbit PR #52).
+		return CodeTorrentTitleInvalid
+	}
+	if !validWholeNonNeg(fields["sizeBytes"], float64(math.MaxInt64)) {
+		return CodeTorrentSizeInvalid
+	}
+	if v, present := fields["category"]; present && v != nil {
+		s, ok := v.(string)
+		if !ok || strings.ContainsRune(s, 0) {
+			return CodeTorrentCategoryInvalid
+		}
+	}
+	// ackMetadataConflict (ADR-019 amendment): an op-level INSTRUCTION, not a
+	// stored column - when present it must be a JSON boolean (null counts as
+	// absent). A non-boolean is rejected per-op instead of being silently
+	// coerced; the field is inert on deletes (a tombstone has no flag to
+	// clear) but still type-checked here for contract consistency.
+	if v, present := fields["ackMetadataConflict"]; present && v != nil {
+		if _, ok := v.(bool); !ok {
+			return CodeTorrentAckInvalid
+		}
+	}
+	return ""
+}
+
+// validateTorrentLinkFields checks the RAW fields of a torrentMediaLinks op
+// (delete ops too - the upsert writes the field values even for a tombstone
+// write, CodeRabbit PR #52 round 2): fileIndex is optional (the column
+// defaults to 0) and, when present, must be a whole number >= 0. Returns the
+// rejection code, or "" when the op is valid.
+func validateTorrentLinkFields(fields map[string]any) string {
+	if v, present := fields["fileIndex"]; present && v != nil {
+		if !validWholeNonNeg(v, float64(math.MaxInt32)+1) {
+			return CodeTorrentFileIndexInvalid
+		}
+	}
+	return ""
+}
+
+// validWholeNonNeg reports whether v is a JSON whole number in [0, bound) -
+// wire numbers decode as float64, so a value representable in float64 but
+// beyond the storage column (size_bytes bigint, file_index int4) would make
+// PostgreSQL fail the whole batch; the EXCLUSIVE upper bound rejects it
+// per-op instead (Greptile PR #52 G1/G2, CodeRabbit PR #52). The bounds are
+// chosen so float64 represents them exactly: float64(math.MaxInt64) == 2^63
+// (excludes the 2^63 value that overflows bigint) and float64(math.MaxInt32)+1
+// == 2^31 (accepts the int4 max 2147483647).
+func validWholeNonNeg(v any, bound float64) bool {
+	n, ok := v.(float64)
+	if !ok {
+		return false
+	}
+	return n == math.Trunc(n) && n >= 0 && n < bound
+}
+
+// torrentMetadataDiverges reports whether an incoming torrent op's synced
+// metadata (title, sizeBytes, category) differs from the stored live row - the
+// ADR-019 decision 6 duplicate condition. Title is compared trimmed; category
+// conflicts only when BOTH sides carry one and they differ (a missing category
+// never conflicts - client rule, torrents.ts upsertTorrent). addedAt /
+// lastUsedAt are NOT compared: a merge overwrites them LWW, and the sim's
+// SYNCED_TORRENT_FIELDS "year" is not a synced column here.
+func torrentMetadataDiverges(st rowState, fields map[string]any) bool {
+	storedTitle := ""
+	if p, ok := st.payload[0].(*string); ok && p != nil {
+		storedTitle = *p
+	}
+	inTitle, _ := fields["title"].(string)
+	if strings.TrimSpace(storedTitle) != strings.TrimSpace(inTitle) {
+		return true
+	}
+	if toNum(st.payload[1]) != toNum(fields["sizeBytes"]) {
+		return true
+	}
+	storedCat := (*string)(nil)
+	if p, ok := st.payload[2].(*string); ok {
+		storedCat = p
+	}
+	if v, present := fields["category"]; present && v != nil && storedCat != nil {
+		if inCat, ok := v.(string); ok && *storedCat != inCat {
+			return true
+		}
+	}
+	return false
+}
+
+// preferredTrue reports whether a link op commits preferred = true (the raw
+// wire value; absent or non-true means no demotion).
+func preferredTrue(fields map[string]any) bool {
+	b, _ := fields["preferred"].(bool)
+	return b
+}
+
+// cascadeTorrentLinksDelete tombstones every LIVE media link of a deleted
+// torrent in the SAME transaction (spec «Дубликаты торрентов»: removing a
+// torrent removes its library links). torrent_media_links owns no
+// cascade_deleted_by column, so this is a dedicated helper rather than
+// cascadeTombstoneLiveRows: each row is stamped deleted = true at its OWN
+// fresh seq (pull delivers every tombstone; seq stays unique per account,
+// matching the cascadeTombstoneLiveRows pattern). A torrent revival does NOT
+// resurrect these links - the client re-links explicitly with baseSeq
+// (rule 11). The deletion audit records ONE entry per op (the torrent), not
+// per cascaded link.
+func cascadeTorrentLinksDelete(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, infohash string) error {
+	rows, err := tx.Query(ctx,
+		`SELECT media_type, tmdb_id, season, episode FROM torrent_media_links
+		 WHERE account_id = $1 AND infohash = $2 AND deleted = false`,
+		accountID, infohash)
+	if err != nil {
+		return err
+	}
+	type linkKey struct {
+		mediaType               string
+		tmdbID, season, episode int32
+	}
+	var keys []linkKey
+	for rows.Next() {
+		var k linkKey
+		if err := rows.Scan(&k.mediaType, &k.tmdbID, &k.season, &k.episode); err != nil {
+			rows.Close()
+			return err
+		}
+		keys = append(keys, k)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		seq, err := nextSeqInTx(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE torrent_media_links SET deleted = true, seq = $7
+			 WHERE account_id = $1 AND infohash = $2 AND media_type = $3
+			   AND tmdb_id = $4 AND season = $5 AND episode = $6
+			   AND deleted = false`,
+			accountID, infohash, k.mediaType, k.tmdbID, k.season, k.episode, seq); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// demoteOtherPreferredLinks implements the preferred-by-seq resolution
+// (spec rule 7 / ADR-019): committing preferred = true on one media link
+// demotes every OTHER live preferred link for the SAME media
+// (media_type, tmdb_id, season, episode) at a LATER seq, so the newest
+// preferred write wins. Links on other media and non-preferred links are
+// untouched. Each demoted row gets its own fresh seq (pull delivery; seq
+// uniqueness per account).
+func demoteOtherPreferredLinks(ctx context.Context, tx pgx.Tx, accountID uuid.UUID,
+	infohash, mediaType string, tmdbID, season, episode int64) error {
+	rows, err := tx.Query(ctx,
+		`SELECT infohash FROM torrent_media_links
+		 WHERE account_id = $1 AND media_type = $2 AND tmdb_id = $3
+		   AND season = $4 AND episode = $5 AND preferred = true
+		   AND deleted = false AND infohash <> $6`,
+		accountID, mediaType, tmdbID, season, episode, infohash)
+	if err != nil {
+		return err
+	}
+	var others []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return err
+		}
+		others = append(others, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, h := range others {
+		seq, err := nextSeqInTx(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE torrent_media_links SET preferred = false, seq = $7
+			 WHERE account_id = $1 AND infohash = $2 AND media_type = $3
+			   AND tmdb_id = $4 AND season = $5 AND episode = $6
+			   AND deleted = false`,
+			accountID, h, mediaType, tmdbID, season, episode, seq); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func rejected(opID, code string) PushResultItem {
 	return PushResultItem{OpID: opID, Status: "rejected", Code: code}
 }
@@ -1796,6 +2248,20 @@ func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushRe
 		Status: "conflict",
 		Server: reconstructFields(spec, keyVals, payload),
 	}
+}
+
+// stampWinnerSeq carries the winner's seq on a torrent conflict's server
+// payload (ADR-019 amendment): the conflict-raise path advances the row's
+// seq (the flag flip), and a revision-bound ackMetadataConflict op must bind
+// to the TRUE current seq. Pull/bootstrap already stamp seq on delivered
+// rows; without this, the client's observed seq would be stale after a push
+// conflict and every ack would conflict forever (until the next pull). Other
+// entities are untouched (the client never acks their conflicts).
+func stampWinnerSeq(res PushResultItem, spec entitySpec, seq int64) PushResultItem {
+	if spec.entity == "torrent" && res.Server != nil {
+		res.Server["seq"] = seq
+	}
+	return res
 }
 
 // ---- Pull ----
