@@ -13,6 +13,10 @@
  *   current revision seq -> conflict with the server state;
  * - family profile ops are rejected (PROFILE_FAMILY_READONLY): the family
  *   screen is virtual and never stores data («Профили и семейный экран»);
+ * - profile name uniqueness (the real backend's case-insensitive check,
+ *   sync.go): a non-delete profile op whose name collides with a DIFFERENT
+ *   live profile is rejected PROFILE_NAME_TAKEN; the first applied revision
+ *   of a profile is stamped with a server-assigned `dataEpoch` (rule 16);
  * - tombstone protection and revival (rules 11-13): a write op against a
  *   current tombstone without `revive: true` -> rejected TOMBSTONED; a
  *   revive op is applied only when its `baseSeq` equals the current
@@ -52,9 +56,9 @@
  * Not simulated (out of scope; follow-ups are logged in the task ledger):
  * retained_seq gating (full_resync_required), GENERIC rule-7 enforcement
  * (ENTITY_NOT_FOUND for update-to-nonexistent, create-if-absent conflict
- * for non-torrent entities), consent gates (rule 15), data epochs
- * (rule 16), rate limits, same-device revival send-gating (rule 13),
- * hide-op ordering (rule 14).
+ * for non-torrent entities), consent gates (rule 15), data-epoch semantics
+ * beyond the profile-creation stamp (rule 16), rate limits, same-device
+ * revival send-gating (rule 13), hide-op ordering (rule 14).
  *
  * TEST UTILITY: excluded from the package build (tsconfig exclude).
  */
@@ -380,12 +384,21 @@ export class SyncServerSim implements SyncApi {
     if (op.entity === 'torrent' && !isDelete && !isAck && op.revive !== true && current !== undefined) {
       committedFields['metadataConflict'] = current.fields['metadataConflict'] ?? false;
     }
-    const result = this.#commitRevision(
-      log,
-      op.entity === 'torrent' ? committedFields : op.fields,
-      isDelete,
-      op.opId,
-    );
+    // Server-assigned dataEpoch (spec rule 16; ADR-030 phase 1): the sim
+    // stamps the FIRST applied revision of a profile that carries none, so a
+    // pulled profile is server-confirmed (reconciliation candidates require
+    // dataEpoch). A client-provided dataEpoch (existing tests seed one) is
+    // preserved - the addition is purely additive.
+    const commitFields = op.entity === 'torrent' ? committedFields : { ...op.fields };
+    if (
+      op.entity === 'profile' &&
+      !isDelete &&
+      log.revisions.length === 0 &&
+      commitFields['dataEpoch'] === undefined
+    ) {
+      commitFields['dataEpoch'] = `epoch-${op.entityKey}`;
+    }
+    const result = this.#commitRevision(log, commitFields, isDelete, op.opId);
     if (op.entity === 'profile' && isDelete) {
       // Rule 16: profile delete cascade.
       this.#cascadeProfileDelete(String(op.fields['profileId'] ?? op.entityKey));

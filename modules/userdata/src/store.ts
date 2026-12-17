@@ -47,7 +47,7 @@ const CURSOR_META_KEY = 'syncCursor';
  */
 const GENERATION_META_KEY = 'syncGeneration';
 const SYNC_STATE_META_KEY = 'syncState';
-const REJECTED_LOG_META_KEY = 'rejectedLog';
+export const REJECTED_LOG_META_KEY = 'rejectedLog';
 /**
  * Device UUID (v7) record key in `meta` (ADR-030 D3.1): device-local, never
  * synced or exported (`meta` is in DEVICE_LOCAL_STORES); the same UUID means
@@ -59,13 +59,13 @@ const DEVICE_ID_META_KEY = 'deviceId';
  * synced or exported; stamped idempotently by ensureFirstProfile (self-heal
  * for installations created before the key existed).
  */
-const DEFAULT_PROFILE_META_KEY = 'defaultProfileId';
+export const DEFAULT_PROFILE_META_KEY = 'defaultProfileId';
 /**
  * Pending default-profile reconciliation (ADR-030 D2.3/D6.2a): device-local
  * meta, never synced; set when the default profile's creation op is rejected
  * PROFILE_NAME_TAKEN, consumed by resolveReconciliation (Tasks 6-7).
  */
-const PENDING_RECONCILIATION_META_KEY = 'pendingReconciliation';
+export const PENDING_RECONCILIATION_META_KEY = 'pendingReconciliation';
 /**
  * Profile ids whose deletion (tombstone) or wipe marker (progressHistoryWiped)
  * this device OBSERVED via pull/bootstrap (spec rule 16: «если удаление
@@ -155,7 +155,7 @@ function parseCandidates(value: unknown): Record<string, TombstoneCandidateIdent
 }
 
 /** Rejection log cap: newest entries push the oldest ones out. */
-const REJECTED_LOG_MAX = 50;
+export const REJECTED_LOG_MAX = 50;
 
 /**
  * The profile's locally known data epoch: an existing, non-deleted profile

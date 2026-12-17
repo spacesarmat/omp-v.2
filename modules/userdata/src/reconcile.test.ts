@@ -9,9 +9,23 @@
 
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { getReconciliationContext } from './reconcile.js';
+import { getReconciliationContext, resolveReconciliation } from './reconcile.js';
+import { createProfile, ensureFirstProfile, getActiveProfileId, listProfiles } from './profiles.js';
 import { UserDataStore } from './store.js';
-import type { PendingReconciliation, Profile } from './types.js';
+import { pushPending } from './sync/pushQueue.js';
+import { pullPending } from './sync/pull.js';
+import { SyncServerSim } from './sync/simServer.testutil.js';
+import { compositeKey } from './types.js';
+import type {
+  HistoryEvent,
+  OutboxOp,
+  PendingReconciliation,
+  Profile,
+  Progress,
+  PushRequest,
+  PushResponse,
+  SyncApi,
+} from './types.js';
 
 const LOCAL_PROFILE: Profile = {
   profileId: 'local-1',
@@ -117,3 +131,446 @@ describe('getReconciliationContext (ADR-030 D2.3, phase 1 Task 5)', () => {
     expect(await getReconciliationContext(store)).toBeUndefined();
   });
 });
+
+// ---------- resolveReconciliation: MAP path (phase 1 Task 6) ----------
+
+const LOCAL_ID = 'local-uuid';
+const SRV_ID = 'srv-uuid';
+const SRV_EPOCH = 'E-SRV';
+
+async function putRow(store: UserDataStore, name: string, record: unknown): Promise<void> {
+  const tx = store.database.db.transaction(name, 'readwrite');
+  tx.objectStore(name).put(record);
+  await txDone(tx);
+}
+
+async function readEntries<T>(store: UserDataStore, name: string): Promise<Array<[IDBValidKey, T]>> {
+  const tx = store.database.db.transaction(name, 'readonly');
+  const os = tx.objectStore(name);
+  const keysReq = os.getAllKeys();
+  const rowsReq = os.getAll();
+  const [keys, rows] = await Promise.all([
+    new Promise<IDBValidKey[]>((resolve, reject) => {
+      keysReq.onsuccess = () => resolve(keysReq.result as IDBValidKey[]);
+      keysReq.onerror = () => reject(keysReq.error);
+    }),
+    new Promise<T[]>((resolve, reject) => {
+      rowsReq.onsuccess = () => resolve(rowsReq.result as T[]);
+      rowsReq.onerror = () => reject(rowsReq.error);
+    }),
+  ]);
+  await txDone(tx);
+  return keys.map((key, i) => [key, rows[i] as T]);
+}
+
+function localProfileRow(): Profile {
+  return { profileId: LOCAL_ID, kind: 'adult', name: 'Мой профиль', familyVisible: true, createdAt: 1 };
+}
+
+function serverProfileRow(): Profile {
+  return {
+    profileId: SRV_ID,
+    kind: 'adult',
+    name: 'Мой профиль',
+    familyVisible: true,
+    dataEpoch: SRV_EPOCH,
+    createdAt: 2,
+  };
+}
+
+function progressRow(profileId: string, positionMs: number): Progress {
+  return {
+    profileId,
+    mediaType: 'movie',
+    tmdbId: 550,
+    season: 0,
+    episode: 0,
+    positionMs,
+    durationMs: 100,
+    completed: false,
+    updatedAt: 1,
+  };
+}
+
+function historyRow(profileId: string, eventId: string): HistoryEvent {
+  return {
+    eventId,
+    profileId,
+    mediaType: 'movie',
+    tmdbId: 550,
+    season: 0,
+    episode: 0,
+    positionMs: 1,
+    durationMs: 100,
+    completed: false,
+    startedAt: 1,
+    deviceId: 'dev-test',
+  };
+}
+
+interface PendingSetup {
+  store: UserDataStore;
+  pending: PendingReconciliation;
+}
+
+/**
+ * Seeds the FULL map matrix: local + server profile rows, one record and one
+ * op per profile-scoped entity, the held creation op, a profile-update op and
+ * account-level ops that must stay untouched.
+ */
+async function seedMatrix(): Promise<PendingSetup> {
+  let counter = 0;
+  const store = new UserDataStore({ factory: new IDBFactory(), randomId: () => `op-${(counter += 1)}` });
+  await store.init('acc1');
+  const pending: PendingReconciliation = {
+    opId: 'op-1',
+    localProfileId: LOCAL_ID,
+    localName: 'Мой профиль',
+    rejectedAt: 1000,
+  };
+
+  await putRow(store, 'profiles', localProfileRow());
+  await putRow(store, 'profiles', serverProfileRow());
+  await putRow(store, 'meta', { key: 'activeProfileId', value: LOCAL_ID });
+  await putRow(store, 'meta', { key: 'defaultProfileId', value: LOCAL_ID });
+  await store.setPendingReconciliation(pending);
+
+  // 1: held creation op (the pending one).
+  await store.enqueue({
+    entity: 'profile',
+    entityKey: LOCAL_ID,
+    fields: { ...localProfileRow(), deleted: false },
+  });
+  await store.updateOutboxOp('op-1', { hold: 'reconciliation' });
+  // 2-6: composite-key entities (progress/watchlist/favorites/ratings/prefs).
+  await putRow(store, 'progress', progressRow(LOCAL_ID, 1));
+  await store.enqueue({
+    entity: 'progress',
+    entityKey: compositeKey([LOCAL_ID, 'movie', 550, 0, 0]),
+    fields: progressRow(LOCAL_ID, 1),
+  });
+  await putRow(store, 'watchlist', { profileId: LOCAL_ID, mediaType: 'movie', tmdbId: 7, addedAt: 1 });
+  await store.enqueue({
+    entity: 'watchlist',
+    entityKey: compositeKey([LOCAL_ID, 'movie', 7]),
+    fields: { profileId: LOCAL_ID, mediaType: 'movie', tmdbId: 7, addedAt: 1 },
+  });
+  await putRow(store, 'favorites', { profileId: LOCAL_ID, mediaType: 'movie', tmdbId: 9, addedAt: 1 });
+  await store.enqueue({
+    entity: 'favorites',
+    entityKey: compositeKey([LOCAL_ID, 'movie', 9]),
+    fields: { profileId: LOCAL_ID, mediaType: 'movie', tmdbId: 9, addedAt: 1 },
+  });
+  await putRow(store, 'ratings', { profileId: LOCAL_ID, mediaType: 'movie', tmdbId: 11, rating: 8 });
+  await store.enqueue({
+    entity: 'ratings',
+    entityKey: compositeKey([LOCAL_ID, 'movie', 11]),
+    fields: { profileId: LOCAL_ID, mediaType: 'movie', tmdbId: 11, rating: 8 },
+  });
+  await putRow(store, 'prefs', { profileId: LOCAL_ID, key: 'theme', value: 'dark' });
+  await store.enqueue({
+    entity: 'prefs',
+    entityKey: compositeKey([LOCAL_ID, 'theme']),
+    fields: { profileId: LOCAL_ID, key: 'theme', value: 'dark' },
+  });
+  // 7-8: scalar-key entities (history/listId): field-only re-key.
+  await putRow(store, 'history', historyRow(LOCAL_ID, 'evt-1'));
+  await store.enqueue({
+    entity: 'history',
+    entityKey: 'evt-1',
+    fields: historyRow(LOCAL_ID, 'evt-1'),
+  });
+  await putRow(store, 'lists', { listId: 'l-1', profileId: LOCAL_ID, name: 'L', createdAt: 1 });
+  await store.enqueue({
+    entity: 'lists',
+    entityKey: 'l-1',
+    fields: { listId: 'l-1', profileId: LOCAL_ID, name: 'L', createdAt: 1 },
+  });
+  // 9: listItems (owner resolves via the parent list): untouched.
+  await putRow(store, 'listItems', { listId: 'l-1', mediaType: 'movie', tmdbId: 550, addedAt: 1 });
+  await store.enqueue({
+    entity: 'listItems',
+    entityKey: compositeKey(['l-1', 'movie', 550]),
+    fields: { listId: 'l-1', mediaType: 'movie', tmdbId: 550, addedAt: 1 },
+  });
+  // 10-11: account-level (torrents/links): untouched.
+  await putRow(store, 'torrents', { infohash: 'ih-1', title: 'T', sizeBytes: 1, addedAt: 1 });
+  await store.enqueue({
+    entity: 'torrent',
+    entityKey: 'ih-1',
+    fields: { infohash: 'ih-1', title: 'T', sizeBytes: 1 },
+  });
+  await store.enqueue({
+    entity: 'torrentMediaLinks',
+    entityKey: compositeKey(['ih-1', 'movie', 550, 0, 0]),
+    fields: { infohash: 'ih-1', mediaType: 'movie', tmdbId: 550, season: 0, episode: 0 },
+  });
+  // 12: profile-update op under the local UUID: dropped + audited.
+  await store.enqueue({
+    entity: 'profile',
+    entityKey: LOCAL_ID,
+    fields: { ...localProfileRow(), name: 'Мой профиль 2' },
+  });
+
+  return { store, pending };
+}
+
+describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
+  it('full matrix: records re-keyed/updated, ops dropped/rekeyed/stamped, meta repointed, pending cleared', async () => {
+    const { store } = await seedMatrix();
+
+    const result = await resolveReconciliation(store, { kind: 'map', serverProfileId: SRV_ID });
+
+    expect(result.kind).toBe('map');
+    expect(result.effectiveProfileId).toBe(SRV_ID);
+
+    // Composite-key rows re-keyed under the server UUID (field too).
+    const progress = await readEntries<Progress>(store, 'progress');
+    expect(progress).toHaveLength(1);
+    expect(progress[0]![0]).toEqual([SRV_ID, 'movie', 550, 0, 0]);
+    expect(progress[0]![1].profileId).toBe(SRV_ID);
+    for (const name of ['watchlist', 'favorites', 'ratings']) {
+      const entries = await readEntries<Record<string, unknown>>(store, name);
+      expect(entries).toHaveLength(1);
+      expect((entries[0]![0] as unknown[])[0]).toBe(SRV_ID);
+      expect(entries[0]![1]['profileId']).toBe(SRV_ID);
+    }
+    const prefs = await readEntries<Record<string, unknown>>(store, 'prefs');
+    expect(prefs).toHaveLength(1);
+    expect(prefs[0]![0]).toEqual([SRV_ID, 'theme']);
+    expect(prefs[0]![1]['profileId']).toBe(SRV_ID);
+
+    // Scalar-key rows: profileId field updated, record key preserved.
+    const history = await readEntries<HistoryEvent>(store, 'history');
+    expect(history[0]![0]).toBe('evt-1');
+    expect(history[0]![1].profileId).toBe(SRV_ID);
+    const lists = await readEntries<Record<string, unknown>>(store, 'lists');
+    expect(lists[0]![0]).toBe('l-1');
+    expect(lists[0]![1]['profileId']).toBe(SRV_ID);
+
+    // listItems + torrents untouched.
+    const items = await readEntries<Record<string, unknown>>(store, 'listItems');
+    expect(items[0]![0]).toEqual(['l-1', 'movie', 550]);
+    const torrents = await readEntries<Record<string, unknown>>(store, 'torrents');
+    expect(torrents[0]![0]).toBe('ih-1');
+
+    // Local profile row removed; the server row stays.
+    const profiles = await readEntries<Profile>(store, 'profiles');
+    expect(profiles.map(([, row]) => row.profileId)).toEqual([SRV_ID]);
+
+    // Meta repointed; pending cleared.
+    expect(await getActiveProfileId(store)).toBe(SRV_ID);
+    expect(await store.getDefaultProfileId()).toBe(SRV_ID);
+    expect(await store.getPendingReconciliation()).toBeUndefined();
+
+    // Outbox: creation-op + profile-update op dropped with audit entries;
+    // dependent ops rekeyed; account-level ops untouched.
+    expect(result.droppedOpIds).toEqual(['op-1', 'op-12']);
+    expect(result.rekeyedOpIds).toEqual(['op-2', 'op-3', 'op-4', 'op-5', 'op-6', 'op-7', 'op-8']);
+    const log = await store.listRejectedLog();
+    expect(log).toHaveLength(2);
+    expect(log.every((e) => e.code === 'RECONCILED_MAPPED')).toBe(true);
+    expect(log.map((e) => e.opId).sort()).toEqual(['op-1', 'op-12']);
+
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    const byId = new Map(ops.map(([key, op]) => [String(key), op]));
+    expect(byId.has('op-1')).toBe(false);
+    expect(byId.has('op-12')).toBe(false);
+    // Placeholder progress/history ops stamped with the server epoch (pushable).
+    expect(byId.get('op-2')?.profileDataEpoch).toBe(SRV_EPOCH);
+    expect(byId.get('op-2')?.entityKey).toBe(compositeKey([SRV_ID, 'movie', 550, 0, 0]));
+    expect(byId.get('op-7')?.profileDataEpoch).toBe(SRV_EPOCH);
+    expect(byId.get('op-7')?.entityKey).toBe('evt-1');
+    expect(byId.get('op-7')?.fields['profileId']).toBe(SRV_ID);
+    // Composite ops re-keyed.
+    expect(byId.get('op-3')?.entityKey).toBe(compositeKey([SRV_ID, 'movie', 7]));
+    expect(byId.get('op-6')?.entityKey).toBe(compositeKey([SRV_ID, 'theme']));
+    // Untouched ops keep their shape (no profileId -> not re-keyed).
+    expect(byId.get('op-9')?.entityKey).toBe(compositeKey(['l-1', 'movie', 550]));
+    expect(byId.get('op-10')?.entityKey).toBe('ih-1');
+    expect(byId.get('op-11')?.entityKey).toBe(compositeKey(['ih-1', 'movie', 550, 0, 0]));
+  });
+
+  it('key conflict: the server-delivered row wins, the local duplicate is dropped', async () => {
+    const { store } = await seedMatrix();
+    // Server already delivered the same logical progress row (pull).
+    await putRow(store, 'progress', progressRow(SRV_ID, 999));
+
+    await resolveReconciliation(store, { kind: 'map', serverProfileId: SRV_ID });
+
+    const progress = await readEntries<Progress>(store, 'progress');
+    expect(progress).toHaveLength(1);
+    expect(progress[0]![0]).toEqual([SRV_ID, 'movie', 550, 0, 0]);
+    expect(progress[0]![1].positionMs).toBe(999); // server version kept (LWW / server is arbiter)
+  });
+
+  it('stamping unblocks the push: the stamped op goes on the wire under the server UUID', async () => {
+    const { store } = await seedMatrix();
+    const pushCalls: PushRequest[] = [];
+    const api: SyncApi = {
+      push: (req) => {
+        pushCalls.push(req);
+        return Promise.resolve<PushResponse>({
+          results: req.ops.map((op) => ({ opId: op.opId, status: 'applied', seq: 1 })),
+          cursor: 1,
+        });
+      },
+      pull: () => Promise.reject(new Error('not needed')),
+      bootstrap: () => Promise.reject(new Error('not needed')),
+    };
+
+    await resolveReconciliation(store, { kind: 'map', serverProfileId: SRV_ID });
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1' });
+
+    // Everything except the dropped creation/update ops goes on the wire;
+    // the stamped placeholders (op-2 progress, op-7 history) are included.
+    expect(outcome.applied).toEqual([
+      'op-2',
+      'op-3',
+      'op-4',
+      'op-5',
+      'op-6',
+      'op-7',
+      'op-8',
+      'op-9',
+      'op-10',
+      'op-11',
+    ]);
+    const sent = pushCalls[0]!;
+    const progressOp = sent.ops.find((op) => op.opId === 'op-2');
+    expect(progressOp?.entityKey).toBe(compositeKey([SRV_ID, 'movie', 550, 0, 0]));
+    expect(progressOp?.profileDataEpoch).toBe(SRV_EPOCH);
+  });
+
+  it('validation: no pending / missing / deleted / epoch-less / self target -> throw, state unchanged', async () => {
+    // No pending.
+    const empty = new UserDataStore({ factory: new IDBFactory() });
+    await empty.init('acc1');
+    await expectCode(
+      resolveReconciliation(empty, { kind: 'map', serverProfileId: SRV_ID }),
+      'RECONCILIATION_NOT_PENDING',
+    );
+
+    // Missing target.
+    const missing = await seedMatrix();
+    await expectCode(
+      resolveReconciliation(missing.store, { kind: 'map', serverProfileId: 'nope' }),
+      'PROFILE_NOT_FOUND',
+    );
+
+    // Deleted target.
+    const deleted = await seedMatrix();
+    await putRow(deleted.store, 'profiles', { ...serverProfileRow(), deleted: true });
+    await expectCode(
+      resolveReconciliation(deleted.store, { kind: 'map', serverProfileId: SRV_ID }),
+      'PROFILE_NOT_FOUND',
+    );
+
+    // Epoch-less target (not server-confirmed).
+    const noEpoch = await seedMatrix();
+    await putRow(noEpoch.store, 'profiles', { ...serverProfileRow(), dataEpoch: undefined });
+    await expectCode(
+      resolveReconciliation(noEpoch.store, { kind: 'map', serverProfileId: SRV_ID }),
+      'INVALID_INPUT',
+    );
+
+    // Target == local profile.
+    const self = await seedMatrix();
+    await expectCode(
+      resolveReconciliation(self.store, { kind: 'map', serverProfileId: LOCAL_ID }),
+      'INVALID_INPUT',
+    );
+
+    // Nothing changed in any case: pending intact, creation op still held.
+    for (const seeded of [missing, deleted, noEpoch, self]) {
+      expect(await seeded.store.getPendingReconciliation()).toEqual({
+        opId: 'op-1',
+        localProfileId: LOCAL_ID,
+        localName: 'Мой профиль',
+        rejectedAt: 1000,
+      });
+      const ops = await readEntries<OutboxOp>(seeded.store, 'outbox');
+      expect(ops.find(([, op]) => op.opId === 'op-1')?.[1].hold).toBe('reconciliation');
+    }
+  });
+
+  it('E2E (Finding E): two devices, offline default-profile collision, map resolves without silent loss', async () => {
+    const server = new SyncServerSim();
+    let aCounter = 0;
+    let bCounter = 0;
+    const storeA = new UserDataStore({
+      factory: new IDBFactory(),
+      randomId: () => `op-a-${(aCounter += 1)}`,
+    });
+    const storeB = new UserDataStore({
+      factory: new IDBFactory(),
+      randomId: () => `op-b-${(bCounter += 1)}`,
+    });
+    await storeA.init('acc1');
+    await storeB.init('acc1');
+    const apiFor = (target: SyncServerSim): SyncApi => ({
+      push: (req) => target.push(req),
+      pull: (cursor, limit, generation) => target.pull(cursor, limit, generation),
+      bootstrap: () => target.bootstrap(),
+    });
+    const apiA = apiFor(server);
+    const apiB = apiFor(server);
+
+    // A is offline: default profile + progress (no epoch known).
+    const localProfile = await ensureFirstProfile(storeA);
+    await storeA.putProgress(progressRow(localProfile.profileId, 1));
+
+    // B creates the same profile name and pushes it. Profile ops carry a
+    // UUID opId (profiles.ts randomId), so the id is read dynamically.
+    const bProfile = await createProfile(storeB, { kind: 'adult', name: 'Мой профиль' });
+    const pushedB = await pushPending({ store: storeB, api: apiB, deviceId: 'dev-b' });
+    expect(pushedB.applied).toHaveLength(1);
+
+    // A pushes: NAME_TAKEN on the DEFAULT profile -> hold + pending (never dropped).
+    const held = await pushPending({ store: storeA, api: apiA, deviceId: 'dev-a' });
+    expect(held.held).toHaveLength(1);
+    const heldOpId = held.held[0]!.opId;
+    expect(held.held[0]!.hold).toBe('reconciliation');
+    expect(await storeA.listRejectedLog()).toEqual([]);
+
+    // A pulls B's profile (server-confirmed, dataEpoch assigned by the server).
+    await pullPending(apiA, storeA);
+    const ctx = await getReconciliationContext(storeA);
+    expect(ctx?.nameCandidate?.profileId).toBe(bProfile.profileId);
+    expect(typeof ctx?.nameCandidate?.dataEpoch).toBe('string');
+
+    // Explicit user decision: map the local data onto B's profile.
+    const result = await resolveReconciliation(storeA, {
+      kind: 'map',
+      serverProfileId: bProfile.profileId,
+    });
+    expect(result.effectiveProfileId).toBe(bProfile.profileId);
+    expect(result.droppedOpIds).toEqual([heldOpId]);
+
+    // The local default profile is gone; meta points at the server profile.
+    expect((await listProfiles(storeA)).map((p) => p.profileId)).toEqual([bProfile.profileId]);
+    expect(await getActiveProfileId(storeA)).toBe(bProfile.profileId);
+    expect(await storeA.getDefaultProfileId()).toBe(bProfile.profileId);
+
+    // The dependent progress op was stamped + re-keyed: the next push applies
+    // it (its opId comes from the store counter - profile ops use UUID ids).
+    const pushed = await pushPending({ store: storeA, api: apiA, deviceId: 'dev-a' });
+    expect(pushed.applied).toHaveLength(1);
+    expect(pushed.held).toEqual([]);
+    expect(await readEntries<OutboxOp>(storeA, 'outbox')).toHaveLength(0);
+    const rows = await readEntries<Progress>(storeA, 'progress');
+    expect(rows.map(([, row]) => row.profileId)).toEqual([bProfile.profileId]);
+    expect(rows[0]![0]).toEqual([bProfile.profileId, 'movie', 550, 0, 0]);
+  });
+});
+
+async function expectCode(promise: Promise<unknown>, code: string): Promise<void> {
+  try {
+    await promise;
+  } catch (err) {
+    expect((err as Error).name).toBe('UserDataError');
+    expect((err as { code?: string }).code).toBe(code);
+    return;
+  }
+  throw new Error(`expected rejection with code ${code}`);
+}
