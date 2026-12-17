@@ -308,7 +308,8 @@ export class SyncServerSim implements SyncApi {
     // The client-only ack marker is never persisted server-side (the real
     // backend's upsert writes spec fields only): strip it so delivered
     // revisions match the real wire shape.
-    const { ackMetadataConflict: _ack, ...committedFields } = op.fields;
+    const committedFields = { ...op.fields };
+    delete committedFields['ackMetadataConflict'];
     const result = this.#commitRevision(
       log,
       op.entity === 'torrent' ? committedFields : op.fields,

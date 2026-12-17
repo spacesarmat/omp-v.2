@@ -29,7 +29,6 @@ import {
   type MediaType,
   type OutboxOp,
   type Torrent,
-  type TorrentConflictingMetadata,
   type TorrentMediaLink,
 } from './types.js';
 
@@ -334,7 +333,8 @@ export async function upsertTorrent(
   } else if (isRevive && existing !== undefined) {
     // A revival starts clean: drop any pending-conflict state (the server
     // resets the flag on revival too).
-    const { conflictingMetadata: _dropped, ...revivable } = existing;
+    const revivable = { ...existing };
+    delete revivable.conflictingMetadata;
     torrent = {
       ...revivable,
       title,
@@ -587,7 +587,8 @@ export async function resolveTorrentMetadataConflict(
 
   const ts = now();
   const diverging = existing.conflictingMetadata;
-  const { conflictingMetadata: _cleared, ...confirmedBase } = existing;
+  const confirmedBase = { ...existing };
+  delete confirmedBase.conflictingMetadata;
   let confirmed: Torrent;
   if (resolution === 'keepLocal') {
     if (diverging === undefined) {
