@@ -156,6 +156,11 @@ const (
 	CodeTorrentCategoryInvalid  = "TORRENT_CATEGORY_INVALID"
 	CodeTorrentFileIndexInvalid = "TORRENT_FILE_INDEX_INVALID"
 	CodeTorrentMetadataMismatch = "TORRENT_METADATA_MISMATCH"
+	// ADR-019 amendment (ackMetadataConflict): the ack field is an op-level
+	// instruction that must be a JSON boolean when present - a non-boolean is
+	// rejected per-op instead of being silently coerced (same raw-field
+	// rationale as the TORRENT_*_INVALID codes above).
+	CodeTorrentAckInvalid = "TORRENT_ACK_INVALID"
 )
 
 var (
@@ -1385,9 +1390,11 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
 	}
 
-	// Rule 3: stale baseSeq -> conflict with the server winner (LWW).
+	// Rule 3: stale baseSeq -> conflict with the server winner (LWW). Torrent
+	// conflict responses also carry the winner's seq (ADR-019 amendment) so a
+	// revision-bound ack op can rebind immediately after a stale conflict.
 	if op.BaseSeq != nil && st.hasRow && *op.BaseSeq != st.seq {
-		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
+		return stampWinnerSeq(conflictResult(op.OpID, spec, st.keys, st.payload), spec, st.seq), false, nil
 	}
 
 	// Plan task 4.5: profile commit validation - field formats (task 1) plus
@@ -1434,18 +1441,37 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		}
 	}
 
+	// ackMetadataConflict (ADR-019 amendment, owner-approved 2026-12-17): the
+	// user confirmed the metadata conflict in the UI. On a live, non-revive,
+	// non-delete write to a row whose flag is SET, the op's metadata IS the
+	// confirmed version: it OVERWRITES the server's preserved metadata (the
+	// keep-local branch writes the diverging version back) and the flag is
+	// cleared at a fresh seq. An ack on an unflagged row is inert (a plain
+	// write); a stale ack never reaches here - the rule-3 baseSeq gate above
+	// rejects it with the CURRENT seq so the client can rebind.
+	ackClears := false
+	if op.Entity == "torrent" && !isDelete && !wasRevive && st.hasRow && !st.deleted {
+		if ack, _ := op.Fields["ackMetadataConflict"].(bool); ack {
+			if flag, _ := st.payload[3].(bool); flag { // payload[3] = metadata_conflict
+				ackClears = true
+			}
+		}
+	}
+
 	// ADR-019 decision 6 / spec «Дубликаты торрентов»: a duplicate infohash
 	// whose synced metadata diverges is a TORRENT_METADATA_MISMATCH conflict -
 	// the server record is preserved (the diverging fields are NOT written) and
 	// metadata_conflict is raised. No intent qualifier (an update with different
 	// metadata conflicts too); a revival is exempt (it overwrites and resets the
-	// flag). Only a live, non-revive, non-delete torrent op reaches here with a
-	// live row; identical metadata falls through to the plain upsert below
-	// (merge: one record, both opIds applied). The flag is raised at a fresh seq
-	// once; a repeat conflict bumps nothing (one revision). Conflict ops are not
-	// cached in sync_ops (the early return below skips the cache insert).
+	// flag); a user-confirmed ack (ackClears above) is exempt too - it applies
+	// the confirmed metadata and clears the flag. Only a live, non-revive,
+	// non-delete torrent op reaches here with a live row; identical metadata
+	// falls through to the plain upsert below (merge: one record, both opIds
+	// applied). The flag is raised at a fresh seq once; a repeat conflict bumps
+	// nothing (one revision). Conflict ops are not cached in sync_ops (the
+	// early return below skips the cache insert).
 	if op.Entity == "torrent" && !isDelete && !wasRevive && st.hasRow && !st.deleted &&
-		torrentMetadataDiverges(st, op.Fields) {
+		!ackClears && torrentMetadataDiverges(st, op.Fields) {
 		infohash, _ := keyValues[0].(string)
 		dataChanged := false
 		if set, _ := st.payload[3].(bool); !set {
@@ -1468,12 +1494,15 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 			dataChanged = tag.RowsAffected() > 0
 		}
 		// Re-read the preserved server state (metadata_conflict = true now) and
-		// report it as the conflict winner with the dedicated code.
+		// report it as the conflict winner with the dedicated code. The server
+		// payload carries the winner's seq (ADR-019 amendment): the flag flip
+		// above advanced the row's seq, and the client needs the TRUE current
+		// seq to bind a later ackMetadataConflict op (rule 3).
 		winner, err := readRow(ctx, tx, spec, accountID, keyValues)
 		if err != nil {
 			return PushResultItem{}, false, err
 		}
-		res := conflictResult(op.OpID, spec, winner.keys, winner.payload)
+		res := stampWinnerSeq(conflictResult(op.OpID, spec, winner.keys, winner.payload), spec, winner.seq)
 		res.Code = CodeTorrentMetadataMismatch
 		res.dataChanged = dataChanged
 		return res, false, nil
@@ -1530,13 +1559,16 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 		// switch case above) and a merge must never overwrite the flag
 		// the server raised - the client always sends its own copy
 		// (false), so writing it would silently clear a real conflict.
-		// Only a revival resets it (an explicit re-add starts clean).
+		// Two explicit transitions reset it: a revival (an explicit
+		// re-add starts clean) and a user-confirmed ack
+		// (ackMetadataConflict, ADR-019 amendment - the write carries
+		// the confirmed metadata and clears the flag at a fresh seq).
 		serverOwned := (spec.entity == "profile" &&
 			(f.col == "data_epoch" || f.col == "progress_history_wiped")) ||
 			(spec.entity == "torrent" && f.col == "metadata_conflict")
 		if !serverOwned {
 			updates = append(updates, fmt.Sprintf("%s = EXCLUDED.%s", f.col, f.col))
-		} else if spec.entity == "torrent" && f.col == "metadata_conflict" && wasRevive {
+		} else if spec.entity == "torrent" && f.col == "metadata_conflict" && (wasRevive || ackClears) {
 			updates = append(updates, "metadata_conflict = false")
 		}
 		n++
@@ -2016,6 +2048,16 @@ func validateTorrentFields(fields map[string]any, isDelete bool) string {
 			return CodeTorrentCategoryInvalid
 		}
 	}
+	// ackMetadataConflict (ADR-019 amendment): an op-level INSTRUCTION, not a
+	// stored column - when present it must be a JSON boolean (null counts as
+	// absent). A non-boolean is rejected per-op instead of being silently
+	// coerced; the field is inert on deletes (a tombstone has no flag to
+	// clear) but still type-checked here for contract consistency.
+	if v, present := fields["ackMetadataConflict"]; present && v != nil {
+		if _, ok := v.(bool); !ok {
+			return CodeTorrentAckInvalid
+		}
+	}
 	return ""
 }
 
@@ -2197,6 +2239,20 @@ func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushRe
 		Status: "conflict",
 		Server: reconstructFields(spec, keyVals, payload),
 	}
+}
+
+// stampWinnerSeq carries the winner's seq on a torrent conflict's server
+// payload (ADR-019 amendment): the conflict-raise path advances the row's
+// seq (the flag flip), and a revision-bound ackMetadataConflict op must bind
+// to the TRUE current seq. Pull/bootstrap already stamp seq on delivered
+// rows; without this, the client's observed seq would be stale after a push
+// conflict and every ack would conflict forever (until the next pull). Other
+// entities are untouched (the client never acks their conflicts).
+func stampWinnerSeq(res PushResultItem, spec entitySpec, seq int64) PushResultItem {
+	if spec.entity == "torrent" && res.Server != nil {
+		res.Server["seq"] = seq
+	}
+	return res
 }
 
 // ---- Pull ----

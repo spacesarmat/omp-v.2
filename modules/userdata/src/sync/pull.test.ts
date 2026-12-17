@@ -112,8 +112,9 @@ function watchlistChange(tmdbId: number, addedAt: number, seq: number): PullChan
 const HEX_A = 'ab'.repeat(20);
 const HEX_B = 'cd'.repeat(20);
 
-/** Server-style torrent revision: the flag is false because the server
- * never stores metadataConflict=true (the client adds it locally). */
+/** Server-style torrent revision: the flag defaults to false; the flag is a
+ * SERVER column now (ADR-019 amendment - a mismatch raises it at a fresh
+ * seq), so revisions carrying it arrive as-is. */
 function torrentRow(infohash: string, title: string, sizeBytes: number): Torrent {
   return { infohash, title, sizeBytes, addedAt: 1, lastUsedAt: 1, metadataConflict: false };
 }
@@ -650,15 +651,21 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(api.bootstrapCalls).toBe(0);
   });
 
-  // ---- metadataConflict marker preservation (CodeRabbit Minor, PR #41) ----
+  // ---- metadataConflict marker preservation (CodeRabbit Minor, PR #41;
+  // ADR-019 amendment) ----
   //
-  // The server never stores metadataConflict=true (the client flags the row
-  // locally on conflict and the UI confirms it later - spec «Дубликаты
-  // торрентов»), so server revisions always arrive with the flag false/
-  // absent. Applying them must NOT clear a locally pending marker.
+  // A locally pending confirmation (marker + the client-only
+  // conflictingMetadata snapshot) survives delivered revisions: the
+  // snapshot is what proves the confirmation is still pending. A marker
+  // WITHOUT a snapshot is stale (the ack was already resolved - the server
+  // now STORES the flag, so a delivered flag=false must clear it).
 
-  it('a server torrent revision does not clear a locally pending metadataConflict marker', async () => {
-    await putRow(store, 'torrents', { ...torrentRow(HEX_A, 'Local title', 100), metadataConflict: true });
+  it('a server torrent revision does not clear a locally pending conflict state', async () => {
+    await putRow(store, 'torrents', {
+      ...torrentRow(HEX_A, 'Local title', 100),
+      metadataConflict: true,
+      conflictingMetadata: { title: 'Local title', sizeBytes: 100 },
+    });
     api.pullResponses = [
       {
         changes: [torrentChange(HEX_A, 'Server title', 200, 1)],
@@ -673,7 +680,56 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(row.title).toBe('Server title'); // the server revision is applied
     expect(row.sizeBytes).toBe(200);
     expect(row.metadataConflict).toBe(true); // marker preserved for the UI
+    expect(row.conflictingMetadata).toEqual({ title: 'Local title', sizeBytes: 100 });
     expect(row.seq).toBe(1); // revival binding (rule 11) intact
+  });
+
+  it('a marker WITHOUT a conflictingMetadata snapshot is cleared by a delivered flag=false', async () => {
+    // The stale-marker case (ADR-019 amendment): the confirmation was
+    // resolved (ack applied server-side), the local marker is leftover and
+    // the delivered flag=false must clear it - otherwise the UI would
+    // re-prompt for an already-resolved conflict.
+    await putRow(store, 'torrents', { ...torrentRow(HEX_A, 'Local title', 100), metadataConflict: true });
+    api.pullResponses = [
+      {
+        changes: [torrentChange(HEX_A, 'Server title', 200, 1)],
+        nextCursor: 1,
+        hasMore: false,
+      },
+    ];
+
+    await pullPending(api, store);
+
+    const row = (await readAll<Torrent>(store, 'torrents'))[0]!;
+    expect(row.metadataConflict).toBe(false);
+    expect(row.conflictingMetadata).toBeUndefined();
+  });
+
+  it('a delivered flag=true sets the marker even without a local pending state', async () => {
+    // The server column propagates to every device carrying the row
+    // (account-level pending-conflict state).
+    await putRow(store, 'torrents', torrentRow(HEX_A, 'Local title', 100));
+    api.pullResponses = [
+      {
+        changes: [
+          {
+            entity: 'torrent',
+            entityKey: HEX_A,
+            fields: { ...torrentRow(HEX_A, 'Server title', 200), metadataConflict: true },
+            deleted: false,
+            seq: 1,
+          },
+        ],
+        nextCursor: 1,
+        hasMore: false,
+      },
+    ];
+
+    await pullPending(api, store);
+
+    const row = (await readAll<Torrent>(store, 'torrents'))[0]!;
+    expect(row.metadataConflict).toBe(true);
+    expect(row.conflictingMetadata).toBeUndefined(); // no snapshot invented
   });
 
   it('a torrent without a local marker applies the server revision unchanged', async () => {
@@ -693,8 +749,12 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(row.metadataConflict).toBe(false); // no marker invented
   });
 
-  it('bootstrap replacement keeps locally pending metadataConflict markers', async () => {
-    await putRow(store, 'torrents', { ...torrentRow(HEX_A, 'Local title', 100), metadataConflict: true });
+  it('bootstrap replacement keeps locally pending conflict state', async () => {
+    await putRow(store, 'torrents', {
+      ...torrentRow(HEX_A, 'Local title', 100),
+      metadataConflict: true,
+      conflictingMetadata: { title: 'Local title', sizeBytes: 100 },
+    });
     await putRow(store, 'torrents', torrentRow(HEX_B, 'Clean title', 50));
     api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'stale cursor');
     api.bootstrapResponse = {
@@ -715,6 +775,7 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     const conflicted = rows.find((r) => r.infohash === HEX_A)!;
     expect(conflicted.title).toBe('Server title');
     expect(conflicted.metadataConflict).toBe(true); // marker survived the replacement
+    expect(conflicted.conflictingMetadata).toEqual({ title: 'Local title', sizeBytes: 100 });
     const clean = rows.find((r) => r.infohash === HEX_B)!;
     expect(clean.metadataConflict).toBe(false); // no marker invented
   });

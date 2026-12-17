@@ -322,6 +322,11 @@ func TestTorrentMetadataMismatchConflict(t *testing.T) {
 	if seqAfterFirst <= 1 {
 		t.Fatalf("flag bump seq = %d, want a fresh seq", seqAfterFirst)
 	}
+	// Revision binding (ADR-019 amendment): the mismatch response carries
+	// the winner's seq so the client can bind a later ackMetadataConflict op.
+	if got := toNum(r.Server["seq"]); got != seqAfterFirst {
+		t.Fatalf("mismatch response seq = %d, want the row seq %d", got, seqAfterFirst)
+	}
 
 	// Idempotence: a second conflicting add (different opId) conflicts again
 	// WITHOUT bumping seq again (the flag is already set - one revision).
@@ -943,6 +948,325 @@ func TestTorrentMetadataConflictFlagServerOwned(t *testing.T) {
 	}
 	if _, _, _, conflict, _, _ := torrentRow(t, account, hashA); !conflict {
 		t.Fatal("merge cleared the server-owned metadata_conflict flag; want it preserved")
+	}
+}
+
+// ---- ackMetadataConflict: the user-confirmed metadata (ADR-019 amendment) ----
+
+// ackTorrentOp builds a revision-bound ack op: the user confirmed the
+// metadata conflict in the UI, so the op carries the CONFIRMED metadata and
+// ackMetadataConflict=true, bound to the last observed server seq (baseSeq,
+// rule 3): a stale ack conflicts instead of clobbering a newer revision.
+func ackTorrentOp(opID, infohash string, fields map[string]any, baseSeq int64) PushOp {
+	op := torrentOp(opID, infohash, fields, "update")
+	op.BaseSeq = &baseSeq
+	op.Fields["ackMetadataConflict"] = true
+	return op
+}
+
+// The keep-local branch: the user keeps the diverging (locally saved)
+// metadata. The ack write OVERWRITES the server's preserved metadata with
+// the confirmed version and clears the flag at a fresh seq. The mismatch
+// response carries the winner's seq so the client can bind the ack to it
+// (the conflict-raise path bumps seq).
+func TestTorrentAckKeepLocalOverwritesAndClears(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("initial add = %+v, want applied", resp.Results[0])
+	}
+
+	// Raise the conflict: the server preserves T/100 and flags the row.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T2", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := resp.Results[0]
+	if r.Status != "conflict" || r.Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("diverging add = %+v, want conflict %s", r, CodeTorrentMetadataMismatch)
+	}
+	_, _, _, conflict, _, seqRaised := torrentRow(t, account, hashA)
+	if !conflict {
+		t.Fatal("metadata_conflict not raised by the diverging add")
+	}
+	// Revision binding: the mismatch response carries the winner's seq.
+	if got := toNum(r.Server["seq"]); got != seqRaised {
+		t.Fatalf("mismatch response seq = %d, want the row seq %d", got, seqRaised)
+	}
+
+	// The user confirms: keep the diverging metadata (T2/100). The ack op
+	// is bound to the observed seq and OVERWRITES the server's T/100.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		ackTorrentOp(uuid.NewString(), hashA, torrentFields("T2", 100), seqRaised),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "applied" {
+		t.Fatalf("keep-local ack = %+v, want applied", r)
+	}
+	title, size, _, conflict, deleted, seqAck := torrentRow(t, account, hashA)
+	if title != "T2" || size != 100 || conflict || deleted {
+		t.Fatalf("stored row after ack = (%q, %d, conflict=%v, deleted=%v), want (T2, 100, false, false)",
+			title, size, conflict, deleted)
+	}
+	if seqAck <= seqRaised {
+		t.Fatalf("ack seq = %d, want a fresh seq > %d", seqAck, seqRaised)
+	}
+}
+
+// The accept-server branch: the user accepts the server's metadata. The ack
+// write carries the (identical) server metadata, clears the flag, and leaves
+// the metadata untouched.
+func TestTorrentAckAcceptServerClearsFlag(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("initial add = %+v, want applied", resp.Results[0])
+	}
+
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T2", 200), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "conflict" || r.Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("diverging add = %+v, want conflict %s", r, CodeTorrentMetadataMismatch)
+	}
+	_, _, _, conflict, _, seqRaised := torrentRow(t, account, hashA)
+	if !conflict {
+		t.Fatal("metadata_conflict not raised")
+	}
+
+	// Accept: ack with the SERVER's metadata (T/100), bound to the raise seq.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		ackTorrentOp(uuid.NewString(), hashA, torrentFields("T", 100), seqRaised),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "applied" {
+		t.Fatalf("accept-server ack = %+v, want applied", r)
+	}
+	title, size, _, conflict, _, seqAck := torrentRow(t, account, hashA)
+	if title != "T" || size != 100 {
+		t.Fatalf("stored metadata after ack = (%q, %d), want the preserved (T, 100)", title, size)
+	}
+	if conflict {
+		t.Fatal("metadata_conflict still set after the accept-server ack; want it cleared")
+	}
+	if seqAck <= seqRaised {
+		t.Fatalf("ack seq = %d, want a fresh seq > %d", seqAck, seqRaised)
+	}
+}
+
+// Revision binding (rule 3): an ack bound to a STALE seq (the row advanced
+// since the client observed it - e.g. the conflict-raise bump) conflicts
+// instead of clobbering the newer revision. The rule-3 conflict response
+// carries the CURRENT seq so the client can rebind immediately.
+func TestTorrentAckStaleBaseSeqConflicts(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("initial add = %+v, want applied", resp.Results[0])
+	}
+	_, _, _, _, _, seqFirst := torrentRow(t, account, hashA)
+
+	// Raise the conflict: the row advances to a fresh seq (the flag flip).
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T2", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "conflict" || r.Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("diverging add = %+v, want conflict %s", r, CodeTorrentMetadataMismatch)
+	}
+	_, _, _, conflict, _, seqRaised := torrentRow(t, account, hashA)
+	if !conflict || seqRaised <= seqFirst {
+		t.Fatalf("raise state = (conflict=%v, seq=%d), want (true, > %d)", conflict, seqRaised, seqFirst)
+	}
+
+	// A stale ack (bound to the pre-raise seq) must NOT apply.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		ackTorrentOp(uuid.NewString(), hashA, torrentFields("T2", 100), seqFirst),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := resp.Results[0]
+	if r.Status != "conflict" || r.Code == CodeTorrentMetadataMismatch {
+		t.Fatalf("stale ack = %+v, want a generic conflict (rule 3), not %s", r, CodeTorrentMetadataMismatch)
+	}
+	if got := toNum(r.Server["seq"]); got != seqRaised {
+		t.Fatalf("stale-ack conflict seq = %d, want the current row seq %d", got, seqRaised)
+	}
+	title, _, _, conflict, _, seq := torrentRow(t, account, hashA)
+	if title != "T" || !conflict || seq != seqRaised {
+		t.Fatalf("row after stale ack = (%q, conflict=%v, seq=%d), want untouched (T, true, %d)",
+			title, conflict, seq, seqRaised)
+	}
+}
+
+// An ack on a row whose flag is FALSE is a plain write: identical metadata
+// merges without touching the flag, diverging metadata raises the conflict
+// normally (the ack only has meaning while the flag is set).
+func TestTorrentAckWithoutConflictFlagIsNormalWrite(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("initial add = %+v, want applied", resp.Results[0])
+	}
+	_, _, _, _, _, seq := torrentRow(t, account, hashA)
+
+	// Identical metadata + ack on an unflagged row: applied, flag stays false.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		ackTorrentOp(uuid.NewString(), hashA, torrentFields("T", 100), seq),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "applied" {
+		t.Fatalf("identical ack on unflagged row = %+v, want applied", r)
+	}
+	if _, _, _, conflict, _, _ := torrentRow(t, account, hashA); conflict {
+		t.Fatal("flag appeared from an ack on an unflagged row; want it unchanged (false)")
+	}
+
+	// Diverging metadata + ack on an unflagged row: the NORMAL mismatch
+	// conflict raises (the ack is inert while the flag is false).
+	_, _, _, _, _, seq2 := torrentRow(t, account, hashA)
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		ackTorrentOp(uuid.NewString(), hashA, torrentFields("T2", 100), seq2),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "conflict" || r.Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("diverging ack on unflagged row = %+v, want conflict %s", r, CodeTorrentMetadataMismatch)
+	}
+	if _, _, _, conflict, _, _ := torrentRow(t, account, hashA); !conflict {
+		t.Fatal("flag not raised by the diverging ack write")
+	}
+}
+
+// ackMetadataConflict is validated like every other torrent wire field: a
+// non-boolean value is rejected per-op (TORRENT_ACK_INVALID) without touching
+// the batch; null counts as absent.
+func TestTorrentAckInvalidTypeRejectedPerOp(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("initial add = %+v, want applied", resp.Results[0])
+	}
+
+	// Invalid ack type: rejected per-op, and a VALID op in the same batch
+	// still applies (per-op isolation).
+	bad := torrentOp(uuid.NewString(), hashA, torrentFields("T2", 100), "update")
+	bad.Fields["ackMetadataConflict"] = "yes"
+	good := torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "update")
+	good.Fields["ackMetadataConflict"] = nil // null == absent
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{bad, good}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "rejected" || r.Code != CodeTorrentAckInvalid {
+		t.Fatalf("string ack = %+v, want rejected %s", r, CodeTorrentAckInvalid)
+	}
+	if r := resp.Results[1]; r.Status != "applied" {
+		t.Fatalf("null-ack op in the same batch = %+v, want applied", r)
+	}
+	if _, _, _, conflict, _, _ := torrentRow(t, account, hashA); conflict {
+		t.Fatal("flag raised by the null-ack merge; want it unchanged (false)")
+	}
+}
+
+// A delete op carrying ackMetadataConflict is validated (type) but the ack is
+// inert: the tombstone write proceeds normally and the ack never resurrects
+// or clears anything (the flag lifecycle ends with the row's tombstone).
+func TestTorrentAckOnDeleteIgnored(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("initial add = %+v, want applied", resp.Results[0])
+	}
+
+	// Raise the conflict first, then delete with an ack-carrying tombstone.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T2", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "conflict" || r.Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("diverging add = %+v, want conflict %s", r, CodeTorrentMetadataMismatch)
+	}
+
+	del := torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "update")
+	deleted := true
+	del.Deleted = &deleted
+	del.Fields["ackMetadataConflict"] = true
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{del}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "applied" {
+		t.Fatalf("delete with ack field = %+v, want applied (tombstone)", r)
+	}
+	title, _, _, _, delRow, _ := torrentRow(t, account, hashA)
+	if !delRow || title != "T" {
+		t.Fatalf("row after delete-with-ack = (title=%q, deleted=%v), want (T, true)", title, delRow)
 	}
 }
 

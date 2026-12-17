@@ -8,8 +8,10 @@
  * - `applied`  -> ack (op removed from the outbox);
  * - `conflict` -> apply the server's winning revision locally, then ack.
  *   Exception: a TORRENT_METADATA_MISMATCH conflict applies the server
- *   state WITH `metadataConflict: true` (the server keeps its metadata;
- *   the UI confirms the conflict later - spec «Дубликаты торрентов»).
+ *   state WITH `metadataConflict: true` AND the diverging metadata as
+ *   `conflictingMetadata` (the server keeps its metadata; the UI confirms
+ *   the conflict later via resolveTorrentMetadataConflict - spec
+ *   «Дубликаты торрентов», ADR-019 amendment).
  *   Exception (rule 16): ops the user explicitly saved during profile
  *   recovery are DEFERRED — they stay in the outbox for an explicit user
  *   resolution instead of being overwritten silently;
@@ -42,6 +44,7 @@ import type {
   PushResponse,
   PushResultItem,
   SyncApi,
+  TorrentConflictingMetadata,
 } from '../types.js';
 import { applyServerState, hasConfirmedTombstone } from './conflicts.js';
 import { isFullResyncRequired } from './pull.js';
@@ -136,6 +139,24 @@ function toWireOp(op: OutboxOp): PushOp {
   if (op.clientTime !== undefined) wire.clientTime = op.clientTime;
   if (op.baseSeq !== undefined) wire.baseSeq = op.baseSeq;
   return wire;
+}
+
+/**
+ * Diverging-metadata snapshot from a mismatching op's fields (ADR-019
+ * amendment): the metadata THIS device attempted when the server raised
+ * TORRENT_METADATA_MISMATCH. Persisted on the conflicted row so the confirm
+ * dialog can offer keepLocal (resolveTorrentMetadataConflict). Client-only:
+ * the server never stores it; pulls preserve it across revisions.
+ */
+function conflictingMetadataFromOpFields(
+  fields: Record<string, unknown>,
+): TorrentConflictingMetadata {
+  return {
+    title: typeof fields['title'] === 'string' ? fields['title'] : '',
+    sizeBytes: typeof fields['sizeBytes'] === 'number' ? fields['sizeBytes'] : 0,
+    ...(typeof fields['category'] === 'string' ? { category: fields['category'] } : {}),
+    ...(typeof fields['year'] === 'number' ? { year: fields['year'] } : {}),
+  };
 }
 
 function isPushable(op: OutboxOp, now: number): boolean {
@@ -353,10 +374,19 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       }
       // TORRENT_METADATA_MISMATCH (spec «Дубликаты торрентов»): the server
       // preserves its metadata; the client applies it AND flags the local
-      // record as conflicted so the UI can ask the user to confirm.
+      // record as conflicted so the UI can ask the user to confirm. The
+      // server payload carries the winner's seq (ADR-019 amendment), so the
+      // applied row is stamped with the TRUE current seq - a later
+      // revision-bound ack op (resolveTorrentMetadataConflict) binds to it.
+      // The diverging (attempted) metadata is persisted as
+      // conflictingMetadata for the keepLocal branch of the confirmation.
       const serverState =
         result.code === 'TORRENT_METADATA_MISMATCH' && result.server !== undefined
-          ? { ...result.server, metadataConflict: true }
+          ? {
+              ...result.server,
+              metadataConflict: true,
+              conflictingMetadata: conflictingMetadataFromOpFields(op.fields),
+            }
           : result.server;
       await applyServerState(store, op.entity, serverState);
       ackIds.push(op.opId);

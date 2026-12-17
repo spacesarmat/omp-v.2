@@ -297,26 +297,52 @@ function assertRunBound(store: UserDataStore, boundDatabase: UserDataDatabase): 
 }
 
 /**
+ * Preservation merge for ONE delivered torrent row (putTorrentRevision and
+ * the bootstrap replacement share it). ADR-019 amendment:
+ * - `conflictingMetadata` is CLIENT-ONLY (the server never stores it): a
+ *   local snapshot survives unless the delivered row carries one.
+ * - the `metadataConflict` marker survives a delivered flag=false ONLY
+ *   while the confirmation is still pending locally - proven by the
+ *   conflictingMetadata snapshot. The server now STORES the flag (the
+ *   TORRENT_METADATA_MISMATCH raise persists it), so a delivered flag=false
+ *   AFTER a resolved ack MUST clear the marker; the snapshot is what keeps
+ *   a locally pending marker alive for the local-only upsert-conflict path
+ *   (the server never saw that divergence - CodeRabbit Minor, PR #41).
+ */
+function preservedTorrentRow(
+  row: Record<string, unknown>,
+  existing: { metadataConflict?: unknown; conflictingMetadata?: unknown } | undefined,
+): Record<string, unknown> {
+  const preserved: Record<string, unknown> = { ...row };
+  if (existing?.conflictingMetadata !== undefined && row['conflictingMetadata'] === undefined) {
+    preserved['conflictingMetadata'] = existing['conflictingMetadata'];
+  }
+  if (
+    existing?.metadataConflict === true &&
+    existing['conflictingMetadata'] !== undefined &&
+    row['metadataConflict'] !== true
+  ) {
+    preserved['metadataConflict'] = true;
+  }
+  return preserved;
+}
+
+/**
  * Puts a server torrent revision while PRESERVING a locally pending
- * metadataConflict marker (CodeRabbit Minor, PR #41): the server never
- * stores metadataConflict=true (the client flags it on conflict and the UI
- * confirms it later - spec «Дубликаты торрентов»), so every server revision
- * arrives with the flag false/absent and must not clear a marker that is
- * still awaiting user confirmation. The get->put runs in the SAME
- * transaction as the rest of the page apply, so the merge is atomic with
- * the cursor update. An errored get aborts the transaction loudly (the
- * unhandled request error propagates to the transaction).
+ * conflict state (CodeRabbit Minor, PR #41; ADR-019 amendment - see
+ * preservedTorrentRow). The get->put runs in the SAME transaction as the
+ * rest of the page apply, so the merge is atomic with the cursor update. An
+ * errored get aborts the transaction loudly (the unhandled request error
+ * propagates to the transaction).
  */
 function putTorrentRevision(tx: IDBTransaction, row: Record<string, unknown>): void {
   const os = tx.objectStore('torrents');
   const request = os.get(row['infohash'] as IDBValidKey);
   request.onsuccess = () => {
-    const existing = request.result as { metadataConflict?: unknown } | undefined;
-    os.put(
-      existing?.metadataConflict === true && row['metadataConflict'] !== true
-        ? { ...row, metadataConflict: true }
-        : row,
-    );
+    const existing = request.result as
+      | { metadataConflict?: unknown; conflictingMetadata?: unknown }
+      | undefined;
+    os.put(preservedTorrentRow(row, existing));
   };
 }
 
@@ -365,10 +391,10 @@ interface MarkerWipe {
  * - torrent/torrentMediaLinks rows are stamped with the server `seq` so a
  *   later revive op can bind baseSeq to the OBSERVED tombstone seq (rule 11;
  *   revivals never rebase);
- * - torrent rows keep a locally pending metadataConflict marker when the
- *   server revision does not carry it (putTorrentRevision; the server never
- *   stores the flag, so its revisions must not clear the UI-confirmation
- *   marker - CodeRabbit Minor, PR #41);
+ * - torrent rows keep a locally pending conflict state (metadataConflict
+ *   marker + the client-only conflictingMetadata snapshot) while the
+ *   confirmation is still pending (putTorrentRevision / preservedTorrentRow;
+ *   CodeRabbit Minor, PR #41; ADR-019 amendment);
  * - a profile tombstone triggers the rule-16 local cascade: the profile's
  *   progress/history rows are PHYSICALLY deleted (the server purged them -
  *   privacy) and activeProfileId is cleared when it points at the deleted
@@ -811,10 +837,16 @@ async function applyBootstrap(
       // the snapshot + cursor in the request's onsuccess.
       const existingRequest = tx.objectStore('torrents').getAll();
       existingRequest.onsuccess = () => {
-        const conflicted = new Set<string>();
+        // Pending conflict state to preserve across the replacement
+        // (preservedTorrentRow; ADR-019 amendment): rows carrying the
+        // marker and/or the client-only conflictingMetadata snapshot.
+        const pending = new Map<string, Record<string, unknown>>();
         for (const row of existingRequest.result as Array<Record<string, unknown>>) {
-          if (row['metadataConflict'] === true && typeof row['infohash'] === 'string') {
-            conflicted.add(row['infohash']);
+          if (
+            typeof row['infohash'] === 'string' &&
+            (row['metadataConflict'] === true || row['conflictingMetadata'] !== undefined)
+          ) {
+            pending.set(row['infohash'], row);
           }
         }
         // Replacement: clear every syncable store, then write the snapshot.
@@ -828,11 +860,8 @@ async function applyBootstrap(
           const os = tx.objectStore(name);
           for (const row of rows) {
             os.put(
-              name === 'torrents' &&
-                row['metadataConflict'] !== true &&
-                typeof row['infohash'] === 'string' &&
-                conflicted.has(row['infohash'])
-                ? { ...row, metadataConflict: true }
+              name === 'torrents' && typeof row['infohash'] === 'string'
+                ? preservedTorrentRow(row, pending.get(row['infohash']))
                 : row,
             );
           }

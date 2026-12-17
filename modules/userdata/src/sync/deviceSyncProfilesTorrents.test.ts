@@ -31,7 +31,7 @@ import {
   setFamilyVisible,
 } from '../profiles.js';
 import { UserDataStore } from '../store.js';
-import { removeTorrent, upsertTorrent } from '../torrents.js';
+import { removeTorrent, resolveTorrentMetadataConflict, upsertTorrent } from '../torrents.js';
 import {
   compositeKey,
   FAMILY_PROFILE_ID,
@@ -427,26 +427,107 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     const pushed = await pushB();
     expect(pushed.conflicts).toHaveLength(1);
 
-    // B applied the server state with the conflict flag.
+    // B applied the server state with the conflict flag AND the diverging
+    // (attempted) metadata snapshot for the keepLocal branch (ADR-019
+    // amendment).
     const rowB = (await readAll<Torrent>(deviceB.store, 'torrents'))[0]!;
     expect(rowB.sizeBytes).toBe(100);
     expect(rowB.metadataConflict).toBe(true);
+    expect(rowB.conflictingMetadata).toEqual({ title: 'Movie', sizeBytes: 200 });
+    // The row is stamped with the winner's seq (the raise revision) so a
+    // later revision-bound ack op can bind to it (rule 3; proven
+    // end-to-end by the keepLocal test below).
+    expect(typeof rowB.seq).toBe('number');
 
-    // The server record was NOT multiplied.
-    expect(server.revisionCount('torrent', HEX_A)).toBe(1);
+    // The server record was NOT multiplied: the original revision + the
+    // flag-raise revision (the real backend bumps the seq in place).
+    expect(server.revisionCount('torrent', HEX_A)).toBe(2);
 
-    // A keeps its own value and converges via pull.
+    // A keeps its own value and converges via pull. The flag is a SERVER
+    // column now (ADR-019 amendment), so it propagates to every device
+    // carrying the row - account-level pending-conflict state.
     await pullPending(deviceA.api, deviceA.store);
     const rowA = (await readAll<Torrent>(deviceA.store, 'torrents'))[0]!;
     expect(rowA.sizeBytes).toBe(100);
+    expect(rowA.metadataConflict).toBe(true);
 
-    // B's conflict marker survives a later pull: the server never stores
-    // metadataConflict=true, so its revisions must not clear the pending
-    // UI-confirmation marker (CodeRabbit Minor, PR #41).
+    // B's conflict marker survives a later pull: B's pending confirmation
+    // (proven by the conflictingMetadata snapshot) must not be cleared by
+    // delivered revisions (CodeRabbit Minor, PR #41; the delivered raise
+    // revision carries flag=true as well).
     await pullPending(deviceB.api, deviceB.store);
     const rowBAfterPull = (await readAll<Torrent>(deviceB.store, 'torrents'))[0]!;
     expect(rowBAfterPull.metadataConflict).toBe(true);
     expect(rowBAfterPull.sizeBytes).toBe(100);
+    expect(rowBAfterPull.conflictingMetadata).toEqual({ title: 'Movie', sizeBytes: 200 });
+  });
+
+  it('conflict resolution keepLocal: the diverging metadata wins, the ack op clears the flag on both devices', async () => {
+    await upsertTorrent(deviceA.store, { infohash: HEX_A, title: 'Movie', sizeBytes: 100 });
+    expect((await pushA()).applied).toHaveLength(1);
+
+    // B diverges offline -> the server raises the conflict (flag revision).
+    await upsertTorrent(deviceB.store, { infohash: HEX_A, title: 'Movie', sizeBytes: 200 });
+    expect((await pushB()).conflicts).toHaveLength(1);
+    const rowB = (await readAll<Torrent>(deviceB.store, 'torrents'))[0]!;
+
+    // B confirms keepLocal: the diverging metadata is written back
+    // optimistically and an ack op bound to the observed (raised) seq is
+    // queued (ADR-019 amendment).
+    const resolved = await resolveTorrentMetadataConflict(deviceB.store, HEX_A, 'keepLocal');
+    expect(resolved.sizeBytes).toBe(200);
+    expect(resolved.metadataConflict).toBe(false);
+    expect(resolved.conflictingMetadata).toBeUndefined();
+    const ackOp = (await readAll<OutboxOp>(deviceB.store, 'outbox')).find(
+      (o) => o.entity === 'torrent' && o.fields['ackMetadataConflict'] === true,
+    )!;
+    expect(ackOp.fields['ackMetadataConflict']).toBe(true);
+    expect(ackOp.baseSeq).toBe(rowB.seq);
+
+    // The ack applies as a fresh revision (confirmed metadata, flag cleared).
+    const acked = await pushB();
+    expect(acked.conflicts).toHaveLength(0);
+    expect(acked.applied).toHaveLength(1);
+    expect(server.revisionCount('torrent', HEX_A)).toBe(3);
+
+    // A converges via pull: the confirmed metadata, no flag, no snapshot.
+    await pullPending(deviceA.api, deviceA.store);
+    const rowA = (await readAll<Torrent>(deviceA.store, 'torrents'))[0]!;
+    expect(rowA.sizeBytes).toBe(200);
+    expect(rowA.metadataConflict).toBe(false);
+    expect(rowA.conflictingMetadata).toBeUndefined();
+  });
+
+  it('conflict resolution acceptServer: the server metadata is kept, the ack op clears the flag', async () => {
+    await upsertTorrent(deviceA.store, { infohash: HEX_A, title: 'Movie', sizeBytes: 100 });
+    expect((await pushA()).applied).toHaveLength(1);
+
+    await upsertTorrent(deviceB.store, { infohash: HEX_A, title: 'Movie', sizeBytes: 200 });
+    expect((await pushB()).conflicts).toHaveLength(1);
+    const rowB = (await readAll<Torrent>(deviceB.store, 'torrents'))[0]!;
+
+    // B confirms acceptServer: the (identical) server metadata wins; the
+    // ack op clears the flag without touching the metadata.
+    const resolved = await resolveTorrentMetadataConflict(deviceB.store, HEX_A, 'acceptServer');
+    expect(resolved.sizeBytes).toBe(100);
+    expect(resolved.metadataConflict).toBe(false);
+    expect(resolved.conflictingMetadata).toBeUndefined();
+    const ackOp = (await readAll<OutboxOp>(deviceB.store, 'outbox')).find(
+      (o) => o.entity === 'torrent' && o.fields['ackMetadataConflict'] === true,
+    )!;
+    expect(ackOp.fields['ackMetadataConflict']).toBe(true);
+    expect(ackOp.baseSeq).toBe(rowB.seq);
+
+    const acked = await pushB();
+    expect(acked.conflicts).toHaveLength(0);
+    expect(acked.applied).toHaveLength(1);
+    expect(server.revisionCount('torrent', HEX_A)).toBe(3);
+
+    await pullPending(deviceA.api, deviceA.store);
+    const rowA = (await readAll<Torrent>(deviceA.store, 'torrents'))[0]!;
+    expect(rowA.sizeBytes).toBe(100);
+    expect(rowA.metadataConflict).toBe(false);
+    expect(rowA.conflictingMetadata).toBeUndefined();
   });
 
   // ---- 8. source refs device-local ----

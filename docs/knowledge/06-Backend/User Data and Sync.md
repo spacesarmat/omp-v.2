@@ -156,7 +156,10 @@ QR (ADR-021).
 - Конфликт метаданных при sync (расходятся title/sizeBytes, либо category
   задан у обеих сторон и не совпадает) -> `conflict
   TORRENT_METADATA_MISMATCH`, серверное значение сохраняется,
-  `metadataConflict=true`, UI подтверждает.
+  `metadataConflict=true` (серверная колонка, выставляется один раз на
+  свежем seq), UI подтверждает: `keepLocal`/`acceptServer` через ack-op
+  `ackMetadataConflict: true` с `baseSeq` (ADR-019 Amendment 2026-12-17;
+  детали - «Серверная реализация» ниже).
 - Удаление из библиотеки не удаляет торрент с TorrServer (отдельное явное
   действие). Tombstone воскрешается повторным добавлением.
 
@@ -195,7 +198,11 @@ QR (ADR-021).
   `TORRENT_CATEGORY_INVALID`; `fileIndex` у links - опционален (колонка
   по умолчанию 0), если задан - целое >= 0 и < 2^31 (исключающая граница
   int4: 2147483647 принимается, 2^31 отклоняется) ->
-  `TORRENT_FILE_INDEX_INVALID`. NUL отклоняется до записи: PostgreSQL
+  `TORRENT_FILE_INDEX_INVALID`; `ackMetadataConflict` - op-level
+  инструкция (не колонка; ADR-019 Amendment 2026-12-17): если поле
+  присутствует и не null - обязателен JSON boolean, иначе `rejected
+  TORRENT_ACK_INVALID` (per-op); на delete-op'ах инертна, но проверяется
+  по типу. NUL отклоняется до записи: PostgreSQL
   text не хранит NUL и запись уронила бы весь батч. Валидация смотрит на
   сырые wire-поля (generic-коэрсия типов молча превратила бы невалидный
   op в валидный). Валидация применяется и к delete-op'ам, но только на
@@ -224,12 +231,23 @@ QR (ADR-021).
   данных, даже если op не `applied`); повторный конфликт молчит. Флаг
   server-owned: insert всегда начинает с false (значение клиента
   игнорируется), merge не затирает поднятый сервером флаг копией
-  клиента (клиент всегда шлёт свою копию false). Conflict-op НЕ
-  кэшируется в sync_ops: клиент при conflict применяет серверную строку
-  с флагом metadataConflict и ack-ит op (pushQueue.ts) - тот же op
-  повторно не отправляется; в outbox остаются только userSaved-op'ы
-  (правило 16, профили). Revive проверкой конфликта не покрыт: он
-  перезаписывает поля и сбрасывает флаг.
+  клиента (клиент всегда шлёт свою копию false); исключение - ack (ниже).
+  Conflict-op НЕ кэшируется в sync_ops: клиент при conflict применяет
+  серверную строку с флагом metadataConflict (+ device-local снимок
+  расходящихся метаданных `conflictingMetadata` для keepLocal) и удаляет
+  op из outbox (pushQueue.ts) - тот же op повторно не отправляется; в
+  outbox остаются только userSaved-op'ы (правило 16, профили). Revive
+  проверкой конфликта не покрыт: он перезаписывает поля и сбрасывает
+  флаг.
+- Подтверждение конфликта (ADR-019 Amendment 2026-12-17, решение
+  владельца - вариант 1): op с `ackMetadataConflict: true` на ЖИВОЙ
+  строке с поднятым флагом (не delete, не revive) - `ackClears`:
+  метаданные op'а - подтверждённая версия, они перезаписывают сохранённые
+  сервером, флаг сбрасывается в false на свежем seq (gate конфликта
+  пропускается; валидация типа - выше). Ack при флаге=false - обычная
+  запись (inert: merge/conflict по правилам выше). Устаревший ack
+  отклоняется правилом 3 ещё до ack-блока - conflict с seq победителя.
+  Ack на tombstone - `rejected TOMBSTONED` (tombstone-гейт раньше).
 - Каскад удаления: tombstone торрента в той же транзакции tombstone-ит
   все его живые media links (каждая строка со своим свежим seq;
   `torrent_media_links` не имеет `cascade_deleted_by` - отдельный
@@ -445,6 +463,8 @@ QR (ADR-021).
     серверные поля не перезаписываются, `metadata_conflict` выставляется
     один раз на свежем seq, повторный конфликт seq не поднимает,
     conflict-op не кэшируется в sync_ops, revive проверкой не покрыт;
+    подтверждение - ack-op `ackMetadataConflict: true`, пропускающий
+    gate конфликта при поднятом флаге (ADR-019 Amendment 2026-12-17);
     детали - «Дубликаты торрентов», plan task 4.6). Infohash
     нормализуется до проверки ключа: 40-символьный lowercase hex -
     канон; upper-case hex - тот же хэш (понижается и сливается, НЕ

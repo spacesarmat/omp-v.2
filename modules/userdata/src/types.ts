@@ -270,6 +270,22 @@ export interface WatchlistItem {
 }
 
 /**
+ * The diverging metadata a user attempted when a TORRENT_METADATA_MISMATCH
+ * conflict was raised (ADR-019 amendment). Persisted on the conflicted row so
+ * the confirm dialog can offer `keepLocal` (write this back, with an
+ * ackMetadataConflict op) vs `acceptServer` (keep the server's version).
+ * CLIENT-ONLY: never a stored server column; the server ignores it in op
+ * fields, and pull/bootstrap preserve it across delivered revisions
+ * (putTorrentRevision / bootstrap replacement).
+ */
+export interface TorrentConflictingMetadata {
+  title: string;
+  sizeBytes: number;
+  category?: string;
+  year?: number;
+}
+
+/**
  * Torrent library record; key = canonical lowercase hex infohash (spec).
  * Account-level: shared by all profiles. `seq` is assigned by the server.
  */
@@ -284,6 +300,15 @@ export interface Torrent {
   lastUsedAt: number;
   /** Set when sync delivered different metadata (spec: TORRENT_METADATA_MISMATCH). */
   metadataConflict: boolean;
+  /**
+   * The diverging local metadata saved at conflict time (ADR-019
+   * amendment): present while the confirmation is pending, cleared by
+   * resolveTorrentMetadataConflict. Its presence is what keeps a locally
+   * pending metadataConflict marker alive across pulls (the server now
+   * STORES the flag, so a delivered flag=false after a resolved ack must
+   * clear the marker).
+   */
+  conflictingMetadata?: TorrentConflictingMetadata;
   deleted?: boolean;
   seq?: number;
 }
