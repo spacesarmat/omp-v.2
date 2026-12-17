@@ -48,6 +48,12 @@ const GENERATION_META_KEY = 'syncGeneration';
 const SYNC_STATE_META_KEY = 'syncState';
 const REJECTED_LOG_META_KEY = 'rejectedLog';
 /**
+ * Device UUID (v7) record key in `meta` (ADR-030 D3.1): device-local, never
+ * synced or exported (`meta` is in DEVICE_LOCAL_STORES); the same UUID means
+ * the same logical device (ADR-030 D3.4).
+ */
+const DEVICE_ID_META_KEY = 'deviceId';
+/**
  * Profile ids whose deletion (tombstone) or wipe marker (progressHistoryWiped)
  * this device OBSERVED via pull/bootstrap (spec rule 16: «если удаление
  * обнаружено ... op'и, созданные до удаления, автоматически не штампуются»).
@@ -541,6 +547,42 @@ export class UserDataStore {
   /** Entity UUID (v7) for profile/device ids; see UserDataStoreOptions.uuidProvider. */
   nextEntityId(): string {
     return this.#uuidProvider();
+  }
+
+  /**
+   * Device UUID (v7), device-local (ADR-030 D3.1): generated once via
+   * nextEntityId() and persisted in `meta` under DEVICE_ID_META_KEY; never
+   * synced or exported. Idempotent — the same UUID means the same logical
+   * device (ADR-030 D3.4); a reinstall starts a fresh store and mints a new
+   * UUID. Fail-closed: without a CSPRNG the call rejects and nothing is
+   * written (ADR-030 D4.1/F3).
+   */
+  async ensureDeviceId(): Promise<string> {
+    const db = this.database;
+    return new Promise((resolve, reject) => {
+      // get + conditional put in ONE transaction: a concurrent ensureDeviceId()
+      // can never mint a second UUID for the same store (IDB serializes).
+      const tx = db.db.transaction('meta', 'readwrite');
+      const meta = tx.objectStore('meta');
+      const req = meta.get(DEVICE_ID_META_KEY);
+      req.onsuccess = () => {
+        try {
+          const existing = (req.result as { value?: unknown } | undefined)?.value;
+          if (typeof existing === 'string') {
+            done(tx).then(() => resolve(existing), reject);
+            return;
+          }
+          const id = this.nextEntityId();
+          meta.put({ key: DEVICE_ID_META_KEY, value: id });
+          done(tx).then(() => resolve(id), reject);
+        } catch (e) {
+          // Fail-closed (ADR-030 D4.1/F3): reject instead of leaving the
+          // promise pending; the transaction commits with no write.
+          reject(e);
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
   }
 
   /** Opens (or re-opens for the same account) the per-account database. */

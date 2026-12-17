@@ -732,3 +732,54 @@ describe('UserDataStore entity ids (ADR-030 D4.1, phase 1 Task 2)', () => {
     }
   });
 });
+
+describe('device UUID (ADR-030 D3.1, phase 1 Task 3)', () => {
+  const UUID7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it('ensureDeviceId generates a v7 id, persists it and is idempotent', async () => {
+    const factory = new IDBFactory();
+    const store = new UserDataStore({ factory });
+    await store.init('acc1');
+    const first = await store.ensureDeviceId();
+    expect(first).toMatch(UUID7_RE);
+    expect(await store.ensureDeviceId()).toBe(first);
+    const reopened = new UserDataStore({ factory });
+    await reopened.init('acc1');
+    expect(await reopened.ensureDeviceId()).toBe(first);
+  });
+
+  it('ensureDeviceId fails closed without a CSPRNG and writes nothing to meta', async () => {
+    // Fresh module registry: defaultUuid7() memoizes its generator (see Task 2 tests).
+    vi.resetModules();
+    vi.stubGlobal('crypto', undefined);
+    try {
+      const mod = await import('./store.js');
+      const store = new mod.UserDataStore({ factory: new IDBFactory() });
+      await store.init('acc1');
+      await store.ensureDeviceId().then(
+        () => {
+          throw new Error('expected ensureDeviceId to reject');
+        },
+        (e: unknown) => {
+          expect((e as Error).name).toBe('UserDataError');
+          expect((e as { code?: string }).code).toBe('INVALID_INPUT');
+        },
+      );
+      const metaRows = await readAll<{ key: string; value: unknown }>(store.database, 'meta');
+      expect(metaRows.some((r) => r.key === 'deviceId')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it('device id never leaves the device: meta is not part of the export bundle', async () => {
+    const factory = new IDBFactory();
+    const store = new UserDataStore({ factory });
+    await store.init('acc1');
+    const deviceId = await store.ensureDeviceId();
+    const bundle = await store.exportAll();
+    expect(Object.keys(bundle.stores)).not.toContain('meta');
+    expect(JSON.stringify(bundle)).not.toContain(deviceId);
+  });
+});
