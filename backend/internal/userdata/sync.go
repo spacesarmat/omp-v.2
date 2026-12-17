@@ -1449,8 +1449,17 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	// cleared at a fresh seq. An ack on an unflagged row is inert (a plain
 	// write); a stale ack never reaches here - the rule-3 baseSeq gate above
 	// rejects it with the CURRENT seq so the client can rebind.
+	//
+	// The ack MUST be revision-bound (BaseSeq): without the binding the
+	// device never observed the flagged revision, so it has no proof it saw
+	// the conflict it is confirming (CodeRabbit PR #52). An UNBOUND ack on a
+	// flagged row gets no exemption: diverging metadata falls through to the
+	// mismatch check below (the client rebinds to the winner's seq), identical
+	// metadata merges inertly and the flag SURVIVES - the next pull delivers
+	// the flag + seq so the confirmation can be redone bound.
 	ackClears := false
-	if op.Entity == "torrent" && !isDelete && !wasRevive && st.hasRow && !st.deleted {
+	if op.Entity == "torrent" && !isDelete && !wasRevive && st.hasRow && !st.deleted &&
+		op.BaseSeq != nil {
 		if ack, _ := op.Fields["ackMetadataConflict"].(bool); ack {
 			if flag, _ := st.payload[3].(bool); flag { // payload[3] = metadata_conflict
 				ackClears = true

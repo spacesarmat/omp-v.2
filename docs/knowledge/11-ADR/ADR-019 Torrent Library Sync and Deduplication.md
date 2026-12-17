@@ -139,6 +139,17 @@ TorrServer-экземплярах; один фильм/эпизод может �
   метаданные в device-local поле `conflictingMetadata` (не серверная
   колонка) - durable record ожидания подтверждения; pull/bootstrap
   сохраняют его вместе с маркером; revive очищает.
+- Провенанс конфликта: device-local поле `conflictOrigin`
+  (`server` | `local`); всегда идёт вместе с `conflictingMetadata`
+  и маркером. Не серверная колонка и не wire-поле: сервер
+  неизвестные поля op'а игнорирует, ack-op его не несёт. `server` -
+  флаг поднят сервером (delivered-ревизия или conflict-ответ с
+  metadataConflict=true); `local` - расхождение поднято данным
+  устройством (upsert-конфликт на строке без флага; legacy-строка
+  с маркером без origin трактуется как `local`). Resolve
+  (`keepLocal`/`acceptServer`) и revive снимают маркер, снимок и
+  origin одним блоком; инвариант: `conflictOrigin` присутствует
+  тогда и только тогда, когда `metadataConflict=true`.
 - UI подтверждает выбор через `resolveTorrentMetadataConflict`
   (`keepLocal` | `acceptServer`): оптимистично снимает локальный флаг и
   ставит ack-op `ackMetadataConflict: true` + подтверждённые метаданные +

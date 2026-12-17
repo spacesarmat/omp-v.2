@@ -664,6 +664,7 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     await putRow(store, 'torrents', {
       ...torrentRow(HEX_A, 'Local title', 100),
       metadataConflict: true,
+      conflictOrigin: 'local',
       conflictingMetadata: { title: 'Local title', sizeBytes: 100 },
     });
     api.pullResponses = [
@@ -681,6 +682,9 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(row.sizeBytes).toBe(200);
     expect(row.metadataConflict).toBe(true); // marker preserved for the UI
     expect(row.conflictingMetadata).toEqual({ title: 'Local title', sizeBytes: 100 });
+    // The marker survived via the local-pending rule: it keeps its origin
+    // ('local' - the server never saw this divergence; PR #52).
+    expect(row.conflictOrigin).toBe('local');
     expect(row.seq).toBe(1); // revival binding (rule 11) intact
   });
 
@@ -730,6 +734,44 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     const row = (await readAll<Torrent>(store, 'torrents'))[0]!;
     expect(row.metadataConflict).toBe(true);
     expect(row.conflictingMetadata).toBeUndefined(); // no snapshot invented
+    // A DELIVERED flag is server-raised (the server owns the column): the
+    // discriminator says so (CodeRabbit Minor, PR #52).
+    expect(row.conflictOrigin).toBe('server');
+  });
+
+  it('a delivered flag=true supersedes a locally pending origin (server raised it)', async () => {
+    // The device had a local pending conflict ('local'); meanwhile another
+    // device's write made the server raise the flag. The delivered flag=true
+    // wins: the row's conflict is now server-raised, the local snapshot
+    // survives alongside it.
+    await putRow(store, 'torrents', {
+      ...torrentRow(HEX_A, 'Local title', 100),
+      metadataConflict: true,
+      conflictOrigin: 'local',
+      conflictingMetadata: { title: 'Local title', sizeBytes: 100 },
+    });
+    api.pullResponses = [
+      {
+        changes: [
+          {
+            entity: 'torrent',
+            entityKey: HEX_A,
+            fields: { ...torrentRow(HEX_A, 'Server title', 200), metadataConflict: true },
+            deleted: false,
+            seq: 1,
+          },
+        ],
+        nextCursor: 1,
+        hasMore: false,
+      },
+    ];
+
+    await pullPending(api, store);
+
+    const row = (await readAll<Torrent>(store, 'torrents'))[0]!;
+    expect(row.metadataConflict).toBe(true);
+    expect(row.conflictOrigin).toBe('server'); // delivered flag wins
+    expect(row.conflictingMetadata).toEqual({ title: 'Local title', sizeBytes: 100 });
   });
 
   it('a torrent without a local marker applies the server revision unchanged', async () => {
@@ -747,12 +789,14 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     const row = (await readAll<Torrent>(store, 'torrents'))[0]!;
     expect(row.title).toBe('Server title');
     expect(row.metadataConflict).toBe(false); // no marker invented
+    expect(row.conflictOrigin).toBeUndefined(); // no provenance invented
   });
 
   it('bootstrap replacement keeps locally pending conflict state', async () => {
     await putRow(store, 'torrents', {
       ...torrentRow(HEX_A, 'Local title', 100),
       metadataConflict: true,
+      conflictOrigin: 'local',
       conflictingMetadata: { title: 'Local title', sizeBytes: 100 },
     });
     await putRow(store, 'torrents', torrentRow(HEX_B, 'Clean title', 50));
@@ -776,8 +820,10 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(conflicted.title).toBe('Server title');
     expect(conflicted.metadataConflict).toBe(true); // marker survived the replacement
     expect(conflicted.conflictingMetadata).toEqual({ title: 'Local title', sizeBytes: 100 });
+    expect(conflicted.conflictOrigin).toBe('local'); // provenance kept with it
     const clean = rows.find((r) => r.infohash === HEX_B)!;
     expect(clean.metadataConflict).toBe(false); // no marker invented
+    expect(clean.conflictOrigin).toBeUndefined();
   });
 });
 

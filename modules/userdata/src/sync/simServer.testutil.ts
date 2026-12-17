@@ -307,10 +307,18 @@ export class SyncServerSim implements SyncApi {
 
     // The client-only ack marker is never persisted server-side (the real
     // backend's upsert writes spec fields only): strip it so delivered
-    // revisions match the real wire shape.
+    // revisions match the real wire shape. Same for the client-only torrent
+    // conflict fields - the diverging-metadata snapshot and its provenance
+    // discriminator (CodeRabbit Minor, PR #52): the real backend writes spec
+    // columns only, so a delivered revision NEVER carries them; the client
+    // re-derives both locally (preservedTorrentRow / the conflict branch).
     const committedFields = { ...op.fields };
     const isAck = committedFields['ackMetadataConflict'] === true;
     delete committedFields['ackMetadataConflict'];
+    if (op.entity === 'torrent') {
+      delete committedFields['conflictingMetadata'];
+      delete committedFields['conflictOrigin'];
+    }
     // Server-owned flag (the real backend never writes metadata_conflict on
     // a merge - only a revival or an explicit ack resets it): a plain update
     // commit carries the STORED flag value, not the client's copy - a device

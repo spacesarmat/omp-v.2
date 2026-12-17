@@ -160,6 +160,15 @@ QR (ADR-021).
   свежем seq), UI подтверждает: `keepLocal`/`acceptServer` через ack-op
   `ackMetadataConflict: true` с `baseSeq` (ADR-019 Amendment 2026-12-17;
   детали - «Серверная реализация» ниже).
+- Провенанс конфликта метаданных (CodeRabbit Minor, PR #52):
+  device-local поле `conflictOrigin` (`server` | `local`)
+  сопровождает снимок `conflictingMetadata` и всегда
+  устанавливается вместе с маркером `metadataConflict`: `server` -
+  флаг поднят сервером (delivered-ревизия или conflict-ответ),
+  `local` - расхождение поднято данным устройством. Не серверная
+  колонка и не wire-поле (сервер неизвестные поля op'а игнорирует);
+  resolve и revive снимают его вместе с маркером и снимком
+  (ADR-019 Amendment 2026-12-17).
 - Удаление из библиотеки не удаляет торрент с TorrServer (отдельное явное
   действие). Tombstone воскрешается повторным добавлением.
 

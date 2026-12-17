@@ -317,6 +317,14 @@ export async function upsertTorrent(
           // PRESERVED fields), so conflictingMetadata is the durable
           // record of the pending choice; pulls preserve it alongside the
           // marker (putTorrentRevision).
+          // Provenance (CodeRabbit Minor, PR #52): a purely local raise
+          // (row not flagged yet) marks 'local' - THIS device raised the
+          // conflict, the server never saw the divergence. An already
+          // flagged row keeps its existing origin (the flag was raised
+          // earlier - by the server or by an earlier local raise; the
+          // invariant conflictOrigin <=> metadataConflict holds for every
+          // writer/clearer).
+          conflictOrigin: existing.conflictOrigin ?? 'local',
           conflictingMetadata: {
             title,
             sizeBytes: input.sizeBytes,
@@ -335,6 +343,7 @@ export async function upsertTorrent(
     // resets the flag on revival too).
     const revivable = { ...existing };
     delete revivable.conflictingMetadata;
+    delete revivable.conflictOrigin;
     torrent = {
       ...revivable,
       title,
@@ -574,62 +583,90 @@ export async function resolveTorrentMetadataConflict(
   const db = store.database;
   const now = opts.now ?? (() => Date.now());
   const infohash = normalizeInfohash(infohashInput);
-  const existing = await getTorrent(db, infohash);
-  if (existing === undefined) {
-    throw new UserDataError('INVALID_INPUT', 'torrent not found');
-  }
-  if (existing.deleted === true) {
-    throw new UserDataError('INVALID_INPUT', 'torrent is deleted; nothing to resolve');
-  }
-  if (existing.metadataConflict !== true) {
-    throw new UserDataError('INVALID_INPUT', 'torrent has no metadata conflict to resolve');
-  }
 
-  const ts = now();
-  const diverging = existing.conflictingMetadata;
-  const confirmedBase = { ...existing };
-  delete confirmedBase.conflictingMetadata;
-  let confirmed: Torrent;
-  if (resolution === 'keepLocal') {
-    if (diverging === undefined) {
-      throw new UserDataError(
-        'INVALID_INPUT',
-        'no conflicting metadata was saved for this torrent',
-      );
-    }
-    // The confirmed record IS the diverging snapshot. category/year the
-    // snapshot does not carry are inherited from the row (an omitted field
-    // would be written as NULL server-side - an omission must never clear
-    // stored metadata).
-    confirmed = {
-      ...confirmedBase,
-      title: diverging.title,
-      sizeBytes: diverging.sizeBytes,
-      ...(diverging.category !== undefined ? { category: diverging.category } : {}),
-      ...(diverging.year !== undefined ? { year: diverging.year } : {}),
-      metadataConflict: false,
-      lastUsedAt: ts,
-    };
-  } else {
-    confirmed = { ...confirmedBase, metadataConflict: false, lastUsedAt: ts };
-  }
-
-  // Revision binding (rule 3): baseSeq = the last OBSERVED row seq (stamped
-  // by the conflict response / pull). Without an observed seq the op is
-  // unbound - the server applies it against the current state.
-  const op: OutboxOp = {
-    opId: randomId(),
-    entity: 'torrent',
-    entityKey: infohash,
-    fields: { ...confirmed, ackMetadataConflict: true },
-    intent: 'update',
-    ...(existing.seq !== undefined ? { baseSeq: existing.seq } : {}),
-    createdAt: ts,
-  };
-
+  // Single readwrite transaction: the re-read + validation + write are ATOMIC
+  // (CodeRabbit Major, PR #52). A separate read followed by a write allowed a
+  // pull tombstone committed BETWEEN them to be overwritten by the stale
+  // resolution write - a resurrected live row whose later ack the server
+  // rejected TOMBSTONED. The get->check->put now runs inside ONE transaction
+  // with request callbacks (no awaits inside; putTorrentRevision pattern): a
+  // tombstone or a flag change landing concurrently serializes against it, so
+  // the write only happens while the row is still live AND flagged. Errors are
+  // captured and rethrown AFTER the transaction settles (an uncaught throw in
+  // a request callback would only surface as an unhandled error, not a
+  // transaction abort).
   const tx = db.db.transaction(['torrents', 'outbox', 'meta'], 'readwrite');
-  tx.objectStore('torrents').put(confirmed);
-  stampQueueOrders(tx, [op]);
+  let failure: { error: unknown } | undefined;
+  let confirmed: Torrent | undefined;
+  const readRequest = tx.objectStore('torrents').get(infohash);
+  readRequest.onsuccess = () => {
+    try {
+      const existing = readRequest.result as Torrent | undefined;
+      if (existing === undefined) {
+        throw new UserDataError('INVALID_INPUT', 'torrent not found');
+      }
+      if (existing.deleted === true) {
+        throw new UserDataError('INVALID_INPUT', 'torrent is deleted; nothing to resolve');
+      }
+      if (existing.metadataConflict !== true) {
+        throw new UserDataError('INVALID_INPUT', 'torrent has no metadata conflict to resolve');
+      }
+
+      const ts = now();
+      const diverging = existing.conflictingMetadata;
+      const confirmedBase = { ...existing };
+      delete confirmedBase.conflictingMetadata;
+      // The confirmation is resolved: the flag (and its provenance) is
+      // cleared - the ack op carries neither (CodeRabbit Minor, PR #52).
+      delete confirmedBase.conflictOrigin;
+      let next: Torrent;
+      if (resolution === 'keepLocal') {
+        if (diverging === undefined) {
+          throw new UserDataError(
+            'INVALID_INPUT',
+            'no conflicting metadata was saved for this torrent',
+          );
+        }
+        // The confirmed record IS the diverging snapshot. category/year the
+        // snapshot does not carry are inherited from the row (an omitted field
+        // would be written as NULL server-side - an omission must never clear
+        // stored metadata).
+        next = {
+          ...confirmedBase,
+          title: diverging.title,
+          sizeBytes: diverging.sizeBytes,
+          ...(diverging.category !== undefined ? { category: diverging.category } : {}),
+          ...(diverging.year !== undefined ? { year: diverging.year } : {}),
+          metadataConflict: false,
+          lastUsedAt: ts,
+        };
+      } else {
+        next = { ...confirmedBase, metadataConflict: false, lastUsedAt: ts };
+      }
+
+      // Revision binding (rule 3): baseSeq = the last OBSERVED row seq
+      // (stamped by the conflict response / pull). Without an observed seq the
+      // op is unbound - the server applies it against the current state.
+      const op: OutboxOp = {
+        opId: randomId(),
+        entity: 'torrent',
+        entityKey: infohash,
+        fields: { ...next, ackMetadataConflict: true },
+        intent: 'update',
+        ...(existing.seq !== undefined ? { baseSeq: existing.seq } : {}),
+        createdAt: ts,
+      };
+      tx.objectStore('torrents').put(next);
+      stampQueueOrders(tx, [op]);
+      confirmed = next;
+    } catch (err) {
+      failure = { error: err };
+    }
+  };
   await txDone(tx);
-  return confirmed;
+  if (failure !== undefined) {
+    throw failure.error;
+  }
+  // The success path always assigns confirmed inside the callback.
+  return confirmed as Torrent;
 }

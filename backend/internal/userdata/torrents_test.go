@@ -1185,6 +1185,99 @@ func TestTorrentAckWithoutConflictFlagIsNormalWrite(t *testing.T) {
 	}
 }
 
+// An UNBOUND ack (no baseSeq - the device never observed a server seq for the
+// row) can never clear the flag: without the binding the device has no proof
+// it saw the flagged revision (CodeRabbit PR #52). Diverging metadata gets no
+// mismatch exemption either: the ack conflicts again with the winner's seq so
+// the client can rebind; identical metadata merges inertly and the flag
+// SURVIVES - the next pull delivers the flag + seq so the confirmation can be
+// redone bound.
+func TestTorrentUnboundAckCannotClearFlag(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T", 100), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Status != "applied" {
+		t.Fatalf("initial add = %+v, want applied", resp.Results[0])
+	}
+
+	// Raise the conflict: the server preserves T/100 and flags the row.
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		torrentOp(uuid.NewString(), hashA, torrentFields("T2", 200), "add"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := resp.Results[0]
+	if r.Status != "conflict" || r.Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("diverging add = %+v, want conflict %s", r, CodeTorrentMetadataMismatch)
+	}
+	_, _, _, conflict, _, seqRaised := torrentRow(t, account, hashA)
+	if !conflict {
+		t.Fatal("metadata_conflict not raised by the diverging add")
+	}
+
+	// Diverging metadata + UNBOUND ack: no exemption - the ack conflicts
+	// again with the winner's seq (the client rebinds and confirms bound).
+	unbound := torrentOp(uuid.NewString(), hashA, torrentFields("T2", 200), "update")
+	unbound.Fields["ackMetadataConflict"] = true
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{unbound}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = resp.Results[0]
+	if r.Status != "conflict" || r.Code != CodeTorrentMetadataMismatch {
+		t.Fatalf("unbound diverging ack = %+v, want conflict %s", r, CodeTorrentMetadataMismatch)
+	}
+	title, size, _, conflict, _, seq := torrentRow(t, account, hashA)
+	if !conflict {
+		t.Fatal("unbound diverging ack cleared the flag; want it preserved")
+	}
+	if title != "T" || size != 100 {
+		t.Fatalf("stored row = (%q, %d), want the preserved (T, 100)", title, size)
+	}
+	if got := toNum(r.Server["seq"]); got != seq {
+		t.Fatalf("mismatch response seq = %d, want the winner seq %d", got, seq)
+	}
+
+	// Identical metadata + UNBOUND ack on the flagged row: applied as an
+	// inert merge, but the flag SURVIVES (the flag is server-owned; only a
+	// bound ack, a revival, or the raise path writes it).
+	resp, err = svc.Push(ctx, account, PushRequest{Ops: []PushOp{
+		unboundAckOp(uuid.NewString(), hashA, torrentFields("T", 100)),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := resp.Results[0]; r.Status != "applied" {
+		t.Fatalf("unbound identical ack = %+v, want applied (inert merge)", r)
+	}
+	title, size, _, conflict, _, finalSeq := torrentRow(t, account, hashA)
+	if !conflict {
+		t.Fatal("unbound identical ack cleared the flag; want it preserved")
+	}
+	if title != "T" || size != 100 {
+		t.Fatalf("stored row = (%q, %d), want (T, 100)", title, size)
+	}
+	if finalSeq <= seqRaised {
+		t.Fatalf("inert merge seq = %d, want a fresh seq > %d", finalSeq, seqRaised)
+	}
+}
+
+// unboundAckOp builds an ack op WITHOUT baseSeq (the device never observed a
+// server seq for the row): the server must refuse to clear the flag with it.
+func unboundAckOp(opID, infohash string, fields map[string]any) PushOp {
+	op := torrentOp(opID, infohash, fields, "update")
+	op.Fields["ackMetadataConflict"] = true
+	return op
+}
+
 // ackMetadataConflict is validated like every other torrent wire field: a
 // non-boolean value is rejected per-op (TORRENT_ACK_INVALID) without touching
 // the batch; null counts as absent.

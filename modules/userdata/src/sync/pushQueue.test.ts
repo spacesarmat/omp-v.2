@@ -17,6 +17,7 @@ import type {
   PushRequest,
   PushResponse,
   SyncApi,
+  Torrent,
 } from '../types.js';
 import { pushPending } from './pushQueue.js';
 
@@ -182,6 +183,105 @@ describe('push queue (task 3.1: idempotent push)', () => {
     expect(await readAll(store, 'outbox')).toHaveLength(0);
     // The informational push cursor must NOT move the safe pull cursor.
     expect(await store.getCursor()).toBe(0);
+  });
+
+  it('TORRENT_METADATA_MISMATCH on a local-divergence op: the snapshot is the NESTED attempt, not the preserved top level', async () => {
+    // A local-divergence op carries the PRESERVED metadata at the top level
+    // and the device's actual attempt nested in conflictingMetadata (the
+    // upsert conflict branch). When the server raises MISMATCH for it, the
+    // persisted snapshot MUST be the nested attempt - a top-level rebuild
+    // would offer keepLocal the preserved ORIGINAL (CodeRabbit Major, PR #52).
+    const infohash = 'a'.repeat(40);
+    await store.enqueue({
+      entity: 'torrent',
+      entityKey: infohash,
+      fields: {
+        infohash,
+        title: 'Preserved',
+        sizeBytes: 100,
+        addedAt: 1,
+        lastUsedAt: 2,
+        metadataConflict: true,
+        // The actual local attempt, nested by upsertTorrent's conflict branch.
+        conflictingMetadata: { title: 'Attempted', sizeBytes: 999 },
+      },
+      intent: 'update',
+    });
+    api.respondWith = (req) => ({
+      results: [
+        {
+          opId: req.ops[0]!.opId,
+          status: 'conflict',
+          code: 'TORRENT_METADATA_MISMATCH',
+          server: {
+            infohash,
+            title: 'Server',
+            sizeBytes: 50,
+            addedAt: 1,
+            lastUsedAt: 3,
+            metadataConflict: true,
+            seq: 7,
+          },
+        },
+      ],
+      cursor: 7,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.conflicts).toEqual(['op-1']);
+    const rows = await readAll<Torrent>(store, 'torrents');
+    expect(rows).toHaveLength(1);
+    // The NESTED attempt is the snapshot, not the preserved top-level title.
+    expect(rows[0]!.conflictingMetadata).toEqual({ title: 'Attempted', sizeBytes: 999 });
+    expect(rows[0]!.metadataConflict).toBe(true);
+    expect(rows[0]!.seq).toBe(7);
+    // Provenance (CodeRabbit Minor, PR #52): the server raised the flag.
+    expect(rows[0]!.conflictOrigin).toBe('server');
+  });
+
+  it('a conflict response carrying a flagged server row stamps server provenance (rule-3 path)', async () => {
+    // Any torrent conflict whose server state carries metadataConflict=true
+    // is server-raised (the server owns the flag) - the discriminator is
+    // stamped even when the conflict is NOT a MISMATCH (a rule-3 conflict on
+    // a revival op delivering a flagged row) and no snapshot is invented.
+    const infohash = 'b'.repeat(40);
+    await store.enqueue({
+      entity: 'torrent',
+      entityKey: infohash,
+      fields: { infohash, title: 'Revived', sizeBytes: 10, addedAt: 1, lastUsedAt: 2 },
+      intent: 'add',
+      revive: true,
+      baseSeq: 3,
+    });
+    api.respondWith = (req) => ({
+      results: [
+        {
+          opId: req.ops[0]!.opId,
+          status: 'conflict',
+          server: {
+            infohash,
+            title: 'Server',
+            sizeBytes: 20,
+            addedAt: 1,
+            lastUsedAt: 4,
+            metadataConflict: true,
+            seq: 9,
+          },
+        },
+      ],
+      cursor: 9,
+    });
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(outcome.conflicts).toEqual(['op-1']);
+    const rows = await readAll<Torrent>(store, 'torrents');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.metadataConflict).toBe(true);
+    expect(rows[0]!.conflictOrigin).toBe('server');
+    expect(rows[0]!.conflictingMetadata).toBeUndefined(); // no snapshot invented
+    expect(rows[0]!.seq).toBe(9);
   });
 
   it('conflict on a userSaved op (profile recovery, rule 16) -> op stays for explicit resolution', async () => {

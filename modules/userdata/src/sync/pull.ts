@@ -308,10 +308,18 @@ function assertRunBound(store: UserDataStore, boundDatabase: UserDataDatabase): 
  *   AFTER a resolved ack MUST clear the marker; the snapshot is what keeps
  *   a locally pending marker alive for the local-only upsert-conflict path
  *   (the server never saw that divergence - CodeRabbit Minor, PR #41).
+ * - `conflictOrigin` (CodeRabbit Minor, PR #52) always accompanies the
+ *   marker: a DELIVERED flag is server-raised ('server'); a marker that
+ *   survives ONLY through the local-pending rule keeps its existing origin
+ *   (usually 'local' - a legacy row without one defaults to 'local', the
+ *   rule's documented purpose). The server never sends a conflictOrigin,
+ *   so a row without the flag ends with none.
  */
 function preservedTorrentRow(
   row: Record<string, unknown>,
-  existing: { metadataConflict?: unknown; conflictingMetadata?: unknown } | undefined,
+  existing:
+    | { metadataConflict?: unknown; conflictingMetadata?: unknown; conflictOrigin?: unknown }
+    | undefined,
 ): Record<string, unknown> {
   const preserved: Record<string, unknown> = { ...row };
   if (existing?.conflictingMetadata !== undefined && row['conflictingMetadata'] === undefined) {
@@ -323,6 +331,12 @@ function preservedTorrentRow(
     row['metadataConflict'] !== true
   ) {
     preserved['metadataConflict'] = true;
+  }
+  if (preserved['metadataConflict'] === true) {
+    preserved['conflictOrigin'] =
+      row['metadataConflict'] === true ? 'server' : (existing?.conflictOrigin ?? 'local');
+  } else {
+    delete preserved['conflictOrigin'];
   }
   return preserved;
 }
@@ -340,7 +354,11 @@ function putTorrentRevision(tx: IDBTransaction, row: Record<string, unknown>): v
   const request = os.get(row['infohash'] as IDBValidKey);
   request.onsuccess = () => {
     const existing = request.result as
-      | { metadataConflict?: unknown; conflictingMetadata?: unknown }
+      | {
+          metadataConflict?: unknown;
+          conflictingMetadata?: unknown;
+          conflictOrigin?: unknown;
+        }
       | undefined;
     os.put(preservedTorrentRow(row, existing));
   };

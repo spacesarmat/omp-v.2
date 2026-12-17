@@ -434,6 +434,8 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     expect(rowB.sizeBytes).toBe(100);
     expect(rowB.metadataConflict).toBe(true);
     expect(rowB.conflictingMetadata).toEqual({ title: 'Movie', sizeBytes: 200 });
+    // Provenance (CodeRabbit Minor, PR #52): the server raised the flag.
+    expect(rowB.conflictOrigin).toBe('server');
     // The row is stamped with the winner's seq (the raise revision) so a
     // later revision-bound ack op can bind to it (rule 3; proven
     // end-to-end by the keepLocal test below).
@@ -450,6 +452,8 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     const rowA = (await readAll<Torrent>(deviceA.store, 'torrents'))[0]!;
     expect(rowA.sizeBytes).toBe(100);
     expect(rowA.metadataConflict).toBe(true);
+    // A delivered flag is server-raised too (A never attempted divergence).
+    expect(rowA.conflictOrigin).toBe('server');
 
     // B's conflict marker survives a later pull: B's pending confirmation
     // (proven by the conflictingMetadata snapshot) must not be cleared by
@@ -460,6 +464,7 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     expect(rowBAfterPull.metadataConflict).toBe(true);
     expect(rowBAfterPull.sizeBytes).toBe(100);
     expect(rowBAfterPull.conflictingMetadata).toEqual({ title: 'Movie', sizeBytes: 200 });
+    expect(rowBAfterPull.conflictOrigin).toBe('server');
   });
 
   it('conflict resolution keepLocal: the diverging metadata wins, the ack op clears the flag on both devices', async () => {
@@ -478,10 +483,14 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     expect(resolved.sizeBytes).toBe(200);
     expect(resolved.metadataConflict).toBe(false);
     expect(resolved.conflictingMetadata).toBeUndefined();
+    // The confirmation is resolved: the provenance goes with the flag, and
+    // the ack op carries neither (CodeRabbit Minor, PR #52).
+    expect(resolved.conflictOrigin).toBeUndefined();
     const ackOp = (await readAll<OutboxOp>(deviceB.store, 'outbox')).find(
       (o) => o.entity === 'torrent' && o.fields['ackMetadataConflict'] === true,
     )!;
     expect(ackOp.fields['ackMetadataConflict']).toBe(true);
+    expect(ackOp.fields['conflictOrigin']).toBeUndefined();
     expect(ackOp.baseSeq).toBe(rowB.seq);
 
     // The ack applies as a fresh revision (confirmed metadata, flag cleared).
@@ -496,6 +505,7 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     expect(rowA.sizeBytes).toBe(200);
     expect(rowA.metadataConflict).toBe(false);
     expect(rowA.conflictingMetadata).toBeUndefined();
+    expect(rowA.conflictOrigin).toBeUndefined();
   });
 
   it('conflict resolution acceptServer: the server metadata is kept, the ack op clears the flag', async () => {
@@ -558,6 +568,9 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     expect(rowBAfter.sizeBytes).toBe(100); // the server winner applied
     expect(rowBAfter.metadataConflict).toBe(true);
     expect(rowBAfter.conflictingMetadata).toEqual({ title: 'Movie', sizeBytes: 200 });
+    // The restored conflict is server-raised (the server still owns the
+    // flag); the re-confirmation binds to the winner's seq (PR #52).
+    expect(rowBAfter.conflictOrigin).toBe('server');
     // The consumed ack op leaves the outbox; nothing ack-bound remains.
     expect(
       (await readAll<OutboxOp>(deviceB.store, 'outbox')).filter(
@@ -569,6 +582,7 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     const resolved = await resolveTorrentMetadataConflict(deviceB.store, HEX_A, 'keepLocal');
     expect(resolved.sizeBytes).toBe(200);
     expect(resolved.metadataConflict).toBe(false);
+    expect(resolved.conflictOrigin).toBeUndefined();
     const ackOp2 = (await readAll<OutboxOp>(deviceB.store, 'outbox')).find(
       (o) => o.entity === 'torrent' && o.fields['ackMetadataConflict'] === true,
     )!;

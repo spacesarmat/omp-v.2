@@ -141,16 +141,47 @@ function toWireOp(op: OutboxOp): PushOp {
   return wire;
 }
 
+/** Narrowing guard for the nested conflictingMetadata snapshot (well-formed). */
+function isTorrentConflictingMetadata(value: unknown): value is TorrentConflictingMetadata {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record['title'] === 'string' &&
+    typeof record['sizeBytes'] === 'number' &&
+    (record['category'] === undefined || typeof record['category'] === 'string') &&
+    (record['year'] === undefined || typeof record['year'] === 'number')
+  );
+}
+
 /**
  * Diverging-metadata snapshot from a mismatching op's fields (ADR-019
  * amendment): the metadata THIS device attempted when the server raised
  * TORRENT_METADATA_MISMATCH. Persisted on the conflicted row so the confirm
  * dialog can offer keepLocal (resolveTorrentMetadataConflict). Client-only:
  * the server never stores it; pulls preserve it across revisions.
+ *
+ * A LOCAL-DIVERGENCE op carries the PRESERVED metadata at the top level and
+ * the device's actual attempt nested in conflictingMetadata (the upsert
+ * conflict branch): the nested snapshot IS the attempted metadata - a
+ * top-level rebuild would offer keepLocal the preserved ORIGINAL (CodeRabbit
+ * Major, PR #52). Ack ops never carry a nested snapshot (the resolver
+ * deletes it), so their confirmed metadata stays at the top level and the
+ * rebuild below is the correct source there.
  */
 function conflictingMetadataFromOpFields(
   fields: Record<string, unknown>,
 ): TorrentConflictingMetadata {
+  const nested = fields['conflictingMetadata'];
+  if (isTorrentConflictingMetadata(nested)) {
+    return {
+      title: nested.title,
+      sizeBytes: nested.sizeBytes,
+      ...(nested.category !== undefined ? { category: nested.category } : {}),
+      ...(nested.year !== undefined ? { year: nested.year } : {}),
+    };
+  }
   return {
     title: typeof fields['title'] === 'string' ? fields['title'] : '',
     sizeBytes: typeof fields['sizeBytes'] === 'number' ? fields['sizeBytes'] : 0,
@@ -390,7 +421,7 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       // revive winner clears the flag - the conflict is genuinely resolved,
       // no snapshot is restored (invariant: cm present <=> marker true).
       const isAckOp = op.entity === 'torrent' && op.fields['ackMetadataConflict'] === true;
-      const serverState =
+      let serverState =
         result.code === 'TORRENT_METADATA_MISMATCH' && result.server !== undefined
           ? {
               ...result.server,
@@ -403,6 +434,19 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
                 conflictingMetadata: conflictingMetadataFromOpFields(op.fields),
               }
           : result.server;
+      // Server-raised provenance (CodeRabbit Minor, PR #52): the server OWNS
+      // metadata_conflict, so ANY server state carrying the flag is
+      // server-raised - stamp the discriminator (a fresh copy; the response
+      // object is never mutated). This covers the MISMATCH branch above, the
+      // stale-ack restore (the server row still carries the flag) and a
+      // rule-3 conflict delivering a flagged row.
+      if (
+        op.entity === 'torrent' &&
+        serverState !== undefined &&
+        serverState['metadataConflict'] === true
+      ) {
+        serverState = { ...serverState, conflictOrigin: 'server' };
+      }
       await applyServerState(store, op.entity, serverState);
       ackIds.push(op.opId);
       outcome.conflicts.push(op.opId);

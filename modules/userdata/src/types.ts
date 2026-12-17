@@ -309,6 +309,21 @@ export interface Torrent {
    * clear the marker).
    */
   conflictingMetadata?: TorrentConflictingMetadata;
+  /**
+   * Who raised the pending metadata conflict (ADR-019 amendment; CodeRabbit
+   * Minor, PR #52): 'local' = THIS device marked it when its own upsert
+   * diverged from the stored row (the server never saw that divergence);
+   * 'server' = the server raised metadata_conflict (observed via a
+   * TORRENT_METADATA_MISMATCH conflict response, a rule-3 conflict carrying
+   * a flagged row, or delivered by pull/bootstrap). CLIENT-ONLY
+   * discriminator for the confirm dialog: a server-raised flag tells the UI
+   * the conflict did not originate on this device (a conflictingMetadata
+   * snapshot may still be present when this device attempted diverging
+   * metadata too). Cleared together with the flag (resolve/revive); never a
+   * stored server column and never sent to the server (the server ignores
+   * it in op fields, like conflictingMetadata).
+   */
+  conflictOrigin?: 'server' | 'local';
   deleted?: boolean;
   seq?: number;
 }
