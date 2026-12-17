@@ -1690,6 +1690,41 @@ describe('push queue NAME_TAKEN reconciliation hold (ADR-030 D2.3/D6.2a, phase 1
     ]);
   });
 
+  it('sibling profile op APPLIED in the SAME batch -> plain rejection, no reconciliation hold (CodeRabbit Major k0h)', async () => {
+    // A live server profile already carries the creation's name (case-insens.).
+    await seedServerProfile('p0', 'Shared');
+    await store.setDefaultProfileId('p1');
+    // op-2: the DEFAULT profile creation - collides with p0 -> NAME_TAKEN.
+    await enqueueDefaultOp('Shared');
+    // op-3: an offline rename of the SAME UUID to a free name. The server has
+    // no record under p1 yet, so it UPSERTS the rename (no collision) - the
+    // applied sibling proves the UUID exists server-side.
+    await store.enqueue({
+      entity: 'profile',
+      entityKey: 'p1',
+      fields: { profileId: 'p1', kind: 'adult', name: 'Shared 2', familyVisible: true, deleted: false, createdAt: 2 },
+    });
+
+    const outcome = await push();
+
+    // CodeRabbit Major (PR #55, k0h): a missing local epoch does NOT prove the
+    // server has not created this UUID - the applied sibling does. The rejected
+    // creation is then an EDIT of a confirmed profile, NOT a creation-only
+    // collision: plain rejection path (D2.4), no hold, no pending. Without the
+    // sibling exclusion the pending would route the user into a map that
+    // deletes a profile live server-side.
+    expect(outcome.rejected).toEqual([{ opId: 'op-2', code: 'PROFILE_NAME_TAKEN' }]);
+    expect(outcome.held).toEqual([]);
+    expect(outcome.applied).toEqual(['op-3']);
+    expect(await store.getPendingReconciliation()).toBeUndefined();
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+    // The server holds the UUID: the applied sibling created it.
+    expect(sim.revisionCount('profile', 'p1')).toBe(1);
+    expect(await store.listRejectedLog()).toEqual([
+      { opId: 'op-2', entity: 'profile', entityKey: 'p1', code: 'PROFILE_NAME_TAKEN', at: 1000 },
+    ]);
+  });
+
   it('op acked concurrently mid-request -> hold tx writes NOTHING (no stranded hold, no phantom pending)', async () => {
     await seedServerProfile('p0', 'Shared');
     await store.setDefaultProfileId('p1');
@@ -1957,5 +1992,114 @@ describe('push queue awaitingEpoch status channel (ADR-030 D6.2b, phase 1 Task 8
     expect(outcome.recoveryBlocked).toEqual(['op-1']);
     expect(outcome.awaitingEpoch).toEqual([]);
     expect(api.pushCalls).toHaveLength(1); // op-2 was sent before the failure
+  });
+
+  // ---------- CodeRabbit Major (PR #55, k0c): profile-dependent gate ----------
+
+  async function seedEpochlessWatchlistOp(): Promise<void> {
+    // The profile row exists, but its dataEpoch has not arrived yet.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+    });
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",1]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 1, addedAt: 1 },
+    });
+  }
+
+  it('watchlist op under an epoch-less profile -> gated: awaitingEpoch, NOT sent, op untouched', async () => {
+    // A rejected default-profile creation is answered PER-OP: a watchlist op
+    // sent in the same batch would be committed server-side under the local
+    // UUID and acked locally - the reconciliation (map) could then never
+    // re-key it. The gate keeps it OUT of the wire until the epoch arrives.
+    await seedEpochlessWatchlistOp();
+
+    const outcome = await push();
+
+    expect(outcome.awaitingEpoch).toEqual(['op-1']);
+    expect(outcome.pushed).toBe(0);
+    expect(outcome.held).toEqual([]);
+    expect(outcome.recoveryBlocked).toEqual([]);
+    expect(api.pushCalls).toHaveLength(0);
+    // The op stays in the outbox UNTOUCHED: no hold, no attempt bump.
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.hold).toBeUndefined();
+    expect(ops[0]!.attempts).toBeUndefined();
+    expect(ops[0]!.nextAttemptAt).toBeUndefined();
+  });
+
+  it('profile epoch confirmed -> the gated watchlist op goes on the wire', async () => {
+    await seedEpochlessWatchlistOp();
+    expect((await push()).awaitingEpoch).toEqual(['op-1']);
+
+    // Sync delivers the profile with its dataEpoch: the gate releases.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      dataEpoch: 'epoch-1',
+      createdAt: 1,
+    });
+    api.respondWith = (req) => allApplied(req, 5);
+
+    const outcome = await push();
+
+    expect(outcome.awaitingEpoch).toEqual([]);
+    expect(outcome.applied).toEqual(['op-1']);
+    expect(api.pushCalls).toHaveLength(1);
+    expect(api.pushCalls[0]!.ops[0]!.entity).toBe('watchlist');
+  });
+
+  it('tombstoned profile -> dependent ops still go on the wire (deletion flow)', async () => {
+    // deleteProfile tombstones the row AND queues deletion ops for its data;
+    // those ops MUST reach the server - the gate never holds a tombstoned
+    // profile's ops.
+    await putRow(store, 'profiles', {
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      deleted: true,
+      createdAt: 1,
+    });
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",1]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 1, addedAt: 1 },
+      deleted: true,
+    });
+    api.respondWith = (req) => allApplied(req, 5);
+
+    const outcome = await push();
+
+    expect(outcome.awaitingEpoch).toEqual([]);
+    expect(outcome.applied).toEqual(['op-1']);
+    expect(api.pushCalls).toHaveLength(1);
+  });
+
+  it('MISSING profile row -> dependent op is NOT gated (legacy/orphan ops still sync)', async () => {
+    // Ops under an unknown profileId can NEVER be re-keyed by reconciliation
+    // (the local default profile row always exists while its creation op is
+    // unacked), so holding them would strand them forever - deviceSync-style
+    // ops without a local profile row keep the old behavior.
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p-x","movie",1]',
+      fields: { profileId: 'p-x', mediaType: 'movie', tmdbId: 1, addedAt: 1 },
+    });
+    api.respondWith = (req) => allApplied(req, 5);
+
+    const outcome = await push();
+
+    expect(outcome.awaitingEpoch).toEqual([]);
+    expect(outcome.applied).toEqual(['op-1']);
+    expect(api.pushCalls).toHaveLength(1);
   });
 });

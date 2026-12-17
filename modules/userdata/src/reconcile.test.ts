@@ -643,6 +643,125 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
     expect(rows.map(([, row]) => row.profileId)).toEqual([bProfile.profileId]);
     expect(rows[0]![0]).toEqual([bProfile.profileId, 'movie', 550, 0, 0]);
   });
+
+  it('E2E (Finding E / k0c): a watchlist op under an unconfirmed default profile stays OFF the wire, is re-keyed by the map, applied next push', async () => {
+    const server = new SyncServerSim();
+    let aCounter = 0;
+    let bCounter = 0;
+    const storeA = new UserDataStore({
+      factory: new IDBFactory(),
+      randomId: () => `op-a-${(aCounter += 1)}`,
+    });
+    const storeB = new UserDataStore({
+      factory: new IDBFactory(),
+      randomId: () => `op-b-${(bCounter += 1)}`,
+    });
+    await storeA.init('acc1');
+    await storeB.init('acc1');
+    const pushCallsA: PushRequest[] = [];
+    const apiFor = (target: SyncServerSim, record: PushRequest[] | null): SyncApi => ({
+      push: (req) => {
+        record?.push(req);
+        return target.push(req);
+      },
+      pull: (cursor, limit, generation) => target.pull(cursor, limit, generation),
+      bootstrap: () => target.bootstrap(),
+    });
+    const apiA = apiFor(server, pushCallsA);
+    const apiB = apiFor(server, null);
+
+    // B creates the colliding profile name and pushes it.
+    const bProfile = await createProfile(storeB, { kind: 'adult', name: 'Мой профиль' });
+    expect((await pushPending({ store: storeB, api: apiB, deviceId: 'dev-b' })).applied).toHaveLength(1);
+
+    // A is offline: the default profile (row + creation op) AND a watchlist
+    // add under the local UUID - the dependent write the gate must protect.
+    const localProfile = await ensureFirstProfile(storeA);
+    const localId = localProfile.profileId;
+    const watchlistKey = compositeKey([localId, 'movie', 7]);
+    await putRow(storeA, 'watchlist', { profileId: localId, mediaType: 'movie', tmdbId: 7, addedAt: 1 });
+    await storeA.enqueue({
+      entity: 'watchlist',
+      entityKey: watchlistKey,
+      fields: { profileId: localId, mediaType: 'movie', tmdbId: 7, addedAt: 1 },
+    });
+
+    // A pushes: the creation is rejected NAME_TAKEN -> held; the watchlist op
+    // stays OFF the wire (gated: the profile's epoch is unconfirmed) and is
+    // reported on the awaitingEpoch channel - NOT acked, NOT committed
+    // server-side under the local UUID.
+    const held = await pushPending({ store: storeA, api: apiA, deviceId: 'dev-a' });
+    expect(held.held).toHaveLength(1);
+    expect(held.held[0]!.hold).toBe('reconciliation');
+    expect(held.applied).toEqual([]);
+    expect(held.awaitingEpoch).toHaveLength(1);
+    const watchlistOpId = held.awaitingEpoch[0]!;
+    expect(pushCallsA).toHaveLength(1);
+    expect(pushCallsA[0]!.ops.map((op) => op.entity)).toEqual(['profile']);
+    expect(server.revisionCount('watchlist', watchlistKey)).toBe(0);
+
+    // The gated op stays in the outbox UNTOUCHED (no hold, no re-key yet).
+    const gatedOps = await readEntries<OutboxOp>(storeA, 'outbox');
+    const gated = gatedOps.find(([, op]) => op.opId === watchlistOpId);
+    expect(gated?.[1].entityKey).toBe(watchlistKey);
+    expect(gated?.[1].hold).toBeUndefined();
+
+    // A pulls B's profile (server-confirmed) and maps the local data onto it.
+    await pullPending(apiA, storeA);
+    const result = resolved(
+      await resolveReconciliation(storeA, {
+        kind: 'map',
+        serverProfileId: bProfile.profileId,
+        targetFamilyVisible: true, // B's profile is adult-kind => familyVisible
+      }),
+    );
+    expect(result.effectiveProfileId).toBe(bProfile.profileId);
+
+    // The map re-keyed the watchlist op + row under the server UUID; the next
+    // push applies it (the server profile's epoch is confirmed -> no gate).
+    const pushed = await pushPending({ store: storeA, api: apiA, deviceId: 'dev-a' });
+    expect(pushed.applied).toEqual([watchlistOpId]);
+    expect(pushed.held).toEqual([]);
+    expect(pushed.awaitingEpoch).toEqual([]);
+    expect(await readEntries<OutboxOp>(storeA, 'outbox')).toHaveLength(0);
+    const watchlistRows = await readEntries<{ profileId: string }>(storeA, 'watchlist');
+    expect(watchlistRows.map(([, row]) => row.profileId)).toEqual([bProfile.profileId]);
+    expect(watchlistRows[0]![0]).toEqual([bProfile.profileId, 'movie', 7]);
+    expect(server.revisionCount('watchlist', compositeKey([bProfile.profileId, 'movie', 7]))).toBe(1);
+  });
+
+  it('k0X: moved epoch-less progress/history rows are stamped with the target epoch; existing epochs preserved', async () => {
+    const { store } = await seedMatrix();
+    // An extra progress row that ALREADY carries an epoch: the map must NOT
+    // rebase it (without a stamp a later live wipe marker would SKIP the
+    // epoch-less rows while removing identical activity under the target
+    // epoch - the survivor would contradict the server).
+    await putRow(store, 'progress', { ...progressRow(LOCAL_ID, 2), tmdbId: 777, dataEpoch: 'E-OLD' });
+
+    resolved(
+      await resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+    );
+
+    // The epoch-less seed progress row moved under the server key AND carries
+    // the target's live epoch.
+    const progress = await readEntries<Progress>(store, 'progress');
+    const byTmdb = new Map(progress.map(([, row]) => [row.tmdbId, row]));
+    expect(byTmdb.get(550)!.profileId).toBe(SRV_ID);
+    expect(byTmdb.get(550)!.dataEpoch).toBe(SRV_EPOCH);
+    // The pre-epoch'd row keeps its OWN epoch.
+    expect(byTmdb.get(777)!.profileId).toBe(SRV_ID);
+    expect(byTmdb.get(777)!.dataEpoch).toBe('E-OLD');
+
+    // The epoch-less history row (scalar-key store) is stamped the same way.
+    const history = await readEntries<HistoryEvent>(store, 'history');
+    expect(history).toHaveLength(1);
+    expect(history[0]![1].profileId).toBe(SRV_ID);
+    expect(history[0]![1].dataEpoch).toBe(SRV_EPOCH);
+  });
 });
 
 async function expectCode(promise: Promise<unknown>, code: string): Promise<void> {
@@ -1021,5 +1140,137 @@ describe('resolveReconciliation atomicity guards (PR #55 review fixes)', () => {
       }),
     );
     expect(ok.effectiveProfileId).toBe(SRV_ID);
+  });
+
+  it('k0S: map with a tombstoned SOURCE -> PROFILE_NOT_FOUND, deletion op survives, nothing moved', async () => {
+    const { store, pending } = await seedMatrix();
+    // deleteProfile commits a tombstone + a deletion op WITHOUT clearing the
+    // pending record, so the deletion may land between the decision and the
+    // write tx. Step 3 of the mapping drops EVERY profile op under the local
+    // UUID - without the in-tx source re-read it would silently consume the
+    // deletion op and re-key activity from a deleted source.
+    await store.enqueue({
+      entity: 'profile',
+      entityKey: LOCAL_ID,
+      fields: { ...localProfileRow(), deleted: true },
+      deleted: true,
+    });
+    await putRow(store, 'profiles', { ...localProfileRow(), deleted: true });
+
+    await expectCode(
+      resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+      'PROFILE_NOT_FOUND',
+    );
+
+    // The pending record survives for the deletion flow; the deletion op is
+    // still queued; nothing moved.
+    expect(await store.getPendingReconciliation()).toEqual(pending);
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops.some(([, op]) => op.entityKey === LOCAL_ID && op.deleted === true)).toBe(true);
+    const progress = await readEntries<Progress>(store, 'progress');
+    expect(progress[0]![0]).toEqual([LOCAL_ID, 'movie', 550, 0, 0]);
+    expect(await getActiveProfileId(store)).toBe(LOCAL_ID);
+  });
+
+  it('k0S: rename with the source tombstoned MID-FLIGHT -> PROFILE_NOT_FOUND, no resurrection, deletion op survives', async () => {
+    const { store, localProfileId, heldOpId } = await seedRename();
+    // deleteProfile's deletion op is queued first...
+    await store.enqueue({
+      entity: 'profile',
+      entityKey: localProfileId,
+      fields: {
+        profileId: localProfileId,
+        kind: 'adult',
+        name: 'Мой профиль',
+        familyVisible: true,
+        deleted: true,
+        createdAt: 1,
+      },
+      deleted: true,
+    });
+
+    // ...and its tombstone commits while the decision is in flight (between
+    // the pre-tx read and the write tx). Renaming from the pre-tx snapshot
+    // would resurrect the deleted row AND silently drop the deletion op.
+    const inflight = resolveReconciliation(store, { kind: 'rename', newName: 'Новое имя' });
+    inflight.catch(() => undefined); // attach early: no unhandled-rejection window
+    await putRow(store, 'profiles', {
+      profileId: localProfileId,
+      kind: 'adult',
+      name: 'Мой профиль',
+      familyVisible: true,
+      deleted: true,
+      createdAt: 1,
+    });
+    await expectCode(inflight, 'PROFILE_NOT_FOUND');
+
+    // The row is NOT resurrected; the deletion op survives for the server;
+    // the held creation op and the pending record stay in place.
+    const rows = await readEntries<Profile>(store, 'profiles');
+    const row = rows.find(([, r]) => r.profileId === localProfileId)![1];
+    expect(row.deleted).toBe(true);
+    expect(row.name).toBe('Мой профиль');
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops.some(([, op]) => op.entityKey === localProfileId && op.deleted === true)).toBe(true);
+    expect(ops.find(([, op]) => op.opId === heldOpId)?.[1].hold).toBe('reconciliation');
+    expect(await store.getPendingReconciliation()).toEqual({
+      opId: heldOpId,
+      localProfileId,
+      localName: 'Мой профиль',
+      rejectedAt: 1000,
+    });
+  });
+
+  it('k0h: map with a SERVER-CONFIRMED source -> RECONCILIATION_SUPERSEDED, nothing moved', async () => {
+    const { store, pending } = await seedMatrix();
+    // A successful sibling write created the local UUID server-side and its
+    // epoch arrived (a pull delivered it) AFTER the creation was rejected:
+    // the creation-only mapping is now invalid - it would delete the local
+    // row of a profile that is live server-side.
+    await putRow(store, 'profiles', { ...localProfileRow(), dataEpoch: 'E-LOCAL' });
+
+    await expectCode(
+      resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+      'RECONCILIATION_SUPERSEDED',
+    );
+
+    // The pending record stays in place for a corrected resolution; nothing
+    // moved.
+    expect(await store.getPendingReconciliation()).toEqual(pending);
+    const progress = await readEntries<Progress>(store, 'progress');
+    expect(progress[0]![0]).toEqual([LOCAL_ID, 'movie', 550, 0, 0]);
+    expect(await getActiveProfileId(store)).toBe(LOCAL_ID);
+  });
+
+  it('k0h: RENAME of a confirmed source stays the normal update flow -> resolves (not superseded)', async () => {
+    const { store, localProfileId } = await seedRename();
+    // The local default profile is server-confirmed (its epoch arrived).
+    await putRow(store, 'profiles', {
+      profileId: localProfileId,
+      kind: 'adult',
+      name: 'Мой профиль',
+      familyVisible: true,
+      dataEpoch: 'E-1',
+      createdAt: 1,
+    });
+
+    const result = resolved(
+      await resolveReconciliation(store, { kind: 'rename', newName: 'Новое имя' }),
+    );
+
+    // Renaming a confirmed profile is NOT the creation-only mapping: it keeps
+    // the normal update flow (rejecting it would strand the pending record).
+    expect(result.kind).toBe('rename');
+    expect(result.effectiveProfileId).toBe(localProfileId);
+    const rows = await readEntries<Profile>(store, 'profiles');
+    expect(rows.find(([, r]) => r.profileId === localProfileId)![1].name).toBe('Новое имя');
   });
 });

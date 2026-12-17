@@ -325,7 +325,13 @@ class TargetVisibilityChanged extends Error {
  * compared field-by-field (RECONCILIATION_STALE): only the decision matching
  * the CURRENT pending record can take effect. A map target whose
  * familyVisible changed since the user's confirmation yields
- * `confirmation-required` instead of moving anything.
+ * `confirmation-required` instead of moving anything. The SOURCE row is
+ * re-validated INSIDE the same transaction (PR #55 review fixes): a source
+ * deleted or tombstoned between the reads aborts the decision
+ * (PROFILE_NOT_FOUND - its queued deletion op survives), and a source that
+ * turned out to be server-confirmed aborts the MAP
+ * (RECONCILIATION_SUPERSEDED - a sibling write created the UUID
+ * server-side, so creation-only mapping is invalid).
  */
 export async function resolveReconciliation(
   store: UserDataStore,
@@ -373,7 +379,6 @@ export async function resolveReconciliation(
     }
 
     const now = Date.now();
-    const updated: Profile = { ...localRow, name: trimmed, updatedAt: now };
     // nextOpId() is SYNCHRONOUS (a counter): draw the fresh op id BEFORE the
     // write transaction opens, so the tx body never depends on store state
     // that could change mid-flight.
@@ -393,7 +398,27 @@ export async function resolveReconciliation(
         );
       }
 
-      // 1. The local profile row is renamed in place (UUID unchanged - F1).
+      // k0S / CodeRabbit Major (PR #55): the SOURCE row is re-read INSIDE
+      // the write transaction (TOCTOU): deleteProfile commits a tombstone +
+      // a deletion op WITHOUT clearing pending, so the deletion may land
+      // BETWEEN the readonly lookup above and this tx. Renaming from the
+      // pre-tx snapshot would resurrect the deleted row AND silently drop
+      // the deletion op - reject instead, before ANY mutation.
+      const sourceRequest = tx.objectStore('profiles').get(localProfileId);
+      const liveSource = await new Promise<Profile | undefined>((resolve, reject) => {
+        sourceRequest.onsuccess = () => resolve(sourceRequest.result as Profile | undefined);
+        sourceRequest.onerror = () => reject(sourceRequest.error);
+      });
+      if (liveSource === undefined || liveSource.deleted === true) {
+        throw new UserDataError(
+          'PROFILE_NOT_FOUND',
+          'local default profile row is missing or tombstoned',
+        );
+      }
+
+      // 1. The local profile row is renamed in place (UUID unchanged - F1),
+      // built from the LIVE source row (the pre-tx snapshot may be stale).
+      const updated: Profile = { ...liveSource, name: trimmed, updatedAt: now };
       tx.objectStore('profiles').put(updated);
 
       // 2. The held creation-op AND any stale profile-update ops under the
@@ -513,6 +538,39 @@ export async function resolveReconciliation(
         }
         const targetEpoch = liveTarget.dataEpoch;
 
+        // k0S / CodeRabbit Major (PR #55): the SOURCE (local default profile)
+        // is re-read INSIDE the transaction: deleteProfile tombstones it and
+        // queues its deletion op WITHOUT clearing pending, so a deletion
+        // committing after the readonly validation would otherwise be
+        // consumed by this decision - step 3 drops EVERY profile op under the
+        // local UUID (including the deletion) and re-keys activity from the
+        // deleted source. Reject a missing or tombstoned source BEFORE any
+        // mutation; the pending record survives for the deletion flow.
+        const sourceRequest = tx.objectStore('profiles').get(localProfileId);
+        const liveSource = await new Promise<Profile | undefined>((resolve, reject) => {
+          sourceRequest.onsuccess = () => resolve(sourceRequest.result as Profile | undefined);
+          sourceRequest.onerror = () => reject(sourceRequest.error);
+        });
+        if (liveSource === undefined || liveSource.deleted === true) {
+          throw new UserDataError(
+            'PROFILE_NOT_FOUND',
+            'local default profile row is missing or tombstoned',
+          );
+        }
+        // k0h / CodeRabbit Major (PR #55): a CONFIRMED source (dataEpoch is a
+        // string) means a successful sibling profile write created this UUID
+        // server-side (the local epoch arrived after the rejection) - the
+        // creation-only mapping is INVALID: it would delete the local row of
+        // a profile that is live server-side. Reject; the pending record
+        // stays in place for a corrected resolution (the profile is no longer
+        // a creation-only candidate).
+        if (typeof liveSource.dataEpoch === 'string') {
+          throw new UserDataError(
+            'RECONCILIATION_SUPERSEDED',
+            'the local profile is server-confirmed; creation-only mapping no longer applies',
+          );
+        }
+
         // 2a. Composite-key records: re-key under the server UUID; on a key
         // conflict the server-delivered row (already under the server key)
         // wins and the local duplicate is dropped (LWW / server is the
@@ -558,7 +616,20 @@ export async function resolveReconciliation(
               // In-line key: the new key is derived from the value's keyPath
               // fields (the row carries them all; profileId is the replaced
               // part).
-              os.put({ ...row, profileId: serverProfileId });
+              const moved: Record<string, unknown> = { ...row, profileId: serverProfileId };
+              // k0X / CodeRabbit Major (PR #55): an epoch-less progress row
+              // moved under the target key carries the target's LIVE epoch -
+              // stamped in the SAME transaction as its retained op. Without
+              // it a later live wipe marker would SKIP the epoch-less row
+              // (isStaleRowEpoch keeps rows without an epoch) while identical
+              // activity written under the target epoch IS removed - the
+              // survivor would contradict the server. Existing epochs are
+              // preserved; server-winning rows (the branch above) are never
+              // touched.
+              if (name === 'progress' && typeof moved['dataEpoch'] !== 'string') {
+                moved['dataEpoch'] = targetEpoch;
+              }
+              os.put(moved);
               os.delete(key);
             }
           }
@@ -571,7 +642,13 @@ export async function resolveReconciliation(
           const rows = await getAllRows<Record<string, unknown>>(os);
           for (const row of rows) {
             if (row['profileId'] === localProfileId) {
-              os.put({ ...row, profileId: serverProfileId });
+              const moved: Record<string, unknown> = { ...row, profileId: serverProfileId };
+              // k0X / CodeRabbit Major (PR #55): the same epoch stamping as
+              // 2a for the epoch-scoped history rows (lists carry no epoch).
+              if (name === 'history' && typeof moved['dataEpoch'] !== 'string') {
+                moved['dataEpoch'] = targetEpoch;
+              }
+              os.put(moved);
             }
           }
         }

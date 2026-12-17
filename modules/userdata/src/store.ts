@@ -1109,6 +1109,38 @@ export class UserDataStore {
     return knownProfileEpoch(profile);
   }
 
+  /**
+   * True when the profile row EXISTS locally, is NOT tombstoned, and its
+   * dataEpoch is NOT confirmed yet (CodeRabbit Major, PR #55): the push
+   * queue keeps profile-dependent ops (watchlist/favorites/ratings/prefs/
+   * lists - writes the server accepts WITHOUT an epoch) OUT of the wire
+   * until the epoch arrives. A rejected default-profile creation is
+   * answered per-op, so a dependent op sent in the same batch would be
+   * committed server-side under the local UUID and acked locally - the
+   * reconciliation (map) could then never re-key it.
+   *
+   * A MISSING row is NOT "awaiting": ops under an unknown profileId can
+   * never be re-keyed by reconciliation (the local default profile row
+   * always exists while its creation op is unacked), and holding them
+   * would strand them forever. Tombstoned rows are not awaiting either -
+   * their queued deletion ops must reach the server.
+   */
+  async isProfileAwaitingEpoch(profileId: string): Promise<boolean> {
+    const db = this.database;
+    const tx = db.db.transaction('profiles', 'readonly');
+    const request = tx.objectStore('profiles').get(profileId);
+    const profile = await new Promise<Profile | undefined>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as Profile | undefined);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    return (
+      profile !== undefined &&
+      profile.deleted !== true &&
+      typeof profile.dataEpoch !== 'string'
+    );
+  }
+
   /** Records a deletion/wipe observation for one profile (persistent meta). */
   async markProfileRecoveryObserved(profileId: string): Promise<void> {
     const db = this.database;

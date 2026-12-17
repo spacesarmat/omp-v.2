@@ -42,7 +42,17 @@ export type UserDataErrorCode =
    * re-read the context and ask the user again - the stale decision is
    * rejected BEFORE any mutation.
    */
-  | 'RECONCILIATION_STALE';
+  | 'RECONCILIATION_STALE'
+  /**
+   * The map decision's local source profile turned out to be SERVER-
+   * CONFIRMED (its dataEpoch arrived) before the mapping transaction ran
+   * (CodeRabbit Major, PR #55): a successful sibling profile write created
+   * this UUID server-side, so the creation-only mapping is invalid - it
+   * would delete the local row of a profile that is live server-side. The
+   * pending record stays in place; the caller must re-read the context
+   * (the profile is no longer a creation-only candidate).
+   */
+  | 'RECONCILIATION_SUPERSEDED';
 
 export class UserDataError extends Error {
   readonly code: UserDataErrorCode;
