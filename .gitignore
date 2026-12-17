@@ -55,6 +55,7 @@ secrets/
 .local/
 # OpenCode project config (contains MCP secrets)
 opencode.jsonc
+.opencode/
 
 # Logs / temp
 *.log
