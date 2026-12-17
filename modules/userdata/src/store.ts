@@ -772,6 +772,25 @@ export class UserDataStore {
   }
 
   /**
+   * All outbox op ids currently queued (CodeRabbit Major, PR #55): the push
+   * queue re-checks its snapshot against this right before the wire - a
+   * concurrent reconciliation can REWRITE (fresh identity) or DROP an op
+   * between the snapshot and the send, and a stale snapshot must never go
+   * out under the old key. One bounded read-only scan.
+   */
+  async listOpIds(): Promise<Set<string>> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readonly');
+    const request = tx.objectStore('outbox').getAllKeys();
+    const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result as IDBValidKey[]);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    return new Set(keys.map((key) => String(key)));
+  }
+
+  /**
    * Deletes exactly the acknowledged ops. The sync engine calls this only
    * after the server accepted them; anything else stays for retry.
    */

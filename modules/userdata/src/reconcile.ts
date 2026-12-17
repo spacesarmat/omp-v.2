@@ -124,7 +124,11 @@ export type ReconciliationResult =
       effectiveProfileId: string;
       /** Ops removed locally as part of the explicit decision. */
       droppedOpIds: string[];
-      /** Ops re-attached/stamped and ready to push. */
+      /**
+       * Ops re-attached/stamped and ready to push. MAP re-keys each op under
+       * a FRESH opId (CodeRabbit Major, PR #55): a stale push snapshot must
+       * never acknowledge-delete the re-keyed op by its old id.
+       */
       rekeyedOpIds: string[];
     }
   /**
@@ -357,20 +361,22 @@ export async function resolveReconciliation(
       );
     }
     const localProfileId = pending.localProfileId;
-    // Collision against server-confirmed profiles (the UI re-asks): a name
-    // another device already owns on the server cannot be taken.
+    // Collision against EVERY live local profile - not only server-confirmed
+    // ones (CodeRabbit Minor, PR #55): an offline-created profile without a
+    // dataEpoch must block the name just as it blocks createProfile (the
+    // local uniqueness contract, profiles.ts); otherwise the rename would
+    // commit a duplicate local name and, when the older creation op applies,
+    // the server would reject the renamed profile back into reconciliation.
+    // The source profile itself stays excluded (renaming in place is valid).
     const existing = await listProfiles(store); // tombstoned excluded
     const normalized = trimmed.toLowerCase();
     const collision = existing.find(
-      (p) =>
-        p.profileId !== localProfileId &&
-        typeof p.dataEpoch === 'string' &&
-        p.name.toLowerCase() === normalized,
+      (p) => p.profileId !== localProfileId && p.name.toLowerCase() === normalized,
     );
     if (collision !== undefined) {
       throw new UserDataError(
         'PROFILE_NAME_TAKEN',
-        'a server-confirmed profile already uses this name',
+        'a profile with this name already exists',
       );
     }
     const localRow = await readProfileRow(store, localProfileId);
@@ -708,8 +714,20 @@ export async function resolveReconciliation(
             parts[0] = serverProfileId;
             entityKey = JSON.stringify(parts);
           }
+          // Fresh identity (CodeRabbit Major, PR #55): a concurrent push may
+          // hold a SNAPSHOT of this op under the local UUID. Re-keying under
+          // the SAME opId would let that stale snapshot's acknowledgment
+          // delete the re-keyed op (ackOps deletes by opId) - the mapped op
+          // would be lost before it ever reaches the target. The op is
+          // removed under its old key and re-queued under a FRESH one; the
+          // result reports the new ids. (The push queue additionally
+          // re-checks snapshot liveness before the wire; nextOpId() is a
+          // synchronous random draw - safe inside the tx, and an aborted
+          // mapping only wastes the draw, never reuses an id.)
+          const freshOpId = store.nextOpId();
           const updated: OutboxOp = {
             ...op,
+            opId: freshOpId,
             entityKey,
             fields: { ...op.fields, profileId: serverProfileId },
           };
@@ -722,8 +740,9 @@ export async function resolveReconciliation(
             // without one).
             updated.profileDataEpoch = targetEpoch;
           }
+          outbox.delete(op.opId);
           outbox.put(updated);
-          rekeyedOpIds.push(op.opId);
+          rekeyedOpIds.push(freshOpId);
         }
 
         // Audit trail: bounded rejection log, newest first (logRejection

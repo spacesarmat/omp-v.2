@@ -669,6 +669,41 @@ describe('push queue (task 3.1: idempotent push)', () => {
     expect(api.pushCalls[0]!.cursor).toBe(0);
   });
 
+  it('a concurrent re-key between snapshot and wire keeps the stale op OFF the batch (CodeRabbit Major PR #55)', async () => {
+    // Two watchlist ops under unknown profiles (never gated: a missing profile
+    // row is not re-keyable). op-a will be re-keyed AWAY by a "concurrent
+    // reconciliation"; op-b stays.
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p1","movie",8]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 8, addedAt: 11 },
+      opId: 'op-a',
+    });
+    await store.enqueue({
+      entity: 'watchlist',
+      entityKey: '["p2","movie",9]',
+      fields: { profileId: 'p2', mediaType: 'movie', tmdbId: 9, addedAt: 12 },
+      opId: 'op-b',
+    });
+    // The snapshot read completes with op-a + op-b, THEN a concurrent map
+    // re-keys op-a away: it leaves the outbox (fresh identity) before the wire.
+    const originalSnapshot = store.readPushSnapshot.bind(store);
+    store.readPushSnapshot = async (limit: number): Promise<PushSnapshot> => {
+      const snapshot = await originalSnapshot(limit);
+      await store.ackOps(['op-a']); // op-a leaves the outbox between snapshot and wire
+      return snapshot;
+    };
+    api.respondWith = (req) => allApplied(req);
+
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    // The liveness re-check filters the stale op-a out of the batch: only op-b
+    // goes on the wire. The stale snapshot is NEVER sent under op-a's old id.
+    expect(api.pushCalls).toHaveLength(1);
+    expect(api.pushCalls[0]!.ops.map((op) => op.opId)).toEqual(['op-b']);
+    expect(outcome.applied).toEqual(['op-b']);
+  });
+
   it('a wipe landing while the push is in flight: the request carries the snapshot generation and 409s without touching the ops', async () => {
     await store.enqueue({
       entity: 'watchlist',

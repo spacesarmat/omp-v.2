@@ -381,9 +381,10 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
     expect(await store.getPendingReconciliation()).toBeUndefined();
 
     // Outbox: creation-op + profile-update op dropped with audit entries;
-    // dependent ops rekeyed; account-level ops untouched.
+    // dependent ops rekeyed under FRESH op ids (CodeRabbit Major PR #55: a
+    // stale push snapshot must never ack-delete the re-keyed op by its old
+    // id); account-level ops untouched.
     expect(result.droppedOpIds).toEqual(['op-1', 'op-12']);
-    expect(result.rekeyedOpIds).toEqual(['op-2', 'op-3', 'op-4', 'op-5', 'op-6', 'op-7', 'op-8']);
     const log = await store.listRejectedLog();
     expect(log).toHaveLength(2);
     expect(log.every((e) => e.code === 'RECONCILED_MAPPED')).toBe(true);
@@ -391,17 +392,31 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
 
     const ops = await readEntries<OutboxOp>(store, 'outbox');
     const byId = new Map(ops.map(([key, op]) => [String(key), op]));
-    expect(byId.has('op-1')).toBe(false);
-    expect(byId.has('op-12')).toBe(false);
+    // Dropped ops AND the OLD re-keyed ids are all gone: re-keyed ops moved to
+    // fresh identities, so none of their original ids may survive.
+    for (const gone of ['op-1', 'op-2', 'op-3', 'op-4', 'op-5', 'op-6', 'op-7', 'op-8', 'op-12']) {
+      expect(byId.has(gone)).toBe(false);
+    }
+    // The 7 re-keyed ops live under fresh ids and carry the server profile.
+    const rekeyed = ops.filter(([, op]) => op.fields['profileId'] === SRV_ID);
+    expect(rekeyed).toHaveLength(7);
+    expect(rekeyed.map(([, op]) => op.opId).sort()).toEqual([...result.rekeyedOpIds].sort());
+    const rekeyedOf = (entity: string): OutboxOp => {
+      const found = rekeyed.find(([, op]) => op.entity === entity);
+      if (found === undefined) {
+        throw new Error(`re-keyed op not found for entity: ${entity}`);
+      }
+      return found[1];
+    };
     // Placeholder progress/history ops stamped with the server epoch (pushable).
-    expect(byId.get('op-2')?.profileDataEpoch).toBe(SRV_EPOCH);
-    expect(byId.get('op-2')?.entityKey).toBe(compositeKey([SRV_ID, 'movie', 550, 0, 0]));
-    expect(byId.get('op-7')?.profileDataEpoch).toBe(SRV_EPOCH);
-    expect(byId.get('op-7')?.entityKey).toBe('evt-1');
-    expect(byId.get('op-7')?.fields['profileId']).toBe(SRV_ID);
+    expect(rekeyedOf('progress').profileDataEpoch).toBe(SRV_EPOCH);
+    expect(rekeyedOf('progress').entityKey).toBe(compositeKey([SRV_ID, 'movie', 550, 0, 0]));
+    expect(rekeyedOf('history').profileDataEpoch).toBe(SRV_EPOCH);
+    expect(rekeyedOf('history').entityKey).toBe('evt-1');
+    expect(rekeyedOf('history').fields['profileId']).toBe(SRV_ID);
     // Composite ops re-keyed.
-    expect(byId.get('op-3')?.entityKey).toBe(compositeKey([SRV_ID, 'movie', 7]));
-    expect(byId.get('op-6')?.entityKey).toBe(compositeKey([SRV_ID, 'theme']));
+    expect(rekeyedOf('watchlist').entityKey).toBe(compositeKey([SRV_ID, 'movie', 7]));
+    expect(rekeyedOf('prefs').entityKey).toBe(compositeKey([SRV_ID, 'theme']));
     // Untouched ops keep their shape (no profileId -> not re-keyed).
     expect(byId.get('op-9')?.entityKey).toBe(compositeKey(['l-1', 'movie', 550]));
     expect(byId.get('op-10')?.entityKey).toBe('ih-1');
@@ -473,31 +488,64 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
       bootstrap: () => Promise.reject(new Error('not needed')),
     };
 
-    await resolveReconciliation(store, {
-      kind: 'map',
-      serverProfileId: SRV_ID,
-      targetFamilyVisible: true,
-    });
+    const mapResult = resolved(
+      await resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+    );
     const outcome = await pushPending({ store, api, deviceId: 'dev-1' });
 
-    // Everything except the dropped creation/update ops goes on the wire;
-    // the stamped placeholders (op-2 progress, op-7 history) are included.
-    expect(outcome.applied).toEqual([
-      'op-2',
-      'op-3',
-      'op-4',
-      'op-5',
-      'op-6',
-      'op-7',
-      'op-8',
-      'op-9',
-      'op-10',
-      'op-11',
-    ]);
+    // Everything except the dropped creation/update ops goes on the wire. The
+    // re-keyed ops travel under their FRESH ids (CodeRabbit Major PR #55), so
+    // the stamped placeholders (progress, history) are included too.
+    expect(outcome.applied).toHaveLength(10);
+    const rekeyedSet = new Set(mapResult.rekeyedOpIds);
+    expect(outcome.applied.filter((id) => rekeyedSet.has(id))).toHaveLength(7);
+    // Untouched account-level / list-owned ops keep their ids; the dropped
+    // creation/update ops never go on the wire.
+    expect(outcome.applied).toContain('op-9');
+    expect(outcome.applied).toContain('op-10');
+    expect(outcome.applied).toContain('op-11');
+    expect(outcome.applied).not.toContain('op-1');
+    expect(outcome.applied).not.toContain('op-12');
     const sent = pushCalls[0]!;
-    const progressOp = sent.ops.find((op) => op.opId === 'op-2');
+    const progressOp = sent.ops.find((op) => op.entity === 'progress');
     expect(progressOp?.entityKey).toBe(compositeKey([SRV_ID, 'movie', 550, 0, 0]));
     expect(progressOp?.profileDataEpoch).toBe(SRV_EPOCH);
+  });
+
+  it('a stale ack of the OLD opId cannot delete the re-keyed op (CodeRabbit Major PR #55)', async () => {
+    const { store } = await seedMatrix();
+    // The watchlist op sits under the local UUID as op-3; a concurrent push
+    // could snapshot it THERE before the map runs (the finding's interleaving).
+    const staleOpId = 'op-3';
+    const result = resolved(
+      await resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+    );
+    // The map re-keyed the watchlist op under a FRESH opId, so a stale snapshot
+    // of the old id can never acknowledge-delete it.
+    const opsAfterMap = await readEntries<OutboxOp>(store, 'outbox');
+    const rekeyedWatchlist = opsAfterMap.find(([, op]) => op.entity === 'watchlist');
+    expect(rekeyedWatchlist).toBeDefined();
+    const freshOpId = rekeyedWatchlist![1].opId;
+    expect(freshOpId).not.toBe(staleOpId);
+    expect(result.rekeyedOpIds).toContain(freshOpId);
+    // The stale snapshot's acknowledgment now arrives for the OLD opId.
+    await store.ackOps([staleOpId]);
+    // The re-keyed op SURVIVES: the stale ack is a no-op against the fresh id.
+    const opsAfterAck = await readEntries<OutboxOp>(store, 'outbox');
+    expect(opsAfterAck.some(([, op]) => op.opId === freshOpId)).toBe(true);
+    expect(opsAfterAck.some(([, op]) => op.opId === staleOpId)).toBe(false);
+    // The survivor still points at the server profile (deliverable to target).
+    const survivor = opsAfterAck.find(([, op]) => op.opId === freshOpId);
+    expect(survivor![1].fields['profileId']).toBe(SRV_ID);
+    expect(survivor![1].entityKey).toBe(compositeKey([SRV_ID, 'movie', 7]));
   });
 
   it('validation: no pending / missing / deleted / epoch-less / self target -> throw, state unchanged', async () => {
@@ -717,10 +765,14 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
     );
     expect(result.effectiveProfileId).toBe(bProfile.profileId);
 
-    // The map re-keyed the watchlist op + row under the server UUID; the next
-    // push applies it (the server profile's epoch is confirmed -> no gate).
+    // The map re-keyed the watchlist op + row under the server UUID under a
+    // FRESH opId (CodeRabbit Major PR #55: a stale push snapshot must never
+    // ack-delete it by the old id); the next push applies it (the server
+    // profile's epoch is confirmed -> no gate).
+    expect(result.rekeyedOpIds).toHaveLength(1);
+    expect(result.rekeyedOpIds[0]).not.toBe(watchlistOpId);
     const pushed = await pushPending({ store: storeA, api: apiA, deviceId: 'dev-a' });
-    expect(pushed.applied).toEqual([watchlistOpId]);
+    expect(pushed.applied).toEqual(result.rekeyedOpIds);
     expect(pushed.held).toEqual([]);
     expect(pushed.awaitingEpoch).toEqual([]);
     expect(await readEntries<OutboxOp>(storeA, 'outbox')).toHaveLength(0);
@@ -945,6 +997,35 @@ describe('resolveReconciliation rename (ADR-020 §16c, phase 1 Task 7)', () => {
       'PROFILE_NAME_TAKEN',
     );
 
+    const rows = await readEntries<Profile>(store, 'profiles');
+    expect(rows.find(([, row]) => row.profileId === RENAME_LOCAL_ID)![1].name).toBe(
+      'Мой профиль',
+    );
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops.find(([, op]) => op.opId === heldOpId)![1].hold).toBe('reconciliation');
+    expect((await store.getPendingReconciliation())?.opId).toBe(heldOpId);
+  });
+
+  it('collision with an OFFLINE-created (epoch-less) profile name -> PROFILE_NAME_TAKEN (CodeRabbit Minor PR #55)', async () => {
+    const { store, heldOpId } = await seedRename();
+    // An offline-created profile WITHOUT a dataEpoch (never synced/confirmed).
+    // It must block the name just as a server-confirmed one does - the local
+    // uniqueness contract (createProfile) covers EVERY live profile.
+    await putRow(store, 'profiles', {
+      profileId: 'offline-collision',
+      kind: 'adult',
+      name: 'Занято имя',
+      familyVisible: true,
+      createdAt: 1,
+    });
+
+    await expectCode(
+      resolveReconciliation(store, { kind: 'rename', newName: '  занято имя ' }),
+      'PROFILE_NAME_TAKEN',
+    );
+
+    // State unchanged: the local profile keeps its name, the held op stays
+    // held, and the pending decision stays in place.
     const rows = await readEntries<Profile>(store, 'profiles');
     expect(rows.find(([, row]) => row.profileId === RENAME_LOCAL_ID)![1].name).toBe(
       'Мой профиль',

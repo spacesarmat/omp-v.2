@@ -439,10 +439,19 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
         !recoveryBlockedIds.has(op.opId),
     )
     .map((op) => op.opId);
-  const batch = all
+  const pushableBatch = all
     .filter((op) => isPushable(op, nowMs) && !isGatedDependent(op))
     .sort(byQueueOrder)
     .slice(0, batchSize);
+  // Liveness re-check (CodeRabbit Major, PR #55): between the snapshot read
+  // and the wire a concurrent reconciliation can REWRITE (fresh opId) or DROP
+  // an op. A stale snapshot must never go out under the old key - its
+  // acknowledgment deletes by opId (store ackOps) and would destroy the
+  // re-keyed version before it reaches the target. One bounded read-only
+  // scan; batch ops that left the outbox are excluded here, and the next
+  // round re-snapshots them under their new identity.
+  const liveOpIds = await store.listOpIds();
+  const batch = pushableBatch.filter((op) => liveOpIds.has(op.opId));
   if (batch.length === 0) {
     const outcome = emptyOutcome();
     outcome.held.push(...stamp.holds);
