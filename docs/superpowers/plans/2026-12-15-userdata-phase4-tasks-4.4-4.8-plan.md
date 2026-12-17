@@ -89,7 +89,7 @@ tags: [plan, backend, userdata, phase-4, privacy, profiles, torrents, migration,
 
 **Тесты:**
 
-- [x] После удаления: pull (любой cursor) и bootstrap пусты; `sync_ops` очищены; повторный DELETE → 200 (идемпотентность). — выполнено: cdb0008 (privacy_test.go)
+- [x] После удаления: pull с актуальной generation пуст при любом cursor; pull с устаревшей generation → 409 FULL_RESYNC_REQUIRED (не пустая страница); bootstrap НЕ пуст: гарантия задачи 4.5 пересоздаёт первый личный профиль («Мой профиль», cursor 1) в отдельной tx до snapshot (см. заметку видимости 4.5); `sync_ops` очищены; повторный DELETE → 200 (идемпотентность). — выполнено: cdb0008 (privacy_test.go: TestWipeUserDataClearsAllTablesAndResetsSeq, TestWipeUserDataIdempotent; generation_test.go: stale-generation 409)
 - [x] Аудит: запись wipe в `deletion_audit` атомарна с wipe (сбой в середине tx → ни удаления, ни записи); push-путь: сбой sink не оставляет записей об откатанных удалениях (существующие тесты 3dec62b остаются зелёными). — выполнено: cdb0008 (in-transaction deletion audit sink; privacy_test.go)
 - [x] Удаление НЕ трогает `devices`/`device_tokens`/`device_pairings`? — **решение:** wipe данных ≠ отзыв устройств; рекомендация: device-сущности НЕ удаляются (устройство привязано к аккаунту, не к данным), зафиксировать в spec. Вынести на подтверждение владельца вместе с п.1. — решение подтверждено и зафиксировано: device-сущности НЕ удаляются (privacy.go «owner decision», spec)
 
