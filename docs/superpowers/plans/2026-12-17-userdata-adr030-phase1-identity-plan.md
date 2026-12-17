@@ -11,15 +11,15 @@ tags: [plan, userdata, adr-030, identity, uuid, sync, client, phase-1]
 
 | Задача | Статус | Результат |
 |---|---|---|
-| Task 1: UUIDv7-генератор + CSPRNG-провайдер | ⬜ | |
-| Task 2: Store-wiring — profileId v7 | ⬜ | |
-| Task 3: Device UUID — генерация + персист | ⬜ | |
-| Task 4: DEVICE_UNKNOWN hold | ⬜ | |
-| Task 5: creation-op не удаляется молча + pending reconciliation | ⬜ | |
-| Task 6: resolveReconciliation — map | ⬜ | |
-| Task 7: resolveReconciliation — rename | ⬜ | |
-| Task 8: awaitingEpoch — эскалация видима | ⬜ | |
-| Финал: полный прогон, окончания строк, отчёт | ⬜ | |
+| Task 1: UUIDv7-генератор + CSPRNG-провайдер | ✅ | `1e2f930` — `src/uuid.ts` + barrel; +8 тестов (204/204) |
+| Task 2: Store-wiring — profileId v7 | ✅ | `b204275` — инъекция `uuidProvider` + `nextEntityId`; +7 (211/211) |
+| Task 3: Device UUID — генерация + персист | ✅ | `75ecd39` — `DEVICE_ID_META_KEY` + `ensureDeviceId`; +3 (214/214) |
+| Task 4: DEVICE_UNKNOWN hold | ✅ | `f59e76b` — hold `'deviceUnknown'` + `releaseDeviceHold`; +4 (218/218) |
+| Task 5: creation-op не удаляется молча + pending reconciliation | ✅ | `4a2711f` — pending + sim NAME_TAKEN-гейт; +6 (224/224) |
+| Task 6: resolveReconciliation — map | ✅ | `23fc5df` — re-key в одном tx + sim dataEpoch-штамп; +5 (229/229) |
+| Task 7: resolveReconciliation — rename | ✅ | `9bd83d1` — rename-путь + `nextOpId` + `appendAuditTrail`; +5 (234/234) |
+| Task 8: awaitingEpoch — эскалация видима | ✅ | `89262fa` — `PushOutcome.awaitingEpoch`; +3 (237/237) |
+| Финал: полный прогон, окончания строк, отчёт | ✅ | 237/237 (15 файлов), typecheck/build/lint чистые; 14 файлов CRLF/no-BOM; wire-контракты не тронуты; отчёт adr030-001 |
 | push/PR/merge | ⬜ | только с явного разрешения владельца |
 
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:subagent-driven-development
@@ -89,20 +89,20 @@ familyVisible-consent rounds 8–16); `docs/knowledge/06-Backend/User Data and S
 
 ## Проверить перед стартом (неизвестные — открыть раньше, чем писать код)
 
-- [ ] `updateOutboxOp` (`store.ts:745+`): патч `{ hold: undefined }` ОЧИЩАЕТ hold
+- [x] `updateOutboxOp` (`store.ts:745+`): патч `{ hold: undefined }` ОЧИЩАЕТ hold
   (attachConsentToken полагается на эту семантику — подтвердить чтением тела).
-- [ ] `SyncServerSim.push`: обработка profile-опов — есть ли rejected
+- [x] `SyncServerSim.push`: обработка profile-опов — есть ли rejected
   `PROFILE_NAME_TAKEN` при коллизии имён и выдаётся ли `dataEpoch` серверному профилю
   (реальный сервер: sync.go:1125-1138 — case-insensitive уникальность; dataEpoch
   server-assigned, types.ts:250-256). E2E фазы 1 требует обоих; при отсутствии —
   минимальное расширение sim (testutil, из build исключён).
-- [ ] Состав entityKey для profile-scoped сущностей (progress/watchlist/favorites/
+- [x] Состав entityKey для profile-scoped сущностей (progress/watchlist/favorites/
   ratings/prefs — композитные ключи; history/lists — поле profileId): посмотреть
   `sync/conflicts.ts`, `sync/pull.ts`, `simServer.testutil.ts` ДО написания ре-кея.
-- [ ] Существующие тесты с literal-assertions на profileId (profiles.test.ts,
+- [x] Существующие тесты с literal-assertions на profileId (profiles.test.ts,
   deviceSync*.test.ts): после profileId→v7 перевести на динамическое чтение (НЕ ослабляя
   assertions — правило «без ослабления CI/тестов»).
-- [ ] Окончания строк файлов модуля: LF (подтвердить байтовым чеклом при первой правке).
+- [x] Окончания строк файлов модуля: LF (подтвердить байтовым чеклом при первой правке).
 
 ## Global Constraints
 
@@ -165,7 +165,7 @@ resolveCsprngSource() })` при первом вызове и мемоизиру
 
 Шаги:
 
-- [ ] RED — `src/uuid.test.ts` (каждая проверка — отдельный `it`):
+- [x] RED — `src/uuid.test.ts` (каждая проверка — отдельный `it`):
   - формат: `/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/`
     (version-нимбл 7, variant-биты 10xx);
   - timestamp: фиксированный `now` → декодированные первые 48 бит == ms;
@@ -178,10 +178,10 @@ resolveCsprngSource() })` при первом вызове и мемоизиру
     (+ `vi.unstubAllGlobals()` в cleanup);
   - нет Math.random: `vi.spyOn(Math, 'random')` → throw → генерация работает;
   - детерминизм: один и тот же фикс. источник+часы → идентичные последовательности.
-- [ ] GREEN — реализовать `src/uuid.ts`; в `src/index.ts` добавить
+- [x] GREEN — реализовать `src/uuid.ts`; в `src/index.ts` добавить
   `export * from './uuid.js';`.
-- [ ] Verify: `npm test` (196 baseline + новые — зелёные), `npm run typecheck`.
-- [ ] Commit: `feat(userdata): add UUIDv7 generator with injectable CSPRNG provider (ADR-030 D4.1/F3)`.
+- [x] Verify: `npm test` (196 baseline + новые — зелёные), `npm run typecheck`.
+- [x] Commit: `feat(userdata): add UUIDv7 generator with injectable CSPRNG provider (ADR-030 D4.1/F3)`.
 
 ### Task 2. Store-wiring — Entity UUID v7 (profileId)
 
@@ -203,17 +203,17 @@ resolveCsprngSource() })` при первом вызове и мемоизиру
 
 Шаги:
 
-- [ ] RED — `store.test.ts`: `nextEntityId` с инъекцией `uuidProvider: () => 'fixed-v7'`
+- [x] RED — `store.test.ts`: `nextEntityId` с инъекцией `uuidProvider: () => 'fixed-v7'`
   → возвращает его; default-путь → v7-формат (regex из Task 1); fail-closed
   (`vi.stubGlobal('crypto', undefined)`) → `UserDataError('INVALID_INPUT')`;
   spy на Math.random (throw) → `nextEntityId` работает.
-- [ ] RED — `profiles.test.ts`: `ensureFirstProfile` → profileId соответствует v7-формату (default)
+- [x] RED — `profiles.test.ts`: `ensureFirstProfile` → profileId соответствует v7-формату (default)
   и == инъекции (через `uuidProvider`); opId в outbox — v4-формат
   (`-4[0-9a-f]{3}-`); существующие тесты-профили зелёные (literal-assertions на profileId,
   если есть — перевести на динамическое чтение, см. «Проверить перед стартом»).
-- [ ] GREEN — правки store.ts/profiles.ts по решениям выше.
-- [ ] Verify: `npm test` (весь пакет), `npm run typecheck`.
-- [ ] Commit: `feat(userdata): generate profile ids as UUIDv7 via injectable provider (ADR-030 D4.1)`.
+- [x] GREEN — правки store.ts/profiles.ts по решениям выше.
+- [x] Verify: `npm test` (весь пакет), `npm run typecheck`.
+- [x] Commit: `feat(userdata): generate profile ids as UUIDv7 via injectable provider (ADR-030 D4.1)`.
 
 ### Task 3. Device UUID — генерация + персист
 
@@ -231,14 +231,14 @@ resolveCsprngSource() })` при первом вызове и мемоизиру
 
 Шаги:
 
-- [ ] RED — `store.test.ts`: первый вызов → v7-формат + персист (НОВЫЙ экземпляр store на
+- [x] RED — `store.test.ts`: первый вызов → v7-формат + персист (НОВЫЙ экземпляр store на
   том же factory → тот же id); повторный вызов → идентичен; fail-closed прокидывается
   (crypto stub undefined → throw, в meta ничего не записано); device id НЕ попадает в
   export/sync-выгрузку (повторить паттерн device-local-тестов export.test.ts /
   deviceSyncProfilesTorrents.test.ts).
-- [ ] GREEN — `DEVICE_ID_META_KEY` + `ensureDeviceId` в store.ts.
-- [ ] Verify: `npm test`, `npm run typecheck`.
-- [ ] Commit: `feat(userdata): persist device UUID (v7) in device-local meta (ADR-030 D3.1)`.
+- [x] GREEN — `DEVICE_ID_META_KEY` + `ensureDeviceId` в store.ts.
+- [x] Verify: `npm test`, `npm run typecheck`.
+- [x] Commit: `feat(userdata): persist device UUID (v7) in device-local meta (ADR-030 D3.1)`.
 
 ### Task 4. DEVICE_UNKNOWN hold
 
@@ -268,7 +268,7 @@ resolveCsprngSource() })` при первом вызове и мемоизиру
 
 Шаги:
 
-- [ ] RED — `pushQueue.test.ts`:
+- [x] RED — `pushQueue.test.ts`:
   - DEVICE_UNKNOWN → op в hold `deviceUnknown`: остаётся в outbox (readPushSnapshot),
     `outcome.held` содержит его, `listRejectedLog()` ПУСТ (F4-регрессия: не plain-путь);
   - held op не перепосылается: второй `pushPending` (тот же rejecting api) → `pushed: 0`;
@@ -276,10 +276,10 @@ resolveCsprngSource() })` при первом вызове и мемоизиру
     held пуст;
   - two-device sim: устройство B без регистрации (rejectUnknownDevice) → creation-op в
     hold; `registerDevice` + release → op applied.
-- [ ] GREEN — правки по решениям выше.
-- [ ] Verify: `npm test` (включая существующий plain-rejection тест :503-528 — зелёный),
+- [x] GREEN — правки по решениям выше.
+- [x] Verify: `npm test` (включая существующий plain-rejection тест :503-528 — зелёный),
   `npm run typecheck`.
-- [ ] Commit: `feat(userdata): hold ops on DEVICE_UNKNOWN rejection (ADR-030 D5.2/F4)`.
+- [x] Commit: `feat(userdata): hold ops on DEVICE_UNKNOWN rejection (ADR-030 D5.2/F4)`.
 
 ### Task 5. creation-op не удаляется молча + pending reconciliation
 
@@ -358,7 +358,7 @@ export async function getReconciliationContext(
 
 Шаги:
 
-- [ ] RED — `pushQueue.test.ts`:
+- [x] RED — `pushQueue.test.ts`:
   - default creation-op + sim NAME_TAKEN → `outcome.held` = [{opId, hold:
     'reconciliation'}]; op остаётся в outbox; `listRejectedLog()` ПУСТ (никогда молча);
     `getPendingReconciliation()` == { opId, localProfileId, localName, rejectedAt };
@@ -366,12 +366,12 @@ export async function getReconciliationContext(
     НЕИзменён: op дропнут, log-запись есть (регрессия scope D2.4);
   - повторный reject при уже существующем pending → pending перезаписан (тот же op),
     hold сохранён.
-- [ ] RED — `reconcile.test.ts` (каркас): контекст с pending → { pending, localProfile,
+- [x] RED — `reconcile.test.ts` (каркас): контекст с pending → { pending, localProfile,
   nameCandidate (тот же имя + dataEpoch), candidates }; тот же имя НО без dataEpoch → не
   кандидат; нет pending → undefined.
-- [ ] GREEN — правки по решениям выше.
-- [ ] Verify: `npm test`, `npm run typecheck`.
-- [ ] Commit: `feat(userdata): never silently drop default-profile creation ops; pending reconciliation (ADR-030 D2.3/D6.2a)`.
+- [x] GREEN — правки по решениям выше.
+- [x] Verify: `npm test`, `npm run typecheck`.
+- [x] Commit: `feat(userdata): never silently drop default-profile creation ops; pending reconciliation (ADR-030 D2.3/D6.2a)`.
 
 ### Task 6. resolveReconciliation — map
 
@@ -445,7 +445,7 @@ MAP-путь (атомарно — одна IDB-транзакция повер�
 
 Шаги:
 
-- [ ] RED — `reconcile.test.ts`:
+- [x] RED — `reconcile.test.ts`:
   - полный map-матрикс: локальный default + progress-op (без epoch) + history-op (поле
     profileId, без epoch) + list-op + prefs-op + profile-update-op + held creation-op;
     серверный профиль (dataEpoch E, то же имя) → после resolve: ключи progress/
@@ -464,9 +464,9 @@ MAP-путь (атомарно — одна IDB-транзакция повер�
     resolve map → A тянет (pull) профиль B (dataEpoch E) — опц. порядок: pull до resolve;
     A пушит → progress под UUID B → applied; outbox A пуст. (Если sim не выдаёт dataEpoch
     — минимальное расширение sim, см. «Проверить перед стартом».)
-- [ ] GREEN — реализация map-пути в `reconcile.ts`.
-- [ ] Verify: `npm test` (весь пакет), `npm run typecheck`.
-- [ ] Commit: `feat(userdata): reconciliation map decision — re-key local data to the server profile (ADR-020 §16)`.
+- [x] GREEN — реализация map-пути в `reconcile.ts`.
+- [x] Verify: `npm test` (весь пакет), `npm run typecheck`.
+- [x] Commit: `feat(userdata): reconciliation map decision — re-key local data to the server profile (ADR-020 §16)`.
 
 ### Task 7. resolveReconciliation — rename
 
@@ -499,7 +499,7 @@ MAP-путь (атомарно — одна IDB-транзакция повер�
 
 Шаги:
 
-- [ ] RED — `reconcile.test.ts`:
+- [x] RED — `reconcile.test.ts`:
   - happy: pending + локальный профиль → resolve rename 'Мой профиль 2': row
     переименован; старый op удалён + аудит `RECONCILED_RENAMED`; новый op существует
     (entityKey == локальный UUID, fields.name == новый, opId ≠ старого, v4-формат);
@@ -509,9 +509,9 @@ MAP-путь (атомарно — одна IDB-транзакция повер�
     НЕ изменено (pending цел, op в hold);
   - валидация: пустое/слишком длинное имя → throw; нет pending →
     `RECONCILIATION_NOT_PENDING`.
-- [ ] GREEN — rename-путь + `store.nextOpId()` + экспорт констант имени из profiles.ts.
-- [ ] Verify: `npm test`, `npm run typecheck`.
-- [ ] Commit: `feat(userdata): reconciliation rename decision (ADR-020 §16)`.
+- [x] GREEN — rename-путь + `store.nextOpId()` + экспорт констант имени из profiles.ts.
+- [x] Verify: `npm test`, `npm run typecheck`.
+- [x] Commit: `feat(userdata): reconciliation rename decision (ADR-020 §16)`.
 
 ### Task 8. awaitingEpoch — эскалация видима
 
@@ -530,26 +530,26 @@ MAP-путь (атомарно — одна IDB-транзакция повер�
 
 Шаги:
 
-- [ ] RED — `pushQueue.test.ts`:
+- [x] RED — `pushQueue.test.ts`:
   - progress-op, профиль без dataEpoch → opId в `outcome.awaitingEpoch`; op НЕ отправлен
     (`pushed: 0` / нет в запросе); hold отсутствует;
   - после появления dataEpoch профиля → op не в списке (отштампован + отправлен);
   - op с hold (consent/staleEpoch/deviceUnknown) → НЕ дублируется в awaitingEpoch.
-- [ ] GREEN — поле + вычисление.
-- [ ] Verify: `npm test`, `npm run typecheck`.
-- [ ] Commit: `feat(userdata): surface epoch-blocked ops in push outcome (ADR-030 D6.2b)`.
+- [x] GREEN — поле + вычисление.
+- [x] Verify: `npm test`, `npm run typecheck`.
+- [x] Commit: `feat(userdata): surface epoch-blocked ops in push outcome (ADR-030 D6.2b)`.
 
 ### Финал (после Task 8)
 
-- [ ] Полный прогон: `npm test` (baseline 196 + все новые — зелёные), `npm run typecheck`,
+- [x] Полный прогон: `npm test` (baseline 196 + все новые — зелёные), `npm run typecheck`,
       `pnpm build` (tsc), `pnpm lint` — всё чистое.
-- [ ] Окончания строк: байтовый чек всех изменённых файлов (модуль — LF, план — CRLF,
+- [x] Окончания строк: байтовый чек всех изменённых файлов (модуль — LF, план — CRLF,
       без BOM, UTF-8 валиден).
-- [ ] Wire-контракты не изменились: diff `types.ts` — только OpHold/PendingReconciliation
+- [x] Wire-контракты не изменились: diff `types.ts` — только OpHold/PendingReconciliation
       (локальные типы), SyncApi/PushRequest/PushResponse/PullResponse/BootstrapResponse —
       без изменений.
-- [ ] Live-трекер этого плана заполнен (коммиты, счётчики тестов по задачам).
-- [ ] Отчёт `.opencode/coordination/board/reports/adr030-001-report.md`
+- [x] Live-трекер этого плана заполнен (коммиты, счётчики тестов по задачам).
+- [x] Отчёт `.opencode/coordination/board/reports/adr030-001-report.md`
       (Result / Evidence / Deviations / Blockers / Follow-ups) + статус adr030-001 на доске
       + сводка senior'у. Senior верифицирует каждый коммит (тесты+typecheck) до следующего.
 - [ ] push/PR — ТОЛЬКО после явного разрешения владельца: ветка
