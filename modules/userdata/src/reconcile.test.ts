@@ -574,3 +574,195 @@ async function expectCode(promise: Promise<unknown>, code: string): Promise<void
   }
   throw new Error(`expected rejection with code ${code}`);
 }
+
+// ---------- resolveReconciliation: RENAME path (phase 1 Task 7) ----------
+
+const V4_OP_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const RENAME_LOCAL_ID = 'local-rename-1';
+const RENAME_HELD_OP = 'held-op-1';
+
+interface RenameSetup {
+  store: UserDataStore;
+  localProfileId: string;
+  heldOpId: string;
+}
+
+/**
+ * Seeds a pending rename scenario: local default profile, its held creation
+ * op (explicit opId), a pending reconciliation; optionally a server-confirmed
+ * profile with a given name (collision target) and/or a stale profile-update
+ * op under the local UUID. The store uses the DEFAULT randomId (v4 opIds).
+ */
+async function seedRename(
+  opts: { serverName?: string; withUpdateOp?: boolean } = {},
+): Promise<RenameSetup> {
+  const store = new UserDataStore({ factory: new IDBFactory() });
+  await store.init('acc1');
+  const localRow: Profile = {
+    profileId: RENAME_LOCAL_ID,
+    kind: 'adult',
+    name: 'Мой профиль',
+    familyVisible: true,
+    createdAt: 1,
+  };
+  await putRow(store, 'profiles', localRow);
+  await putRow(store, 'meta', { key: 'defaultProfileId', value: RENAME_LOCAL_ID });
+  await store.enqueue({
+    entity: 'profile',
+    entityKey: RENAME_LOCAL_ID,
+    fields: { ...localRow, deleted: false },
+    opId: RENAME_HELD_OP,
+  });
+  await store.updateOutboxOp(RENAME_HELD_OP, { hold: 'reconciliation' });
+  await store.setPendingReconciliation({
+    opId: RENAME_HELD_OP,
+    localProfileId: RENAME_LOCAL_ID,
+    localName: 'Мой профиль',
+    rejectedAt: 1000,
+  });
+  if (opts.serverName !== undefined) {
+    await putRow(store, 'profiles', {
+      profileId: 'srv-rename-1',
+      kind: 'adult',
+      name: opts.serverName,
+      familyVisible: true,
+      dataEpoch: 'E-SRV',
+      createdAt: 2,
+    });
+  }
+  if (opts.withUpdateOp === true) {
+    await store.enqueue({
+      entity: 'profile',
+      entityKey: RENAME_LOCAL_ID,
+      fields: { ...localRow, name: 'Мой профиль 2' },
+    });
+  }
+  return { store, localProfileId: RENAME_LOCAL_ID, heldOpId: RENAME_HELD_OP };
+}
+
+describe('resolveReconciliation rename (ADR-020 §16c, phase 1 Task 7)', () => {
+  it('happy: row renamed, old op replaced by a fresh v4 creation op, pending cleared', async () => {
+    const { store, localProfileId, heldOpId } = await seedRename();
+
+    const result = await resolveReconciliation(store, {
+      kind: 'rename',
+      newName: 'Мой профиль 2',
+    });
+
+    expect(result.kind).toBe('rename');
+    expect(result.effectiveProfileId).toBe(localProfileId);
+    expect(result.droppedOpIds).toEqual([heldOpId]);
+
+    // The local profile row is renamed in place (UUID unchanged - F1).
+    const rows = await readEntries<Profile>(store, 'profiles');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]![1].name).toBe('Мой профиль 2');
+    expect(typeof rows[0]![1].updatedAt).toBe('number');
+
+    // Exactly one op remains: the fresh creation op under the LOCAL UUID.
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    const newOp = ops[0]![1];
+    expect(newOp.opId).not.toBe(heldOpId);
+    expect(newOp.opId).toMatch(V4_OP_ID); // Q4: opId stays v4
+    expect(result.rekeyedOpIds).toEqual([newOp.opId]);
+    expect(newOp.entity).toBe('profile');
+    expect(newOp.entityKey).toBe(localProfileId);
+    expect(newOp.fields['name']).toBe('Мой профиль 2');
+    expect(newOp.hold).toBeUndefined();
+
+    // Audit trail + pending cleared.
+    const log = await store.listRejectedLog();
+    expect(log).toHaveLength(1);
+    expect(log[0]!.code).toBe('RECONCILED_RENAMED');
+    expect(log[0]!.opId).toBe(heldOpId);
+    expect(await store.getPendingReconciliation()).toBeUndefined();
+  });
+
+  it('stale profile-update ops under the local UUID are replaced too', async () => {
+    const { store, heldOpId } = await seedRename({ withUpdateOp: true });
+
+    const result = await resolveReconciliation(store, {
+      kind: 'rename',
+      newName: 'Новое имя',
+    });
+
+    // Only the fresh creation op remains: the stale update op (old name)
+    // must NOT survive and re-push the old name after the rename.
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]![1].fields['name']).toBe('Новое имя');
+    expect(result.droppedOpIds).toHaveLength(2);
+    expect(result.droppedOpIds).toContain(heldOpId);
+    const log = await store.listRejectedLog();
+    expect(log).toHaveLength(2);
+    expect(log.every((e) => e.code === 'RECONCILED_RENAMED')).toBe(true);
+  });
+
+  it('rename -> push applies in the sim (no collision); pull delivers the profile with dataEpoch', async () => {
+    const server = new SyncServerSim();
+    const { store, localProfileId } = await seedRename();
+    const apiA: SyncApi = {
+      push: (req) => server.push(req),
+      pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
+      bootstrap: () => server.bootstrap(),
+    };
+
+    const result = await resolveReconciliation(store, {
+      kind: 'rename',
+      newName: 'Мой профиль 2',
+    });
+    const pushed = await pushPending({ store, api: apiA, deviceId: 'dev-a' });
+    expect(pushed.applied).toEqual([result.rekeyedOpIds[0]]);
+
+    // A second device pulls the renamed profile (server-confirmed epoch).
+    const storeB = new UserDataStore({ factory: new IDBFactory() });
+    await storeB.init('acc1');
+    const apiB: SyncApi = {
+      push: () => Promise.reject(new Error('push not needed')),
+      pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
+      bootstrap: () => server.bootstrap(),
+    };
+    await pullPending(apiB, storeB);
+    const profilesB = await listProfiles(storeB);
+    expect(profilesB.map((p) => p.profileId)).toEqual([localProfileId]);
+    expect(profilesB[0]!.name).toBe('Мой профиль 2');
+    expect(typeof profilesB[0]!.dataEpoch).toBe('string');
+  });
+
+  it('collision with a server-confirmed name -> PROFILE_NAME_TAKEN, state unchanged', async () => {
+    const { store, heldOpId } = await seedRename({ serverName: 'Занято имя' });
+
+    await expectCode(
+      resolveReconciliation(store, { kind: 'rename', newName: '  занято имя ' }),
+      'PROFILE_NAME_TAKEN',
+    );
+
+    const rows = await readEntries<Profile>(store, 'profiles');
+    expect(rows.find(([, row]) => row.profileId === RENAME_LOCAL_ID)![1].name).toBe(
+      'Мой профиль',
+    );
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops.find(([, op]) => op.opId === heldOpId)![1].hold).toBe('reconciliation');
+    expect((await store.getPendingReconciliation())?.opId).toBe(heldOpId);
+  });
+
+  it('validation: empty / too-long name -> INVALID_INPUT; no pending -> RECONCILIATION_NOT_PENDING', async () => {
+    const { store } = await seedRename();
+    await expectCode(
+      resolveReconciliation(store, { kind: 'rename', newName: '   ' }),
+      'INVALID_INPUT',
+    );
+    await expectCode(
+      resolveReconciliation(store, { kind: 'rename', newName: 'x'.repeat(41) }),
+      'INVALID_INPUT',
+    );
+
+    const empty = new UserDataStore({ factory: new IDBFactory() });
+    await empty.init('acc1');
+    await expectCode(
+      resolveReconciliation(empty, { kind: 'rename', newName: 'Ок' }),
+      'RECONCILIATION_NOT_PENDING',
+    );
+  });
+});

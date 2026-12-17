@@ -4,19 +4,23 @@
  * When two devices create «Мой профиль» offline, the second device's
  * creation op is rejected PROFILE_NAME_TAKEN and held (pushQueue branch);
  * the user then maps the local data onto the server profile (map, §16a/§16b)
- * or renames the local profile (§16c). This file carries the CONTEXT
- * scaffold (phase 1 Task 5); resolveReconciliation (map/rename) lands in
- * Tasks 6-7.
+ * or renames the local profile (§16c) - resolveReconciliation below.
  */
 
 import { UserDataError } from './errors.js';
-import { ACTIVE_PROFILE_META_KEY, listProfiles } from './profiles.js';
-import type { UserDataStore } from './store.js';
+import {
+  ACTIVE_PROFILE_META_KEY,
+  listProfiles,
+  PROFILE_NAME_MAX,
+  PROFILE_NAME_MIN,
+} from './profiles.js';
 import {
   DEFAULT_PROFILE_META_KEY,
   PENDING_RECONCILIATION_META_KEY,
+  putOpWithQueueOrder,
   REJECTED_LOG_MAX,
   REJECTED_LOG_META_KEY,
+  type UserDataStore,
 } from './store.js';
 import type {
   OutboxOp,
@@ -98,7 +102,7 @@ export type ReconciliationDecision =
   | { kind: 'map'; serverProfileId: string }
   /**
    * The user renames: the creation op is replaced by a new one under the new
-   * name (§16c) - implemented in phase 1 Task 7.
+   * name (§16c); the local profile UUID is kept (F1).
    */
   | { kind: 'rename'; newName: string };
 
@@ -155,6 +159,34 @@ function getAllRows<T>(os: IDBObjectStore): Promise<T[]> {
   });
 }
 
+/**
+ * Appends audit entries to the bounded persistent rejection log (newest
+ * first - `entries` must already be in newest-first order), INSIDE the
+ * caller's transaction so the reconciliation decision stays atomic
+ * (logRejection semantics, D6.2a/F1: never SILENTLY).
+ */
+async function appendAuditTrail(
+  tx: IDBTransaction,
+  entries: readonly RejectedLogEntry[],
+): Promise<void> {
+  if (entries.length === 0) {
+    return;
+  }
+  const meta = tx.objectStore('meta');
+  const request = meta.get(REJECTED_LOG_META_KEY);
+  const previous = await new Promise<RejectedLogEntry[]>((resolve, reject) => {
+    request.onsuccess = () => {
+      const value = (request.result as { key: string; value: unknown } | undefined)?.value;
+      resolve(Array.isArray(value) ? (value as RejectedLogEntry[]) : []);
+    };
+    request.onerror = () => reject(request.error);
+  });
+  meta.put({
+    key: REJECTED_LOG_META_KEY,
+    value: [...entries, ...previous].slice(0, REJECTED_LOG_MAX),
+  });
+}
+
 async function readProfileRow(
   store: UserDataStore,
   profileId: string,
@@ -192,8 +224,91 @@ export async function resolveReconciliation(
     );
   }
   if (decision.kind === 'rename') {
-    // Phase 1 Task 7 implements the rename path (§16c).
-    throw new Error('resolveReconciliation: rename path lands in phase 1 Task 7');
+    // §16c / ADR-030 D2.3c: the user renames instead of mapping. The local
+    // default profile's UUID is KEPT (F1: it is pushed as a real profile,
+    // not a placeholder); the held creation-op is replaced by a fresh one
+    // under the new name. All validation happens BEFORE any write.
+    const trimmed = decision.newName.trim();
+    if (trimmed.length < PROFILE_NAME_MIN || trimmed.length > PROFILE_NAME_MAX) {
+      throw new UserDataError(
+        'INVALID_INPUT',
+        `profile name must be ${String(PROFILE_NAME_MIN)}-${String(PROFILE_NAME_MAX)} characters`,
+      );
+    }
+    const localProfileId = pending.localProfileId;
+    // Collision against server-confirmed profiles (the UI re-asks): a name
+    // another device already owns on the server cannot be taken.
+    const existing = await listProfiles(store); // tombstoned excluded
+    const normalized = trimmed.toLowerCase();
+    const collision = existing.find(
+      (p) =>
+        p.profileId !== localProfileId &&
+        typeof p.dataEpoch === 'string' &&
+        p.name.toLowerCase() === normalized,
+    );
+    if (collision !== undefined) {
+      throw new UserDataError(
+        'PROFILE_NAME_TAKEN',
+        'a server-confirmed profile already uses this name',
+      );
+    }
+    const localRow = await readProfileRow(store, localProfileId);
+    if (localRow === undefined || localRow.deleted === true) {
+      throw new UserDataError('PROFILE_NOT_FOUND', 'local default profile row is missing');
+    }
+
+    const now = Date.now();
+    const updated: Profile = { ...localRow, name: trimmed, updatedAt: now };
+    const db = store.database;
+    const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
+
+    // 1. The local profile row is renamed in place (UUID unchanged - F1).
+    tx.objectStore('profiles').put(updated);
+
+    // 2. The held creation-op AND any stale profile-update ops under the
+    //    local UUID are removed: they carry the old name and must not
+    //    re-push it after the rename. Audit trail (D6.2a/F1).
+    const outbox = tx.objectStore('outbox');
+    const ops = await getAllRows<OutboxOp>(outbox);
+    const droppedOpIds: string[] = [];
+    const auditEntries: RejectedLogEntry[] = [];
+    for (const op of ops) {
+      if (op.entity === 'profile' && op.entityKey === localProfileId) {
+        outbox.delete(op.opId);
+        droppedOpIds.push(op.opId);
+        auditEntries.push({
+          opId: op.opId,
+          entity: 'profile',
+          entityKey: op.entityKey,
+          code: 'RECONCILED_RENAMED',
+          at: now,
+        });
+      }
+    }
+
+    // 3. The fresh creation op under the LOCAL UUID with the new name
+    //    (queue order via the existing stampQueueOrders pattern).
+    const newOp: OutboxOp = {
+      opId: store.nextOpId(),
+      entity: 'profile',
+      entityKey: localProfileId,
+      fields: { ...updated },
+      createdAt: now,
+    };
+    putOpWithQueueOrder(tx, newOp);
+
+    // 4. The pending reconciliation is consumed; audit trail inside the
+    //    SAME transaction (bounded, newest first).
+    tx.objectStore('meta').delete(PENDING_RECONCILIATION_META_KEY);
+    await appendAuditTrail(tx, auditEntries.reverse());
+    await done(tx);
+
+    return {
+      kind: 'rename',
+      effectiveProfileId: localProfileId,
+      droppedOpIds,
+      rekeyedOpIds: [newOp.opId],
+    };
   }
 
   const localProfileId = pending.localProfileId;
@@ -323,21 +438,7 @@ export async function resolveReconciliation(
 
   // Audit trail: bounded rejection log, newest first (logRejection semantics,
   // inside the SAME transaction to keep the decision atomic).
-  {
-    const meta = tx.objectStore('meta');
-    const request = meta.get(REJECTED_LOG_META_KEY);
-    const previous = await new Promise<RejectedLogEntry[]>((resolve, reject) => {
-      request.onsuccess = () => {
-        const value = (request.result as { key: string; value: unknown } | undefined)?.value;
-        resolve(Array.isArray(value) ? (value as RejectedLogEntry[]) : []);
-      };
-      request.onerror = () => reject(request.error);
-    });
-    meta.put({
-      key: REJECTED_LOG_META_KEY,
-      value: [...auditEntries.reverse(), ...previous].slice(0, REJECTED_LOG_MAX),
-    });
-  }
+  await appendAuditTrail(tx, auditEntries.reverse());
 
   // 4. The local default-profile row is removed (the local UUID is
   // discarded - D2.2/F1; the row never synced, no tombstone needed).

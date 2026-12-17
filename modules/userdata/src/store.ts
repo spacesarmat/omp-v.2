@@ -563,6 +563,15 @@ export class UserDataStore {
   }
 
   /**
+   * A fresh OUTBOX op id (v4 by default - ADR-030 Q4: opId stays v4, only
+   * entity/device UUIDs are v7). Public so reconciliation can queue a
+   * replacement op inside its own transaction instead of via enqueue().
+   */
+  nextOpId(): string {
+    return this.#randomId();
+  }
+
+  /**
    * Device UUID (v7), device-local (ADR-030 D3.1): generated once via
    * nextEntityId() and persisted in `meta` under DEVICE_ID_META_KEY; never
    * synced or exported. Idempotent — the same UUID means the same logical
