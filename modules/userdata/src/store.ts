@@ -13,6 +13,7 @@
 
 import { openUserDataDatabase, type UserDataDatabase } from './database.js';
 import { UserDataError } from './errors.js';
+import { defaultUuid7 } from './uuid.js';
 import {
   exportAll as exportAllFn,
   importAll as importAllFn,
@@ -490,6 +491,11 @@ export interface UserDataStoreOptions {
   now?: () => number;
   /** Op id generator; injectable for deterministic tests. */
   randomId?: () => string;
+  /**
+   * Entity UUID (v7) generator; injected from the composition root; default —
+   * UUIDv7 over crypto.getRandomValues, fail-closed when absent (ADR-030 D4.1/F3).
+   */
+  uuidProvider?: () => string;
   /** History retention cap; default DEFAULT_HISTORY_MAX_EVENTS (5000). */
   historyMaxEvents?: number;
   /**
@@ -503,6 +509,7 @@ export class UserDataStore {
   readonly #factory: IDBFactory;
   readonly #now: () => number;
   readonly #randomId: () => string;
+  readonly #uuidProvider: () => string;
   readonly #historyMaxEvents: number;
   #database?: UserDataDatabase;
 
@@ -526,6 +533,14 @@ export class UserDataStore {
           'crypto.randomUUID is unavailable; pass randomId explicitly',
         );
       });
+    // Lazy default (ADR-030 D4.1/F3): throws on the first nextEntityId() call,
+    // not at construction — same pattern as the #randomId default above.
+    this.#uuidProvider = opts.uuidProvider ?? (() => defaultUuid7()());
+  }
+
+  /** Entity UUID (v7) for profile/device ids; see UserDataStoreOptions.uuidProvider. */
+  nextEntityId(): string {
+    return this.#uuidProvider();
   }
 
   /** Opens (or re-opens for the same account) the per-account database. */

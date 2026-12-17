@@ -13,7 +13,7 @@ import {
   setActiveProfile,
   setFamilyVisible,
 } from './profiles.js';
-import type { Progress } from './types.js';
+import type { OutboxOp, Progress } from './types.js';
 
 const PROGRESS: Progress = {
   profileId: 'p1',
@@ -291,5 +291,40 @@ describe('profiles (task 2.5: profiles and family screen)', () => {
     expect((await readAll(store, 'profiles')).every((r) => (r as ProfileRow).profileId !== FAMILY_PROFILE_ID)).toBe(true);
     // Migrated progress is queryable.
     expect(await store.listContinueWatching(10)).toHaveLength(2);
+  });
+});
+
+describe('profiles entity ids (ADR-030 D4.1, phase 1 Task 2)', () => {
+  const UUID7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const UUID4_OP_RE = /-4[0-9a-f]{3}-/;
+
+  it('ensureFirstProfile assigns a UUIDv7 profileId by default', async () => {
+    const store = new UserDataStore({ factory: new IDBFactory() });
+    await store.init('acc1');
+    const first = await ensureFirstProfile(store);
+    expect(first.profileId).toMatch(UUID7_RE);
+  });
+
+  it('ensureFirstProfile uses the injected uuidProvider', async () => {
+    const store = new UserDataStore({
+      factory: new IDBFactory(),
+      uuidProvider: () => 'fixed-v7',
+    });
+    await store.init('acc1');
+    const first = await ensureFirstProfile(store);
+    expect(first.profileId).toBe('fixed-v7');
+  });
+
+  it('profile outbox opIds stay UUIDv4', async () => {
+    const store = new UserDataStore({ factory: new IDBFactory() });
+    await store.init('acc1');
+    await ensureFirstProfile(store);
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops.length).toBeGreaterThan(0);
+    for (const op of ops) {
+      if (op.entity === 'profile') {
+        expect(op.opId).toMatch(UUID4_OP_RE);
+      }
+    }
   });
 });

@@ -230,7 +230,7 @@ async function createProfileInternal(
 
   const now = Date.now();
   const profile: Profile = {
-    profileId: randomId(),
+    profileId: store.nextEntityId(),
     kind,
     name,
     familyVisible: kind === 'adult',

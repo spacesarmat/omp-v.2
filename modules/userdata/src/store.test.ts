@@ -1,5 +1,5 @@
 import { IDBFactory } from 'fake-indexeddb';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   mergePendingTombstoneCleanupInTx,
   readGenerationInTx,
@@ -680,5 +680,55 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
     await txDone(tx);
 
     expect((await store.getSyncState()).appliedWipeEpochs).toEqual({ p1: '2', p2: '3' });
+  });
+});
+
+describe('UserDataStore entity ids (ADR-030 D4.1, phase 1 Task 2)', () => {
+  const UUID7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it('nextEntityId returns the injected uuidProvider value', () => {
+    const store = new UserDataStore({
+      factory: new IDBFactory(),
+      uuidProvider: () => 'fixed-v7',
+    });
+    expect(store.nextEntityId()).toBe('fixed-v7');
+  });
+
+  it('default entity ids are UUIDv7', () => {
+    const store = new UserDataStore({ factory: new IDBFactory() });
+    expect(store.nextEntityId()).toMatch(UUID7_RE);
+  });
+
+  it('default entity ids fail closed without a CSPRNG', async () => {
+    // defaultUuid7() memoizes its generator, so a fresh module registry is
+    // required to observe the fail-closed path after another test cached it.
+    vi.resetModules();
+    vi.stubGlobal('crypto', undefined);
+    try {
+      const mod = await import('./store.js');
+      const store = new mod.UserDataStore({ factory: new IDBFactory() });
+      try {
+        store.nextEntityId();
+        throw new Error('expected nextEntityId to throw');
+      } catch (e) {
+        expect((e as Error).name).toBe('UserDataError');
+        expect((e as { code?: string }).code).toBe('INVALID_INPUT');
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it('entity ids never use Math.random', () => {
+    const spy = vi.spyOn(Math, 'random').mockImplementation(() => {
+      throw new Error('Math.random must not be used');
+    });
+    try {
+      const store = new UserDataStore({ factory: new IDBFactory() });
+      expect(store.nextEntityId()).toMatch(UUID7_RE);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
