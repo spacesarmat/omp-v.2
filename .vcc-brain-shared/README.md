@@ -24,21 +24,29 @@ Or with Bun (keeps the release-age supply-chain gate at 24 hours):
 bun add --global --minimum-release-age 1440 @jwitmann/vcc-brain-helper@latest
 ```
 
-Then install the adapter for your harness:
+Then install the adapter for your harness — pick exactly one:
 
 ```
 # Install Claude Code plugin
 vcc-brain-helper install claude-code
+```
 
+```
 # Install Codex plugin
 vcc-brain-helper install codex
+```
 
+```
 # Install OpenCode plugin
 vcc-brain-helper install opencode
+```
 
+```
 # Install Pi plugin
 vcc-brain-helper install pi
+```
 
+```
 # Install DeepSeek Harness plugin
 vcc-brain-helper install deepseek
 ```
