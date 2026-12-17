@@ -831,6 +831,15 @@ export class UserDataStore {
   }
 
   /**
+   * Releases a DEVICE_UNKNOWN hold after the device registration succeeded
+   * (ADR-030 D5.2/F4): the next push round sends the op again. Mirrors
+   * attachConsentToken's hold release; a missing op is a no-op.
+   */
+  async releaseDeviceHold(opId: string): Promise<void> {
+    await this.updateOutboxOp(opId, { hold: undefined });
+  }
+
+  /**
    * Explicit user resolution of a durable hold (rule 16): 'discard' removes
    * the op; 'keep' releases the hold and marks the offline value as
    * user-saved so later conflicts are deferred to explicit resolution

@@ -125,6 +125,18 @@ export class SyncServerSim implements SyncApi {
   #logs = new Map<string, EntityLog>();
   /** opId -> first result (rule 2 idempotence cache). */
   #opResults = new Map<string, PushResultItem>();
+  /** Device ids accepted by the gate when rejectUnknownDevice is on (ADR-030 D5.2). */
+  readonly registeredDevices = new Set<string>();
+  readonly #rejectUnknownDevice: boolean;
+
+  constructor(opts: { rejectUnknownDevice?: boolean } = {}) {
+    this.#rejectUnknownDevice = opts.rejectUnknownDevice ?? false;
+  }
+
+  /** Registers a device id so gated pushes from it are accepted (phase 3 flow). */
+  registerDevice(id: string): void {
+    this.registeredDevices.add(id);
+  }
 
   pushCalls = 0;
   pullCalls = 0;
@@ -151,6 +163,20 @@ export class SyncServerSim implements SyncApi {
 
   async push(req: PushRequest): Promise<PushResponse> {
     this.pushCalls += 1;
+    // ADR-030 D5.2 (test gate): an unregistered device is rejected with
+    // DEVICE_UNKNOWN. Deliberately NOT cached in #opResults - the rejection
+    // commits nothing, so after registerDevice a retry re-evaluates freshly
+    // (rule 2 idempotence covers committed results only).
+    if (this.#rejectUnknownDevice && !this.registeredDevices.has(req.deviceId)) {
+      return {
+        results: req.ops.map((op) => ({
+          opId: op.opId,
+          status: 'rejected' as const,
+          code: 'DEVICE_UNKNOWN',
+        })),
+        cursor: this.#seq,
+      };
+    }
     const results: PushResultItem[] = [];
     for (const op of req.ops) {
       const cached = this.#opResults.get(op.opId);

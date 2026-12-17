@@ -65,6 +65,7 @@ const PUSH_SCAN_LIMIT = 2 ** 31 - 1;
 /** Rejection codes with dedicated client-side handling (spec rules 15-16). */
 const CONSENT_REJECTION = 'PROFILE_VISIBLE_REQUIRES_CONSENT';
 const STALE_EPOCH_REJECTION = 'PROFILE_DATA_STALE_EPOCH';
+const DEVICE_UNKNOWN_REJECTION = 'DEVICE_UNKNOWN';
 
 export interface PushQueueOptions {
   store: UserDataStore;
@@ -459,6 +460,16 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       // attaches (attachConsentToken releases the hold).
       await store.updateOutboxOp(op.opId, { hold: 'consent', lastError: code });
       outcome.held.push({ opId: op.opId, hold: 'consent' });
+      continue;
+    }
+    if (code === DEVICE_UNKNOWN_REJECTION) {
+      // ADR-030 D5.2/F4: the device is not registered server-side yet. A
+      // plain rejection would DROP the op (F4) - the op must survive the
+      // offline edit until the device registration succeeds; the hold is
+      // released by releaseDeviceHold after registration, then the next
+      // round re-pushes it. Nothing is logged as rejected (no data loss).
+      await store.updateOutboxOp(op.opId, { hold: 'deviceUnknown', lastError: code });
+      outcome.held.push({ opId: op.opId, hold: 'deviceUnknown' });
       continue;
     }
     if (code === STALE_EPOCH_REJECTION) {

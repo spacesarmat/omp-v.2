@@ -20,6 +20,7 @@ import type {
   Torrent,
 } from '../types.js';
 import { pushPending } from './pushQueue.js';
+import { SyncServerSim } from './simServer.testutil.js';
 
 interface FakeSyncApi extends SyncApi {
   pushCalls: PushRequest[];
@@ -1379,5 +1380,123 @@ describe('push queue (task 3.1: idempotent push)', () => {
     const outcome = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
     expect(outcome.pushed).toBe(0);
     expect(api.pushCalls).toHaveLength(0);
+  });
+});
+
+describe('push queue DEVICE_UNKNOWN hold (ADR-030 D5.2/F4, phase 1 Task 4)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+  let api: FakeSyncApi;
+  let now: number;
+  let idCounter: number;
+  const nowFn = (): number => now;
+  const randomId = (): string => `op-${(idCounter += 1)}`;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    now = 1000;
+    idCounter = 0;
+    store = new UserDataStore({ factory, now: nowFn, randomId });
+    await store.init('acc1');
+    api = createFakeApi();
+  });
+
+  async function enqueueProgress(): Promise<void> {
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+      profileDataEpoch: 'epoch-1',
+    });
+  }
+
+  const rejectUnknownDevice = (req: PushRequest): PushResponse => ({
+    results: req.ops.map((op) => ({
+      opId: op.opId,
+      status: 'rejected' as const,
+      code: 'DEVICE_UNKNOWN',
+    })),
+    cursor: 0,
+  });
+
+  it('rejected DEVICE_UNKNOWN -> durable hold; op stays in the outbox; nothing logged as rejected', async () => {
+    await enqueueProgress();
+    api.respondWith = rejectUnknownDevice;
+
+    const held = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(held.held).toEqual([{ opId: 'op-1', hold: 'deviceUnknown' }]);
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.hold).toBe('deviceUnknown');
+    // F4 regression: a plain rejection would drop the op and log the reason.
+    expect(await store.listRejectedLog()).toEqual([]);
+  });
+
+  it('held DEVICE_UNKNOWN op is not retried until released', async () => {
+    await enqueueProgress();
+    api.respondWith = rejectUnknownDevice;
+    const held = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(held.held).toEqual([{ opId: 'op-1', hold: 'deviceUnknown' }]);
+
+    const skipped = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(skipped.pushed).toBe(0);
+    expect(api.pushCalls).toHaveLength(1);
+  });
+
+  it('releaseDeviceHold -> next push sends the op again', async () => {
+    await enqueueProgress();
+    let phase = 0;
+    api.respondWith = (req) => {
+      if (phase === 0) {
+        return rejectUnknownDevice(req);
+      }
+      return allApplied(req, 2);
+    };
+    const held = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(held.held).toEqual([{ opId: 'op-1', hold: 'deviceUnknown' }]);
+
+    await store.releaseDeviceHold('op-1');
+    phase = 1;
+    const done = await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+    expect(done.applied).toEqual(['op-1']);
+    expect(done.held).toEqual([]);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+  });
+
+  it('two-device sim: unregistered device holds its ops; registerDevice + release applies them', async () => {
+    await store.enqueue({
+      entity: 'profile',
+      entityKey: 'p1',
+      fields: {
+        profileId: 'p1',
+        kind: 'adult',
+        name: 'P1',
+        familyVisible: true,
+        deleted: false,
+        createdAt: 1,
+      },
+    });
+    const sim = new SyncServerSim({ rejectUnknownDevice: true });
+
+    const held = await pushPending({ store, api: sim, deviceId: 'dev-B', now: nowFn });
+    expect(held.held).toEqual([{ opId: 'op-1', hold: 'deviceUnknown' }]);
+    expect(sim.totalRevisions()).toBe(0);
+
+    sim.registerDevice('dev-B');
+    await store.releaseDeviceHold('op-1');
+    const done = await pushPending({ store, api: sim, deviceId: 'dev-B', now: nowFn });
+    expect(done.applied).toEqual(['op-1']);
+    expect(sim.totalRevisions()).toBe(1);
   });
 });

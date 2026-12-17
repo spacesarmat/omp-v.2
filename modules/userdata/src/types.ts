@@ -101,7 +101,10 @@ export interface RejectedLogEntry {
 export type OpHold =
   | 'consent' // PROFILE_VISIBLE_REQUIRES_CONSENT: waits for a consent token
   | 'staleEpoch' // PROFILE_DATA_STALE_EPOCH: waits for the user's keep/discard choice
-  | 'revivalConflict'; // revival could not bind to a confirmed tombstone seq
+  | 'revivalConflict' // revival could not bind to a confirmed tombstone seq
+  // DEVICE_UNKNOWN: waits for successful device registration (ADR-030 D5.2/F4);
+  // released by UserDataStore.releaseDeviceHold after registration succeeds.
+  | 'deviceUnknown';
 
 /** Durable device sync state (meta store; device-local, never synced). */
 export interface SyncState {
