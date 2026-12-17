@@ -1412,17 +1412,20 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	// for a tombstone write, so a delete carrying a NUL title or an
 	// out-of-range sizeBytes/fileIndex would make PostgreSQL fail the WHOLE
 	// batch - the same per-op rejection rationale as pushKey (spec rule 7;
-	// CodeRabbit PR #52 round-2 follow-ups on CR5/CR7). The shipped client
-	// always sends the full tombstoned record, so a valid delete is unaffected.
-	// Only the MERGE check below stays non-delete-only: a tombstone carries no
-	// metadata to merge. Replays already returned above (the sync_ops cache),
-	// so they are never re-validated. Validation inspects the RAW op.Fields:
-	// wireValue would silently coerce a non-string title to its string form
-	// and a non-number sizeBytes to 0, hiding the invalid op.
+	// CodeRabbit PR #52 round-2 follow-ups on CR5/CR7). For deletes only the
+	// STORAGE SAFETY checks apply: the title length rule (1-300 runes) is a
+	// create rule, so a legacy torrent with a longer title stays deletable
+	// (Greptile PR #52 round-3 P1). The shipped client always sends the full
+	// tombstoned record, so a valid delete is unaffected. Only the MERGE check
+	// below stays non-delete-only: a tombstone carries no metadata to merge.
+	// Replays already returned above (the sync_ops cache), so they are never
+	// re-validated. Validation inspects the RAW op.Fields: wireValue would
+	// silently coerce a non-string title to its string form and a non-number
+	// sizeBytes to 0, hiding the invalid op.
 	if op.Entity == "torrent" || op.Entity == "torrentMediaLinks" {
 		code := ""
 		if op.Entity == "torrent" {
-			code = validateTorrentFields(op.Fields)
+			code = validateTorrentFields(op.Fields, isDelete)
 		} else {
 			code = validateTorrentLinkFields(op.Fields)
 		}
@@ -1975,20 +1978,28 @@ func keyCols(spec entitySpec) []string {
 // of 1-300 runes after trim, sizeBytes is a required whole number >= 0, and
 // category is an optional free-form string (the client-side torrent model
 // carries no category enumeration - owner open question p.4, so there is NO
-// server-side allowlist). It runs for delete ops too: the upsert writes the
-// field values even for a tombstone write, so an unchecked value could make
-// PostgreSQL fail the whole batch (CodeRabbit PR #52 round 2). It inspects
-// op.Fields directly, NOT the wireValue-coerced values: wireValue would turn
-// a non-string title into its string form and a non-number sizeBytes into 0,
-// hiding the invalid op. Returns the rejection code, or "" when the op is
-// valid.
-func validateTorrentFields(fields map[string]any) string {
+// server-side allowlist). It runs for delete ops too, but only the STORAGE
+// SAFETY checks apply to a tombstone: the upsert writes the field values even
+// for a tombstone write, so a missing/non-string title, a NUL, or an
+// out-of-range number would make PostgreSQL fail the whole batch (CodeRabbit
+// PR #52 round 2). The 1-300 rune length rule is a CREATE rule and is skipped
+// for deletes: a legacy torrent stored by the pre-release server may carry a
+// longer title (the column is unrestricted text), and such a row must remain
+// deletable - the client lays down a local tombstone and receives the ACK, so
+// a rejected delete would strand the server row as live forever (Greptile
+// PR #52 round-3 P1 / CodeRabbit Minor). It inspects op.Fields directly, NOT
+// the wireValue-coerced values: wireValue would turn a non-string title into
+// its string form and a non-number sizeBytes into 0, hiding the invalid op.
+// Returns the rejection code, or "" when the op is valid.
+func validateTorrentFields(fields map[string]any, isDelete bool) string {
 	title, ok := fields["title"].(string)
 	if !ok {
 		return CodeTorrentTitleInvalid
 	}
-	if n := len([]rune(strings.TrimSpace(title))); n < 1 || n > 300 {
-		return CodeTorrentTitleInvalid
+	if !isDelete {
+		if n := len([]rune(strings.TrimSpace(title))); n < 1 || n > 300 {
+			return CodeTorrentTitleInvalid
+		}
 	}
 	if strings.ContainsRune(title, 0) {
 		// PostgreSQL text cannot store NUL (invalid byte sequence): the write

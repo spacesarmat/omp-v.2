@@ -232,10 +232,11 @@ func TestTorrentFieldValidationPerOp(t *testing.T) {
 		{"non-string category", torrentOp(uuid.NewString(), hashA, map[string]any{"title": "T", "sizeBytes": float64(100), "category": float64(7)}, "add"), CodeTorrentCategoryInvalid},
 		{"negative fileIndex", torrentLinkOp(uuid.NewString(), hashA, "movie", 550, 0, 0, linkFields(-1, false), "add"), CodeTorrentFileIndexInvalid},
 		{"fractional fileIndex", torrentLinkOp(uuid.NewString(), hashA, "movie", 550, 0, 0, map[string]any{"fileIndex": 1.5, "preferred": false}, "add"), CodeTorrentFileIndexInvalid},
-		// NOTE: delete ops are NOT field-validated (spec: validation runs on
-		// non-delete ops only - a tombstone write carries no new data; the
-		// shipped client always sends the full tombstoned record). A valid
-		// delete is covered by the good-case below and the cascade test.
+		// NOTE: delete ops are validated for STORAGE SAFETY only (missing /
+		// NUL / out-of-range values that would abort the batch), not for the
+		// create rules (title length) - see TestTorrentDeleteOpsValidateFieldsPerOp
+		// and TestTorrentDeleteAllowsLegacyLongTitle. A valid delete is
+		// covered by the good-case below and the cascade test.
 	}
 	ops := make([]PushOp, 0, len(cases)+2)
 	for _, c := range cases {
@@ -1167,5 +1168,46 @@ func TestTorrentDeleteOpsValidateFieldsPerOp(t *testing.T) {
 	}
 	if linkRows != 0 {
 		t.Fatalf("rejected link deletes created %d rows, want 0", linkRows)
+	}
+}
+
+// Round 3 (Greptile PR #52 P1 / CodeRabbit Minor): delete validation covers
+// STORAGE SAFETY only - the 1-300 rune title rule is a CREATE rule. A legacy
+// torrent stored by the pre-release server may carry a longer title (the
+// column is unrestricted text), and such a row must remain deletable: the
+// client already lays down a local tombstone and receives the ACK, so a
+// rejected delete would strand the server row as live forever.
+func TestTorrentDeleteAllowsLegacyLongTitle(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	account := newUUID()
+
+	// Legacy row: 301-rune title, exactly as the pre-release server stored it.
+	longTitle := strings.Repeat("я", 301)
+	seedTorrentRow(t, account, hashA, longTitle, 100, false, 1)
+
+	// 0: delete of the legacy torrent carrying its stored (over-limit) title.
+	delLegacy := torrentOp(uuid.NewString(), hashA, torrentFields(longTitle, 100), "")
+	delLegacy.Deleted = ptr(true)
+
+	// 1: ADD of the same over-limit title is still rejected (create rule).
+	addLong := torrentOp(uuid.NewString(), hashB, torrentFields(longTitle, 100), "add")
+
+	resp, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{delLegacy, addLong}})
+	if err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if r := resp.Results[0]; r.Status != "applied" {
+		t.Fatalf("delete of legacy 301-rune torrent = %+v, want applied", r)
+	}
+	if r := resp.Results[1]; r.Status != "rejected" || r.Code != CodeTorrentTitleInvalid {
+		t.Fatalf("add of 301-rune title = %+v, want rejected %s", r, CodeTorrentTitleInvalid)
+	}
+	_, _, _, _, deleted, _ := torrentRow(t, account, hashA)
+	if !deleted {
+		t.Fatal("the legacy delete did not tombstone the row")
+	}
+	if n := countTorrents(t, account); n != 1 {
+		t.Fatalf("torrent rows = %d, want 1 (only the legacy row; the add was rejected)", n)
 	}
 }
