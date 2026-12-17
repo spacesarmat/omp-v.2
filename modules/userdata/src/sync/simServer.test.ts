@@ -109,3 +109,60 @@ describe('SyncServerSim dataEpoch carry-forward (CodeRabbit Minor, PR #55)', () 
     expect(rowA?.['dataEpoch']).toBe('custom-epoch');
   });
 });
+
+describe('SyncServerSim revival name check (Greptile P2, PR #55)', () => {
+  /** A profile delete op: the client tombstones the row (profiles.ts), so
+   * the payload carries deleted=true both on the wire and in fields. */
+  function deleteOp(op: { opId: string; profileId: string; name: string }): PushOp {
+    const built = profileOp(op);
+    built.deleted = true;
+    built.fields['deleted'] = true;
+    return built;
+  }
+
+  it('rejects a revival whose name another LIVE profile took (backend parity)', async () => {
+    const sim = new SyncServerSim();
+    // a is created with name "A" (seq 1), then deleted -> tombstone (seq 2).
+    await push(sim, [profileOp({ opId: 'op-a1', profileId: 'a', name: 'A' })]);
+    await push(sim, [deleteOp({ opId: 'op-a2', profileId: 'a', name: 'A' })]);
+    // While a is tombstoned, b legally takes the name "A" (a is not live).
+    await push(sim, [profileOp({ opId: 'op-b1', profileId: 'b', name: 'A' })]);
+
+    // a revives (bound to the tombstone seq 2) with the SAME name. The
+    // backend's profile validation applies name uniqueness to EVERY op that
+    // makes a row live - a revive included (validateProfileCommit, sync.go) -
+    // so the sim must reject instead of storing two live profiles with one
+    // name (which would hide client bugs in tests).
+    const res = await push(sim, [
+      profileOp({ opId: 'op-a3', profileId: 'a', name: 'A', revive: true, baseSeq: 2 }),
+    ]);
+    expect(res.results[0]).toMatchObject({
+      status: 'rejected',
+      code: 'PROFILE_NAME_TAKEN',
+    });
+
+    // The server state is unchanged: a stays tombstoned, b keeps the name.
+    const boot = await sim.bootstrap();
+    const rowA = boot.snapshot['profiles']?.find((r) => r['profileId'] === 'a');
+    expect(rowA?.['deleted']).toBe(true);
+    const rowB = boot.snapshot['profiles']?.find((r) => r['profileId'] === 'b');
+    expect(rowB?.['name']).toBe('A');
+  });
+
+  it('applies a revival whose name is free (no false rejection)', async () => {
+    const sim = new SyncServerSim();
+    await push(sim, [profileOp({ opId: 'op-a1', profileId: 'a', name: 'A' })]);
+    await push(sim, [deleteOp({ opId: 'op-a2', profileId: 'a', name: 'A' })]);
+    // A different live profile holds ANOTHER name: the revival is legal.
+    await push(sim, [profileOp({ opId: 'op-b1', profileId: 'b', name: 'B' })]);
+
+    const res = await push(sim, [
+      profileOp({ opId: 'op-a3', profileId: 'a', name: 'A', revive: true, baseSeq: 2 }),
+    ]);
+    expect(res.results[0]).toMatchObject({ status: 'applied' });
+
+    const boot = await sim.bootstrap();
+    const rowA = boot.snapshot['profiles']?.find((r) => r['profileId'] === 'a');
+    expect(rowA?.['deleted']).toBe(false);
+  });
+});

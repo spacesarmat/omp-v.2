@@ -266,14 +266,27 @@ export class SyncServerSim implements SyncApi {
     // default profile's creation op for explicit reconciliation instead of
     // dropping it silently.
     //
-    // ORDER (CodeRabbit Minor, PR #55): this check runs AFTER the rule-3
-    // stale-revision guard below, mirroring the real backend (sync.go: a
-    // stale baseSeq is answered with the revision conflict FIRST, and only a
-    // valid write reaches the uniqueness gate). Otherwise a simulated client
-    // would enter the rejection/reconciliation path on an op that production
-    // answers as a conflict.
-    const checkNameUniqueness = (): PushResultItem | undefined => {
-      if (op.entity === 'profile' && !(op.deleted ?? op.fields['deleted'] === true)) {
+    // ORDER (CodeRabbit Minor, PR #55): on the main path this check runs
+    // AFTER the rule-3 stale-revision guard below, mirroring the real backend
+    // (sync.go: a stale baseSeq is answered with the revision conflict FIRST,
+    // and only a valid write reaches the uniqueness gate). Otherwise a
+    // simulated client would enter the rejection/reconciliation path on an op
+    // that production answers as a conflict.
+    //
+    // REVIVAL (Greptile P2, PR #55): a revival makes the row LIVE, and the
+    // backend's profile validation applies name uniqueness to EVERY op that
+    // makes a row live - a revive included (validateProfileCommit, sync.go).
+    // The revival branch therefore calls this check with effectiveDeleted=false
+    // BEFORE committing, so a revival whose name another live profile took is
+    // rejected instead of storing two live profiles with one name.
+    //
+    // `effectiveDeleted` is the op's EFFECTIVE delete state at the call site:
+    // isDelete on the main path, false on the revival branch (the revive
+    // forces deleted=false on the committed revision).
+    const checkNameUniqueness = (
+      effectiveDeleted: boolean,
+    ): PushResultItem | undefined => {
+      if (op.entity === 'profile' && !effectiveDeleted) {
         const name = String(op.fields['name'] ?? '').toLowerCase();
         const profileId = String(op.fields['profileId'] ?? op.entityKey);
         for (const log of this.#logs.values()) {
@@ -310,6 +323,15 @@ export class SyncServerSim implements SyncApi {
     if (current !== undefined && current.deleted) {
       if (op.revive === true) {
         if (op.baseSeq !== undefined && op.baseSeq === current.seq) {
+          // A revival makes the row LIVE: the backend's name-uniqueness gate
+          // applies here too (validateProfileCommit covers every op that
+          // makes a row live, revive included), so a revival whose name
+          // another live profile took is rejected BEFORE any commit
+          // (Greptile P2, PR #55).
+          const nameTaken = checkNameUniqueness(false);
+          if (nameTaken !== undefined) {
+            return nameTaken;
+          }
           return this.#commitRevision(log, { ...op.fields, deleted: false }, false, op.opId);
         }
         return { opId: op.opId, status: 'rejected', code: STALE_REVIVAL_REJECTION };
@@ -375,7 +397,7 @@ export class SyncServerSim implements SyncApi {
 
     // Name uniqueness gate: only a VALID (non-stale, non-tombstoned) write
     // reaches it (CodeRabbit Minor, PR #55; production order sync.go).
-    const nameTaken = checkNameUniqueness();
+    const nameTaken = checkNameUniqueness(isDelete);
     if (nameTaken !== undefined) {
       return nameTaken;
     }

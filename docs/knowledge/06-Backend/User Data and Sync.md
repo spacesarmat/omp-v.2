@@ -9,8 +9,8 @@ tags: [backend, userdata, sync, pairing]
 
 Спецификация домена пользовательских данных и синхронизации. Решения:
 ADR-016 (device store), ADR-017 (sync protocol), ADR-019 (torrent dedup),
-ADR-020 (profiles), ADR-021 (QR pairing). Интеграция TorrServer:
-`07-Integrations/TorrServer Integration.md`.
+ADR-020 (profiles), ADR-021 (QR pairing), ADR-030 (offline-first identity).
+Интеграция TorrServer: `07-Integrations/TorrServer Integration.md`.
 
 ## Назначение
 
@@ -143,6 +143,55 @@ QR (ADR-021).
   профиль, сервер публикует `userdata.changed` - устройство, уже получившее
   уведомление об удалении последнего профиля, сразу подтягивает замещающий
   профиль вместо ожидания плановой синхронизации.
+
+## Клиентская identity-модель (ADR-030, фаза 1)
+
+Фаза 1 реализована в клиентском модуле `modules/userdata` (offline-first
+identity и reconciliation). Backend-фазы 2-3 ADR-030 (серверная регистрация
+устройств, scope device token) - следующие фазы.
+
+- UUIDv7 (`src/uuid.ts`): id сущностей (профили, устройства) по RFC 9562 -
+  48-бит timestamp + 74-битный счётчик, засеваемый CSPRNG-байтами при каждом
+  reseed (новая миллисекунда и переполнение счётчика); внутри миллисекунды
+  монотонность даёт инкремент счётчика. Два независимых генератора в одну
+  миллисекунду не коллидируют, id не являются функцией только настенных
+  часов; состояние генератора фиксируется только после успешного
+  randomSource (fail-closed). CSPRNG обязателен: без
+  `crypto.getRandomValues` генерация запрещена, `Math.random` не
+  используется никогда. `opId` outbox-операций остаются UUIDv4.
+- Первый профиль: `ensureFirstProfile` пишет `defaultProfileId` в той же
+  записи, что создаёт профиль и его op создания, - очередь создания не
+  остаётся без маркера по умолчанию (нет gap между двумя записями).
+- Push-очередь (`src/sync/pushQueue.ts`): durable holds - `consent`,
+  `staleEpoch`, `revivalConflict`, `deviceUnknown` (ожидает регистрации
+  устройства, D5.2/F4), `reconciliation` (ожидает явного map/rename
+  решения). Каналы статуса результата push: `held`, `rejected`,
+  `awaitingEpoch` (эпоха профиля ещё не известна) и `recoveryBlocked`
+  (эпоха уже известна, но штампование заблокировано маркером восстановления
+  - нужно явное решение keep/discard, а не ожидание эпохи, которая уже
+  пришла).
+- Epoch-штампование: progress/history op'ы не уходят на wire без
+  `profileDataEpoch` профиля; op'ы с уже установленным hold не
+  пересматриваются штампованием - регистрационный гейт переживает
+  восстановление эпохи, проверка поколения (`staleEpoch`) выполняется после
+  release hold и до отправки.
+- Reconciliation (D2.3/D6.2a, ADR-020 §16): `PROFILE_NAME_TAKEN` на op
+  создания дефолтного профиля, создание которого не подтверждено сервером
+  (нет `dataEpoch`), ставит op в hold `reconciliation` и пишет pending-запись
+  ОДНОЙ транзакцией с повторной проверкой op'а (конкурентный ack не
+  оставляет висящий hold и фантомный pending). Решение map/rename
+  применяется в одной write-транзакции: pending перечитывается внутри
+  транзакции (конкурентное решение -> `RECONCILIATION_STALE`); цель map
+  перечитывается в транзакции (tombstone/нет эпохи -> `PROFILE_NOT_FOUND`,
+  данные не двигаются); смена `familyVisible` цели после подтверждения ->
+  результат `confirmation-required` (нужно свежее подтверждение). Правка
+  подтверждённого сервером профиля (например, офлайн-rename на занятое имя)
+  идёт обычным путём reject - map не может удалить профиль, который всё ещё
+  существует на сервере.
+- Симулятор сервера для тестов (`src/sync/simServer.testutil.ts`) зеркалит
+  production-порядок: stale-revision guard ДО name-uniqueness гейта;
+  name-uniqueness применяется и к revival (любой op, делающий запись
+  живой); update живого профиля сохраняет назначенную сервером `dataEpoch`.
 
 ## Дубликаты торрентов
 
@@ -1041,7 +1090,7 @@ bootstrap доставляют её в `fields` каждой строки (вк�
 
 ## Related Documents
 
-- ADR-016, ADR-017, ADR-019, ADR-020, ADR-021, ADR-029
+- ADR-016, ADR-017, ADR-019, ADR-020, ADR-021, ADR-029, ADR-030
 - `07-Integrations/TorrServer Integration.md`
 - `15-Research/TorrServer Integration.md`
 - `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`
