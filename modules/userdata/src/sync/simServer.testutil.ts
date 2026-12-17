@@ -265,25 +265,35 @@ export class SyncServerSim implements SyncApi {
     // DIFFERENT live server profile is rejected. The client holds the
     // default profile's creation op for explicit reconciliation instead of
     // dropping it silently.
-    if (op.entity === 'profile' && !(op.deleted ?? op.fields['deleted'] === true)) {
-      const name = String(op.fields['name'] ?? '').toLowerCase();
-      const profileId = String(op.fields['profileId'] ?? op.entityKey);
-      for (const log of this.#logs.values()) {
-        if (log.entity !== 'profile') {
-          continue;
-        }
-        const live = log.revisions[log.revisions.length - 1];
-        if (live === undefined || live.deleted) {
-          continue;
-        }
-        if (String(live.fields['profileId'] ?? '') === profileId) {
-          continue;
-        }
-        if (String(live.fields['name'] ?? '').toLowerCase() === name) {
-          return { opId: op.opId, status: 'rejected', code: NAME_TAKEN_REJECTION };
+    //
+    // ORDER (CodeRabbit Minor, PR #55): this check runs AFTER the rule-3
+    // stale-revision guard below, mirroring the real backend (sync.go: a
+    // stale baseSeq is answered with the revision conflict FIRST, and only a
+    // valid write reaches the uniqueness gate). Otherwise a simulated client
+    // would enter the rejection/reconciliation path on an op that production
+    // answers as a conflict.
+    const checkNameUniqueness = (): PushResultItem | undefined => {
+      if (op.entity === 'profile' && !(op.deleted ?? op.fields['deleted'] === true)) {
+        const name = String(op.fields['name'] ?? '').toLowerCase();
+        const profileId = String(op.fields['profileId'] ?? op.entityKey);
+        for (const log of this.#logs.values()) {
+          if (log.entity !== 'profile') {
+            continue;
+          }
+          const live = log.revisions[log.revisions.length - 1];
+          if (live === undefined || live.deleted) {
+            continue;
+          }
+          if (String(live.fields['profileId'] ?? '') === profileId) {
+            continue;
+          }
+          if (String(live.fields['name'] ?? '').toLowerCase() === name) {
+            return { opId: op.opId, status: 'rejected', code: NAME_TAKEN_REJECTION };
+          }
         }
       }
-    }
+      return undefined;
+    };
 
     const logKey = this.#logKey(op.entity, op.entityKey);
     let log = this.#logs.get(logKey);
@@ -363,6 +373,13 @@ export class SyncServerSim implements SyncApi {
       };
     }
 
+    // Name uniqueness gate: only a VALID (non-stale, non-tombstoned) write
+    // reaches it (CodeRabbit Minor, PR #55; production order sync.go).
+    const nameTaken = checkNameUniqueness();
+    if (nameTaken !== undefined) {
+      return nameTaken;
+    }
+
     // The client-only ack marker is never persisted server-side (the real
     // backend's upsert writes spec fields only): strip it so delivered
     // revisions match the real wire shape. Same for the client-only torrent
@@ -389,14 +406,21 @@ export class SyncServerSim implements SyncApi {
     // pulled profile is server-confirmed (reconciliation candidates require
     // dataEpoch). A client-provided dataEpoch (existing tests seed one) is
     // preserved - the addition is purely additive.
+    //
+    // Carry-forward (CodeRabbit Minor, PR #55): a live-profile UPDATE whose
+    // payload carries no epoch (e.g. a rename queued before the creating
+    // device pulled its epoch) must not strip the server-assigned epoch -
+    // production preserves data_epoch on an update (sync.go). Without this,
+    // a bootstrapping peer would see an epoch-less profile and could not
+    // select it for reconciliation.
     const commitFields = op.entity === 'torrent' ? committedFields : { ...op.fields };
-    if (
-      op.entity === 'profile' &&
-      !isDelete &&
-      log.revisions.length === 0 &&
-      commitFields['dataEpoch'] === undefined
-    ) {
-      commitFields['dataEpoch'] = `epoch-${op.entityKey}`;
+    if (op.entity === 'profile' && !isDelete && commitFields['dataEpoch'] === undefined) {
+      const carried = current?.fields['dataEpoch'];
+      if (typeof carried === 'string' && carried !== '') {
+        commitFields['dataEpoch'] = carried;
+      } else if (current === undefined) {
+        commitFields['dataEpoch'] = `epoch-${op.entityKey}`;
+      }
     }
     const result = this.#commitRevision(log, commitFields, isDelete, op.opId);
     if (op.entity === 'profile' && isDelete) {

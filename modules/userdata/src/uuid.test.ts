@@ -104,6 +104,65 @@ describe('createUuid7', () => {
     }
     expect(seqB).toEqual(seqA);
   });
+
+  // Greptile P1 (PR #55): the drawn random bytes MUST seed the counter, so
+  // two generators over DIFFERENT sources never emit the same id in the
+  // same millisecond (the old code discarded `rand` and reset to 0n).
+  it('two generators with different CSPRNG sources never collide in one millisecond', () => {
+    const srcA: UuidRandomSource = (dest) => dest.fill(0x11);
+    const srcB: UuidRandomSource = (dest) => dest.fill(0x22);
+    const a = createUuid7({ randomSource: srcA, now: () => FIXED_MS });
+    const b = createUuid7({ randomSource: srcB, now: () => FIXED_MS });
+    const idsA = new Set<string>();
+    const idsB = new Set<string>();
+    for (let i = 0; i < 100; i += 1) {
+      idsA.add(a());
+      idsB.add(b());
+    }
+    expect(idsA.size).toBe(100);
+    for (const id of idsB) {
+      expect(idsA.has(id)).toBe(false);
+    }
+  });
+
+  it('seeds the counter from the drawn bytes (rand bits reflect the source)', () => {
+    // 0x5a-filled source (10 bytes): rebuild the expected 74-bit counter
+    // from the same bytes and compare the encoded rand_a/rand_b bits.
+    const gen = createUuid7({ randomSource: constantSource, now: () => FIXED_MS });
+    const hex = gen().replace(/-/g, '');
+    const randA = BigInt(parseInt(hex.slice(12, 16), 16) & 0x0fff);
+    const randB = BigInt('0x' + hex.slice(16)) & ((1n << 62n) - 1n);
+    const drawn = new Uint8Array(10).fill(0x5a);
+    let seeded = 0n;
+    for (let i = 0; i < drawn.length; i += 1) {
+      seeded = (seeded << 8n) | BigInt(drawn[i]!);
+    }
+    seeded &= (1n << 74n) - 1n;
+    expect(randA).toBe(seeded >> 62n);
+    expect(randB).toBe(seeded & ((1n << 62n) - 1n));
+  });
+
+  // Greptile P1 (PR #55): generator state (lastMs/counter) is committed only
+  // AFTER randomSource succeeds - a throwing source must not leave a
+  // half-committed state (e.g. lastMs advanced with an unseeded counter).
+  it('a throwing randomSource leaves generator state untouched (fail-closed)', () => {
+    let calls = 0;
+    const failing: UuidRandomSource = (dest) => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error('csprng unavailable');
+      }
+      dest.fill(0x33);
+    };
+    const gen = createUuid7({ randomSource: failing, now: () => FIXED_MS });
+    expect(() => gen()).toThrow('csprng unavailable');
+    // State was NOT committed: the retry reseeds from scratch (source called
+    // again) instead of incrementing a counter that was never seeded.
+    const id = gen();
+    expect(id).toMatch(UUID7_RE);
+    expect(calls).toBe(2);
+    expect(decodedTsMs(id)).toBe(FIXED_MS);
+  });
 });
 
 describe('resolveCsprngSource / defaultUuid7 fail-closed (ADR-030 D4.1/F3)', () => {

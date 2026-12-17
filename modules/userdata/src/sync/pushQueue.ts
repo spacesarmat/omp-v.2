@@ -100,6 +100,15 @@ export interface PushOutcome {
    * duplicated here (their channel is `held`).
    */
   awaitingEpoch: string[];
+  /**
+   * Epoch-scoped ops (progress/history) whose profile epoch IS already
+   * known but whose stamping is blocked by the rule-16 recovery marker
+   * (observed deletion/wipe): they need an explicit keep/discard RECOVERY
+   * DECISION, not a wait for an epoch that never arrives (CodeRabbit
+   * Minor, PR #55). Reported separately from `awaitingEpoch` (truly unknown
+   * epochs) and `held` (durable holds).
+   */
+  recoveryBlocked: string[];
   /** Pre-recovery stale-epoch ops dropped against confirmed tombstones. */
   staleDropped: string[];
   /** Ops removed after a plain rejection (reason logged persistently). */
@@ -125,6 +134,7 @@ function emptyOutcome(): PushOutcome {
     deferred: [],
     held: [],
     awaitingEpoch: [],
+    recoveryBlocked: [],
     staleDropped: [],
     rejected: [],
     unanswered: [],
@@ -223,6 +233,20 @@ function awaitingProfileEpoch(op: OutboxOp): boolean {
   return EPOCH_SCOPED_ENTITIES.has(op.entity) && op.profileDataEpoch === undefined;
 }
 
+/** Result of one epoch-stamping pass (see stampAwaitingProfileEpochs). */
+interface EpochStampResult {
+  /** New holds created by the generation re-check (reported to the caller). */
+  holds: Array<{ opId: string; hold: OpHold }>;
+  /**
+   * Ops of profiles whose epoch is KNOWN but whose stamping is blocked by
+   * the rule-16 recovery marker (observed deletion/wipe): they need an
+   * explicit keep/discard decision, NOT a wait for an epoch that has already
+   * arrived (CodeRabbit Minor, PR #55). Truly unknown epochs stay in the
+   * awaitingEpoch channel; held ops stay in `held`.
+   */
+  recoveryBlocked: string[];
+}
+
 /**
  * Stamps the epoch-less progress/history ops with their profile's current
  * data epoch before the batch is built (spec: «клиент выставляет epoch
@@ -248,17 +272,31 @@ function awaitingProfileEpoch(op: OutboxOp): boolean {
  * carries the approved one (CodeRabbit Major, PR #41 rounds 13-14). Newly
  * created holds are returned so pushPending can report them on EVERY outcome
  * path, including an empty batch (CodeRabbit Minor, PR #41 round 14).
+ *
+ * Ops that ALREADY carry a hold are never revisited (CodeRabbit Minor, PR
+ * #55): stamping must not replace the registration gate (`deviceUnknown`) -
+ * or any other explicit decision - with a newer hold. Once the hold is
+ * released, the next stamping pass re-checks the generation before the op
+ * goes on the wire, so both requirements survive.
+ *
+ * A blocked profile whose epoch IS known reports its ops through the
+ * `recoveryBlocked` channel: the epoch has already arrived - what is missing
+ * is the explicit recovery decision, not an epoch that never arrives
+ * (CodeRabbit Minor, PR #55).
  */
 async function stampAwaitingProfileEpochs(
   store: UserDataStore,
   ops: OutboxOp[],
-): Promise<Array<{ opId: string; hold: OpHold }>> {
-  const newHolds: Array<{ opId: string; hold: OpHold }> = [];
+): Promise<EpochStampResult> {
+  const holds: Array<{ opId: string; hold: OpHold }> = [];
+  const recoveryBlocked: string[] = [];
   const waiting = ops.filter(
-    (op) => awaitingProfileEpoch(op) || (op.userSaved === true && op.profileDataEpoch !== undefined),
+    (op) =>
+      op.hold === undefined && // never revisit an op that already carries a decision
+      (awaitingProfileEpoch(op) || (op.userSaved === true && op.profileDataEpoch !== undefined)),
   );
   if (waiting.length === 0) {
-    return newHolds;
+    return { holds, recoveryBlocked };
   }
   const epochs = new Map<string, string | undefined>();
   for (const op of waiting) {
@@ -287,18 +325,22 @@ async function stampAwaitingProfileEpochs(
       // snapshot generation.
       const held = await store.holdOpForNewDecision(op.opId, 'staleEpoch', op.userSavedEpoch);
       if (held) {
-        newHolds.push({ opId: op.opId, hold: 'staleEpoch' });
+        holds.push({ opId: op.opId, hold: 'staleEpoch' });
       }
       op.hold = 'staleEpoch'; // in-memory: not pushable in this round either way
       continue;
     }
     if (op.userSaved !== true && (await store.isEpochStampBlocked(profileId))) {
-      continue; // deletion/wipe observed: hold for the explicit choice
+      // Deletion/wipe observed: the epoch HAS arrived - the op needs the
+      // explicit keep/discard recovery decision, reported through its own
+      // channel instead of the unknown-epoch one (CodeRabbit Minor, PR #55).
+      recoveryBlocked.push(op.opId);
+      continue;
     }
     op.profileDataEpoch = epoch;
     await store.updateOutboxOp(op.opId, { profileDataEpoch: epoch });
   }
-  return newHolds;
+  return { holds, recoveryBlocked };
 }
 
 /** queueOrder (persistent counter) defines replay order; createdAt breaks ties. */
@@ -330,14 +372,22 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   // push round (spec: «клиент выставляет epoch профиля до отправки»). Holds
   // created by the generation check are reported on EVERY outcome path
   // below, including an empty batch and a network failure.
-  const stampHolds = await stampAwaitingProfileEpochs(store, all);
+  const stamp = await stampAwaitingProfileEpochs(store, all);
   // ADR-030 D6.2b: epoch-blocked ops get a VISIBLE status channel - silent
   // infinite waiting is not acceptable. Computed AFTER stamping: an op
   // stamped in this round goes on the wire (it is not awaiting). Push
   // behavior is unchanged (isPushable already filters); held ops are not
-  // duplicated here (their channel is `held`).
+  // duplicated here (their channel is `held`), and recovery-blocked ops are
+  // not duplicated either (their channel is `recoveryBlocked`: the epoch has
+  // already arrived - CodeRabbit Minor, PR #55).
+  const recoveryBlockedIds = new Set(stamp.recoveryBlocked);
   const awaitingEpoch = all
-    .filter((op) => op.hold === undefined && awaitingProfileEpoch(op))
+    .filter(
+      (op) =>
+        op.hold === undefined &&
+        awaitingProfileEpoch(op) &&
+        !recoveryBlockedIds.has(op.opId),
+    )
     .map((op) => op.opId);
   const batch = all
     .filter((op) => isPushable(op, nowMs))
@@ -345,8 +395,9 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
     .slice(0, batchSize);
   if (batch.length === 0) {
     const outcome = emptyOutcome();
-    outcome.held.push(...stampHolds);
+    outcome.held.push(...stamp.holds);
     outcome.awaitingEpoch = awaitingEpoch;
+    outcome.recoveryBlocked = stamp.recoveryBlocked;
     return outcome;
   }
 
@@ -371,8 +422,9 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       const outcome = emptyOutcome();
       outcome.pushed = ops.length;
       outcome.resyncRequired = true;
-      outcome.held.push(...stampHolds);
+      outcome.held.push(...stamp.holds);
       outcome.awaitingEpoch = awaitingEpoch;
+      outcome.recoveryBlocked = stamp.recoveryBlocked;
       return outcome;
     }
     // Network/transport failure: every sent op stays; attempts++ and the
@@ -388,15 +440,17 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
     const outcome = emptyOutcome();
     outcome.pushed = ops.length;
     outcome.networkError = true;
-    outcome.held.push(...stampHolds);
+    outcome.held.push(...stamp.holds);
     outcome.awaitingEpoch = awaitingEpoch;
+    outcome.recoveryBlocked = stamp.recoveryBlocked;
     return outcome;
   }
 
   const outcome = emptyOutcome();
   outcome.pushed = ops.length;
-  outcome.held.push(...stampHolds);
+  outcome.held.push(...stamp.holds);
   outcome.awaitingEpoch = awaitingEpoch;
+  outcome.recoveryBlocked = stamp.recoveryBlocked;
   const results = new Map<string, PushResultItem>();
   for (const item of response.results) {
     results.set(item.opId, item);
@@ -495,21 +549,45 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
     }
     if (code === NAME_TAKEN_REJECTION && op.entity === 'profile') {
       // ADR-030 D2.3/D6.2a: a name collision on the DEVICE DEFAULT profile
-      // means two devices created "my profile" offline - the local data must
-      // not be silently dropped (F1). Hold the creation op and record the
-      // pending reconciliation for the explicit map/rename resolution
-      // (resolveReconciliation, Tasks 6-7). NON-default profiles keep the
-      // plain rejection path unchanged (D2.4: the app offers renaming).
+      // whose creation is NOT server-confirmed means two devices created "my
+      // profile" offline - the local data must not be silently dropped (F1).
+      // Hold the creation op and record the pending reconciliation for the
+      // explicit map/rename resolution (resolveReconciliation, Tasks 6-7).
+      //
+      // Confirmation gate (Greptile P1 / CodeRabbit Major, PR #55): a profile
+      // WITH a dataEpoch is server-confirmed, so this rejection is an EDIT
+      // (e.g. an offline rename to a name another device took) - it keeps the
+      // PLAIN rejection path (D2.4: the app offers renaming). Routing it into
+      // the creation-only flow would let a map decision delete a profile that
+      // still exists server-side. NON-default profiles keep the plain path.
+      //
+      // Atomicity (Greptile P1 / CodeRabbit Major, PR #55): the hold and the
+      // pending record are written in ONE transaction that re-checks the op
+      // (holdForReconciliation). Separate writes could strand a held op
+      // without a pending record (later pushes skip it and the resolver
+      // refuses to run), or record a pending for an op already acked
+      // mid-request. The hold is reported only after that commit; a missing
+      // op writes neither record (held === false) and nothing references a
+      // phantom pending.
       const defaultProfileId = await store.getDefaultProfileId();
-      if (defaultProfileId !== undefined && op.entityKey === defaultProfileId) {
-        await store.updateOutboxOp(op.opId, { hold: 'reconciliation', lastError: code });
-        await store.setPendingReconciliation({
-          opId: op.opId,
-          localProfileId: op.entityKey,
-          localName: typeof op.fields['name'] === 'string' ? op.fields['name'] : '',
-          rejectedAt: nowMs,
-        });
-        outcome.held.push({ opId: op.opId, hold: 'reconciliation' });
+      const unconfirmedDefault =
+        defaultProfileId !== undefined &&
+        op.entityKey === defaultProfileId &&
+        (await store.getProfileDataEpoch(op.entityKey)) === undefined;
+      if (unconfirmedDefault) {
+        const held = await store.holdForReconciliation(
+          op.opId,
+          {
+            opId: op.opId,
+            localProfileId: op.entityKey,
+            localName: typeof op.fields['name'] === 'string' ? op.fields['name'] : '',
+            rejectedAt: nowMs,
+          },
+          code,
+        );
+        if (held) {
+          outcome.held.push({ opId: op.opId, hold: 'reconciliation' });
+        }
         continue;
       }
     }

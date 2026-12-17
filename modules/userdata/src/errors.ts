@@ -34,7 +34,15 @@ export type UserDataErrorCode =
    * A reconciliation resolve was requested while no reconciliation is pending
    * (race or caller error; codes are stable for the UI/telemetry).
    */
-  | 'RECONCILIATION_NOT_PENDING';
+  | 'RECONCILIATION_NOT_PENDING'
+  /**
+   * The pending reconciliation changed (consumed or replaced by another
+   * decision) between the resolve call's initial read and its write
+   * transaction (Greptile P1 / CodeRabbit Major, PR #55): the caller must
+   * re-read the context and ask the user again - the stale decision is
+   * rejected BEFORE any mutation.
+   */
+  | 'RECONCILIATION_STALE';
 
 export class UserDataError extends Error {
   readonly code: UserDataErrorCode;

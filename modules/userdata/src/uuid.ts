@@ -4,7 +4,11 @@
 // bytes[6] = 0x70 | rand_a high nibble; bytes[7] = rand_a low byte (rand_a = 12 bit);
 // bytes[8] = 0x80 | rand_b top 6 bits; bytes[9..15] = rand_b low 56 bits (rand_b = 62 bit).
 // Monotonicity inside one millisecond comes from a 74-bit counter over rand_a||rand_b;
-// on counter overflow the millisecond advances and fresh random bits are drawn.
+// on a fresh millisecond (and on counter overflow, where the millisecond advances)
+// the counter is SEEDED from freshly drawn CSPRNG bytes, so ids generated in the same
+// millisecond by different generators (or across restarts) never collide. Generator
+// state (lastMs/counter) is committed only AFTER randomSource succeeds: a throwing
+// source leaves the previous state intact (fail-closed, no partial mutation).
 // The CSPRNG is injectable and fail-closed: without crypto.getRandomValues nothing is
 // generated (no Math.random fallback) — ADR-030 D4.1/F3.
 import { UserDataError } from './errors.js';
@@ -21,7 +25,17 @@ export interface CreateUuid7Options {
 
 const COUNTER_BITS = 74n;
 const COUNTER_MAX = 1n << COUNTER_BITS;
+const COUNTER_MASK = COUNTER_MAX - 1n;
 const RAND_B_MASK = (1n << 62n) - 1n;
+
+/** Reads `rand` (10 bytes, big-endian) as a counter value inside the 74-bit range. */
+function readCounter(rand: Uint8Array): bigint {
+  let v = 0n;
+  for (let i = 0; i < rand.length; i += 1) {
+    v = (v << 8n) | BigInt(rand[i]!);
+  }
+  return v & COUNTER_MASK;
+}
 
 function toUuidHex(bytes: Uint8Array): string {
   let hex = '';
@@ -41,20 +55,27 @@ export function createUuid7(options: CreateUuid7Options): () => string {
   let counter = 0n;
 
   return () => {
-    let ms = Math.max(now(), lastMs);
-    if (ms === lastMs) {
-      counter += 1n;
-      if (counter >= COUNTER_MAX) {
-        ms += 1;
-        lastMs = ms;
-        counter = 0n;
-        randomSource(rand);
-      }
-    } else {
-      lastMs = ms;
-      counter = 0n;
+    const currentMs = Math.max(now(), lastMs);
+    // Compute the next state into locals; commit only after every fallible
+    // step (randomSource) succeeded - a throwing source must not corrupt
+    // lastMs/counter (Greptile P1, PR #55).
+    let ms = currentMs;
+    let nextCounter: bigint;
+    if (currentMs !== lastMs) {
+      // Fresh millisecond: seed the counter from CSPRNG bytes so ids drawn
+      // here differ from ids drawn by any other generator in the same ms.
       randomSource(rand);
+      nextCounter = readCounter(rand);
+    } else if (counter + 1n >= COUNTER_MAX) {
+      // Counter overflow: advance the millisecond and reseed.
+      ms = currentMs + 1;
+      randomSource(rand);
+      nextCounter = readCounter(rand);
+    } else {
+      nextCounter = counter + 1n;
     }
+    lastMs = ms;
+    counter = nextCounter;
 
     let v = ms;
     for (let i = 5; i >= 0; i -= 1) {

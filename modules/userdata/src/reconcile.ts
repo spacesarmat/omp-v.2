@@ -92,29 +92,53 @@ export async function getReconciliationContext(
   };
 }
 
-// ---------- resolveReconciliation (map path; rename lands in Task 7) ----------
+// ---------- resolveReconciliation (map + rename paths; tasks 6-7) ----------
 
 export type ReconciliationDecision =
   /**
    * Explicit user confirmation: re-key the local data onto the server
    * profile (§16a candidate confirmation / §16b explicit list choice).
    */
-  | { kind: 'map'; serverProfileId: string }
+  | {
+      kind: 'map';
+      serverProfileId: string;
+      /**
+       * The target's familyVisible the user SAW when confirming (ADR-020 §16
+       * round 8, CWE-200 mitigation; CodeRabbit Major PR #55): the mapping
+       * transaction re-checks it against the live row - a visibility change
+       * since the confirmation requires a fresh one.
+       */
+      targetFamilyVisible: boolean;
+    }
   /**
    * The user renames: the creation op is replaced by a new one under the new
    * name (§16c); the local profile UUID is kept (F1).
    */
   | { kind: 'rename'; newName: string };
 
-export interface ReconciliationResult {
-  kind: 'map' | 'rename';
-  /** map: the surviving server UUID. rename: the local UUID (unchanged). */
-  effectiveProfileId: string;
-  /** Ops removed locally as part of the explicit decision. */
-  droppedOpIds: string[];
-  /** Ops re-attached/stamped and ready to push. */
-  rekeyedOpIds: string[];
-}
+export type ReconciliationResult =
+  | {
+      status: 'resolved';
+      kind: 'map' | 'rename';
+      /** map: the surviving server UUID. rename: the local UUID (unchanged). */
+      effectiveProfileId: string;
+      /** Ops removed locally as part of the explicit decision. */
+      droppedOpIds: string[];
+      /** Ops re-attached/stamped and ready to push. */
+      rekeyedOpIds: string[];
+    }
+  /**
+   * The map target's familyVisible changed since the user's confirmation
+   * (CodeRabbit Major PR #55): nothing moved and the pending decision is IN
+   * PLACE - the UI must show the target's current visibility and ask again.
+   */
+  | {
+      status: 'confirmation-required';
+      kind: 'map';
+      targetProfileId: string;
+      /** The target's LIVE familyVisible (changed since the confirmation). */
+      targetFamilyVisible: boolean;
+    };
 
 /** Profile-scoped entities whose IDB key starts with the profileId. */
 const COMPOSITE_PROFILE_STORES: readonly string[] = [
@@ -203,6 +227,92 @@ async function readProfileRow(
 }
 
 /**
+ * True when two pending-reconciliation snapshots are identical on EVERY
+ * field (Greptile P1 / CodeRabbit Major, PR #55): a concurrent resolve that
+ * consumed or REPLACED the pending record must be detected inside the write
+ * transaction, so only one decision can ever take effect.
+ */
+function pendingMatches(
+  a: PendingReconciliation | undefined,
+  b: PendingReconciliation | undefined,
+): boolean {
+  if (a === undefined || b === undefined) {
+    return a === undefined && b === undefined;
+  }
+  return (
+    a.opId === b.opId &&
+    a.localProfileId === b.localProfileId &&
+    a.localName === b.localName &&
+    a.rejectedAt === b.rejectedAt
+  );
+}
+
+/** Reads the pending reconciliation INSIDE an open transaction (E). */
+function readPendingInTx(tx: IDBTransaction): Promise<PendingReconciliation | undefined> {
+  const request = tx.objectStore('meta').get(PENDING_RECONCILIATION_META_KEY);
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => {
+      const value = (request.result as { key: string; value: unknown } | undefined)?.value;
+      resolve(
+        typeof value === 'object' && value !== null
+          ? (value as PendingReconciliation)
+          : undefined,
+      );
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/**
+ * Runs `body` inside ONE readwrite transaction and guarantees atomicity on
+ * failure (Greptile P1 / CodeRabbit Major, PR #55): a throw AFTER writes were
+ * queued must never let the transaction commit partially - abort it, wait for
+ * the rollback to settle, then rethrow the original error. The settlement
+ * watcher is armed ONCE at transaction start: done()-style handlers re-armed
+ * on an already-settled transaction would never fire (the events are gone),
+ * so the abort path must not call done() a second time.
+ */
+async function inWriteTransaction<T>(
+  store: UserDataStore,
+  stores: readonly string[],
+  body: (tx: IDBTransaction) => Promise<T>,
+): Promise<T> {
+  const db = store.database;
+  const tx = db.db.transaction(stores as string[], 'readwrite');
+  const settled = new Promise<void>((resolve) => {
+    tx.addEventListener('complete', () => resolve(), { once: true });
+    tx.addEventListener('abort', () => resolve(), { once: true });
+    tx.addEventListener('error', () => resolve(), { once: true });
+  });
+  try {
+    const result = await body(tx);
+    await done(tx);
+    return result;
+  } catch (error) {
+    try {
+      tx.abort();
+    } catch {
+      // Already settled (errored or completed): nothing left to abort.
+    }
+    await settled; // the rollback is complete before the error surfaces
+    throw error;
+  }
+}
+
+/**
+ * Internal (I): the map target's familyVisible changed between the user's
+ * confirmation and the mapping transaction. NOT a UserDataError - the caller
+ * translates it into a `confirmation-required` result: data and pending stay
+ * in place (ADR-020 §16 requires confirming the target's visibility).
+ */
+class TargetVisibilityChanged extends Error {
+  constructor(readonly target: Profile) {
+    super('reconciliation target familyVisible changed since confirmation');
+    this.name = 'TargetVisibilityChanged';
+  }
+}
+
+/**
  * Resolves a pending default-profile reconciliation with an explicit user
  * decision (ADR-020 §16). The MAP path re-keys the local data onto the
  * server profile ATOMICALLY (one IDB transaction over every affected store,
@@ -211,6 +321,11 @@ async function readProfileRow(
  * D6.2a/F1: never SILENTLY), the local profile row and the meta pointers.
  *
  * Validation happens BEFORE any write: a failed validation changes nothing.
+ * The pending decision is RE-READ inside every write transaction and
+ * compared field-by-field (RECONCILIATION_STALE): only the decision matching
+ * the CURRENT pending record can take effect. A map target whose
+ * familyVisible changed since the user's confirmation yields
+ * `confirmation-required` instead of moving anything.
  */
 export async function resolveReconciliation(
   store: UserDataStore,
@@ -259,62 +374,82 @@ export async function resolveReconciliation(
 
     const now = Date.now();
     const updated: Profile = { ...localRow, name: trimmed, updatedAt: now };
-    const db = store.database;
-    const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
+    // nextOpId() is SYNCHRONOUS (a counter): draw the fresh op id BEFORE the
+    // write transaction opens, so the tx body never depends on store state
+    // that could change mid-flight.
+    const newOpId = store.nextOpId();
 
-    // 1. The local profile row is renamed in place (UUID unchanged - F1).
-    tx.objectStore('profiles').put(updated);
-
-    // 2. The held creation-op AND any stale profile-update ops under the
-    //    local UUID are removed: they carry the old name and must not
-    //    re-push it after the rename. Audit trail (D6.2a/F1).
-    const outbox = tx.objectStore('outbox');
-    const ops = await getAllRows<OutboxOp>(outbox);
     const droppedOpIds: string[] = [];
-    const auditEntries: RejectedLogEntry[] = [];
-    for (const op of ops) {
-      if (op.entity === 'profile' && op.entityKey === localProfileId) {
-        outbox.delete(op.opId);
-        droppedOpIds.push(op.opId);
-        auditEntries.push({
-          opId: op.opId,
-          entity: 'profile',
-          entityKey: op.entityKey,
-          code: 'RECONCILED_RENAMED',
-          at: now,
-        });
+    await inWriteTransaction(store, ['profiles', 'outbox', 'meta'], async (tx) => {
+      // E: re-read the pending reconciliation INSIDE the write transaction
+      // (raw request on the same tx, NOT a nested store call): a concurrent
+      // resolve that consumed or REPLACED the pending record makes this
+      // decision stale - abort before any mutation.
+      const livePending = await readPendingInTx(tx);
+      if (!pendingMatches(livePending, pending)) {
+        throw new UserDataError(
+          'RECONCILIATION_STALE',
+          'the pending reconciliation changed while the decision was being applied',
+        );
       }
-    }
 
-    // 3. The fresh creation op under the LOCAL UUID with the new name
-    //    (queue order via the existing stampQueueOrders pattern).
-    const newOp: OutboxOp = {
-      opId: store.nextOpId(),
-      entity: 'profile',
-      entityKey: localProfileId,
-      fields: { ...updated },
-      createdAt: now,
-    };
-    putOpWithQueueOrder(tx, newOp);
+      // 1. The local profile row is renamed in place (UUID unchanged - F1).
+      tx.objectStore('profiles').put(updated);
 
-    // 4. The pending reconciliation is consumed; audit trail inside the
-    //    SAME transaction (bounded, newest first).
-    tx.objectStore('meta').delete(PENDING_RECONCILIATION_META_KEY);
-    await appendAuditTrail(tx, auditEntries.reverse());
-    await done(tx);
+      // 2. The held creation-op AND any stale profile-update ops under the
+      //    local UUID are removed: they carry the old name and must not
+      //    re-push it after the rename. Audit trail (D6.2a/F1).
+      const outbox = tx.objectStore('outbox');
+      const ops = await getAllRows<OutboxOp>(outbox);
+      const auditEntries: RejectedLogEntry[] = [];
+      for (const op of ops) {
+        if (op.entity === 'profile' && op.entityKey === localProfileId) {
+          outbox.delete(op.opId);
+          droppedOpIds.push(op.opId);
+          auditEntries.push({
+            opId: op.opId,
+            entity: 'profile',
+            entityKey: op.entityKey,
+            code: 'RECONCILED_RENAMED',
+            at: now,
+          });
+        }
+      }
+
+      // 3. The fresh creation op under the LOCAL UUID with the new name
+      //    (queue order via the existing stampQueueOrders pattern).
+      const newOp: OutboxOp = {
+        opId: newOpId,
+        entity: 'profile',
+        entityKey: localProfileId,
+        fields: { ...updated },
+        createdAt: now,
+      };
+      putOpWithQueueOrder(tx, newOp);
+
+      // 4. The pending reconciliation is consumed; audit trail inside the
+      //    SAME transaction (bounded, newest first).
+      tx.objectStore('meta').delete(PENDING_RECONCILIATION_META_KEY);
+      await appendAuditTrail(tx, auditEntries.reverse());
+    });
 
     return {
+      status: 'resolved',
       kind: 'rename',
       effectiveProfileId: localProfileId,
       droppedOpIds,
-      rekeyedOpIds: [newOp.opId],
+      rekeyedOpIds: [newOpId],
     };
   }
 
   const localProfileId = pending.localProfileId;
   const serverProfileId = decision.serverProfileId;
+  const confirmedFamilyVisible = decision.targetFamilyVisible;
 
-  // 1. Validate the target (read-only; nothing changes on failure).
+  // 1. Validate the target (read-only fast-fail; nothing changes on failure).
+  //    The mapping transaction RE-READS the row and re-validates it inside
+  //    its own snapshot (G): a target deleted, tombstoned or epoch-stripped
+  //    between the two reads must not slip the mapping through.
   const target = await readProfileRow(store, serverProfileId);
   if (target === undefined || target.deleted === true) {
     throw new UserDataError('PROFILE_NOT_FOUND', 'reconciliation target profile not found');
@@ -328,132 +463,227 @@ export async function resolveReconciliation(
   if (serverProfileId === localProfileId) {
     throw new UserDataError('INVALID_INPUT', 'reconciliation target is the local profile');
   }
-  const targetEpoch = target.dataEpoch;
 
-  // 2-5. Atomic re-key across every affected store.
-  const db = store.database;
-  const tx = db.db.transaction(
-    [
-      ...COMPOSITE_PROFILE_STORES,
-      ...SCALAR_KEY_PROFILE_STORES,
-      'outbox',
-      'profiles',
-      'meta',
-    ],
-    'readwrite',
-  );
-
-  // 2a. Composite-key records: re-key under the server UUID; on a key
-  // conflict the server-delivered row (already under the server key) wins
-  // and the local duplicate is dropped (LWW / server is the arbiter).
-  for (const name of COMPOSITE_PROFILE_STORES) {
-    const os = tx.objectStore(name);
-    const [keys, rows] = await Promise.all([getAllKeys(os), getAllRows<Record<string, unknown>>(os)]);
-    for (let i = 0; i < keys.length; i += 1) {
-      const key = keys[i];
-      const row = rows[i];
-      if (key === undefined || row === undefined) {
-        continue;
-      }
-      const parts = Array.isArray(key) ? key : [];
-      if (String(parts[0]) !== localProfileId) {
-        continue;
-      }
-      const newKey = [serverProfileId, ...parts.slice(1)];
-      const existing = await new Promise<unknown>((resolve, reject) => {
-        const req = os.get(newKey as IDBValidKey);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-      if (existing !== undefined) {
-        os.delete(key); // server version wins; local duplicate dropped
-      } else {
-        // In-line key: the new key is derived from the value's keyPath fields
-        // (the row carries them all; profileId is the replaced part).
-        os.put({ ...row, profileId: serverProfileId });
-        os.delete(key);
-      }
-    }
-  }
-
-  // 2b. Scalar-key records (history/listId): update the profileId field only.
-  for (const name of SCALAR_KEY_PROFILE_STORES) {
-    const os = tx.objectStore(name);
-    const rows = await getAllRows<Record<string, unknown>>(os);
-    for (const row of rows) {
-      if (row['profileId'] === localProfileId) {
-        os.put({ ...row, profileId: serverProfileId });
-      }
-    }
-  }
-
-  // 3. Outbox: drop the held creation-op and the profile-update ops (audit
-  // trail, D6.2a/F1); re-attach the remaining profile-scoped ops; stamp the
-  // epoch-less progress/history placeholders (§16 round 15).
-  const outbox = tx.objectStore('outbox');
-  const ops = await getAllRows<OutboxOp>(outbox);
+  // 2-5. Atomic re-key across every affected store: ONE transaction, aborted
+  // as a whole on ANY throw (inWriteTransaction) - records, outbox ops, the
+  // local profile row and the meta pointers move together or not at all.
   const droppedOpIds: string[] = [];
   const rekeyedOpIds: string[] = [];
-  const auditEntries: RejectedLogEntry[] = [];
   const at = Date.now();
-  for (const op of ops) {
-    if (op.entity === 'profile') {
-      if (op.opId === pending.opId || op.entityKey === localProfileId) {
-        // The server profile is the authority for its own fields (§16 round
-        // 7): the explicit decision removes the local creation/update ops.
-        outbox.delete(op.opId);
-        droppedOpIds.push(op.opId);
-        auditEntries.push({
-          opId: op.opId,
-          entity: 'profile',
-          entityKey: op.entityKey,
-          code: 'RECONCILED_MAPPED',
-          at,
+  try {
+    await inWriteTransaction(
+      store,
+      [...COMPOSITE_PROFILE_STORES, ...SCALAR_KEY_PROFILE_STORES, 'outbox', 'profiles', 'meta'],
+      async (tx) => {
+        // E: re-read the pending reconciliation INSIDE the write transaction
+        // (raw request on the same tx, NOT a nested store call): a concurrent
+        // resolve that consumed or REPLACED the pending record makes this
+        // decision stale - abort before any mutation.
+        const livePending = await readPendingInTx(tx);
+        if (!pendingMatches(livePending, pending)) {
+          throw new UserDataError(
+            'RECONCILIATION_STALE',
+            'the pending reconciliation changed while the decision was being applied',
+          );
+        }
+
+        // G: the target row is re-read inside the transaction and re-validated
+        // against the transaction's snapshot; stamping below uses the LIVE
+        // epoch from this row (never the pre-tx read).
+        const targetRequest = tx.objectStore('profiles').get(serverProfileId);
+        const liveTarget = await new Promise<Profile | undefined>((resolve, reject) => {
+          targetRequest.onsuccess = () => resolve(targetRequest.result as Profile | undefined);
+          targetRequest.onerror = () => reject(targetRequest.error);
         });
-      }
-      continue;
+        if (liveTarget === undefined || liveTarget.deleted === true) {
+          throw new UserDataError('PROFILE_NOT_FOUND', 'reconciliation target profile not found');
+        }
+        if (typeof liveTarget.dataEpoch !== 'string') {
+          throw new UserDataError(
+            'INVALID_INPUT',
+            'reconciliation target has no confirmed dataEpoch',
+          );
+        }
+        // I: the target's familyVisible must STILL be what the user saw when
+        // confirming (ADR-020 §16 round 8, CWE-200): a change since the
+        // confirmation requires a fresh one - abort and report
+        // confirmation-required with the LIVE value.
+        if (liveTarget.familyVisible !== confirmedFamilyVisible) {
+          throw new TargetVisibilityChanged(liveTarget);
+        }
+        const targetEpoch = liveTarget.dataEpoch;
+
+        // 2a. Composite-key records: re-key under the server UUID; on a key
+        // conflict the server-delivered row (already under the server key)
+        // wins and the local duplicate is dropped (LWW / server is the
+        // arbiter). The lost IDB keys are recorded per store (H): dependent
+        // outbox ops must be DROPPED, not re-keyed - a pure existence check
+        // in step 3 would be wrong because re-keyed rows also exist under
+        // the server key.
+        const lostByEntity = new Map<string, Set<string>>();
+        for (const name of COMPOSITE_PROFILE_STORES) {
+          const os = tx.objectStore(name);
+          const [keys, rows] = await Promise.all([
+            getAllKeys(os),
+            getAllRows<Record<string, unknown>>(os),
+          ]);
+          for (let i = 0; i < keys.length; i += 1) {
+            const key = keys[i];
+            const row = rows[i];
+            if (key === undefined || row === undefined) {
+              continue;
+            }
+            const parts = Array.isArray(key) ? key : [];
+            if (String(parts[0]) !== localProfileId) {
+              continue;
+            }
+            const newKey = [serverProfileId, ...parts.slice(1)];
+            const existing = await new Promise<unknown>((resolve, reject) => {
+              const req = os.get(newKey as IDBValidKey);
+              req.onsuccess = () => resolve(req.result);
+              req.onerror = () => reject(req.error);
+            });
+            if (existing !== undefined) {
+              // The schema keyPath order matches compositeKey()'s parts
+              // order, so JSON.stringify(key) === the entityKey of the op
+              // that produced this row (group H correlation).
+              let lost = lostByEntity.get(name);
+              if (lost === undefined) {
+                lost = new Set();
+                lostByEntity.set(name, lost);
+              }
+              lost.add(JSON.stringify(key));
+              os.delete(key); // server version wins; local duplicate dropped
+            } else {
+              // In-line key: the new key is derived from the value's keyPath
+              // fields (the row carries them all; profileId is the replaced
+              // part).
+              os.put({ ...row, profileId: serverProfileId });
+              os.delete(key);
+            }
+          }
+        }
+
+        // 2b. Scalar-key records (history/listId): update the profileId field
+        // only (their record keys carry no profileId; nothing is lost).
+        for (const name of SCALAR_KEY_PROFILE_STORES) {
+          const os = tx.objectStore(name);
+          const rows = await getAllRows<Record<string, unknown>>(os);
+          for (const row of rows) {
+            if (row['profileId'] === localProfileId) {
+              os.put({ ...row, profileId: serverProfileId });
+            }
+          }
+        }
+
+        // 3. Outbox: drop the held creation-op and the profile-update ops
+        // (audit trail, D6.2a/F1); drop ops whose row was LOST to a
+        // server-delivered duplicate (H); re-attach the remaining
+        // profile-scoped ops; stamp the epoch-less progress/history
+        // placeholders (§16 round 15).
+        const outbox = tx.objectStore('outbox');
+        const ops = await getAllRows<OutboxOp>(outbox);
+        const auditEntries: RejectedLogEntry[] = [];
+        for (const op of ops) {
+          if (op.entity === 'profile') {
+            if (op.opId === pending.opId || op.entityKey === localProfileId) {
+              // The server profile is the authority for its own fields (§16
+              // round 7): the explicit decision removes the local
+              // creation/update ops.
+              outbox.delete(op.opId);
+              droppedOpIds.push(op.opId);
+              auditEntries.push({
+                opId: op.opId,
+                entity: 'profile',
+                entityKey: op.entityKey,
+                code: 'RECONCILED_MAPPED',
+                at,
+              });
+            }
+            continue;
+          }
+          if (op.fields['profileId'] !== localProfileId) {
+            continue; // account-level / list-owned op: untouched
+          }
+          // H: this op's row was replaced by the server-delivered duplicate
+          // (step 2a): re-keying or stamping it would resurrect local data
+          // the explicit decision already discarded. Drop it with its own
+          // audit code (D6.2a/F1: never SILENTLY).
+          const lost = lostByEntity.get(op.entity);
+          if (lost !== undefined && lost.has(op.entityKey)) {
+            outbox.delete(op.opId);
+            droppedOpIds.push(op.opId);
+            auditEntries.push({
+              opId: op.opId,
+              entity: op.entity,
+              entityKey: op.entityKey,
+              code: 'RECONCILED_MAPPED_SERVER_WINS',
+              at,
+            });
+            continue;
+          }
+          let entityKey = op.entityKey;
+          if (COMPOSITE_KEY_ENTITIES.includes(op.entity)) {
+            // A malformed composite entityKey throws HERE, inside the
+            // transaction: the whole mapping aborts (F) - nothing moves and
+            // the pending decision stays in place for a corrected retry.
+            const parts = JSON.parse(op.entityKey) as unknown[];
+            parts[0] = serverProfileId;
+            entityKey = JSON.stringify(parts);
+          }
+          const updated: OutboxOp = {
+            ...op,
+            entityKey,
+            fields: { ...op.fields, profileId: serverProfileId },
+          };
+          if (
+            op.profileDataEpoch === undefined &&
+            (op.entity === 'progress' || op.entity === 'history')
+          ) {
+            // Placeholder op: stamp the target's LIVE epoch (G) so the push
+            // queue can send it (epoch-scoped entities never go on the wire
+            // without one).
+            updated.profileDataEpoch = targetEpoch;
+          }
+          outbox.put(updated);
+          rekeyedOpIds.push(op.opId);
+        }
+
+        // Audit trail: bounded rejection log, newest first (logRejection
+        // semantics, inside the SAME transaction to keep the decision
+        // atomic).
+        await appendAuditTrail(tx, auditEntries.reverse());
+
+        // 4. The local default-profile row is removed (the local UUID is
+        // discarded - D2.2/F1; the row never synced, no tombstone needed).
+        tx.objectStore('profiles').delete(localProfileId);
+
+        // 5. Meta: active + default profile point at the server profile; the
+        // pending reconciliation is consumed.
+        const meta = tx.objectStore('meta');
+        meta.put({ key: ACTIVE_PROFILE_META_KEY, value: serverProfileId });
+        meta.put({ key: DEFAULT_PROFILE_META_KEY, value: serverProfileId });
+        meta.delete(PENDING_RECONCILIATION_META_KEY);
+      },
+    );
+  } catch (error) {
+    // I: translate the visibility-change signal into a confirmation-required
+    // result OUTSIDE the (aborted) transaction: data and the pending decision
+    // are untouched; the UI shows the target's LIVE visibility and asks
+    // again. Every other error propagates after the rollback settled.
+    if (error instanceof TargetVisibilityChanged) {
+      return {
+        status: 'confirmation-required',
+        kind: 'map',
+        targetProfileId: error.target.profileId,
+        targetFamilyVisible: error.target.familyVisible,
+      };
     }
-    if (op.fields['profileId'] !== localProfileId) {
-      continue; // account-level / list-owned op: untouched
-    }
-    let entityKey = op.entityKey;
-    if (COMPOSITE_KEY_ENTITIES.includes(op.entity)) {
-      const parts = JSON.parse(op.entityKey) as unknown[];
-      parts[0] = serverProfileId;
-      entityKey = JSON.stringify(parts);
-    }
-    const updated: OutboxOp = { ...op, entityKey, fields: { ...op.fields, profileId: serverProfileId } };
-    if (
-      op.profileDataEpoch === undefined &&
-      (op.entity === 'progress' || op.entity === 'history')
-    ) {
-      // Placeholder op: stamp the server profile's current epoch so the push
-      // queue can send it (epoch-scoped entities never go on the wire
-      // without one).
-      updated.profileDataEpoch = targetEpoch;
-    }
-    outbox.put(updated);
-    rekeyedOpIds.push(op.opId);
+    throw error;
   }
 
-  // Audit trail: bounded rejection log, newest first (logRejection semantics,
-  // inside the SAME transaction to keep the decision atomic).
-  await appendAuditTrail(tx, auditEntries.reverse());
-
-  // 4. The local default-profile row is removed (the local UUID is
-  // discarded - D2.2/F1; the row never synced, no tombstone needed).
-  tx.objectStore('profiles').delete(localProfileId);
-
-  // 5. Meta: active + default profile point at the server profile; the
-  // pending reconciliation is consumed.
-  const meta = tx.objectStore('meta');
-  meta.put({ key: ACTIVE_PROFILE_META_KEY, value: serverProfileId });
-  meta.put({ key: DEFAULT_PROFILE_META_KEY, value: serverProfileId });
-  meta.delete(PENDING_RECONCILIATION_META_KEY);
-
-  await done(tx);
-
   return {
+    status: 'resolved',
     kind: 'map',
     effectiveProfileId: serverProfileId,
     droppedOpIds,

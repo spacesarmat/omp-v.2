@@ -10,6 +10,7 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { getReconciliationContext, resolveReconciliation } from './reconcile.js';
+import type { ReconciliationResult } from './reconcile.js';
 import { createProfile, ensureFirstProfile, getActiveProfileId, listProfiles } from './profiles.js';
 import { UserDataStore } from './store.js';
 import { pushPending } from './sync/pushQueue.js';
@@ -54,6 +55,16 @@ async function putProfile(store: UserDataStore, profile: Profile): Promise<void>
   const tx = store.database.db.transaction('profiles', 'readwrite');
   tx.objectStore('profiles').put(profile);
   await txDone(tx);
+}
+
+/** Narrows a ReconciliationResult to the resolved branch (test helper). */
+function resolved(
+  result: ReconciliationResult,
+): Extract<ReconciliationResult, { status: 'resolved' }> {
+  if (result.status !== 'resolved') {
+    throw new Error(`expected a resolved result, got: ${JSON.stringify(result)}`);
+  }
+  return result;
 }
 
 describe('getReconciliationContext (ADR-030 D2.3, phase 1 Task 5)', () => {
@@ -319,7 +330,13 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
   it('full matrix: records re-keyed/updated, ops dropped/rekeyed/stamped, meta repointed, pending cleared', async () => {
     const { store } = await seedMatrix();
 
-    const result = await resolveReconciliation(store, { kind: 'map', serverProfileId: SRV_ID });
+    const result = resolved(
+      await resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+    );
 
     expect(result.kind).toBe('map');
     expect(result.effectiveProfileId).toBe(SRV_ID);
@@ -396,12 +413,49 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
     // Server already delivered the same logical progress row (pull).
     await putRow(store, 'progress', progressRow(SRV_ID, 999));
 
-    await resolveReconciliation(store, { kind: 'map', serverProfileId: SRV_ID });
+    const result = resolved(
+      await resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+    );
 
     const progress = await readEntries<Progress>(store, 'progress');
     expect(progress).toHaveLength(1);
     expect(progress[0]![0]).toEqual([SRV_ID, 'movie', 550, 0, 0]);
     expect(progress[0]![1].positionMs).toBe(999); // server version kept (LWW / server is arbiter)
+
+    // Group H (PR #55): the op whose row was LOST to the server duplicate is
+    // dropped with its own audit code - NOT re-keyed/stamped (that would
+    // resurrect local data the decision discarded, and a pure existence check
+    // in the outbox loop cannot see it: re-keyed rows exist under the server
+    // key too).
+    expect(result.droppedOpIds).toContain('op-2');
+    expect(result.rekeyedOpIds).not.toContain('op-2');
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops.some(([, op]) => op.opId === 'op-2')).toBe(false);
+    const log = await store.listRejectedLog();
+    expect(log.find((e) => e.opId === 'op-2')?.code).toBe('RECONCILED_MAPPED_SERVER_WINS');
+
+    // The next push sends only the server-won value: no progress op for the
+    // duplicate row goes on the wire.
+    const pushCalls: PushRequest[] = [];
+    const api: SyncApi = {
+      push: (req) => {
+        pushCalls.push(req);
+        return Promise.resolve<PushResponse>({
+          results: req.ops.map((op) => ({ opId: op.opId, status: 'applied', seq: 1 })),
+          cursor: 1,
+        });
+      },
+      pull: () => Promise.reject(new Error('not needed')),
+      bootstrap: () => Promise.reject(new Error('not needed')),
+    };
+    const outcome = await pushPending({ store, api, deviceId: 'dev-1' });
+    expect(outcome.applied).not.toContain('op-2');
+    const sentKeys = pushCalls[0]!.ops.map((op) => op.entityKey);
+    expect(sentKeys).not.toContain(compositeKey([SRV_ID, 'movie', 550, 0, 0]));
   });
 
   it('stamping unblocks the push: the stamped op goes on the wire under the server UUID', async () => {
@@ -419,7 +473,11 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
       bootstrap: () => Promise.reject(new Error('not needed')),
     };
 
-    await resolveReconciliation(store, { kind: 'map', serverProfileId: SRV_ID });
+    await resolveReconciliation(store, {
+      kind: 'map',
+      serverProfileId: SRV_ID,
+      targetFamilyVisible: true,
+    });
     const outcome = await pushPending({ store, api, deviceId: 'dev-1' });
 
     // Everything except the dropped creation/update ops goes on the wire;
@@ -447,14 +505,22 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
     const empty = new UserDataStore({ factory: new IDBFactory() });
     await empty.init('acc1');
     await expectCode(
-      resolveReconciliation(empty, { kind: 'map', serverProfileId: SRV_ID }),
+      resolveReconciliation(empty, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
       'RECONCILIATION_NOT_PENDING',
     );
 
     // Missing target.
     const missing = await seedMatrix();
     await expectCode(
-      resolveReconciliation(missing.store, { kind: 'map', serverProfileId: 'nope' }),
+      resolveReconciliation(missing.store, {
+        kind: 'map',
+        serverProfileId: 'nope',
+        targetFamilyVisible: true,
+      }),
       'PROFILE_NOT_FOUND',
     );
 
@@ -462,7 +528,11 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
     const deleted = await seedMatrix();
     await putRow(deleted.store, 'profiles', { ...serverProfileRow(), deleted: true });
     await expectCode(
-      resolveReconciliation(deleted.store, { kind: 'map', serverProfileId: SRV_ID }),
+      resolveReconciliation(deleted.store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
       'PROFILE_NOT_FOUND',
     );
 
@@ -470,14 +540,22 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
     const noEpoch = await seedMatrix();
     await putRow(noEpoch.store, 'profiles', { ...serverProfileRow(), dataEpoch: undefined });
     await expectCode(
-      resolveReconciliation(noEpoch.store, { kind: 'map', serverProfileId: SRV_ID }),
+      resolveReconciliation(noEpoch.store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
       'INVALID_INPUT',
     );
 
     // Target == local profile.
     const self = await seedMatrix();
     await expectCode(
-      resolveReconciliation(self.store, { kind: 'map', serverProfileId: LOCAL_ID }),
+      resolveReconciliation(self.store, {
+        kind: 'map',
+        serverProfileId: LOCAL_ID,
+        targetFamilyVisible: true,
+      }),
       'INVALID_INPUT',
     );
 
@@ -540,10 +618,13 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
     expect(typeof ctx?.nameCandidate?.dataEpoch).toBe('string');
 
     // Explicit user decision: map the local data onto B's profile.
-    const result = await resolveReconciliation(storeA, {
-      kind: 'map',
-      serverProfileId: bProfile.profileId,
-    });
+    const result = resolved(
+      await resolveReconciliation(storeA, {
+        kind: 'map',
+        serverProfileId: bProfile.profileId,
+        targetFamilyVisible: true, // B's profile is adult-kind => familyVisible
+      }),
+    );
     expect(result.effectiveProfileId).toBe(bProfile.profileId);
     expect(result.droppedOpIds).toEqual([heldOpId]);
 
@@ -644,12 +725,15 @@ describe('resolveReconciliation rename (ADR-020 §16c, phase 1 Task 7)', () => {
   it('happy: row renamed, old op replaced by a fresh v4 creation op, pending cleared', async () => {
     const { store, localProfileId, heldOpId } = await seedRename();
 
-    const result = await resolveReconciliation(store, {
-      kind: 'rename',
-      newName: 'Мой профиль 2',
-    });
+    const result = resolved(
+      await resolveReconciliation(store, {
+        kind: 'rename',
+        newName: 'Мой профиль 2',
+      }),
+    );
 
     expect(result.kind).toBe('rename');
+    expect(result.status).toBe('resolved');
     expect(result.effectiveProfileId).toBe(localProfileId);
     expect(result.droppedOpIds).toEqual([heldOpId]);
 
@@ -682,10 +766,12 @@ describe('resolveReconciliation rename (ADR-020 §16c, phase 1 Task 7)', () => {
   it('stale profile-update ops under the local UUID are replaced too', async () => {
     const { store, heldOpId } = await seedRename({ withUpdateOp: true });
 
-    const result = await resolveReconciliation(store, {
-      kind: 'rename',
-      newName: 'Новое имя',
-    });
+    const result = resolved(
+      await resolveReconciliation(store, {
+        kind: 'rename',
+        newName: 'Новое имя',
+      }),
+    );
 
     // Only the fresh creation op remains: the stale update op (old name)
     // must NOT survive and re-push the old name after the rename.
@@ -708,10 +794,12 @@ describe('resolveReconciliation rename (ADR-020 §16c, phase 1 Task 7)', () => {
       bootstrap: () => server.bootstrap(),
     };
 
-    const result = await resolveReconciliation(store, {
-      kind: 'rename',
-      newName: 'Мой профиль 2',
-    });
+    const result = resolved(
+      await resolveReconciliation(store, {
+        kind: 'rename',
+        newName: 'Мой профиль 2',
+      }),
+    );
     const pushed = await pushPending({ store, api: apiA, deviceId: 'dev-a' });
     expect(pushed.applied).toEqual([result.rekeyedOpIds[0]]);
 
@@ -764,5 +852,174 @@ describe('resolveReconciliation rename (ADR-020 §16c, phase 1 Task 7)', () => {
       resolveReconciliation(empty, { kind: 'rename', newName: 'Ок' }),
       'RECONCILIATION_NOT_PENDING',
     );
+  });
+});
+
+// ---------- resolveReconciliation: atomicity & stale-decision guards ----------
+// (Greptile P1 «not safe to merge» + CodeRabbit Majors, PR #55: the pending
+// decision is re-checked inside the write transaction, every throw aborts the
+// whole transaction, and a target visibility change requires a fresh confirm.)
+
+describe('resolveReconciliation atomicity guards (PR #55 review fixes)', () => {
+  it('map: pending REPLACED while the decision is in flight -> RECONCILIATION_STALE, nothing moved', async () => {
+    const { store, pending } = await seedMatrix();
+    const replacement: PendingReconciliation = { ...pending, rejectedAt: 2000 };
+
+    // Start the resolve WITHOUT awaiting: it suspends at its first read of
+    // the pending record. Replacing the pending mid-flight must be caught by
+    // the in-transaction re-check - the stale decision may not mutate anything.
+    const inflight = resolveReconciliation(store, {
+      kind: 'map',
+      serverProfileId: SRV_ID,
+      targetFamilyVisible: true,
+    });
+    inflight.catch(() => undefined); // attach early: no unhandled-rejection window
+    await store.setPendingReconciliation(replacement);
+    await expectCode(inflight, 'RECONCILIATION_STALE');
+
+    // Nothing moved; the REPLACEMENT pending is intact.
+    expect(await store.getPendingReconciliation()).toEqual(replacement);
+    const progress = await readEntries<Progress>(store, 'progress');
+    expect(progress[0]![0]).toEqual([LOCAL_ID, 'movie', 550, 0, 0]);
+    const profiles = await readEntries<Profile>(store, 'profiles');
+    expect(profiles.map(([, row]) => row.profileId).sort()).toEqual([LOCAL_ID, SRV_ID]);
+    expect(await getActiveProfileId(store)).toBe(LOCAL_ID);
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops.find(([, op]) => op.opId === 'op-1')?.[1].hold).toBe('reconciliation');
+  });
+
+  it('rename: pending REPLACED while the decision is in flight -> RECONCILIATION_STALE, row not renamed', async () => {
+    const { store, localProfileId, heldOpId } = await seedRename();
+    const replacement: PendingReconciliation = {
+      opId: heldOpId,
+      localProfileId,
+      localName: 'Мой профиль',
+      rejectedAt: 2000,
+    };
+
+    const inflight = resolveReconciliation(store, { kind: 'rename', newName: 'Новое имя' });
+    inflight.catch(() => undefined);
+    await store.setPendingReconciliation(replacement);
+    await expectCode(inflight, 'RECONCILIATION_STALE');
+
+    const rows = await readEntries<Profile>(store, 'profiles');
+    expect(rows.find(([, row]) => row.profileId === localProfileId)![1].name).toBe('Мой профиль');
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops.find(([, op]) => op.opId === heldOpId)![1].hold).toBe('reconciliation');
+    expect(await store.getPendingReconciliation()).toEqual(replacement);
+  });
+
+  it('a second resolve after a successful one -> RECONCILIATION_NOT_PENDING (pending consumed)', async () => {
+    const { store } = await seedMatrix();
+    resolved(
+      await resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+    );
+    await expectCode(
+      resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+      'RECONCILIATION_NOT_PENDING',
+    );
+  });
+
+  it('malformed composite entityKey -> transaction aborted as a whole, nothing moved, pending intact', async () => {
+    const { store, pending } = await seedMatrix();
+    // A corrupt op: composite entity but an entityKey that is not JSON. The
+    // mapping must abort AS A WHOLE (no partial re-key of records/ops/meta),
+    // not commit half the decision.
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: 'NOT-JSON',
+      fields: progressRow(LOCAL_ID, 42),
+    });
+
+    let thrown: unknown;
+    try {
+      await resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(SyntaxError);
+
+    // Nothing moved: records still under the local key, ops untouched,
+    // pending intact, meta pointers unchanged.
+    expect(await store.getPendingReconciliation()).toEqual(pending);
+    const progress = await readEntries<Progress>(store, 'progress');
+    expect(progress[0]![0]).toEqual([LOCAL_ID, 'movie', 550, 0, 0]);
+    expect(await getActiveProfileId(store)).toBe(LOCAL_ID);
+    const ops = await readEntries<OutboxOp>(store, 'outbox');
+    expect(ops.find(([, op]) => op.opId === 'op-2')?.[1].entityKey).toBe(
+      compositeKey([LOCAL_ID, 'movie', 550, 0, 0]),
+    );
+    expect(ops.some(([, op]) => op.entityKey === 'NOT-JSON')).toBe(true);
+    const profiles = await readEntries<Profile>(store, 'profiles');
+    expect(profiles.map(([, row]) => row.profileId).sort()).toEqual([LOCAL_ID, SRV_ID]);
+  });
+
+  it('target tombstoned between the decision and the resolve -> PROFILE_NOT_FOUND, nothing moved', async () => {
+    const { store, pending } = await seedMatrix();
+    // The target is tombstoned (a pull applied the deletion) after the user
+    // queued the decision but before the resolve ran; the in-transaction
+    // re-read is the second line of defense for the same race.
+    await putRow(store, 'profiles', { ...serverProfileRow(), deleted: true });
+
+    await expectCode(
+      resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: true,
+      }),
+      'PROFILE_NOT_FOUND',
+    );
+
+    expect(await store.getPendingReconciliation()).toEqual(pending);
+    const progress = await readEntries<Progress>(store, 'progress');
+    expect(progress[0]![0]).toEqual([LOCAL_ID, 'movie', 550, 0, 0]);
+    expect(await getActiveProfileId(store)).toBe(LOCAL_ID);
+  });
+
+  it('target familyVisible changed since the confirmation -> confirmation-required; fresh confirmation resolves', async () => {
+    const { store, pending } = await seedMatrix();
+    // The user confirmed while the target was familyVisible: true; meanwhile
+    // the target flipped to false (another device / a pull).
+    await putRow(store, 'profiles', { ...serverProfileRow(), familyVisible: false });
+
+    const result = await resolveReconciliation(store, {
+      kind: 'map',
+      serverProfileId: SRV_ID,
+      targetFamilyVisible: true, // what the user SAW at confirmation time
+    });
+    expect(result.status).toBe('confirmation-required');
+    expect(result.kind).toBe('map');
+    if (result.status === 'confirmation-required') {
+      expect(result.targetProfileId).toBe(SRV_ID);
+      expect(result.targetFamilyVisible).toBe(false); // the LIVE value
+    }
+
+    // Nothing moved; the pending decision is IN PLACE for a fresh confirm.
+    expect(await store.getPendingReconciliation()).toEqual(pending);
+    const progress = await readEntries<Progress>(store, 'progress');
+    expect(progress[0]![0]).toEqual([LOCAL_ID, 'movie', 550, 0, 0]);
+    expect(await getActiveProfileId(store)).toBe(LOCAL_ID);
+
+    // The user re-confirms with the LIVE visibility: the mapping resolves.
+    const ok = resolved(
+      await resolveReconciliation(store, {
+        kind: 'map',
+        serverProfileId: SRV_ID,
+        targetFamilyVisible: false,
+      }),
+    );
+    expect(ok.effectiveProfileId).toBe(SRV_ID);
   });
 });

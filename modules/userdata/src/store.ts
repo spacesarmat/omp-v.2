@@ -924,6 +924,40 @@ export class UserDataStore {
   }
 
   /**
+   * Holds a rejected default-profile creation op for reconciliation AND
+   * records the pending decision in ONE transaction (Greptile P1 /
+   * CodeRabbit Major, PR #55): separate writes could strand a held op
+   * without a pending record (later pushes skip it and resolveReconciliation
+   * refuses to run), or record a pending for an op already acked mid-request.
+   * The op is re-checked INSIDE the transaction; a missing op writes neither
+   * record and returns false - the caller reports the hold only after this
+   * commit, so a failed write leaves the op eligible for retry.
+   */
+  async holdForReconciliation(
+    opId: string,
+    pending: PendingReconciliation,
+    lastError: string,
+  ): Promise<boolean> {
+    const db = this.database;
+    const tx = db.db.transaction(['outbox', 'meta'], 'readwrite');
+    const rows = tx.objectStore('outbox');
+    let written = false;
+    const request = rows.get(opId);
+    request.onsuccess = () => {
+      const op = request.result as OutboxOp | undefined;
+      if (op === undefined) {
+        return; // gone (acked concurrently): neither record is written
+      }
+      rows.put({ ...op, hold: 'reconciliation', lastError });
+      tx.objectStore('meta').put({ key: PENDING_RECONCILIATION_META_KEY, value: pending });
+      written = true;
+    };
+    request.onerror = () => tx.abort();
+    await done(tx);
+    return written;
+  }
+
+  /**
    * Explicit user resolution of a durable hold (rule 16): 'discard' removes
    * the op; 'keep' releases the hold and marks the offline value as
    * user-saved so later conflicts are deferred to explicit resolution

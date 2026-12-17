@@ -87,6 +87,51 @@ describe('profiles (task 2.5: profiles and family screen)', () => {
     expect(await readAll(store, 'profiles')).toHaveLength(1);
   });
 
+  // ADR-030 D2.3 (Greptile/CodeRabbit P1/Major, PR #55): the default marker
+  // is written in the SAME tx as the first profile and its creation op.
+  it('stamps the default marker together with the first-profile creation', async () => {
+    const first = await ensureFirstProfile(store);
+    expect(await store.getDefaultProfileId()).toBe(first.profileId);
+  });
+
+  it('a replacement first profile overwrites the stale default marker of a deleted sole profile', async () => {
+    const first = await ensureFirstProfile(store);
+    await deleteProfile(store, first.profileId);
+    // The marker still points at the tombstone (device-local meta survives).
+    expect(await store.getDefaultProfileId()).toBe(first.profileId);
+
+    const replacement = await ensureFirstProfile(store);
+    expect(replacement.profileId).not.toBe(first.profileId);
+    // The creation tx overwrote the stale marker: a PROFILE_NAME_TAKEN
+    // reconciliation now finds the live default instead of dropping the op.
+    expect(await store.getDefaultProfileId()).toBe(replacement.profileId);
+  });
+
+  it('ensureFirstProfile self-heals an undefined marker but never overwrites a marker pointing at another profile', async () => {
+    // Pre-meta-key installation: a live profile row without the marker.
+    const legacyStore = new UserDataStore({ factory });
+    await legacyStore.init('acc1');
+    await putRaw(legacyStore, 'profiles', {
+      profileId: 'legacy-p1',
+      kind: 'adult',
+      name: 'Мой профиль',
+      familyVisible: true,
+      deleted: false,
+      createdAt: 1,
+    });
+    expect(await legacyStore.getDefaultProfileId()).toBeUndefined();
+    const healed = await ensureFirstProfile(legacyStore);
+    expect(healed.profileId).toBe('legacy-p1');
+    expect(await legacyStore.getDefaultProfileId()).toBe('legacy-p1');
+
+    // A marker pointing at ANOTHER live profile is never overwritten.
+    const other = await createProfile(legacyStore, { kind: 'kids', name: 'Kids' });
+    await legacyStore.setDefaultProfileId(other.profileId);
+    const again = await ensureFirstProfile(legacyStore);
+    expect(again.profileId).toBe('legacy-p1');
+    expect(await legacyStore.getDefaultProfileId()).toBe(other.profileId);
+  });
+
   it('creates adult/kids profiles with trimmed 1-40 char names; defaults familyVisible true (adult) / false (kids)', async () => {
     const first = await ensureFirstProfile(store);
     const adult = await createProfile(store, { kind: 'adult', name: '  Взрослый  ' });
