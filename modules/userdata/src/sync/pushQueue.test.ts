@@ -1500,3 +1500,111 @@ describe('push queue DEVICE_UNKNOWN hold (ADR-030 D5.2/F4, phase 1 Task 4)', () 
     expect(sim.totalRevisions()).toBe(1);
   });
 });
+
+describe('push queue NAME_TAKEN reconciliation hold (ADR-030 D2.3/D6.2a, phase 1 Task 5)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+  let sim: SyncServerSim;
+  let now: number;
+  let idCounter: number;
+  const nowFn = (): number => now;
+  const randomId = (): string => `op-${(idCounter += 1)}`;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    now = 1000;
+    idCounter = 0;
+    store = new UserDataStore({ factory, now: nowFn, randomId });
+    await store.init('acc1');
+    sim = new SyncServerSim();
+  });
+
+  function push(): ReturnType<typeof pushPending> {
+    return pushPending({ store, api: sim, deviceId: 'dev-1', now: nowFn });
+  }
+
+  async function seedServerProfile(profileId: string, name: string): Promise<void> {
+    await store.enqueue({
+      entity: 'profile',
+      entityKey: profileId,
+      fields: { profileId, kind: 'adult', name, familyVisible: true, deleted: false, createdAt: 1 },
+    });
+    const outcome = await push();
+    expect(outcome.applied).toEqual([`op-${idCounter}`]);
+  }
+
+  async function enqueueDefaultOp(name: string): Promise<void> {
+    await store.enqueue({
+      entity: 'profile',
+      entityKey: 'p1',
+      fields: { profileId: 'p1', kind: 'adult', name, familyVisible: true, deleted: false, createdAt: 2 },
+    });
+  }
+
+  it('default creation-op rejected PROFILE_NAME_TAKEN -> durable hold + pending reconciliation; never logged as rejected', async () => {
+    // A live server profile already carries the name (case-insensitive).
+    await seedServerProfile('p0', 'Shared');
+    await store.setDefaultProfileId('p1');
+    await enqueueDefaultOp('shared');
+
+    const held = await push();
+
+    expect(held.held).toEqual([{ opId: 'op-2', hold: 'reconciliation' }]);
+    expect(held.rejected).toEqual([]);
+    // F1/D6.2a: the op survives the offline edit - no silent drop.
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+    expect(await store.listRejectedLog()).toEqual([]);
+    expect(await store.getPendingReconciliation()).toEqual({
+      opId: 'op-2',
+      localProfileId: 'p1',
+      localName: 'shared',
+      rejectedAt: 1000,
+    });
+  });
+
+  it('NON-default profile op + PROFILE_NAME_TAKEN -> plain path unchanged (D2.4 regression)', async () => {
+    await seedServerProfile('p0', 'Shared');
+    // defaultProfileId is never set, so p1/p2 ops take the plain path.
+    await store.enqueue({
+      entity: 'profile',
+      entityKey: 'p2',
+      fields: { profileId: 'p2', kind: 'adult', name: 'Shared', familyVisible: true, deleted: false, createdAt: 2 },
+    });
+
+    const outcome = await push();
+
+    expect(outcome.rejected).toEqual([{ opId: 'op-2', code: 'PROFILE_NAME_TAKEN' }]);
+    expect(outcome.held).toEqual([]);
+    expect(await store.listRejectedLog()).toEqual([
+      { opId: 'op-2', entity: 'profile', entityKey: 'p2', code: 'PROFILE_NAME_TAKEN', at: 1000 },
+    ]);
+    expect(await readAll(store, 'outbox')).toHaveLength(0);
+    expect(await store.getPendingReconciliation()).toBeUndefined();
+  });
+
+  it('repeat PROFILE_NAME_TAKEN while pending exists -> pending overwritten, hold kept', async () => {
+    await seedServerProfile('p0', 'Shared');
+    await store.setDefaultProfileId('p1');
+    await enqueueDefaultOp('shared');
+
+    const first = await push();
+    expect(first.held).toEqual([{ opId: 'op-2', hold: 'reconciliation' }]);
+
+    // Manual hold release (the resolve API lands in Tasks 6-7) + a later
+    // rejection: the pending record is overwritten for the SAME op.
+    await store.updateOutboxOp('op-2', { hold: undefined });
+    now = 2000;
+    const second = await push();
+
+    expect(second.held).toEqual([{ opId: 'op-2', hold: 'reconciliation' }]);
+    expect(await store.getPendingReconciliation()).toEqual({
+      opId: 'op-2',
+      localProfileId: 'p1',
+      localName: 'shared',
+      rejectedAt: 2000,
+    });
+    expect(await readAll(store, 'outbox')).toHaveLength(1);
+    // The server never committed the colliding profile.
+    expect(sim.revisionCount('profile', 'p1')).toBe(0);
+  });
+});

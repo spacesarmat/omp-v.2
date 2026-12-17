@@ -29,7 +29,12 @@ export type UserDataErrorCode =
    * so account A's changes can never land in account B's database
    * (CodeRabbit Major security, PR #41).
    */
-  | 'ACCOUNT_REBOUND';
+  | 'ACCOUNT_REBOUND'
+  /**
+   * A reconciliation resolve was requested while no reconciliation is pending
+   * (race or caller error; codes are stable for the UI/telemetry).
+   */
+  | 'RECONCILIATION_NOT_PENDING';
 
 export class UserDataError extends Error {
   readonly code: UserDataErrorCode;

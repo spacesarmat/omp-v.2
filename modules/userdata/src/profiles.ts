@@ -185,12 +185,18 @@ export async function getActiveProfileId(
 export async function ensureFirstProfile(store: UserDataStore): Promise<Profile> {
   const existing = await listProfiles(store);
   const first = existing[0];
-  if (first !== undefined) {
-    return first;
+  const profile =
+    first ??
+    (await createProfileInternal(store, 'adult', FIRST_PROFILE_NAME, {
+      setActive: true,
+    }));
+  // Stamp the device default profile (ADR-030 D2.3): idempotent, self-heals
+  // installations created before the meta key existed. The creation behavior
+  // itself is unchanged (the plain add path, rule 14 / D2.4).
+  if ((await store.getDefaultProfileId()) === undefined) {
+    await store.setDefaultProfileId(profile.profileId);
   }
-  return createProfileInternal(store, 'adult', FIRST_PROFILE_NAME, {
-    setActive: true,
-  });
+  return profile;
 }
 
 /** Creates a personal profile (name trimmed, 1-40 chars, unique, limit 8). */

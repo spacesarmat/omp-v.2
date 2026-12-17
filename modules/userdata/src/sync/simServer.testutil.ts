@@ -89,6 +89,9 @@ const FAMILY_REJECTION = 'PROFILE_FAMILY_READONLY';
 const TOMBSTONED_REJECTION = 'TOMBSTONED';
 const STALE_REVIVAL_REJECTION = 'STALE_REVIVAL';
 const METADATA_MISMATCH_CONFLICT = 'TORRENT_METADATA_MISMATCH';
+/** Case-insensitive profile name uniqueness (the real backend enforces it;
+ * ADR-030 D2.3 reconciliation tests rely on this rejection). */
+const NAME_TAKEN_REJECTION = 'PROFILE_NAME_TAKEN';
 
 /** Entities whose live rows receive cascade tombstones on profile delete. */
 const CASCADE_ENTITIES: ReadonlySet<OutboxEntity> = new Set<OutboxEntity>([
@@ -251,6 +254,31 @@ export class SyncServerSim implements SyncApi {
     // The family screen is virtual: it never stores data (spec «Профили»).
     if (op.fields['profileId'] === FAMILY_PROFILE_ID) {
       return { opId: op.opId, status: 'rejected', code: FAMILY_REJECTION };
+    }
+
+    // Case-insensitive profile name uniqueness (the real backend enforces it;
+    // ADR-030 D2.3): a NON-delete profile op whose name collides with a
+    // DIFFERENT live server profile is rejected. The client holds the
+    // default profile's creation op for explicit reconciliation instead of
+    // dropping it silently.
+    if (op.entity === 'profile' && !(op.deleted ?? op.fields['deleted'] === true)) {
+      const name = String(op.fields['name'] ?? '').toLowerCase();
+      const profileId = String(op.fields['profileId'] ?? op.entityKey);
+      for (const log of this.#logs.values()) {
+        if (log.entity !== 'profile') {
+          continue;
+        }
+        const live = log.revisions[log.revisions.length - 1];
+        if (live === undefined || live.deleted) {
+          continue;
+        }
+        if (String(live.fields['profileId'] ?? '') === profileId) {
+          continue;
+        }
+        if (String(live.fields['name'] ?? '').toLowerCase() === name) {
+          return { opId: op.opId, status: 'rejected', code: NAME_TAKEN_REJECTION };
+        }
+      }
     }
 
     const logKey = this.#logKey(op.entity, op.entityKey);

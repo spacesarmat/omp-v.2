@@ -66,6 +66,7 @@ const PUSH_SCAN_LIMIT = 2 ** 31 - 1;
 const CONSENT_REJECTION = 'PROFILE_VISIBLE_REQUIRES_CONSENT';
 const STALE_EPOCH_REJECTION = 'PROFILE_DATA_STALE_EPOCH';
 const DEVICE_UNKNOWN_REJECTION = 'DEVICE_UNKNOWN';
+const NAME_TAKEN_REJECTION = 'PROFILE_NAME_TAKEN';
 
 export interface PushQueueOptions {
   store: UserDataStore;
@@ -471,6 +472,26 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       await store.updateOutboxOp(op.opId, { hold: 'deviceUnknown', lastError: code });
       outcome.held.push({ opId: op.opId, hold: 'deviceUnknown' });
       continue;
+    }
+    if (code === NAME_TAKEN_REJECTION && op.entity === 'profile') {
+      // ADR-030 D2.3/D6.2a: a name collision on the DEVICE DEFAULT profile
+      // means two devices created "my profile" offline - the local data must
+      // not be silently dropped (F1). Hold the creation op and record the
+      // pending reconciliation for the explicit map/rename resolution
+      // (resolveReconciliation, Tasks 6-7). NON-default profiles keep the
+      // plain rejection path unchanged (D2.4: the app offers renaming).
+      const defaultProfileId = await store.getDefaultProfileId();
+      if (defaultProfileId !== undefined && op.entityKey === defaultProfileId) {
+        await store.updateOutboxOp(op.opId, { hold: 'reconciliation', lastError: code });
+        await store.setPendingReconciliation({
+          opId: op.opId,
+          localProfileId: op.entityKey,
+          localName: typeof op.fields['name'] === 'string' ? op.fields['name'] : '',
+          rejectedAt: nowMs,
+        });
+        outcome.held.push({ opId: op.opId, hold: 'reconciliation' });
+        continue;
+      }
     }
     if (code === STALE_EPOCH_REJECTION) {
       // Rule 16: pre-recovery ops (written before the recovery boundary)

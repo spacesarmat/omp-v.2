@@ -104,7 +104,23 @@ export type OpHold =
   | 'revivalConflict' // revival could not bind to a confirmed tombstone seq
   // DEVICE_UNKNOWN: waits for successful device registration (ADR-030 D5.2/F4);
   // released by UserDataStore.releaseDeviceHold after registration succeeds.
-  | 'deviceUnknown';
+  | 'deviceUnknown'
+  // PROFILE_NAME_TAKEN on the device DEFAULT profile's creation op
+  // (ADR-030 D2.3/D6.2a): waits for the explicit map/rename resolution
+  // (resolveReconciliation, Tasks 6-7) - never silently dropped (F1).
+  | 'reconciliation';
+
+/** Pending reconciliation of the device default profile (ADR-020 §16 / ADR-030 D2.3). */
+export interface PendingReconciliation {
+  /** Id of the held creation-op. */
+  opId: string;
+  /** Local (device-generated) profile UUID. */
+  localProfileId: string;
+  /** Local profile name that collided. */
+  localName: string;
+  /** Epoch-ms when the rejection was recorded. */
+  rejectedAt: number;
+}
 
 /** Durable device sync state (meta store; device-local, never synced). */
 export interface SyncState {

@@ -30,6 +30,7 @@ import {
   type OpHold,
   type OutboxOp,
   type OutboxOpInput,
+  type PendingReconciliation,
   type Profile,
   type Progress,
   type RejectedLogEntry,
@@ -53,6 +54,18 @@ const REJECTED_LOG_META_KEY = 'rejectedLog';
  * the same logical device (ADR-030 D3.4).
  */
 const DEVICE_ID_META_KEY = 'deviceId';
+/**
+ * Id of the device DEFAULT profile (ADR-030 D2.3): device-local meta, never
+ * synced or exported; stamped idempotently by ensureFirstProfile (self-heal
+ * for installations created before the key existed).
+ */
+const DEFAULT_PROFILE_META_KEY = 'defaultProfileId';
+/**
+ * Pending default-profile reconciliation (ADR-030 D2.3/D6.2a): device-local
+ * meta, never synced; set when the default profile's creation op is rejected
+ * PROFILE_NAME_TAKEN, consumed by resolveReconciliation (Tasks 6-7).
+ */
+const PENDING_RECONCILIATION_META_KEY = 'pendingReconciliation';
 /**
  * Profile ids whose deletion (tombstone) or wipe marker (progressHistoryWiped)
  * this device OBSERVED via pull/bootstrap (spec rule 16: «если удаление
@@ -837,6 +850,68 @@ export class UserDataStore {
    */
   async releaseDeviceHold(opId: string): Promise<void> {
     await this.updateOutboxOp(opId, { hold: undefined });
+  }
+
+  // ---------- ADR-030 D2.3: default profile + pending reconciliation (meta, device-local) ----------
+
+  /** Id of the device default profile (meta `defaultProfileId`; never synced). */
+  async getDefaultProfileId(): Promise<string | undefined> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(DEFAULT_PROFILE_META_KEY);
+    const record = await new Promise<{ key: string; value: unknown } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () =>
+          resolve(request.result as { key: string; value: unknown } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    const value = record?.value;
+    return typeof value === 'string' ? value : undefined;
+  }
+
+  /** Stamps the device default profile id (idempotent; ADR-030 D2.3). */
+  async setDefaultProfileId(profileId: string): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put({ key: DEFAULT_PROFILE_META_KEY, value: profileId });
+    await done(tx);
+  }
+
+  /** Pending default-profile reconciliation, or undefined when none (meta, device-local). */
+  async getPendingReconciliation(): Promise<PendingReconciliation | undefined> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readonly');
+    const request = tx.objectStore('meta').get(PENDING_RECONCILIATION_META_KEY);
+    const record = await new Promise<{ key: string; value: unknown } | undefined>(
+      (resolve, reject) => {
+        request.onsuccess = () =>
+          resolve(request.result as { key: string; value: unknown } | undefined);
+        request.onerror = () => reject(request.error);
+      },
+    );
+    await done(tx);
+    const value = record?.value;
+    return typeof value === 'object' && value !== null
+      ? (value as PendingReconciliation)
+      : undefined;
+  }
+
+  /** Records (or overwrites) the pending reconciliation for one op (D6.2a). */
+  async setPendingReconciliation(pending: PendingReconciliation): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put({ key: PENDING_RECONCILIATION_META_KEY, value: pending });
+    await done(tx);
+  }
+
+  /** Clears the pending reconciliation (consumed by resolveReconciliation). */
+  async clearPendingReconciliation(): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').delete(PENDING_RECONCILIATION_META_KEY);
+    await done(tx);
   }
 
   /**
