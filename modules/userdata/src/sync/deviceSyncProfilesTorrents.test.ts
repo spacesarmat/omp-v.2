@@ -530,6 +530,63 @@ describe('profiles/torrents two-device sync simulations (task 3.5)', () => {
     expect(rowA.conflictingMetadata).toBeUndefined();
   });
 
+  it('stale keepLocal ack: a concurrent write advancing the seq conflicts the ack; the diverging snapshot is restored so the user can confirm again', async () => {
+    await upsertTorrent(deviceA.store, { infohash: HEX_A, title: 'Movie', sizeBytes: 100 });
+    expect((await pushA()).applied).toHaveLength(1);
+
+    // B diverges offline -> the server raises the conflict; B confirms
+    // keepLocal (snapshot cleared optimistically, ack bound to the raised
+    // seq).
+    await upsertTorrent(deviceB.store, { infohash: HEX_A, title: 'Movie', sizeBytes: 200 });
+    expect((await pushB()).conflicts).toHaveLength(1);
+    await resolveTorrentMetadataConflict(deviceB.store, HEX_A, 'keepLocal');
+
+    // A's plain write (same metadata, update intent) advances the seq while
+    // B's ack is still queued. The flag is server-owned: the merge must NOT
+    // clear it (real backend never writes metadata_conflict on a merge).
+    await upsertTorrent(deviceA.store, { infohash: HEX_A, title: 'Movie', sizeBytes: 100 });
+    expect((await pushA()).applied).toHaveLength(1);
+
+    // B pushes the ack: stale baseSeq -> rule-3 conflict carrying the
+    // winner's seq. The diverging snapshot is restored from the ack op's
+    // confirmed metadata because the server row still carries the flag
+    // (Greptile P1, PR #52: otherwise a second keepLocal would fail with
+    // INVALID_INPUT - the snapshot was already cleared by the resolve call).
+    const stale = await pushB();
+    expect(stale.conflicts).toHaveLength(1);
+    const rowBAfter = (await readAll<Torrent>(deviceB.store, 'torrents'))[0]!;
+    expect(rowBAfter.sizeBytes).toBe(100); // the server winner applied
+    expect(rowBAfter.metadataConflict).toBe(true);
+    expect(rowBAfter.conflictingMetadata).toEqual({ title: 'Movie', sizeBytes: 200 });
+    // The consumed ack op leaves the outbox; nothing ack-bound remains.
+    expect(
+      (await readAll<OutboxOp>(deviceB.store, 'outbox')).filter(
+        (o) => o.entity === 'torrent' && o.fields['ackMetadataConflict'] === true,
+      ),
+    ).toHaveLength(0);
+
+    // The user confirms again: keepLocal re-binds to the winner's seq.
+    const resolved = await resolveTorrentMetadataConflict(deviceB.store, HEX_A, 'keepLocal');
+    expect(resolved.sizeBytes).toBe(200);
+    expect(resolved.metadataConflict).toBe(false);
+    const ackOp2 = (await readAll<OutboxOp>(deviceB.store, 'outbox')).find(
+      (o) => o.entity === 'torrent' && o.fields['ackMetadataConflict'] === true,
+    )!;
+    expect(ackOp2.baseSeq).toBe(rowBAfter.seq);
+
+    // The fresh ack applies: the confirmed metadata wins, flag cleared.
+    const acked = await pushB();
+    expect(acked.conflicts).toHaveLength(0);
+    expect(acked.applied).toHaveLength(1);
+
+    // A converges via pull: the confirmed metadata, no flag, no snapshot.
+    await pullPending(deviceA.api, deviceA.store);
+    const rowA = (await readAll<Torrent>(deviceA.store, 'torrents'))[0]!;
+    expect(rowA.sizeBytes).toBe(200);
+    expect(rowA.metadataConflict).toBe(false);
+    expect(rowA.conflictingMetadata).toBeUndefined();
+  });
+
   // ---- 8. source refs device-local ----
 
   it('source refs stay device-local: never synced, never in op fields', async () => {

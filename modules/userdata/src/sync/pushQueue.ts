@@ -380,6 +380,16 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       // revision-bound ack op (resolveTorrentMetadataConflict) binds to it.
       // The diverging (attempted) metadata is persisted as
       // conflictingMetadata for the keepLocal branch of the confirmation.
+      // Stale acknowledgment (rule-3 conflict; the baseSeq gate runs before
+      // the ack block, so an ack never gets MISMATCH): the resolve call
+      // already cleared the local snapshot and applyServerState replaces the
+      // row - without a restore, another keepLocal would fail with
+      // INVALID_INPUT. Restore the ack op's confirmed metadata as the
+      // snapshot when the server row still carries the flag: the user
+      // confirms again and the fresh ack rebinds to the winner's seq. A
+      // revive winner clears the flag - the conflict is genuinely resolved,
+      // no snapshot is restored (invariant: cm present <=> marker true).
+      const isAckOp = op.entity === 'torrent' && op.fields['ackMetadataConflict'] === true;
       const serverState =
         result.code === 'TORRENT_METADATA_MISMATCH' && result.server !== undefined
           ? {
@@ -387,6 +397,11 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
               metadataConflict: true,
               conflictingMetadata: conflictingMetadataFromOpFields(op.fields),
             }
+          : isAckOp && result.server !== undefined && result.server['metadataConflict'] === true
+            ? {
+                ...result.server,
+                conflictingMetadata: conflictingMetadataFromOpFields(op.fields),
+              }
           : result.server;
       await applyServerState(store, op.entity, serverState);
       ackIds.push(op.opId);

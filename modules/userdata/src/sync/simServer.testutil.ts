@@ -309,7 +309,15 @@ export class SyncServerSim implements SyncApi {
     // backend's upsert writes spec fields only): strip it so delivered
     // revisions match the real wire shape.
     const committedFields = { ...op.fields };
+    const isAck = committedFields['ackMetadataConflict'] === true;
     delete committedFields['ackMetadataConflict'];
+    // Server-owned flag (the real backend never writes metadata_conflict on
+    // a merge - only a revival or an explicit ack resets it): a plain update
+    // commit carries the STORED flag value, not the client's copy - a device
+    // that never saw the raise would otherwise silently clear it.
+    if (op.entity === 'torrent' && !isDelete && !isAck && op.revive !== true && current !== undefined) {
+      committedFields['metadataConflict'] = current.fields['metadataConflict'] ?? false;
+    }
     const result = this.#commitRevision(
       log,
       op.entity === 'torrent' ? committedFields : op.fields,
