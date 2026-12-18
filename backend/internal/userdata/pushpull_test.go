@@ -366,7 +366,7 @@ func TestBootstrapSnapshotLatestPerKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bs, _, err := svc.Bootstrap(ctx, account)
+	bs, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,10 +377,10 @@ func TestBootstrapSnapshotLatestPerKey(t *testing.T) {
 	if rows[0]["deleted"] != true {
 		t.Fatalf("bootstrap latest deleted = %v, want true (tombstone is latest)", rows[0]["deleted"])
 	}
-	// Cursor 3, not 2: the task 4.5 bootstrap guarantee created the
-	// account's first profile («Мой профиль») after the two watchlist ops.
-	if bs.Cursor != 3 {
-		t.Fatalf("bootstrap cursor = %d, want 3 (2 watchlist ops + the guaranteed first profile)", bs.Cursor)
+	// Cursor 2: the two watchlist ops only - the server-side first-profile
+	// guarantee was removed (ADR-030 phase 2), so nothing else commits.
+	if bs.Cursor != 2 {
+		t.Fatalf("bootstrap cursor = %d, want 2 (the 2 watchlist ops)", bs.Cursor)
 	}
 }
 
@@ -1196,7 +1196,7 @@ func TestBootstrapTorrentRowsCarrySeq(t *testing.T) {
 		t.Fatalf("push results = %+v, want both applied", resp.Results)
 	}
 
-	bs, _, err := svc.Bootstrap(ctx, account)
+	bs, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1413,12 +1413,11 @@ func TestProfileDeletionWipesProgressHistory(t *testing.T) {
 	}
 
 	// Bootstrap never redelivers the wiped rows; the profile tombstone
-	// carries the marker. TWO profile rows now: the tombstone AND the task
-	// 4.5 first profile («Мой профиль») - the account's only profile is
-	// tombstoned, so the bootstrap guarantee recreates one (the
-	// zero-live-profiles condition counts live rows only). Identify the
-	// tombstone by profileId, not by position.
-	bs, _, err := svc.Bootstrap(ctx, account)
+	// carries the marker. ONE profile row: the tombstone only - the
+	// server-side first-profile generation was removed (ADR-030 phase 2),
+	// so a tombstone-only account delivers its tombstone as-is. Identify
+	// the tombstone by profileId, not by position.
+	bs, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1429,8 +1428,8 @@ func TestProfileDeletionWipesProgressHistory(t *testing.T) {
 		t.Fatalf("bootstrap history rows = %d, want 0 (wiped)", len(bs.Snapshot["history"]))
 	}
 	profRows := bs.Snapshot["profiles"]
-	if len(profRows) != 2 {
-		t.Fatalf("bootstrap profile rows = %d, want 2 (tombstone + recreated first profile)", len(profRows))
+	if len(profRows) != 1 {
+		t.Fatalf("bootstrap profile rows = %d, want 1 (tombstone only - nothing recreated)", len(profRows))
 	}
 	var tombstone map[string]any
 	for _, row := range profRows {

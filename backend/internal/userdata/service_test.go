@@ -1,9 +1,9 @@
 // Package userdata holds the server-side sync domain (plan 4): the per-account
 // seq allocator, the syncable-entity service and the QR-pairing state.
 //
-// Task 4.1 scope: the schema (migrations/0002_userdata.sql), the monotonic
-// per-account seq, and the first personal profile («Мой профиль», adult) an
-// account gets on creation - the virtual FAMILY_PROFILE_ID never stores data.
+// Task 4.1 scope: the schema (migrations/0002_userdata.sql) and the
+// monotonic per-account seq - the virtual FAMILY_PROFILE_ID never stores
+// data.
 package userdata
 
 import (
@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -126,242 +125,67 @@ func TestParallelSeqAllocationsAreUniqueAndGapless(t *testing.T) {
 	}
 }
 
-func TestEnsureFirstProfileIsIdempotentAndNeverFamily(t *testing.T) {
-	ctx := context.Background()
-	account := newUUID()
-
-	creation, err := EnsureFirstProfile(ctx, testPool, account)
-	if err != nil {
-		t.Fatalf("first ensure: %v", err)
-	}
-	if !creation.Created {
-		t.Fatal("first ensure created = false, want true (fresh account)")
-	}
-	if creation.Seq != 1 {
-		t.Fatalf("first ensure seq = %d, want 1 (fresh account's first seq)", creation.Seq)
-	}
-	creation, err = EnsureFirstProfile(ctx, testPool, account)
-	if err != nil {
-		t.Fatalf("repeat ensure: %v", err)
-	}
-	if creation.Created {
-		t.Fatal("repeat ensure created = true, want false (a live profile exists)")
-	}
-	if creation.Seq != 0 {
-		t.Fatalf("repeat ensure seq = %d, want 0 (nothing created)", creation.Seq)
-	}
-
-	var count int
-	var name, kind string
-	var familyVisible bool
-	row := testPool.QueryRow(ctx,
-		`SELECT name, kind, family_visible FROM profiles WHERE account_id = $1`, account)
-	if err := row.Scan(&name, &kind, &familyVisible); err != nil {
-		t.Fatalf("scan profile: %v", err)
-	}
-	if err := testPool.QueryRow(ctx,
-		`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&count); err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("profiles = %d, want exactly 1 (idempotent creation)", count)
-	}
-	if name != FirstProfileName {
-		t.Fatalf("name = %q, want %q", name, FirstProfileName)
-	}
-	if kind != "adult" {
-		t.Fatalf("kind = %q, want adult", kind)
-	}
-	if !familyVisible {
-		t.Fatalf("family_visible = false, want true for the adult first profile")
-	}
-
-	// The virtual family screen is never stored as a profile row.
-	var familyCount int
-	if err := testPool.QueryRow(ctx,
-		`SELECT count(*) FROM profiles WHERE account_id = $1 AND profile_id = $2`,
-		account, FamilyProfileID).Scan(&familyCount); err != nil {
-		t.Fatalf("family count: %v", err)
-	}
-	if familyCount != 0 {
-		t.Fatalf("family profile row stored (%d), must stay virtual", familyCount)
-	}
-}
-
-// Greptile P1: concurrent first-profile creation for one new account must
-// not race into a profiles_name_unique violation - the per-account advisory
-// lock serializes the check-then-insert (the ON CONFLICT clause only covers
-// the primary key, and every call generates a fresh profile UUID).
-func TestEnsureFirstProfileConcurrent(t *testing.T) {
-	ctx := context.Background()
-	account := newUUID()
-
-	const callers = 8
-	var wg sync.WaitGroup
-	type ensureResult struct {
-		creation ProfileCreation
-		err      error
-	}
-	results := make([]ensureResult, callers)
-	for i := 0; i < callers; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			creation, err := EnsureFirstProfile(ctx, testPool, account)
-			results[i] = ensureResult{creation: creation, err: err}
-		}(i)
-	}
-	wg.Wait()
-	// Exactly ONE caller created the profile: the created flag is the
-	// creation signal handleBootstrap turns into a userdata.changed notice,
-	// so it must never fire twice (nor zero times) for one account.
-	var createdCount int
-	for i, res := range results {
-		if res.err != nil {
-			t.Fatalf("concurrent ensure %d: %v", i, res.err)
-		}
-		if res.creation.Created {
-			createdCount++
-			if res.creation.Seq <= 0 {
-				t.Fatalf("concurrent ensure %d: creation seq = %d, want a positive seq", i, res.creation.Seq)
-			}
-		}
-	}
-	if createdCount != 1 {
-		t.Fatalf("concurrent ensure creators = %d, want exactly 1 (advisory lock serializes creation)", createdCount)
-	}
-
-	var count int
-	if err := testPool.QueryRow(ctx,
-		`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&count); err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("profiles = %d, want exactly 1 (concurrent creation)", count)
-	}
-}
-
-// Task 5 (plan 4.5): Bootstrap guarantees the first personal profile - a
-// fresh account bootstraps into exactly one live profile («Мой профиль»).
-// EnsureFirstProfile runs BEFORE the read-only snapshot transaction, so the
-// snapshot always carries at least one personal profile.
-func TestBootstrapCreatesFirstProfile(t *testing.T) {
+// ADR-030 phase 2 (D6.2c/Q6): bootstrap of an account with zero live personal
+// profiles is legal - an empty snapshot without error. The server creates
+// NOTHING (the server-side first-profile generation was removed); the client
+// owns creation via a push op, so a fresh account stays empty until some
+// device syncs its client-created profile.
+func TestBootstrapFreshAccountEmptySnapshot(t *testing.T) {
 	ctx := context.Background()
 	svc := newSvc(t)
 	account := newUUID()
 
-	resp, creation, err := svc.Bootstrap(ctx, account)
+	resp, err := svc.Bootstrap(ctx, account)
 	if err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
-	if !creation.Created {
-		t.Fatal("bootstrap created = false, want true (fresh account: the first profile was created)")
+	for store, rows := range resp.Snapshot {
+		if len(rows) != 0 {
+			t.Fatalf("snapshot store %q = %d rows, want 0 (fresh account)", store, len(rows))
+		}
 	}
-	if creation.Seq != 1 {
-		t.Fatalf("bootstrap creation seq = %d, want 1 (the first profile's seq)", creation.Seq)
-	}
-
-	// Snapshot map: exactly one profile row - the first profile.
-	rows := resp.Snapshot["profiles"]
-	if len(rows) != 1 {
-		t.Fatalf("bootstrap snapshot profiles = %d rows, want exactly 1 (guaranteed first profile)", len(rows))
-	}
-	row := rows[0]
-	if row["name"] != FirstProfileName {
-		t.Fatalf("profile name = %v, want %q", row["name"], FirstProfileName)
-	}
-	if row["kind"] != "adult" {
-		t.Fatalf("profile kind = %v, want adult", row["kind"])
-	}
-	if row["familyVisible"] != true {
-		t.Fatalf("profile familyVisible = %v, want true", row["familyVisible"])
-	}
-	if row["deleted"] != false {
-		t.Fatalf("profile deleted = %v, want false (live profile)", row["deleted"])
-	}
-
-	// Response cursor/generation stay sane: the first profile took seq 1 and
-	// a fresh account has never been wiped.
-	if resp.Cursor != 1 {
-		t.Fatalf("bootstrap cursor = %d, want 1 (the first profile's seq)", resp.Cursor)
+	if resp.Cursor != 0 {
+		t.Fatalf("bootstrap cursor = %d, want 0 (nothing was committed)", resp.Cursor)
 	}
 	if resp.Generation != 0 {
 		t.Fatalf("bootstrap generation = %d, want 0 (fresh account)", resp.Generation)
 	}
 
-	// Direct SQL: exactly one stored row, matching the snapshot.
 	var count int
 	if err := testPool.QueryRow(ctx,
 		`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&count); err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("profiles = %d, want exactly 1", count)
-	}
-	var profileID, name, kind string
-	var familyVisible, deleted bool
-	if err := testPool.QueryRow(ctx,
-		`SELECT profile_id::text, name, kind, family_visible, deleted FROM profiles WHERE account_id = $1`,
-		account).Scan(&profileID, &name, &kind, &familyVisible, &deleted); err != nil {
-		t.Fatalf("scan profile: %v", err)
-	}
-	if row["profileId"] != profileID {
-		t.Fatalf("snapshot profileId = %v, stored = %q", row["profileId"], profileID)
-	}
-	if name != FirstProfileName {
-		t.Fatalf("stored name = %q, want %q", name, FirstProfileName)
-	}
-	if kind != "adult" {
-		t.Fatalf("stored kind = %q, want adult", kind)
-	}
-	if !familyVisible {
-		t.Fatalf("stored family_visible = false, want true for the adult first profile")
-	}
-	if deleted {
-		t.Fatalf("stored deleted = true, want false (live profile)")
+	if count != 0 {
+		t.Fatalf("stored profiles = %d, want 0 (server-side generation removed)", count)
 	}
 }
 
-// Task 5 (plan 4.5): the bootstrap guarantee is idempotent and counts LIVE
-// profiles only - an existing custom profile is kept untouched (nothing is
-// added), and an account whose only profile is TOMBstoned gets a fresh
-// «Мой профиль» recreated (the zero-live-profiles condition counts
-// non-deleted rows only; the tombstone itself is never revived).
-func TestBootstrapFirstProfileIdempotent(t *testing.T) {
+// ADR-030 phase 2: bootstrap delivers the STORED state verbatim - it creates
+// nothing, revives nothing, and a tombstone-only snapshot is legal
+// (D6.2c/Q6). The first personal profile is created client-side.
+func TestBootstrapDeliversStoredStateOnly(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("bootstrap twice keeps exactly one profile", func(t *testing.T) {
+	t.Run("bootstrap twice on a fresh account stays empty", func(t *testing.T) {
 		svc := newSvc(t)
 		account := newUUID()
-
-		_, creation, err := svc.Bootstrap(ctx, account)
-		if err != nil {
-			t.Fatalf("first bootstrap: %v", err)
-		}
-		if !creation.Created {
-			t.Fatal("first bootstrap created = false, want true")
-		}
-		resp, creation, err := svc.Bootstrap(ctx, account)
-		if err != nil {
-			t.Fatalf("second bootstrap: %v", err)
-		}
-		if creation.Created {
-			t.Fatal("second bootstrap created = true, want false (profile exists, nothing created)")
-		}
-		rows := resp.Snapshot["profiles"]
-		if len(rows) != 1 {
-			t.Fatalf("second bootstrap snapshot profiles = %d rows, want exactly 1 (no duplicate)", len(rows))
-		}
-		if rows[0]["name"] != FirstProfileName {
-			t.Fatalf("profile name = %v, want %q", rows[0]["name"], FirstProfileName)
+		for i := 1; i <= 2; i++ {
+			resp, err := svc.Bootstrap(ctx, account)
+			if err != nil {
+				t.Fatalf("bootstrap %d: %v", i, err)
+			}
+			if rows := resp.Snapshot["profiles"]; len(rows) != 0 {
+				t.Fatalf("bootstrap %d snapshot profiles = %d rows, want 0", i, len(rows))
+			}
 		}
 		var count int
 		if err := testPool.QueryRow(ctx,
 			`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&count); err != nil {
 			t.Fatalf("count: %v", err)
 		}
-		if count != 1 {
-			t.Fatalf("profiles = %d, want exactly 1 after two bootstraps", count)
+		if count != 0 {
+			t.Fatalf("profiles = %d after two bootstraps, want 0", count)
 		}
 	})
 
@@ -370,220 +194,88 @@ func TestBootstrapFirstProfileIdempotent(t *testing.T) {
 		account := newUUID()
 		seedProfile(t, svc, account, map[string]any{"name": "Kids Room"})
 
-		resp, creation, err := svc.Bootstrap(ctx, account)
+		resp, err := svc.Bootstrap(ctx, account)
 		if err != nil {
 			t.Fatalf("bootstrap: %v", err)
 		}
-		if creation.Created {
-			t.Fatal("bootstrap created = true, want false (a live profile already exists)")
-		}
 		rows := resp.Snapshot["profiles"]
-		if len(rows) != 1 {
-			t.Fatalf("bootstrap snapshot profiles = %d rows, want 1 (existing profile kept, none added)", len(rows))
-		}
-		if rows[0]["name"] != "Kids Room" {
-			t.Fatalf("profile name = %v, want the custom %q (first profile NOT created)", rows[0]["name"], "Kids Room")
-		}
-		var count int
-		if err := testPool.QueryRow(ctx,
-			`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&count); err != nil {
-			t.Fatalf("count: %v", err)
-		}
-		if count != 1 {
-			t.Fatalf("profiles = %d, want exactly 1 (bootstrap added nothing)", count)
+		if len(rows) != 1 || rows[0]["name"] != "Kids Room" {
+			t.Fatalf("bootstrap snapshot profiles = %v, want exactly the seeded %q", rows, "Kids Room")
 		}
 	})
 
-	t.Run("tombstoned-only profile is recreated", func(t *testing.T) {
+	t.Run("tombstone-only snapshot is delivered as-is", func(t *testing.T) {
 		svc := newSvc(t)
 		account := newUUID()
 		gone := newUUID()
-		// The account's ONLY profile is a tombstone (deleted = true) at seq 1;
-		// the sync_seq horizon matches so the recreated profile gets seq 2.
+		// The account's ONLY profile is a tombstone (deleted = true) at seq 1.
 		mustExec(t, `INSERT INTO profiles (account_id, profile_id, name, kind, deleted, seq) VALUES ($1, $2, 'Gone', 'adult', true, 1)`,
 			account, gone)
 		mustExec(t, `INSERT INTO sync_seq (account_id, last_seq) VALUES ($1, 1)`, account)
 
-		resp, creation, err := svc.Bootstrap(ctx, account)
+		resp, err := svc.Bootstrap(ctx, account)
 		if err != nil {
-			t.Fatalf("bootstrap: %v", err)
+			t.Fatalf("bootstrap: %v (a tombstone-only snapshot must be legal, ADR-030 D6.2c)", err)
 		}
-		if !creation.Created {
-			t.Fatal("bootstrap created = false, want true (the only profile was tombstoned: recreated)")
-		}
-		if creation.Seq != 2 {
-			t.Fatalf("bootstrap creation seq = %d, want 2 (recreated over the seq-1 tombstone)", creation.Seq)
-		}
-		// Snapshot carries BOTH rows: the tombstone AND the recreated first
-		// profile (the zero-live-profiles condition counts live rows only).
 		rows := resp.Snapshot["profiles"]
-		if len(rows) != 2 {
-			t.Fatalf("bootstrap snapshot profiles = %d rows, want 2 (tombstone + recreated first profile)", len(rows))
+		if len(rows) != 1 || rows[0]["deleted"] != true {
+			t.Fatalf("bootstrap snapshot profiles = %v, want exactly the tombstone row", rows)
 		}
-		// Exactly one LIVE profile, named «Мой профиль» (QueryRow fails
-		// cleanly when nothing was recreated).
-		var liveID, liveName string
+		if resp.Cursor != 1 {
+			t.Fatalf("bootstrap cursor = %d, want 1", resp.Cursor)
+		}
+		// Nothing recreated, nothing revived.
+		var total int
 		if err := testPool.QueryRow(ctx,
-			`SELECT profile_id::text, name FROM profiles WHERE account_id = $1 AND deleted = false`,
-			account).Scan(&liveID, &liveName); err != nil {
-			t.Fatalf("live profile scan (recreation failed?): %v", err)
+			`SELECT count(*) FROM profiles WHERE account_id = $1`, account).Scan(&total); err != nil {
+			t.Fatalf("count: %v", err)
 		}
-		if liveName != FirstProfileName {
-			t.Fatalf("live profile name = %q, want %q (recreated over the tombstone)", liveName, FirstProfileName)
-		}
-		var sawFirst bool
-		for _, row := range rows {
-			if row["profileId"] == liveID {
-				sawFirst = true
-			}
-		}
-		if !sawFirst {
-			t.Fatal("bootstrap snapshot lost the recreated first profile")
-		}
-		// The tombstone itself survives untouched.
-		var tombDeleted bool
-		if err := testPool.QueryRow(ctx,
-			`SELECT deleted FROM profiles WHERE account_id = $1 AND profile_id = $2`, account, gone).
-			Scan(&tombDeleted); err != nil {
-			t.Fatalf("tombstone scan: %v", err)
-		}
-		if !tombDeleted {
-			t.Fatal("tombstoned profile was revived; want deleted = true kept")
+		if total != 1 {
+			t.Fatalf("stored profiles = %d, want 1 (tombstone only - no recreation)", total)
 		}
 	})
 }
 
-// ---- bounded bootstrap retry (CodeRabbit/Greptile PR #51, round-2 B+D) ----
-//
-// The retry loop lives in bootstrapWithRetries(ctx, accountID, attempt): the
-// attempt function is the seam these tests swap for a deterministic fake, so
-// the exhaustion / mid-flight-creation paths are testable without an
-// adversarial concurrent deleter. The REAL attempt (bootstrapOnce) is covered
-// end-to-end by TestBootstrapCreatesFirstProfile and friends above.
-
-// Finding D: when every attempt delivers a tombstone-only snapshot, Bootstrap
-// must NOT answer success - it exhausts the bounded attempts and reports
-// ErrBootstrapNoLiveProfile (the transport maps it to 503 + Retry-After).
-func TestBootstrapWithRetriesExhaustsOnTombstoneOnly(t *testing.T) {
+// ADR-030 «План тестирования» (backend): two-device race - B bootstraps FIRST
+// (empty snapshot, the server creates nothing), then A pushes its
+// client-created default profile: it must be APPLIED without collision (the
+// old server-side «Мой профиль» creation caused a false PROFILE_NAME_TAKEN
+// here - master-plan follow-up #3), and B's next bootstrap sees it.
+func TestBootstrapTwoDeviceRaceClientFirstProfile(t *testing.T) {
 	ctx := context.Background()
-	svc := NewService(testPool)
-	var calls int
-	resp, creation, err := svc.bootstrapWithRetries(ctx, newUUID(),
-		func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
-			calls++
-			return BootstrapResponse{}, ProfileCreation{}, ErrBootstrapNoLiveProfile
-		})
-	if !errors.Is(err, ErrBootstrapNoLiveProfile) {
-		t.Fatalf("err = %v, want ErrBootstrapNoLiveProfile", err)
-	}
-	if calls != 3 {
-		t.Fatalf("attempts = %d, want exactly 3 (bounded retry)", calls)
-	}
-	if resp.Snapshot != nil {
-		t.Fatal("exhausted bootstrap must not deliver a snapshot")
-	}
-	if creation.Created {
-		t.Fatal("creation reported although no attempt created a profile")
-	}
-}
+	svc := newSvc(t)
+	account := newUUID()
 
-// Finding D («Preserve the first-pass success»): a successful attempt ends the
-// retry immediately - no extra attempts, and the attempt's result and
-// creation are returned as-is.
-func TestBootstrapWithRetriesStopsAtFirstSuccess(t *testing.T) {
-	ctx := context.Background()
-	svc := NewService(testPool)
-	want := BootstrapResponse{
-		Snapshot: map[string][]map[string]any{
-			"profiles": {{"profileId": "p-1", "deleted": false}},
-		},
-		Cursor: 7,
-	}
-	var calls int
-	resp, creation, err := svc.bootstrapWithRetries(ctx, newUUID(),
-		func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
-			calls++
-			if calls == 1 {
-				return BootstrapResponse{}, ProfileCreation{}, ErrBootstrapNoLiveProfile
-			}
-			return want, ProfileCreation{Created: true, Seq: 3}, nil
-		})
+	// Device B bootstraps first: empty snapshot, nothing created.
+	bs1, err := svc.Bootstrap(ctx, account)
 	if err != nil {
-		t.Fatalf("bootstrap: %v", err)
+		t.Fatalf("device B bootstrap: %v", err)
 	}
-	if calls != 2 {
-		t.Fatalf("attempts = %d, want 2 (first success ends the retry)", calls)
+	if rows := bs1.Snapshot["profiles"]; len(rows) != 0 {
+		t.Fatalf("device B bootstrap profiles = %d rows, want 0", len(rows))
 	}
-	if resp.Cursor != want.Cursor || len(resp.Snapshot["profiles"]) != 1 {
-		t.Fatalf("resp = %+v, want the second attempt's result", resp)
-	}
-	if !creation.Created || creation.Seq != 3 {
-		t.Fatalf("creation = %+v, want {Created:true Seq:3}", creation)
-	}
-}
 
-// Finding B: a creation committed by an EARLIER attempt must survive into the
-// returned ProfileCreation - the handler publishes the userdata.changed
-// notice for it even when a later attempt succeeds, or the retries exhaust.
-func TestBootstrapWithRetriesKeepsCreationAcrossAttempts(t *testing.T) {
-	t.Run("creation survives into a later success", func(t *testing.T) {
-		ctx := context.Background()
-		svc := NewService(testPool)
-		var calls int
-		_, creation, err := svc.bootstrapWithRetries(ctx, newUUID(),
-			func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
-				calls++
-				switch calls {
-				case 1:
-					// The ensure committed, then a concurrent deleter
-					// tombstoned the profile before the snapshot.
-					return BootstrapResponse{}, ProfileCreation{Created: true, Seq: 5}, ErrBootstrapNoLiveProfile
-				default:
-					return BootstrapResponse{Cursor: 6}, ProfileCreation{}, nil
-				}
-			})
-		if err != nil {
-			t.Fatalf("bootstrap: %v", err)
-		}
-		if !creation.Created || creation.Seq != 5 {
-			t.Fatalf("creation = %+v, want {Created:true Seq:5} (committed by attempt 1)", creation)
-		}
+	// Device A pushes its client-created default profile (client UUID v7).
+	op := mkProfileOp(map[string]any{
+		"name":          "Мой профиль",
+		"kind":          "adult",
+		"familyVisible": true,
 	})
-
-	t.Run("creation survives into exhaustion", func(t *testing.T) {
-		ctx := context.Background()
-		svc := NewService(testPool)
-		_, creation, err := svc.bootstrapWithRetries(ctx, newUUID(),
-			func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
-				return BootstrapResponse{}, ProfileCreation{Created: true, Seq: 9}, ErrBootstrapNoLiveProfile
-			})
-		if !errors.Is(err, ErrBootstrapNoLiveProfile) {
-			t.Fatalf("err = %v, want ErrBootstrapNoLiveProfile", err)
-		}
-		if !creation.Created || creation.Seq != 9 {
-			t.Fatalf("creation = %+v, want {Created:true Seq:9} (the notice is still owed)", creation)
-		}
-	})
-}
-
-// Any error OTHER than ErrBootstrapNoLiveProfile aborts the retry immediately:
-// the race is bounded-best-effort, not a hard guarantee against an
-// adversarial concurrent deleter (CodeRabbit PR #51 round-1 design).
-func TestBootstrapWithRetriesPropagatesOtherErrorsImmediately(t *testing.T) {
-	ctx := context.Background()
-	svc := NewService(testPool)
-	boom := errors.New("snapshot boom")
-	var calls int
-	_, _, err := svc.bootstrapWithRetries(ctx, newUUID(),
-		func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
-			calls++
-			return BootstrapResponse{}, ProfileCreation{}, boom
-		})
-	if !errors.Is(err, boom) {
-		t.Fatalf("err = %v, want the attempt's error as-is", err)
+	if got := pushOne(t, svc, account, op); got.Status != "applied" {
+		t.Fatalf("device A profile push = %+v, want applied (no server-side name reservation)", got)
 	}
-	if calls != 1 {
-		t.Fatalf("attempts = %d, want 1 (non-sentinel errors do not retry)", calls)
+
+	// Device B bootstraps again: it sees A's profile.
+	bs2, err := svc.Bootstrap(ctx, account)
+	if err != nil {
+		t.Fatalf("device B second bootstrap: %v", err)
+	}
+	rows := bs2.Snapshot["profiles"]
+	if len(rows) != 1 || rows[0]["profileId"] != op.EntityKey {
+		t.Fatalf("device B second bootstrap profiles = %v, want exactly A's profile %s", rows, op.EntityKey)
+	}
+	if bs2.Cursor != 1 {
+		t.Fatalf("bootstrap cursor = %d, want 1 (A's profile took seq 1)", bs2.Cursor)
 	}
 }
 

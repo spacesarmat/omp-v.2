@@ -183,16 +183,6 @@ var (
 	// checks the code, not the status, and accepts any error carrying it
 	// (modules/userdata/src/sync/pull.ts isFullResyncRequired).
 	ErrFullResyncRequired = errors.New("userdata: client cursor outside deliverable range; full resync required")
-	// ErrBootstrapNoLiveProfile: Bootstrap exhausted its bounded attempts and
-	// every delivered snapshot carried ONLY tombstones for the account's
-	// profiles (CodeRabbit PR #51 round-2 finding D): there is nothing live
-	// to bootstrap into, and a 200 with tombstones would leave the client
-	// without a profile while its cursor advances. Same split as
-	// ErrFullResyncRequired: this package returns the sentinel as-is; the
-	// HTTP transport owns the mapping - it must surface it as HTTP 503 +
-	// Retry-After so the client retries later (bootstrap is idempotent: a
-	// retry re-ensures the first profile and re-snapshots).
-	ErrBootstrapNoLiveProfile = errors.New("userdata: bootstrap found no live profile")
 )
 
 // PostCommitAuditError reports that a push COMMITTED but the post-commit
@@ -216,13 +206,6 @@ func (e *PostCommitAuditError) Unwrap() error { return e.Err }
 type Service struct {
 	pool    *pgxpool.Pool
 	auditor DeletionAuditor
-	// bootstrapAttempt is the test seam for the bounded bootstrap retry
-	// (CodeRabbit PR #51 round-2 B+D): the per-attempt function Bootstrap
-	// runs through bootstrapWithRetries. Production leaves it nil
-	// (bootstrapOnce); tests swap in a deterministic fake to exercise the
-	// exhaustion and mid-flight-creation paths without an adversarial
-	// concurrent deleter.
-	bootstrapAttempt func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error)
 }
 
 // NewService builds the sync service over a pgx pool.
@@ -820,9 +803,9 @@ func wipeGenerationFor(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) (int
 
 // lockAccount takes the per-account advisory lock (the two int32 halves of
 // the account UUID) for the lifetime of the transaction. It serializes the
-// account's writes - Push (baseSeq/tombstone races, the sync_ops PK race)
-// and EnsureFirstProfile (concurrent first-profile creation) - so every
-// check below reads the state as of the lock acquisition.
+// account's writes - Push (baseSeq/tombstone races, the sync_ops PK race,
+// profile-name uniqueness) and WipeUserData - so every check below reads
+// the state as of the lock acquisition.
 func lockAccount(ctx context.Context, tx pgx.Tx, accountID uuid.UUID) error {
 	_, err := tx.Exec(ctx,
 		`SELECT pg_advisory_xact_lock($1::int, $2::int)`,
@@ -2527,86 +2510,20 @@ func (s *Service) CurrentSeq(ctx context.Context, accountID uuid.UUID) (int64, e
 // Rows and cursor are read from a single REPEATABLE READ READ-ONLY
 // snapshot: a write committed after the snapshot started cannot appear in
 // the cursor while missing from the rows (the client would then pull past
-// the missing item forever). Before the snapshot, the account is guaranteed
-// its first personal profile («Мой профиль», plan task 4.5), so a fresh
-// account bootstraps into exactly one live profile.
+// the missing item forever).
 //
-// The second return value reports whether ANY attempt of this bootstrap
-// CREATED the account's first personal profile, and with which seq (CodeRabbit
-// PR #51 round-2 finding B): handleBootstrap publishes userdata.changed for a
-// committed creation even when the bootstrap itself answers an error, so a
-// device that consumed the last-profile-deletion notice pulls the replacement
-// instead of waiting for the periodic sync (default interval 5 min).
-//
-// When every attempt delivers a tombstone-only snapshot, Bootstrap returns
-// ErrBootstrapNoLiveProfile (round-2 finding D): the transport maps it to
-// HTTP 503 + Retry-After instead of a 200 without a live profile.
-func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
-	attempt := s.bootstrapAttempt
-	if attempt == nil {
-		attempt = s.bootstrapOnce
-	}
-	return s.bootstrapWithRetries(ctx, accountID, attempt)
-}
-
-// bootstrapWithRetries runs one bootstrap attempt up to maxAttempts times and
-// returns the first result that does NOT carry ErrBootstrapNoLiveProfile.
-//
-// CodeRabbit PR #51: the first-profile guarantee must hold in the DELIVERED
-// snapshot, not only after the ensure write. EnsureFirstProfile commits in
-// its own transaction before the read-only snapshot, so a concurrent profile
-// deletion can tombstone the just-created profile in that gap and the
-// snapshot would carry only tombstones. Each attempt re-ensures (recreating
-// the profile when it is missing again). Every attempt's ProfileCreation is
-// accumulated: a creation committed by an earlier attempt must survive into
-// the returned value (round-2 finding B), so the caller still owes other
-// devices the userdata.changed notice when a later attempt succeeds - or the
-// retries exhaust. On exhaustion the bare ErrBootstrapNoLiveProfile is
-// reported (round-2 finding D): a tombstone-only snapshot must never be
-// delivered as success. Any OTHER error aborts immediately - the retry is
-// best-effort against the race, not a hard guarantee against an adversarial
-// concurrent deleter.
-func (s *Service) bootstrapWithRetries(ctx context.Context, accountID uuid.UUID,
-	attempt func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error),
-) (BootstrapResponse, ProfileCreation, error) {
-	const maxAttempts = 3
-	var creation ProfileCreation
-	for i := 0; i < maxAttempts; i++ {
-		resp, once, err := attempt(ctx, accountID)
-		if once.Created && !creation.Created {
-			creation = once
-		}
-		if err == nil || !errors.Is(err, ErrBootstrapNoLiveProfile) {
-			return resp, creation, err
-		}
-	}
-	return BootstrapResponse{}, creation, ErrBootstrapNoLiveProfile
-}
-
-// bootstrapOnce runs one ensure+snapshot pass: EnsureFirstProfile commits in
-// its own transaction, then the snapshot is read. It returns the snapshot,
-// whether THIS pass created the first profile, and - when the snapshot
-// carries no live profile - ErrBootstrapNoLiveProfile. The creation
-// information is propagated through EVERY error path (round-2 finding B):
-// a committed creation is durable and its notice stays owed even when this
-// pass fails afterwards.
-func (s *Service) bootstrapOnce(ctx context.Context, accountID uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
-	// Plan task 4.5: every account is guaranteed a first personal profile
-	// («Мой профиль») - idempotent, advisory-locked (service.go). The write
-	// lands in its own transaction before the read-only snapshot.
-	creation, err := EnsureFirstProfile(ctx, s.pool, accountID)
-	if err != nil {
-		return BootstrapResponse{}, ProfileCreation{}, err
-	}
-
+// An account with zero live personal profiles bootstraps into an EMPTY
+// snapshot without error (ADR-030 phase 2, D6.2c/Q6): the server no longer
+// creates the first personal profile - the client owns creation via a push
+// op, name collisions surface as PROFILE_NAME_TAKEN (client reconciliation,
+// ADR-020 §16), and a tombstone-only snapshot is delivered as-is.
+func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (BootstrapResponse, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
 	if err != nil {
-		// Round-2 finding B: the ensure transaction already COMMITTED -
-		// propagate the creation so the caller still owes the notice.
-		return BootstrapResponse{}, creation, err
+		return BootstrapResponse{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -2631,13 +2548,13 @@ func (s *Service) bootstrapOnce(ctx context.Context, accountID uuid.UUID) (Boots
 			strings.Join(keyList, ", "), sel, spec.table, strings.Join(keyList, ", "))
 		rows, err := tx.Query(ctx, query, accountID)
 		if err != nil {
-			return BootstrapResponse{}, creation, err
+			return BootstrapResponse{}, err
 		}
 		for rows.Next() {
 			change, err := scanRow(spec, rows)
 			if err != nil {
 				rows.Close()
-				return BootstrapResponse{}, creation, err
+				return BootstrapResponse{}, err
 			}
 			row := change.Fields
 			if spec.entity == "torrent" || spec.entity == "torrentMediaLinks" {
@@ -2655,39 +2572,14 @@ func (s *Service) bootstrapOnce(ctx context.Context, accountID uuid.UUID) (Boots
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return BootstrapResponse{}, creation, err
+			return BootstrapResponse{}, err
 		}
-	}
-
-	// Round-2 finding D: the first-profile guarantee must hold in the
-	// DELIVERED snapshot. If every profile row is a tombstone (a concurrent
-	// deleter won the race against this attempt's ensure), report the
-	// sentinel so bootstrapWithRetries re-ensures - a tombstone-only
-	// snapshot must never reach the client as a successful bootstrap. The
-	// read-only transaction is abandoned via the deferred rollback.
-	if !snapshotHasLiveProfile(snapshot) {
-		return BootstrapResponse{}, creation, ErrBootstrapNoLiveProfile
 	}
 
 	var cursor, generation int64
 	_ = tx.QueryRow(ctx, `SELECT last_seq, wipe_generation FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor, &generation)
 	if err := tx.Commit(ctx); err != nil {
-		return BootstrapResponse{}, creation, err
+		return BootstrapResponse{}, err
 	}
-	return BootstrapResponse{Snapshot: snapshot, Cursor: cursor, Generation: generation}, creation, nil
-}
-
-// snapshotHasLiveProfile reports whether a bootstrap snapshot carries at
-// least one LIVE profile row - the first-profile guarantee (plan task 4.5)
-// must hold in the DELIVERED snapshot, so Bootstrap retries while it does
-// not. reconstructFields always sets "deleted" on profile rows; a row whose
-// deleted value is missing or undecodable counts as live (fail-safe: the
-// retry loop never spins on a snapshot that is merely unreadable).
-func snapshotHasLiveProfile(snapshot map[string][]map[string]any) bool {
-	for _, row := range snapshot["profiles"] {
-		if d, ok := row["deleted"].(bool); !ok || !d {
-			return true
-		}
-	}
-	return false
+	return BootstrapResponse{Snapshot: snapshot, Cursor: cursor, Generation: generation}, nil
 }

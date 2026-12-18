@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1071,156 +1070,12 @@ func TestSyncStateDevices(t *testing.T) {
 	}
 }
 
-// CodeRabbit PR #51: bootstrap that CREATED the account's first personal
-// profile (fresh account, or the only profile was tombstoned) commits a new
-// sync revision - the handler must publish userdata.changed, so a device
-// that already consumed the deletion notice pulls the replacement instead
-// of waiting for the periodic sync (default interval 5 min). An unchanged
-// account (a live profile already exists) publishes nothing.
-func TestBootstrapPublishesChangedWhenFirstProfileCreated(t *testing.T) {
-	ts := newTestServer(t, DefaultPushLimitPerMin)
-	account := newUUID()
-	token := ts.token(t, account)
-	wsURL := "ws://" + strings.TrimPrefix(ts.srv.URL, "http://") + "/v1/events"
-	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelDial()
-	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
-	})
-	if err != nil {
-		t.Fatalf("ws dial: %v", err)
-	}
-	defer conn.CloseNow()
-
-	readCtx, cancelRead := context.WithCancel(context.Background())
-	defer cancelRead()
-	events := make(chan Event, 4)
-	go func() {
-		for {
-			typ, data, err := conn.Read(readCtx)
-			if err != nil {
-				return
-			}
-			if typ != websocket.MessageText {
-				continue
-			}
-			var ev Event
-			if err := json.Unmarshal(data, &ev); err != nil {
-				continue
-			}
-			select {
-			case events <- ev:
-			default:
-			}
-		}
-	}()
-
-	// Wait for the server to register the subscription BEFORE bootstrapping:
-	// the publish is synchronous, an unregistered socket would silently drop
-	// the notice and flake the test.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		ts.hub.mu.Lock()
-		n := len(ts.hub.subs[account])
-		ts.hub.mu.Unlock()
-		if n > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("ws subscription not registered in time")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	// Fresh account: bootstrap creates the first profile -> notice owed.
-	// Subscribe directly to the hub BEFORE the POST: Hub.Publish enqueues
-	// before the HTTP response is written, so the non-blocking checks below
-	// are deterministic - no delivery-latency race (CodeRabbit PR #51).
-	hubSub, unsubHub, err := ts.hub.Subscribe(account)
-	if err != nil {
-		t.Fatalf("hub subscribe: %v", err)
-	}
-	defer unsubHub()
-	resp := ts.post(t, "/v1/sync/bootstrap", token, map[string]any{})
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("bootstrap = %d, want 200", resp.StatusCode)
-	}
-	select {
-	case ev := <-events:
-		if ev.Event != EventUserDataChanged || ev.Seq != 1 {
-			t.Fatalf("ws event = %+v, want userdata.changed seq 1 (the created profile's seq)", ev)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no userdata.changed notice after bootstrap created the first profile")
-	}
-	select {
-	case <-hubSub:
-	default:
-		t.Fatal("hub did not enqueue the notice for the created profile")
-	}
-
-	// Second bootstrap: the profile exists -> nothing changed, no notice.
-	resp2 := ts.post(t, "/v1/sync/bootstrap", token, map[string]any{})
-	resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK {
-		t.Fatalf("bootstrap 2 = %d, want 200", resp2.StatusCode)
-	}
-	select {
-	case ev := <-hubSub:
-		t.Fatalf("hub enqueued an event after an unchanged bootstrap = %+v", ev)
-	default:
-	}
-}
-
-// Round-2 finding B (handler side): an attempt may COMMIT the first-profile
-// creation (EnsureFirstProfile commits before the snapshot) and then fail.
-// The committed seq is durable and other devices never observe it through
-// this bootstrap, so handleBootstrap must still publish userdata.changed for
-// it BEFORE answering the error (precedent: PostCommitAuditError in
-// handlePush). The seam fake reproduces the failure deterministically.
-func TestBootstrapPublishesCreationWhenSnapshotFails(t *testing.T) {
-	ts := newTestServer(t, DefaultPushLimitPerMin)
-	account := newUUID()
-	token := ts.token(t, account)
-	// Subscribe BEFORE the POST: Hub.Publish enqueues before the HTTP
-	// response is written, so the check below is deterministic.
-	hubSub, unsubHub, err := ts.hub.Subscribe(account)
-	if err != nil {
-		t.Fatalf("hub subscribe: %v", err)
-	}
-	defer unsubHub()
-	ts.svc.bootstrapAttempt = func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
-		return BootstrapResponse{}, ProfileCreation{Created: true, Seq: 1}, errors.New("snapshot boom")
-	}
-
-	resp := ts.post(t, "/v1/sync/bootstrap", token, map[string]any{})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("bootstrap = %d, want 500 (the snapshot failed)", resp.StatusCode)
-	}
-	var body map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("decode body: %v", err)
-	}
-	if body["error"] != "internal" {
-		t.Fatalf("error code = %q, want %q", body["error"], "internal")
-	}
-	select {
-	case ev := <-hubSub:
-		if ev.Event != EventUserDataChanged || ev.Seq != 1 {
-			t.Fatalf("hub event = %+v, want userdata.changed seq 1 (the committed creation)", ev)
-		}
-	default:
-		t.Fatal("hub did not enqueue the notice for the committed creation")
-	}
-}
-
-// Round-2 finding D (handler side): ErrBootstrapNoLiveProfile (every attempt
-// delivered only tombstones) maps to HTTP 503 + Retry-After - RETRYABLE, not
-// a 200 with tombstones and not a generic 500. Nothing was created, so no
-// notice is owed.
-func TestBootstrapNoLiveProfileMapsTo503Retryable(t *testing.T) {
+// ADR-030 phase 2: bootstrap CREATES nothing, so it never owes a
+// userdata.changed notice - not on a fresh account, not on a repeat. The
+// push-path publishes are covered by their own tests. Hub-subscription-only
+// (no WS dial): Hub.Publish enqueues before the HTTP response is written, so
+// the negative checks are deterministic.
+func TestBootstrapPublishesNothing(t *testing.T) {
 	ts := newTestServer(t, DefaultPushLimitPerMin)
 	account := newUUID()
 	token := ts.token(t, account)
@@ -1229,30 +1084,18 @@ func TestBootstrapNoLiveProfileMapsTo503Retryable(t *testing.T) {
 		t.Fatalf("hub subscribe: %v", err)
 	}
 	defer unsubHub()
-	ts.svc.bootstrapAttempt = func(context.Context, uuid.UUID) (BootstrapResponse, ProfileCreation, error) {
-		return BootstrapResponse{}, ProfileCreation{}, ErrBootstrapNoLiveProfile
-	}
 
-	resp := ts.post(t, "/v1/sync/bootstrap", token, map[string]any{})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("bootstrap = %d, want 503 (retryable: no live profile)", resp.StatusCode)
-	}
-	retryAfter := resp.Header.Get("Retry-After")
-	if seconds, err := strconv.Atoi(retryAfter); err != nil || seconds <= 0 {
-		t.Fatalf("Retry-After = %q, want a positive number of seconds", retryAfter)
-	}
-	var body map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("decode body: %v", err)
-	}
-	if body["error"] != "bootstrap_no_live_profile" {
-		t.Fatalf("error code = %q, want %q", body["error"], "bootstrap_no_live_profile")
-	}
-	select {
-	case ev := <-hubSub:
-		t.Fatalf("hub enqueued an event although nothing was created = %+v", ev)
-	default:
+	for i := 1; i <= 2; i++ {
+		resp := ts.post(t, "/v1/sync/bootstrap", token, map[string]any{})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("bootstrap %d = %d, want 200", i, resp.StatusCode)
+		}
+		select {
+		case ev := <-hubSub:
+			t.Fatalf("hub enqueued %+v after bootstrap %d, want nothing", ev, i)
+		default:
+		}
 	}
 }
 
