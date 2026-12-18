@@ -948,8 +948,10 @@ identity и reconciliation); фаза 2 реализована в backend (се�
   истёкший или чужой pairingId -> `rejected` с кодом.
   response: `{ status, deviceId }`
 - `POST /v1/pairing/{pairingId}/cancel` (TV или телефон)
-- `DELETE /v1/devices/{deviceId}` - отзыв устройства.
-- `GET /v1/devices` - список устройств аккаунта.
+- `DELETE /v1/devices/{deviceId}` - отзыв устройства (user-сессия - любое
+  устройство; device token - только своё, self-revocation/логаут, решение
+  владельца п.6).
+- `GET /v1/devices` - список устройств аккаунта (user-сессия).
 
 QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 секретов в QR нет.
@@ -974,7 +976,16 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
    после подтверждения на телефоне и проходит SSRF-валидацию (http/https;
    локальные адреса - только как LAN-кандидат).
 3. `deviceToken` - отдельный, ограниченный sync-скоуп, revocable; не равен
-   refresh token пользователя.
+   refresh token пользователя. Scope (решение владельца п.6, 2026-12-18):
+   аутентифицирует только sync-подмножество - `POST /v1/sync/push`,
+   `GET /v1/sync/pull`, `POST /v1/sync/bootstrap`, `GET /v1/sync/state`,
+   `GET /v1/events` (WS; наблюдение за отзывом device token); profileId-
+   привязка серверно фиксируется при approve (клиент не выбирает профиль;
+   смена профиля на TV = ре-пейринг); НЕ валиден для `DELETE /v1/userdata`
+   (wipe), pairing `preview`/`approve` и управления чужими устройствами;
+   логаут TV - self-revocation своего устройства (`DELETE /v1/devices/
+   {deviceId}`, где deviceId - своё, или отдельный endpoint - деталь
+   реализации).
 4. `approve` требует валидную сессию; профиль принадлежит аккаунту.
 5. Rate limit на start/approve; после N неудач - блокировка.
 6. Аудит привязки/отзыва; `pairingId`/`userCode` не логируются в связке с
