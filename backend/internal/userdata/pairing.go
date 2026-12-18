@@ -251,6 +251,14 @@ type PollResult struct {
 // family - the gate must not reveal whether a pairing exists).
 var errPairingNotFound = errors.New("userdata: pairing not found")
 
+// errPairingForbidden: the Cancel actor holds no credential accepted for this
+// pairing (no valid poll secret and no accepted session). The handler maps it
+// to 403 + "forbidden". The 403 only ever follows a FOUND pairing row, so it
+// confirms the existence of a pairingId the actor already presented - an
+// accepted leak: the id is a 122-bit capability (QR payload), and unknown
+// ids still get 404 (task 6).
+var errPairingForbidden = errors.New("userdata: pairing cancel forbidden")
+
 // deviceTokenNonceSize is the AES-256-GCM standard 96-bit nonce. The
 // token_enc layout is nonce || ciphertext||tag - the nonce is NOT stored in a
 // separate column (device_tokens has only token_enc).
@@ -621,4 +629,78 @@ func (s *PairingService) Approve(ctx context.Context, accountID uuid.UUID, in Ap
 		return ApproveResult{}, err
 	}
 	return ApproveResult{Status: "approved", DeviceID: deviceID.String()}, nil
+}
+
+// Cancel releases a PENDING pairing: the TV (valid poll secret) or an
+// accepted phone session cancels it, the code enters quarantine and the row
+// becomes terminal (spec: «POST /v1/pairing/{pairingId}/cancel (TV или
+// телефон)»; the plan's test list includes the phone-session cancel).
+//
+// Actor gate (plan task 6): a valid poll secret always passes; a session
+// passes for a PENDING pairing under the capability model (a pending pairing
+// has no account binding yet - the same model as preview, ledger ruling
+// task 6) and for an APPROVED pairing only when its account matches the
+// session's. Everyone else gets errPairingForbidden (403).
+//
+// Status guard: only 'pending' rows cancel (UPDATE ... AND status='pending');
+// an approved/cancelled/expired row answers errPairingNotPending (409) -
+// unwinding an approved pairing is device management (DELETE /v1/devices),
+// not a pairing operation. An expired-but-still-pending row cancels as
+// 'cancelled': terminal state + quarantine are identical, and the user's
+// explicit action wins over the passive expiry label (ledger ruling task 6).
+func (s *PairingService) Cancel(ctx context.Context, pairingID string, pollSecret string, accountID uuid.UUID, hasSession bool) error {
+	pid, err := uuid.Parse(pairingID)
+	if err != nil {
+		return errPairingNotFound // malformed id: 404 before any DB hit (task 4 ruling)
+	}
+	var (
+		status     string
+		linkedAcct *uuid.UUID
+		hashStored string
+	)
+	err = s.pool.QueryRow(ctx, `
+		SELECT status, account_id, poll_secret_hash
+		FROM device_pairings WHERE pairing_id = $1`, pid).
+		Scan(&status, &linkedAcct, &hashStored)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errPairingNotFound
+	}
+	if err != nil {
+		return err
+	}
+	// Actor gate. The TV branch hashes the presented secret the same way
+	// Start stored it and compares in constant time (the Poll convention); a
+	// WRONG secret is not an instant 403 - the session branch may still
+	// accept the actor.
+	tv := false
+	if pollSecret != "" {
+		presented := sha256.Sum256([]byte(pollSecret))
+		tv = subtle.ConstantTimeCompare([]byte(hex.EncodeToString(presented[:])), []byte(hashStored)) == 1
+	}
+	if !tv {
+		if !hasSession {
+			return errPairingForbidden
+		}
+		// Session actor: pending = capability (any session); approved =
+		// owner account only.
+		if status != "pending" && (linkedAcct == nil || *linkedAcct != accountID) {
+			return errPairingForbidden
+		}
+	}
+	// Status guard + quarantine. The guard keeps the transition one-shot: a
+	// concurrent Poll expiry or Approve would win the race and this update
+	// affects 0 rows (the actor still gets an accurate 409).
+	now := s.now()
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE device_pairings
+		SET status = 'cancelled', code_quarantined_until = $2
+		WHERE pairing_id = $1 AND status = 'pending'`,
+		pid, now.Add(DefaultPairingQuarantine))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errPairingNotPending
+	}
+	return nil
 }

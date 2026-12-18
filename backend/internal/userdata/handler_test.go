@@ -32,6 +32,8 @@ type testServer struct {
 	startLimiter   *IPLimiter
 	previewLimiter *IPLimiter
 	approveLimiter *IPLimiter
+	// devices backs the /v1/devices surface (task 6).
+	devices *DeviceRegistry
 }
 
 func newTestServer(t *testing.T, pushLimit int) *testServer {
@@ -55,6 +57,7 @@ func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit, wipeLimit int)
 		svc:      svc,
 		hub:      NewHub(),
 		pairing:  pairingSvc,
+		devices:  NewDeviceRegistry(testPool),
 		// Limits per the plan Global Constraints (start 5/min/IP, preview
 		// 10/min/IP, approve 10/min/account); task 5 wires the routes.
 		startLimiter:   NewIPLimiter(5, time.Minute),
@@ -65,7 +68,7 @@ func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit, wipeLimit int)
 		NewPushLimiter(pushLimit, time.Minute),
 		NewPushLimiter(bootstrapLimit, time.Minute),
 		NewPushLimiter(wipeLimit, time.Minute),
-		ts.hub, ts.pairing, ts.startLimiter, ts.previewLimiter, ts.approveLimiter)
+		ts.hub, ts.pairing, ts.startLimiter, ts.previewLimiter, ts.approveLimiter, ts.devices)
 	ts.handler = h
 	ts.srv = httptest.NewServer(h)
 	t.Cleanup(ts.srv.Close)

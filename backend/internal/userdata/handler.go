@@ -140,6 +140,27 @@ func (s *SessionStore) OnRevoke(token string, fn func()) func() {
 	}
 }
 
+// RevokeDeviceSessions revokes every session bound to a device: a device
+// revoke (task 6) must not leave the device's own sessions alive. The
+// sessions map is in-memory and bounded by its issuers' lifetime, so the
+// full scan under the mutex is acceptable (plan task 6); watchers fire
+// outside the lock, exactly like Revoke.
+func (s *SessionStore) RevokeDeviceSessions(deviceID string) {
+	s.mu.Lock()
+	var ws []*revokeWatcher
+	for token, e := range s.sessions {
+		if e.deviceID == deviceID {
+			ws = append(ws, s.watchers[token]...)
+			delete(s.sessions, token) // deleting during range is safe in Go
+			delete(s.watchers, token)
+		}
+	}
+	s.mu.Unlock()
+	for _, w := range ws {
+		w.fn() // outside the lock: fn cancels a socket context
+	}
+}
+
 // ---- push rate limit ----
 
 // DefaultPushLimitPerMin is the default per-account push budget (plan 4.3:
@@ -384,6 +405,9 @@ type Handler struct {
 	startLimiter   *IPLimiter
 	previewLimiter *IPLimiter
 	approveLimiter *IPLimiter
+	// devices serves the /v1/devices surface (task 6): session-only list +
+	// revoke; the device-token actor routing lands in task 7.
+	devices *DeviceRegistry
 	// wsKeepaliveInterval / wsPongTimeout drive the /v1/events keepalive:
 	// one ping per interval, and a peer that misses the pong window (dead or
 	// silently gone) has its socket closed (Greptile PR #43 P2: without an
@@ -394,7 +418,7 @@ type Handler struct {
 }
 
 // NewHandler wires the sync HTTP surface.
-func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter) *Handler {
+func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter, devices *DeviceRegistry) *Handler {
 	h := &Handler{
 		svc:                 svc,
 		sessions:            sessions,
@@ -406,6 +430,7 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 		startLimiter:        startLimiter,
 		previewLimiter:      previewLimiter,
 		approveLimiter:      approveLimiter,
+		devices:             devices,
 		wsKeepaliveInterval: wsKeepaliveIntervalDefault,
 		wsPongTimeout:       wsPongTimeoutDefault,
 	}
@@ -420,7 +445,12 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	// the {pairingId} wildcard by Go 1.22+ ServeMux precedence.
 	mux.HandleFunc("GET /v1/pairing/preview", h.handlePairingPreview)
 	mux.HandleFunc("POST /v1/pairing/approve", h.handlePairingApprove)
+	mux.HandleFunc("POST /v1/pairing/{pairingId}/cancel", h.handlePairingCancel)
 	mux.HandleFunc("GET /v1/pairing/{pairingId}", h.handlePairingPoll)
+	// Device registry (task 6): session-only list + revoke. The device-token
+	// actor routing on DELETE lands in task 7.
+	mux.HandleFunc("GET /v1/devices", h.handleDevicesList)
+	mux.HandleFunc("DELETE /v1/devices/{deviceId}", h.handleDeviceRevoke)
 	h.mux = mux
 	return h
 }
@@ -619,6 +649,80 @@ func (h *Handler) handlePairingApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// handlePairingCancel serves POST /v1/pairing/{pairingId}/cancel (spec: TV or
+// phone; task 6). The TV presents the poll secret, a phone presents a session.
+// An unresolvable bearer is NOT 401 here: cancel accepts the secret path, so
+// a failed session resolution simply means "no session" and the service
+// answers 403 (errPairingForbidden).
+func (h *Handler) handlePairingCancel(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	err := h.pairing.Cancel(r.Context(), r.PathValue("pairingId"),
+		r.Header.Get(pairingSecretHeader), accountID, ok)
+	if err != nil {
+		switch {
+		case errors.Is(err, errPairingNotFound):
+			writeError(w, http.StatusNotFound, "pairing_not_found")
+		case errors.Is(err, errPairingForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
+		case errors.Is(err, errPairingNotPending):
+			writeError(w, http.StatusConflict, "pairing_not_pending")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+}
+
+// handleDevicesList serves GET /v1/devices (spec: the account's device list,
+// user-session only - a device token is not valid here, owner decision п.6;
+// the task 7 auth layer must not widen this surface).
+func (h *Handler) handleDevicesList(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	devices, err := h.devices.List(r.Context(), accountID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
+}
+
+// handleDeviceRevoke serves DELETE /v1/devices/{deviceId} (spec: user-session
+// revokes ANY device of the account; a device token revokes ONLY its own -
+// the device-token routing lands in task 7, so this route passes a nil actor
+// here). On success the device's sessions are revoked too
+// (SessionStore.RevokeDeviceSessions) and its token watchers fired inside the
+// registry, so live sockets end immediately.
+func (h *Handler) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	deviceID, err := uuid.Parse(r.PathValue("deviceId"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "device_not_found") // malformed: no DB hit (task 4 ruling)
+		return
+	}
+	if err := h.devices.Revoke(r.Context(), accountID, deviceID, nil); err != nil {
+		switch {
+		case errors.Is(err, errDeviceNotFound):
+			writeError(w, http.StatusNotFound, "device_not_found")
+		case errors.Is(err, errDeviceForbidden):
+			writeError(w, http.StatusForbidden, "device_forbidden")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	h.sessions.RevokeDeviceSessions(deviceID.String())
+	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
 }
 
 func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {

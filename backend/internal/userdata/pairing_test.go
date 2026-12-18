@@ -1093,3 +1093,148 @@ func TestPairingApproveRequiresSession(t *testing.T) {
 	}
 	resp2.Body.Close()
 }
+
+// ---- pairing service: Cancel (task 4.8) ----
+
+// cancelPairing issues POST /v1/pairing/{id}/cancel with the optional poll
+// secret header and/or a session bearer.
+func (ts *testServer) cancelPairing(t *testing.T, pairingID, secret, session string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, ts.srv.URL+"/v1/pairing/"+pairingID+"/cancel", nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	if secret != "" {
+		req.Header.Set("X-Pairing-Secret", secret)
+	}
+	if session != "" {
+		req.Header.Set("Authorization", "Bearer "+session)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	return resp
+}
+
+// The TV cancels its own pending pairing with the poll secret. The code
+// enters quarantine and the pairing becomes terminal.
+func TestPairingCancelByTVPollSecret(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{
+		DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example",
+	})
+
+	resp := ts.cancelPairing(t, res.PairingID, res.PollSecret, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Status != "cancelled" {
+		t.Fatalf("body = %+v, want status cancelled", body)
+	}
+	var status string
+	var quarantined *time.Time
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT status, code_quarantined_until FROM device_pairings WHERE pairing_id = $1`,
+		res.PairingID).Scan(&status, &quarantined); err != nil {
+		t.Fatalf("pairing row: %v", err)
+	}
+	if status != "cancelled" {
+		t.Fatalf("row status = %q, want cancelled", status)
+	}
+	if quarantined == nil || quarantined.Before(time.Now()) {
+		t.Fatalf("code_quarantined_until = %v, want a future instant", quarantined)
+	}
+
+	// Poll reports the terminal status without a token.
+	presp := ts.getPairing(t, res.PairingID, res.PollSecret)
+	var pr PollResult
+	if err := json.Unmarshal([]byte(readRespBody(t, presp)), &pr); err != nil {
+		t.Fatalf("decode poll: %v", err)
+	}
+	if presp.StatusCode != http.StatusOK || pr.Status != "cancelled" || pr.DeviceToken != "" {
+		t.Fatalf("post-cancel poll = (%d,%+v), want (200,cancelled,no token)", presp.StatusCode, pr)
+	}
+
+	// A second cancel is 409 (terminal).
+	resp2 := ts.cancelPairing(t, res.PairingID, res.PollSecret, "")
+	if resp2.StatusCode != http.StatusConflict {
+		t.Fatalf("second cancel status = %d, want 409 (body: %s)", resp2.StatusCode, readRespBody(t, resp2))
+	}
+	if b := readRespBody(t, resp2); b != "{\"error\":\"pairing_not_pending\"}\n" {
+		t.Fatalf("body = %q, want pairing_not_pending", b)
+	}
+}
+
+// An authenticated phone session may cancel a still-PENDING pairing (a
+// pending pairing has no bound account yet; the pairingId uuid is the
+// capability - the same model as preview, ledger ruling task 6).
+func TestPairingCancelByPhoneSession(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	session := ts.token(t, newUUID())
+	res := startPairingForTest(t, ts.pairing, StartInput{
+		DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example",
+	})
+
+	resp := ts.cancelPairing(t, res.PairingID, "", session)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var status string
+	var quarantined *time.Time
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT status, code_quarantined_until FROM device_pairings WHERE pairing_id = $1`,
+		res.PairingID).Scan(&status, &quarantined); err != nil {
+		t.Fatalf("pairing row: %v", err)
+	}
+	if status != "cancelled" || quarantined == nil || quarantined.Before(time.Now()) {
+		t.Fatalf("row = %q/%v, want cancelled + future quarantine", status, quarantined)
+	}
+}
+
+func TestPairingCancelWrongActor403(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{
+		DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example",
+	})
+
+	// No credential at all -> 403.
+	if resp := ts.cancelPairing(t, res.PairingID, "", ""); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("no-credential cancel status = %d, want 403", resp.StatusCode)
+	}
+	// Wrong secret, no session -> 403 (the secret gate is constant-time and
+	// does not leak which pairing exists).
+	wrong := strings.Repeat("ab", 32)
+	if resp := ts.cancelPairing(t, res.PairingID, wrong, ""); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong-secret cancel status = %d, want 403", resp.StatusCode)
+	}
+	// Unknown pairing -> 404 (indistinguishable from a malformed id; no DB
+	// hit for a non-uuid).
+	if resp := ts.cancelPairing(t, uuid.NewString(), wrong, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown-id cancel status = %d, want 404", resp.StatusCode)
+	}
+	if resp := ts.cancelPairing(t, "not-a-uuid", wrong, ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("malformed-id cancel status = %d, want 404", resp.StatusCode)
+	}
+
+	// An approved pairing: a FOREIGN session is 403; the OWNER session passes
+	// the actor gate but hits the terminal-status guard -> 409.
+	res2 := startPairingForTest(t, ts.pairing, StartInput{
+		DeviceName: "TV Two", Platform: "webos", APIHost: "https://api.omp.example",
+	})
+	_, ownerAccount, _ := seedApprovedPairing(t, ts.pairing, res2, time.Now())
+	foreign := ts.token(t, newUUID())
+	if resp := ts.cancelPairing(t, res2.PairingID, "", foreign); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("foreign-session cancel of approved = %d, want 403", resp.StatusCode)
+	}
+	owner := ts.token(t, ownerAccount)
+	if resp := ts.cancelPairing(t, res2.PairingID, "", owner); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("owner-session cancel of approved = %d, want 409", resp.StatusCode)
+	}
+}
