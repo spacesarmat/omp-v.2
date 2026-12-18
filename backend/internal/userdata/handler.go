@@ -375,6 +375,14 @@ type Handler struct {
 	wipeLimiter      *PushLimiter
 	hub              *Hub
 	mux              *http.ServeMux
+	// pairing serves the unauthenticated /v1/pairing/* surface (task 4.8).
+	pairing *PairingService
+	// startLimiter / previewLimiter / approveLimiter throttle the pairing
+	// mutation endpoints (task 5 wires the routes; the fields and the
+	// NewHandler params are fixed here so the signature stays stable).
+	startLimiter   *IPLimiter
+	previewLimiter *IPLimiter
+	approveLimiter *IPLimiter
 	// wsKeepaliveInterval / wsPongTimeout drive the /v1/events keepalive:
 	// one ping per interval, and a peer that misses the pong window (dead or
 	// silently gone) has its socket closed (Greptile PR #43 P2: without an
@@ -385,7 +393,7 @@ type Handler struct {
 }
 
 // NewHandler wires the sync HTTP surface.
-func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub) *Handler {
+func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter) *Handler {
 	h := &Handler{
 		svc:                 svc,
 		sessions:            sessions,
@@ -393,6 +401,10 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 		bootstrapLimiter:    bootstrapLimiter,
 		wipeLimiter:         wipeLimiter,
 		hub:                 hub,
+		pairing:             pairing,
+		startLimiter:        startLimiter,
+		previewLimiter:      previewLimiter,
+		approveLimiter:      approveLimiter,
 		wsKeepaliveInterval: wsKeepaliveIntervalDefault,
 		wsPongTimeout:       wsPongTimeoutDefault,
 	}
@@ -403,6 +415,7 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	mux.HandleFunc("GET /v1/sync/state", h.handleSyncState)
 	mux.HandleFunc("DELETE /v1/userdata", h.handleWipeUserData)
 	mux.HandleFunc("GET /v1/events", h.handleEvents)
+	mux.HandleFunc("GET /v1/pairing/{pairingId}", h.handlePairingPoll)
 	h.mux = mux
 	return h
 }
@@ -448,6 +461,36 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 	} else {
 		writeError(w, http.StatusBadRequest, "invalid_body")
 	}
+}
+
+// pairingSecretHeader carries the one-time poll secret on GET /v1/pairing/{id}.
+const pairingSecretHeader = "X-Pairing-Secret"
+
+// handlePairingPoll serves GET /v1/pairing/{pairingId}. The poll secret is the
+// ONLY credential (this surface is unauthenticated). Every "not available"
+// outcome - unknown id, malformed id, missing/wrong secret, grace expired -
+// collapses onto 404 pairing_not_found with an identical body, so the gate
+// cannot reveal whether a pairing exists (spec pairing rule; CWE-287 family).
+// Only infrastructure failures return 500.
+func (h *Handler) handlePairingPoll(w http.ResponseWriter, r *http.Request) {
+	// Malformed id: reject as not-found WITHOUT a DB hit (a non-uuid path
+	// value would otherwise surface as a 500-class cast error, which would
+	// itself differentiate the malformed case).
+	pairingID, err := uuid.Parse(r.PathValue("pairingId"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "pairing_not_found")
+		return
+	}
+	res, err := h.pairing.Poll(r.Context(), pairingID.String(), r.Header.Get(pairingSecretHeader))
+	if err != nil {
+		if errors.Is(err, errPairingNotFound) {
+			writeError(w, http.StatusNotFound, "pairing_not_found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {

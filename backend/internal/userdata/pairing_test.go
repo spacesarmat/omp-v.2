@@ -3,10 +3,14 @@ package userdata
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -351,5 +355,278 @@ func TestPairingStartRejectsConcurrentSameCode(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("pending rows for seeded code = %d, want 1 (the rejected insert left nothing)", n)
+	}
+}
+
+// ---- pairing service: Poll + secret gate + grace (task 4.8) ----
+
+// getPairing issues GET /v1/pairing/{pairingId} with the optional
+// X-Pairing-Secret header (no session: the pairing surface is unauthenticated,
+// the poll secret IS the credential).
+func (ts *testServer) getPairing(t *testing.T, pairingID, secret string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, ts.srv.URL+"/v1/pairing/"+pairingID, nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	if secret != "" {
+		req.Header.Set("X-Pairing-Secret", secret)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	return resp
+}
+
+func readRespBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer resp.Body.Close()
+	buf, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return string(buf)
+}
+
+// seedApprovedPairing turns a pending pairing into an approved one with
+// DIRECT SQL (devices + device_tokens + pairing update), so the poll tests do
+// not depend on task 5's Approve. The device token is encrypted with the
+// service's key exactly like Approve will (task 5). Returns the plaintext
+// token and the bound account/profile.
+func seedApprovedPairing(t *testing.T, svc *PairingService, res StartResult, approvedAt time.Time) (token string, accountID, profileID uuid.UUID) {
+	t.Helper()
+	accountID, profileID = newUUID(), newUUID()
+	deviceID, tokenID := newUUID(), newUUID()
+	tokenBytes := make([]byte, 32)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		t.Fatalf("rand token: %v", err)
+	}
+	token = hex.EncodeToString(tokenBytes)
+	sealed, err := encryptDeviceToken(svc.tokenKey, []byte(token))
+	if err != nil {
+		t.Fatalf("encrypt token: %v", err)
+	}
+	sum := sha256.Sum256([]byte(token))
+	mustExec(t, `INSERT INTO devices (id, account_id, name, platform) VALUES ($1, $2, 'Living Room TV', 'tizen')`, deviceID, accountID)
+	mustExec(t, `INSERT INTO device_tokens (id, device_id, token_hash, token_enc, status) VALUES ($1, $2, $3, $4, 'active')`,
+		tokenID, deviceID, hex.EncodeToString(sum[:]), sealed)
+	mustExec(t, `UPDATE device_pairings
+		SET status = 'approved', account_id = $2, profile_id = $3, source_url = $4, approved_at = $5, device_token_id = $6
+		WHERE pairing_id = $1`,
+		res.PairingID, accountID, profileID, "http://192.168.1.5:8090", approvedAt, tokenID)
+	t.Cleanup(func() {
+		mustExec(t, `DELETE FROM device_pairings WHERE pairing_id = $1`, res.PairingID)
+		mustExec(t, `DELETE FROM device_tokens WHERE id = $1`, tokenID)
+		mustExec(t, `DELETE FROM devices WHERE id = $1`, deviceID)
+	})
+	return token, accountID, profileID
+}
+
+// A valid poll secret returns the pending status with an empty token.
+func TestPairingPollPending(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+
+	resp := ts.getPairing(t, res.PairingID, res.PollSecret)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var pr PollResult
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &pr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if pr.Status != "pending" {
+		t.Fatalf("status = %q, want pending", pr.Status)
+	}
+	if pr.DeviceToken != "" || pr.AccountID != "" || pr.ProfileID != "" || pr.SourceURL != "" {
+		t.Fatalf("pending poll carries data: %+v, want all empty", pr)
+	}
+}
+
+// No secret header -> 404 pairing_not_found (the poll secret is the only
+// credential on this surface).
+func TestPairingPollNoSecret404(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+
+	resp := ts.getPairing(t, res.PairingID, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+	if body := readRespBody(t, resp); body != "{\"error\":\"pairing_not_found\"}\n" {
+		t.Fatalf("body = %q, want the pairing_not_found error", body)
+	}
+}
+
+// A wrong secret and an unknown pairing id are INDISTINGUISHABLE (same status
+// and same body): the gate must not leak whether the pairing exists (CWE-287
+// family, spec pairing rule).
+func TestPairingPollWrongSecret404(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+
+	wrong := ts.getPairing(t, res.PairingID, strings.Repeat("ab", 32))
+	unknown := ts.getPairing(t, uuid.NewString(), strings.Repeat("ab", 32))
+	wrongBody, unknownBody := readRespBody(t, wrong), readRespBody(t, unknown)
+	if wrong.StatusCode != http.StatusNotFound || unknown.StatusCode != http.StatusNotFound {
+		t.Fatalf("status wrong=%d unknown=%d, want both 404", wrong.StatusCode, unknown.StatusCode)
+	}
+	if wrongBody != unknownBody {
+		t.Fatalf("bodies differ (existence leaked): wrong=%q unknown=%q", wrongBody, unknownBody)
+	}
+	if !strings.Contains(wrongBody, "pairing_not_found") {
+		t.Fatalf("body = %q, want pairing_not_found", wrongBody)
+	}
+	// The wrong-secret response must not carry any pairing data.
+	if strings.Contains(wrongBody, res.PairingID) || strings.Contains(wrongBody, res.UserCode) {
+		t.Fatalf("wrong-secret body leaks pairing data: %q", wrongBody)
+	}
+}
+
+// An approved pairing within the grace window delivers the device token
+// (decrypted from token_enc) plus the bound account/profile/sourceUrl, and the
+// delivery is IDEMPOTENT: a second poll returns the SAME token and creates no
+// new device_tokens row.
+func TestPairingPollApprovedIdempotentToken(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+	token, accountID, profileID := seedApprovedPairing(t, ts.pairing, res, time.Now())
+
+	resp := ts.getPairing(t, res.PairingID, res.PollSecret)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var pr PollResult
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &pr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if pr.Status != "approved" {
+		t.Fatalf("status = %q, want approved", pr.Status)
+	}
+	if pr.DeviceToken != token {
+		t.Fatalf("deviceToken = %q, want the seeded token %q", pr.DeviceToken, token)
+	}
+	if pr.AccountID != accountID.String() || pr.ProfileID != profileID.String() {
+		t.Fatalf("account/profile = %q/%q, want %q/%q", pr.AccountID, pr.ProfileID, accountID, profileID)
+	}
+	if pr.SourceURL != "http://192.168.1.5:8090" {
+		t.Fatalf("sourceUrl = %q, want the seeded value", pr.SourceURL)
+	}
+
+	// Exactly one device token backs this pairing.
+	var tokenRows int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM device_tokens WHERE id = (SELECT device_token_id FROM device_pairings WHERE pairing_id = $1)`,
+		res.PairingID).Scan(&tokenRows); err != nil {
+		t.Fatalf("count device tokens: %v", err)
+	}
+	if tokenRows != 1 {
+		t.Fatalf("device_tokens rows = %d, want 1", tokenRows)
+	}
+
+	// Second poll within grace: SAME token, still one row.
+	resp2 := ts.getPairing(t, res.PairingID, res.PollSecret)
+	var pr2 PollResult
+	if err := json.Unmarshal([]byte(readRespBody(t, resp2)), &pr2); err != nil {
+		t.Fatalf("decode second poll: %v", err)
+	}
+	if pr2.DeviceToken != token {
+		t.Fatalf("second poll deviceToken = %q, want the SAME token %q", pr2.DeviceToken, token)
+	}
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM device_tokens WHERE id = (SELECT device_token_id FROM device_pairings WHERE pairing_id = $1)`,
+		res.PairingID).Scan(&tokenRows); err != nil {
+		t.Fatalf("count device tokens (second poll): %v", err)
+	}
+	if tokenRows != 1 {
+		t.Fatalf("device_tokens rows after second poll = %d, want 1 (no new token)", tokenRows)
+	}
+}
+
+// Past the grace window (approved_at + 60s) the approved pairing is gone:
+// 404, indistinguishable from unknown.
+func TestPairingPollAfterGrace404(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+	seedApprovedPairing(t, ts.pairing, res, time.Now().Add(-61*time.Second))
+
+	resp := ts.getPairing(t, res.PairingID, res.PollSecret)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (grace expired)", resp.StatusCode)
+	}
+	if body := readRespBody(t, resp); !strings.Contains(body, "pairing_not_found") {
+		t.Fatalf("body = %q, want pairing_not_found", body)
+	}
+}
+
+// A pending pairing whose expires_at has passed transitions to expired on
+// poll: status=expired, empty token, and the code enters quarantine
+// (code_quarantined_until set).
+func TestPairingPollExpired(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+	// Backdate the expiry so the real-clock service sees it as past.
+	mustExec(t, `UPDATE device_pairings SET expires_at = $2 WHERE pairing_id = $1`,
+		res.PairingID, time.Now().Add(-time.Second))
+
+	resp := ts.getPairing(t, res.PairingID, res.PollSecret)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var pr PollResult
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &pr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if pr.Status != "expired" {
+		t.Fatalf("status = %q, want expired", pr.Status)
+	}
+	if pr.DeviceToken != "" {
+		t.Fatalf("expired poll carries a token: %q", pr.DeviceToken)
+	}
+	var status string
+	var qUntil *time.Time
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT status, code_quarantined_until FROM device_pairings WHERE pairing_id = $1`, res.PairingID).
+		Scan(&status, &qUntil); err != nil {
+		t.Fatalf("scan pairing row: %v", err)
+	}
+	if status != "expired" {
+		t.Fatalf("row status = %q, want expired", status)
+	}
+	if qUntil == nil || qUntil.Before(time.Now()) {
+		t.Fatalf("code_quarantined_until = %v, want a future instant (quarantine set)", qUntil)
+	}
+}
+
+// Pairing state lives ONLY in PostgreSQL: a fresh PairingService over the same
+// pool (a server restart) accepts the same poll secret and reports the same
+// pending status.
+func TestPairingStateSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	svc1 := newPairingServiceForTest(t, func() time.Time { return t0 })
+	res := startPairingForTest(t, svc1, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+
+	r1, err := svc1.Poll(ctx, res.PairingID, res.PollSecret)
+	if err != nil || r1.Status != "pending" {
+		t.Fatalf("poll before restart = (%+v, %v), want pending", r1, err)
+	}
+
+	// "Restart": a brand-new service instance over the same pool.
+	svc2, err := NewPairingService(testPool, bytes.Repeat([]byte{0xAB}, 32), func() time.Time { return t0 })
+	if err != nil {
+		t.Fatalf("NewPairingService after restart: %v", err)
+	}
+	r2, err := svc2.Poll(ctx, res.PairingID, res.PollSecret)
+	if err != nil {
+		t.Fatalf("poll after restart: %v", err)
+	}
+	if r2.Status != "pending" {
+		t.Fatalf("status after restart = %q, want pending (state must survive in PG)", r2.Status)
+	}
+	// A wrong secret still fails after the restart (the hash is in the DB).
+	if _, err := svc2.Poll(ctx, res.PairingID, strings.Repeat("cd", 32)); !errors.Is(err, errPairingNotFound) {
+		t.Fatalf("wrong secret after restart = %v, want errPairingNotFound", err)
 	}
 }

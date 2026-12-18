@@ -2,8 +2,11 @@ package userdata
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -226,4 +230,165 @@ func (s *PairingService) codeQuarantined(ctx context.Context, code string, now t
 			WHERE user_code = $1 AND code_quarantined_until > $2
 		)`, code, now).Scan(&quarantined)
 	return quarantined, err
+}
+
+// ---- pairing service: Poll + secret gate + grace (task 4.8) ----
+
+// PollResult is the poll response body. pending/cancelled/expired carry the
+// status only; approved additionally carries the device token (decrypted from
+// token_enc) and the account/profile/sourceUrl bound at approve time.
+type PollResult struct {
+	Status      string `json:"status"`
+	DeviceToken string `json:"deviceToken"`
+	AccountID   string `json:"accountId"`
+	ProfileID   string `json:"profileId"`
+	SourceURL   string `json:"sourceUrl"`
+}
+
+// errPairingNotFound is the SINGLE "not found" sentinel: an unknown pairing,
+// a missing/wrong secret, and an expired grace window all collapse onto it so
+// the HTTP layer cannot differentiate them (spec pairing rule; CWE-287
+// family - the gate must not reveal whether a pairing exists).
+var errPairingNotFound = errors.New("userdata: pairing not found")
+
+// deviceTokenNonceSize is the AES-256-GCM standard 96-bit nonce. The
+// token_enc layout is nonce || ciphertext||tag - the nonce is NOT stored in a
+// separate column (device_tokens has only token_enc).
+const deviceTokenNonceSize = 12
+
+// encryptDeviceToken seals plaintext under key with AES-256-GCM, prepending a
+// random nonce. Approve (task 5) uses this to store the token; Poll decrypts.
+func encryptDeviceToken(key, plaintext []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return gcm.Seal(nonce, nonce, plaintext, nil), nil
+}
+
+// decryptDeviceToken opens a value sealed by encryptDeviceToken.
+func decryptDeviceToken(key, sealed []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(sealed) < gcm.NonceSize() {
+		return nil, errors.New("userdata: device token ciphertext too short")
+	}
+	nonce, ciphertext := sealed[:gcm.NonceSize()], sealed[gcm.NonceSize():]
+	return gcm.Open(nil, nonce, ciphertext, nil)
+}
+
+// Poll resolves one poll request. The secret gate runs FIRST (constant-time
+// hash comparison against poll_secret_hash), then the status machine:
+//
+//   - pending and not yet expired      -> {pending}
+//   - pending and expires_at < now     -> transition to expired (+quarantine
+//     the code) and report {expired}
+//   - approved within the grace window -> {approved, token, binding}
+//   - approved past the grace window   -> errPairingNotFound (404)
+//   - cancelled                        -> {cancelled}
+//
+// Every "not available" outcome returns errPairingNotFound or a bare status;
+// only infrastructure failures return a raw error (the handler maps those to
+// 500, not 404).
+func (s *PairingService) Poll(ctx context.Context, pairingID string, pollSecret string) (PollResult, error) {
+	var (
+		status     string
+		expiresAt  time.Time
+		hashStored string
+		accountID  *uuid.UUID
+		profileID  *uuid.UUID
+		sourceURL  *string
+		approvedAt *time.Time
+		tokenEnc   []byte // NULL for non-approved pairings (LEFT JOIN)
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT p.status, p.expires_at, p.poll_secret_hash, p.account_id, p.profile_id,
+		       p.source_url, p.approved_at, dt.token_enc
+		FROM device_pairings p
+		LEFT JOIN device_tokens dt ON dt.id = p.device_token_id
+		WHERE p.pairing_id = $1`, pairingID).
+		Scan(&status, &expiresAt, &hashStored, &accountID, &profileID, &sourceURL, &approvedAt, &tokenEnc)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PollResult{}, errPairingNotFound
+	}
+	if err != nil {
+		return PollResult{}, err
+	}
+	// Secret gate: hash the presented secret the same way Start stored it and
+	// compare in constant time. A missing/wrong secret is indistinguishable
+	// from an unknown pairing.
+	presented := sha256.Sum256([]byte(pollSecret))
+	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(presented[:])), []byte(hashStored)) != 1 {
+		return PollResult{}, errPairingNotFound
+	}
+
+	now := s.now()
+	switch status {
+	case "pending":
+		if expiresAt.Before(now) {
+			// Transition to expired and quarantine the code. The status guard
+			// keeps it one-shot: a concurrent approve (task 5) would win the
+			// race and this update affects 0 rows (this poll still reports
+			// expired, which is accurate for the instant it read).
+			if _, err := s.pool.Exec(ctx, `
+				UPDATE device_pairings
+				SET status = 'expired', code_quarantined_until = $2
+				WHERE pairing_id = $1 AND status = 'pending'`,
+				pairingID, now.Add(DefaultPairingQuarantine)); err != nil {
+				return PollResult{}, err
+			}
+			return PollResult{Status: "expired"}, nil
+		}
+		return PollResult{Status: "pending"}, nil
+	case "approved":
+		if approvedAt == nil {
+			return PollResult{}, errPairingNotFound // corrupt row: approved without approved_at
+		}
+		if approvedAt.Add(DefaultPairingGrace).Before(now) {
+			return PollResult{}, errPairingNotFound // grace window over
+		}
+		token, err := decryptDeviceToken(s.tokenKey, tokenEnc)
+		if err != nil {
+			return PollResult{}, err
+		}
+		return PollResult{
+			Status:      "approved",
+			DeviceToken: string(token),
+			AccountID:   uuidStringOrEmpty(accountID),
+			ProfileID:   uuidStringOrEmpty(profileID),
+			SourceURL:   stringOrEmpty(sourceURL),
+		}, nil
+	case "cancelled":
+		return PollResult{Status: "cancelled"}, nil
+	default:
+		return PollResult{}, errPairingNotFound // unknown status: corrupt row
+	}
+}
+
+func uuidStringOrEmpty(u *uuid.UUID) string {
+	if u == nil {
+		return ""
+	}
+	return u.String()
+}
+
+func stringOrEmpty(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }

@@ -26,6 +26,12 @@ type testServer struct {
 	auditor  *MemoryDeletionAuditor
 	svc      *Service
 	hub      *Hub
+	// pairing + the three IP limiters back the /v1/pairing/* surface
+	// (task 4.8 poll now; start/preview/approve routes in task 5).
+	pairing        *PairingService
+	startLimiter   *IPLimiter
+	previewLimiter *IPLimiter
+	approveLimiter *IPLimiter
 }
 
 func newTestServer(t *testing.T, pushLimit int) *testServer {
@@ -37,17 +43,29 @@ func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit, wipeLimit int)
 	svc := NewService(testPool)
 	auditor := NewMemoryDeletionAuditor()
 	svc.SetDeletionAuditor(auditor)
+	// Pairing service over the shared test DB with a fixed 32-byte test key
+	// and the real clock (poll tests backdate rows instead of injecting time).
+	pairingSvc, err := NewPairingService(testPool, bytes.Repeat([]byte{0x42}, 32), time.Now)
+	if err != nil {
+		t.Fatalf("NewPairingService: %v", err)
+	}
 	ts := &testServer{
 		sessions: NewSessionStore(),
 		auditor:  auditor,
 		svc:      svc,
 		hub:      NewHub(),
+		pairing:  pairingSvc,
+		// Limits per the plan Global Constraints (start 5/min/IP, preview
+		// 10/min/IP, approve 10/min/account); task 5 wires the routes.
+		startLimiter:   NewIPLimiter(5, time.Minute),
+		previewLimiter: NewIPLimiter(10, time.Minute),
+		approveLimiter: NewIPLimiter(10, time.Minute),
 	}
 	h := NewHandler(svc, ts.sessions,
 		NewPushLimiter(pushLimit, time.Minute),
 		NewPushLimiter(bootstrapLimit, time.Minute),
 		NewPushLimiter(wipeLimit, time.Minute),
-		ts.hub)
+		ts.hub, ts.pairing, ts.startLimiter, ts.previewLimiter, ts.approveLimiter)
 	ts.handler = h
 	ts.srv = httptest.NewServer(h)
 	t.Cleanup(ts.srv.Close)
