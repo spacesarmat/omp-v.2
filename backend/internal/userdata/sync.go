@@ -1833,6 +1833,15 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 		if err := cascadeProfileDelete(ctx, tx, accountID, owner); err != nil {
 			return PushResultItem{}, false, err
 		}
+		// ADR-031 D1 (builder check Q1): the bound profile's own delete committed
+		// in THIS batch - every later op in the same batch must see the binding as
+		// dead, even though the request started with a live verdict. Mutating the
+		// scope needs no extra query: this commit IS the signal. (Scope is the
+		// per-request pointer the handler built; mutation cannot leak across
+		// requests.)
+		if scope != nil && scope.profileID == owner {
+			scope.bindingLive = false
+		}
 	}
 
 	// Spec rule 16 / ADR-020 rule 13 (CodeRabbit PR #51): committing a

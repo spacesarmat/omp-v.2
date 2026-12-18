@@ -1085,3 +1085,121 @@ func TestDeviceTokenPushUnboundUnchangedDeadBinding(t *testing.T) {
 		t.Fatalf("session watchlist under dead profile = %+v, want applied (usual rules)", sessWatch)
 	}
 }
+
+// TestDeviceTokenPushIntraBatchDeleteHoldsRest: ADR-031 D1 (builder check
+// Q1) - the bound profile's delete commits INSIDE the same batch as a later
+// write. The liveness verdict is computed once per request (before the batch
+// starts, while the binding is still live), so the delete-op's commit flips
+// the request's verdict dead mid-batch: every later op in the SAME batch sees
+// the binding as dead and is held. This closes the window where a delete-op +
+// write-op under the same UUID in one batch would let the write commit rows
+// WITHOUT a cascade_deleted_by marker - a future revival (cascade restore by
+// marker) could then resurrect data the user deleted.
+func TestDeviceTokenPushIntraBatchDeleteHoldsRest(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	profile := seedPairingProfile(t, account)
+	session := ts.token(t, account)
+	_, devToken := seedDeviceWithToken(t, account, "TV One", "tizen", &profile)
+
+	newListID := newUUID()
+	t.Cleanup(func() {
+		mustExec(t, `DELETE FROM user_lists WHERE account_id = $1 AND list_id = $2`, account, newListID)
+	})
+
+	pushOneDev := func(t *testing.T, token string, op PushOp) PushResultItem {
+		t.Helper()
+		resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("push status = %d (body: %s)", resp.StatusCode, readRespBody(t, resp))
+		}
+		var body PushResponse
+		if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(body.Results) != 1 {
+			t.Fatalf("results = %+v, want exactly 1", body.Results)
+		}
+		return body.Results[0]
+	}
+
+	// ONE device push, TWO ops in one batch (order matters): first the delete
+	// of the BOUND profile, then a fresh list under the same UUID. At verdict
+	// time the binding was live; without the intra-batch flip the list op
+	// would pass every gate and commit.
+	resp := ts.post(t, "/v1/sync/push", devToken, map[string]any{
+		"ops": []PushOp{
+			mkProfileDeleteOp(profile),
+			{
+				OpID:      uuid.NewString(),
+				Entity:    "lists",
+				EntityKey: newListID.String(),
+				Fields: map[string]any{
+					"profileId": profile.String(), "name": "Leak Probe", "createdAt": float64(1700000000),
+				},
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch push status = %d (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var body PushResponse
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(body.Results) != 2 {
+		t.Fatalf("results = %+v, want exactly 2", body.Results)
+	}
+	if r := body.Results[0]; r.Status != "applied" {
+		t.Fatalf("in-batch profile delete = %+v, want applied", r)
+	}
+	if r := body.Results[1]; r.Status != "rejected" || r.Code != CodeDeviceProfileNotLive {
+		t.Fatalf("post-delete list result = %+v, want rejected %s", r, CodeDeviceProfileNotLive)
+	}
+
+	// The window is closed: the list row was never created (a committed row
+	// would carry no cascade_deleted_by marker and could leak into a revival).
+	var lists int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_lists WHERE account_id = $1 AND list_id = $2`,
+		account, newListID).Scan(&lists); err != nil {
+		t.Fatalf("count leak-probe lists: %v", err)
+	}
+	if lists != 0 {
+		t.Fatalf("intra-batch list committed %d rows, want 0 (the window must stay closed)", lists)
+	}
+
+	// Revival leak control: revive the profile through the session (BaseSeq =
+	// the tombstone seq carried by the batch's delete result), then pull with
+	// the device token: the injected list row must be ABSENT from the changes
+	// - it never existed, so the revival cascade has nothing to resurrect for
+	// it. (The seeded profile row itself may legitimately appear.)
+	revive := PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "profile",
+		EntityKey: profile.String(),
+		Intent:    "add",
+		Revive:    ptr(true),
+		BaseSeq:   ptr(body.Results[0].Seq),
+		Fields: map[string]any{
+			"name": "Seed", "kind": "adult", "familyVisible": true, "dataEpoch": "1",
+		},
+	}
+	if r := pushOneDev(t, session, revive); r.Status != "applied" {
+		t.Fatalf("profile revival = %+v, want applied", r)
+	}
+	pullResp := ts.get(t, "/v1/sync/pull?cursor=0", devToken)
+	if pullResp.StatusCode != http.StatusOK {
+		t.Fatalf("device pull status = %d (body: %s)", pullResp.StatusCode, readRespBody(t, pullResp))
+	}
+	var pullBody PullResponse
+	if err := json.Unmarshal([]byte(readRespBody(t, pullResp)), &pullBody); err != nil {
+		t.Fatalf("decode pull: %v", err)
+	}
+	for _, ch := range pullBody.Changes {
+		if ch.Entity == "lists" && ch.EntityKey == newListID.String() {
+			t.Fatalf("revival delivered the injected list row %q: %+v (row must never exist)",
+				ch.EntityKey, ch)
+		}
+	}
+}
