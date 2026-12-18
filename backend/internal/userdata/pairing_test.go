@@ -681,8 +681,13 @@ func TestPairingPollCancelRateLimited(t *testing.T) {
 
 	for i := 0; i < 5; i++ {
 		resp := ts.getPairing(t, res.PairingID, res.PollSecret)
+		// Read + close the body once per iteration (CodeRabbit PR #61
+		// additional comment): the success path used to leave every
+		// response body open; the saved body still feeds the failure
+		// message below.
+		body := readRespBody(t, resp)
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("poll %d status = %d, want 200 (body: %s)", i+1, resp.StatusCode, readRespBody(t, resp))
+			t.Fatalf("poll %d status = %d, want 200 (body: %s)", i+1, resp.StatusCode, body)
 		}
 	}
 	resp := ts.getPairing(t, res.PairingID, res.PollSecret)

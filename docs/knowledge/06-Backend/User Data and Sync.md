@@ -1096,10 +1096,12 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
    429 `rate_limited` + `Retry-After`; preview rejected body - 200
    `{"status":"rejected","code":"pairing_code_invalid"|
    "pairing_not_pending"}`; push per-op - `PROFILE_SCOPE_MISMATCH`
-   (device token с привязкой к другому профилю; для lists/listItems гейт
-   решает по ХРАНЕННОМУ владельцу родительского списка - submitted
-   fields.profileId не доверяется при записи в существующую строку,
-   listItems без родительского списка fail-closed (Greptile PR #61 P1);
+   (device token с привязкой к другому профилю; для lists гейт
+   проверяет ОБА владельца - submitted fields.profileId и, если строка
+   уже существует, ХРАНЕННЫЙ владелец - и требует совпадения каждого с
+   привязкой устройства; listItems своего владельца не имеет -
+   область определяет ХРАНЕННЫЙ владелец родительского списка, запись
+   без родителя fail-closed (Greptile PR #61 P1);
    unbound device fail-closed). `POST /v1/sync/consent` входит в scope device token
    (п.6, Greptile PR #60 P2), но эндпоинт не реализован - вне объёма
    4.8 (follow-up: enforcement правила 15).
