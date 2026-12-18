@@ -156,13 +156,14 @@ type StartInput struct {
 
 // StartResult is the one-time Start response: the poll secret appears HERE
 // and nowhere else (the DB stores only its hash; the QR payload is
-// secret-free).
+// secret-free). Wire keys are the contract's camelCase (spec pairing start
+// response: pairingId/userCode/pollSecret/expiresAt/qrPayload).
 type StartResult struct {
-	PairingID  string
-	UserCode   string
-	PollSecret string
-	ExpiresAt  time.Time
-	QRPayload  string
+	PairingID  string    `json:"pairingId"`
+	UserCode   string    `json:"userCode"`
+	PollSecret string    `json:"pollSecret"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+	QRPayload  string    `json:"qrPayload"`
 }
 
 // Start creates a pending pairing and returns its one-time credentials. The

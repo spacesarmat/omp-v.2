@@ -358,6 +358,230 @@ func TestPairingStartRejectsConcurrentSameCode(t *testing.T) {
 	}
 }
 
+// ---- pairing HTTP: start (task 4.8) ----
+
+// deletePairingRow registers cleanup of a pairing row created through the
+// HTTP surface (the shared test DB outlives individual tests).
+func deletePairingRow(t *testing.T, pairingID string) {
+	t.Helper()
+	t.Cleanup(func() {
+		mustExec(t, `DELETE FROM device_pairings WHERE pairing_id = $1`, pairingID)
+	})
+}
+
+// TestPairingStartEndpoint is the happy path of POST /v1/pairing/start
+// (tracker 4.8; ADR-021 contract): NO session (the TV has no credentials
+// before pairing), 200 with the exact camelCase wire keys, a secret-free QR
+// whose api= derives from the request origin (httptest is plain HTTP, so
+// scheme http + r.Host), and a pending DB row storing the secret ONLY as its
+// SHA-256 hash.
+func TestPairingStartEndpoint(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	ctx := context.Background()
+	before := time.Now()
+
+	resp := ts.post(t, "/v1/pairing/start", "", map[string]any{
+		"deviceName": "Living Room TV",
+		"platform":   "tizen",
+		"appVersion": "4.1.0",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("start status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	body := readRespBody(t, resp)
+	var res map[string]any
+	if err := json.Unmarshal([]byte(body), &res); err != nil {
+		t.Fatalf("decode start response: %v (body: %s)", err, body)
+	}
+	// Exact wire keys per the contract. A tagless struct would serialize as
+	// "PairingID" etc. and fail here - the key set is pinned deliberately.
+	for _, k := range []string{"pairingId", "userCode", "pollSecret", "expiresAt", "qrPayload"} {
+		if _, ok := res[k]; !ok {
+			t.Fatalf("response missing key %q (got %v)", k, res)
+		}
+	}
+	if len(res) != 5 {
+		t.Fatalf("response has %d keys, want exactly 5 (got %v)", len(res), res)
+	}
+	pairingID, _ := res["pairingId"].(string)
+	userCode, _ := res["userCode"].(string)
+	pollSecret, _ := res["pollSecret"].(string)
+	qr, _ := res["qrPayload"].(string)
+	deletePairingRow(t, pairingID)
+
+	if _, err := uuid.Parse(pairingID); err != nil {
+		t.Fatalf("pairingId %q is not a uuid: %v", pairingID, err)
+	}
+	if len(userCode) != 8 {
+		t.Fatalf("userCode = %q, want 8 chars", userCode)
+	}
+	for _, c := range userCode {
+		if c < '0' || c > '9' {
+			t.Fatalf("userCode %q contains non-digit %q", userCode, c)
+		}
+	}
+	if len(pollSecret) != 64 || !isHex(pollSecret) {
+		t.Fatalf("pollSecret = %q, want 64 hex chars", pollSecret)
+	}
+
+	// expiresAt ≈ now + TTL (the test server runs the real clock).
+	expStr, _ := res["expiresAt"].(string)
+	exp, err := time.Parse(time.RFC3339Nano, expStr)
+	if err != nil {
+		t.Fatalf("expiresAt %q is not RFC3339: %v", expStr, err)
+	}
+	if exp.Before(before.Add(DefaultPairingTTL-time.Minute)) ||
+		exp.After(time.Now().Add(DefaultPairingTTL+time.Minute)) {
+		t.Fatalf("expiresAt = %v, want ≈ %v (now + TTL)", exp, before.Add(DefaultPairingTTL))
+	}
+
+	// QR payload: exact contract shape; api= is the request origin (no
+	// forwarded-header trust - the handler derives scheme from r.TLS and
+	// host from r.Host, which for the plain-HTTP httptest server equals
+	// ts.srv.URL). The secret must NOT appear in it.
+	wantQR := fmt.Sprintf("omp://pair?v=1&id=%s&code=%s&api=%s",
+		pairingID, userCode, ts.srv.URL)
+	if qr != wantQR {
+		t.Fatalf("qrPayload = %q, want %q", qr, wantQR)
+	}
+	if strings.Contains(qr, pollSecret) {
+		t.Fatal("qrPayload leaks the poll secret")
+	}
+
+	// The stored row: pending, unbound, secret only as its SHA-256 hash.
+	var (
+		status     string
+		accountID  *uuid.UUID
+		profileID  *uuid.UUID
+		expiresAt  time.Time
+		secretHash string
+		deviceName string
+		platform   string
+		appVersion *string
+	)
+	err = testPool.QueryRow(ctx, `
+		SELECT status, account_id, profile_id, expires_at, poll_secret_hash,
+		       device_name, platform, app_version
+		FROM device_pairings WHERE pairing_id = $1`, pairingID).Scan(
+		&status, &accountID, &profileID, &expiresAt, &secretHash,
+		&deviceName, &platform, &appVersion)
+	if err != nil {
+		t.Fatalf("scan pairing row: %v", err)
+	}
+	if status != "pending" {
+		t.Fatalf("status = %q, want pending", status)
+	}
+	if accountID != nil || profileID != nil {
+		t.Fatalf("start bound account=%v profile=%v, want both NULL", accountID, profileID)
+	}
+	// timestamptz stores microseconds; the response carries the service's
+	// nanosecond clock - compare within 1ms.
+	if d := expiresAt.Sub(exp); d > time.Millisecond || d < -time.Millisecond {
+		t.Fatalf("expires_at = %v, want the response expiresAt %v (±1ms)", expiresAt, exp)
+	}
+	sum := sha256.Sum256([]byte(pollSecret))
+	if want := hex.EncodeToString(sum[:]); secretHash != want {
+		t.Fatalf("poll_secret_hash = %q, want SHA-256 hex of the secret", secretHash)
+	}
+	if deviceName != "Living Room TV" || platform != "tizen" || appVersion == nil || *appVersion != "4.1.0" {
+		t.Fatalf("row device_name=%q platform=%q app_version=%v, want Living Room TV / tizen / 4.1.0",
+			deviceName, platform, appVersion)
+	}
+	// Start creates no device/token side effects (approve owns those).
+	var n int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM device_pairings WHERE pairing_id = $1 AND device_token_id IS NOT NULL`,
+		pairingID).Scan(&n); err != nil {
+		t.Fatalf("count token bindings: %v", err)
+	}
+	if n != 0 {
+		t.Fatal("pairing row carries device_token_id at start, want NULL")
+	}
+}
+
+// TestPairingStartInvalidBody: deviceName and platform are REQUIRED (the row
+// stores them NOT NULL and the phone's preview shows them to the user); a
+// null body must not pass the pointer decode; trailing bytes are rejected
+// (push-body discipline, approve parity).
+func TestPairingStartInvalidBody(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	cases := []struct {
+		name string
+		body any
+	}{
+		{"missing deviceName", map[string]any{"platform": "tizen"}},
+		{"missing platform", map[string]any{"deviceName": "TV One"}},
+		{"empty deviceName", map[string]any{"deviceName": "", "platform": "tizen"}},
+		{"empty platform", map[string]any{"deviceName": "TV One", "platform": ""}},
+		{"null body", nil},
+	}
+	for _, c := range cases {
+		resp := ts.post(t, "/v1/pairing/start", "", c.body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400 (body: %s)", c.name, resp.StatusCode, readRespBody(t, resp))
+		}
+		var res map[string]string
+		if err := json.Unmarshal([]byte(readRespBody(t, resp)), &res); err != nil {
+			t.Fatalf("%s: decode: %v", c.name, err)
+		}
+		if res["error"] != "invalid_body" {
+			t.Fatalf("%s: error code = %q, want invalid_body", c.name, res["error"])
+		}
+		resp.Body.Close()
+	}
+
+	// Trailing object after a valid body: rejected with 400. Fresh server:
+	// the limiter counts REQUESTS, not outcomes (see the approve rate-limit
+	// test), and the table above already spent the 5/min/IP budget.
+	ts2 := newTestServer(t, 1000)
+	req, err := http.NewRequest(http.MethodPost, ts2.srv.URL+"/v1/pairing/start",
+		strings.NewReader(`{"deviceName":"TV One","platform":"tizen"} {}`))
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("trailing object: status = %d, want 400 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+}
+
+// TestPairingStartRateLimited: 5 starts/min per IP (plan Global Constraints;
+// owner decision 2026-12-18: key = RemoteAddr, XFF not trusted). The first
+// five succeed; the sixth from the same IP is 429 + Retry-After.
+func TestPairingStartRateLimited(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	for i := 0; i < 5; i++ {
+		resp := ts.post(t, "/v1/pairing/start", "", map[string]any{
+			"deviceName": fmt.Sprintf("TV %d", i),
+			"platform":   "tizen",
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d status = %d, want 200 (body: %s)", i+1, resp.StatusCode, readRespBody(t, resp))
+		}
+		var res map[string]any
+		if err := json.Unmarshal([]byte(readRespBody(t, resp)), &res); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		id, _ := res["pairingId"].(string)
+		deletePairingRow(t, id)
+	}
+	resp := ts.post(t, "/v1/pairing/start", "", map[string]any{
+		"deviceName": "TV 5",
+		"platform":   "tizen",
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("6th start status = %d, want 429 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("429 without Retry-After header")
+	}
+}
+
 // ---- pairing service: Poll + secret gate + grace (task 4.8) ----
 
 // getPairing issues GET /v1/pairing/{pairingId} with the optional

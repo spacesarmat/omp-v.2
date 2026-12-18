@@ -441,8 +441,9 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	mux.HandleFunc("GET /v1/sync/state", h.handleSyncState)
 	mux.HandleFunc("DELETE /v1/userdata", h.handleWipeUserData)
 	mux.HandleFunc("GET /v1/events", h.handleEvents)
-	// Pairing surface (task 4.8). The literal preview/approve routes win over
-	// the {pairingId} wildcard by Go 1.22+ ServeMux precedence.
+	// Pairing surface (task 4.8). The literal start/preview/approve routes win
+	// over the {pairingId} wildcard by Go 1.22+ ServeMux precedence.
+	mux.HandleFunc("POST /v1/pairing/start", h.handlePairingStart)
 	mux.HandleFunc("GET /v1/pairing/preview", h.handlePairingPreview)
 	mux.HandleFunc("POST /v1/pairing/approve", h.handlePairingApprove)
 	mux.HandleFunc("POST /v1/pairing/{pairingId}/cancel", h.handlePairingCancel)
@@ -585,6 +586,70 @@ func clientIP(r *http.Request) string {
 		return host
 	}
 	return r.RemoteAddr
+}
+
+// startRequest is the POST /v1/pairing/start body. deviceName and platform
+// are REQUIRED (the pairing row stores them NOT NULL and the phone's preview
+// shows them to the user before approving); appVersion is optional.
+type startRequest struct {
+	DeviceName string `json:"deviceName"`
+	Platform   string `json:"platform"`
+	AppVersion string `json:"appVersion"`
+}
+
+// handlePairingStart serves POST /v1/pairing/start (spec pairing contract;
+// tracker 4.8). Unauthenticated BY DESIGN: the TV has no credentials before
+// pairing, so the per-IP rate limiter is the abuse control (owner decision
+// 2026-12-18: key = RemoteAddr, XFF not trusted). The QR api= field derives
+// from the request origin (r.TLS scheme + r.Host); forwarded headers are NOT
+// trusted (same owner decision), so behind a TLS-terminating proxy the api
+// field would carry http:// - the client's origin cross-check (spec rule 9)
+// then rejects the pairing fail-closed until a deploy-config public origin
+// lands (follow-up, same category as the XFF decision).
+func (h *Handler) handlePairingStart(w http.ResponseWriter, r *http.Request) {
+	if allowed, retry := h.startLimiter.Allow(clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	// Same size-before-parse discipline as the approve body: the contract is
+	// three short strings, so the shared 4 KiB cap already bounds abuse.
+	r.Body = http.MaxBytesReader(w, r.Body, maxApproveBodyBytes)
+	// Pointer decode + trailing-object check (approve/push discipline: the
+	// null literal must not pass as a valid request).
+	var req *startRequest
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req == nil || req.DeviceName == "" || req.Platform == "" {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeDecodeError(w, err)
+		return
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	res, err := h.pairing.Start(r.Context(), StartInput{
+		DeviceName: req.DeviceName,
+		Platform:   req.Platform,
+		AppVersion: req.AppVersion,
+		APIHost:    scheme + "://" + r.Host,
+		ClientIP:   clientIP(r),
+	})
+	if err != nil {
+		// ErrPairingCodesExhausted and infrastructure failures land here
+		// alike: the TV simply retries (no pairing row is left behind).
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // handlePairingPreview serves GET /v1/pairing/preview?userCode=|pairingId=
