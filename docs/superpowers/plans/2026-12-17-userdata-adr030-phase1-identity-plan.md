@@ -20,7 +20,7 @@ tags: [plan, userdata, adr-030, identity, uuid, sync, client, phase-1]
 | Task 7: resolveReconciliation — rename | ✅ | `9bd83d1` — rename-путь + `nextOpId` + `appendAuditTrail`; +5 (234/234) |
 | Task 8: awaitingEpoch — эскалация видима | ✅ | `89262fa` — `PushOutcome.awaitingEpoch`; +3 (237/237) |
 | Финал: полный прогон, окончания строк, отчёт | ✅ | 237/237 (15 файлов), typecheck/build/lint чистые; 14 файлов CRLF/no-BOM; wire-контракты не тронуты; отчёт adr030-001 |
-| push/PR/merge | ⬜ | только с явного разрешения владельца |
+| push/PR/merge | ✅ | PR #55 смержен 2026-12-17: merge `34a7ff4`, head `285ecb2`, ветка сохранена; 4 раунда ревью (все findings исправлены), 30/30 тредов resolved, CI green; финал 276/276 тестов (16 файлов), typecheck/lint чистые |
 
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:subagent-driven-development
 > (рекомендуется) или superpowers:executing-plans. Шаги — чекбоксы (`- [ ]`).
@@ -552,11 +552,14 @@ MAP-путь (атомарно — одна IDB-транзакция повер�
 - [x] Отчёт `.opencode/coordination/board/reports/adr030-001-report.md`
       (Result / Evidence / Deviations / Blockers / Follow-ups) + статус adr030-001 на доске
       + сводка senior'у. Senior верифицирует каждый коммит (тесты+typecheck) до следующего.
-- [ ] push/PR — ТОЛЬКО после явного разрешения владельца: ветка
-      `feat/adr030-phase1-client-identity`, один PR на всю фазу 1, merge-commit
-      (конвенция репозитория), ветку сохранить. После merge — ответ в тред CodeRabbit #51
-      (англ.) со ссылкой на ADR-030 + этот план и resolve (секция Consequences ADR-030;
-      доска координации, review-thread dispositions).
+- [x] push/PR — выполнено 2026-12-17 (разрешение владельца): ветка
+      `feat/adr030-phase1-client-identity`, один PR на всю фазу 1 (**PR #55**), merge-commit
+      (конвенция репозитория), ветка сохранена. Merge: `34a7ff4` (head `285ecb2`); 4 раунда
+      ревью закрыты (все findings исправлены + ответы, 30/30 тредов resolved, CI green),
+      финал 276/276 тестов. После merge — ответ в тред CodeRabbit #51 (англ.,
+      `r4970997914`) со ссылкой на ADR-030 + этот план + PR #55 и resolve — выполнено
+      2026-12-17 (секция Consequences ADR-030; доска координации, review-thread
+      dispositions).
 
 ## Критерии приёмки фазы 1
 
@@ -620,9 +623,10 @@ MAP-путь (атомарно — одна IDB-транзакция повер�
 4. **listId/eventId v7**: генераторы listId (нет в модуле — app-слой) и eventId
    (caller-supplied) при появлении должны использовать v7 через тот же `uuidProvider`
    (D4.1) — напоминание в задаче lists-UI.
-5. **Тред CodeRabbit #51** (`PRRT_kwDOWGLb7M7E7v7w`, Finding E): после merge фазы 1 —
-   ответ (англ.) со ссылкой на ADR-030 + план + E2E-тест Finding E, затем resolve
-   (намеренно OPEN как трекер — доска координации).
+5. **Тред CodeRabbit #51** (`PRRT_kwDOWGLb7M7E7v7w`, Finding E): **ЗАКРЫТ 2026-12-17** —
+   после merge фазы 1 (PR #55 → `34a7ff4`) опубликован ответ (англ., `r4970997914`) со
+   ссылкой на ADR-030 + план + PR #55 и scope-оговоркой (клиентская фаза; backend-фазы
+   2–3 — follow-up), тред resolve (проверено: 17/17 resolved).
 6. **VCC Brain**: запись состояния фазы 1 после merge (append-only, паттерн vcc-001);
    перестроение индекса — действие владельца (`/vcc-brain:index`).
 
