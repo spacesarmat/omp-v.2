@@ -171,6 +171,14 @@ type StartResult struct {
 // SELECT on code_quarantined_until) is skipped, and a code that races into
 // another pending pairing is caught by the partial unique index (0002) and
 // retried. At most pairingStartCodeAttempts codes are tried.
+//
+// The gate check and the insert run in ONE transaction serialized by the
+// code's advisory lock (Greptile PR #61 P2 / CodeRabbit PR #61): a code that
+// is still pending carries NO quarantine marker, so a bare check-then-insert
+// could pass the gate and then insert INSIDE the quarantine window opened by
+// a concurrent Approve/Cancel/expiry between the check and the insert. All
+// release paths take the same lock before their marker write (see
+// lockPairingCode), so the two orderings cannot interleave.
 func (s *PairingService) Start(ctx context.Context, in StartInput) (StartResult, error) {
 	now := s.now()
 	secret, secretHash, err := generatePollSecret()
@@ -183,29 +191,15 @@ func (s *PairingService) Start(ctx context.Context, in StartInput) (StartResult,
 		if err != nil {
 			return StartResult{}, err
 		}
-		quarantined, err := s.codeQuarantined(ctx, code, now)
-		if err != nil {
-			return StartResult{}, err
-		}
-		if quarantined {
-			continue
-		}
 		pairingID := uuid.New()
-		_, err = s.pool.Exec(ctx, `
-			INSERT INTO device_pairings
-				(pairing_id, user_code, device_name, platform, app_version,
-				 status, expires_at, poll_secret_hash)
-			VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)`,
-			pairingID, code, in.DeviceName, in.Platform, in.AppVersion,
-			expiresAt, secretHash)
+		inserted, err := s.insertPendingPairing(ctx, code, pairingID, in, expiresAt, secretHash, now)
 		if err != nil {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				// The code was claimed by another pending pairing between
-				// the generation and the insert: try a fresh one.
-				continue
-			}
 			return StartResult{}, err
+		}
+		if !inserted {
+			// Quarantined, or the insert lost the partial-unique-index
+			// race: try a fresh code.
+			continue
 		}
 		return StartResult{
 			PairingID:  pairingID.String(),
@@ -218,14 +212,84 @@ func (s *PairingService) Start(ctx context.Context, in StartInput) (StartResult,
 	return StartResult{}, ErrPairingCodesExhausted
 }
 
+// insertPendingPairing checks the code's quarantine gate and inserts the
+// pending row in ONE transaction serialized by the code's advisory lock
+// (lockPairingCode). Returns false when the code is quarantined or the
+// insert lost the partial-unique-index race (23505): the caller retries with
+// a fresh code. Any other error is returned as-is.
+func (s *PairingService) insertPendingPairing(ctx context.Context, code string, pairingID uuid.UUID, in StartInput, expiresAt time.Time, secretHash string, now time.Time) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	if err := lockPairingCode(ctx, tx, code); err != nil {
+		return false, err
+	}
+	quarantined, err := s.codeQuarantined(ctx, tx, code, now)
+	if err != nil {
+		return false, err
+	}
+	if quarantined {
+		return false, nil
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO device_pairings
+			(pairing_id, user_code, device_name, platform, app_version,
+			 status, expires_at, poll_secret_hash)
+		VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)`,
+		pairingID, code, in.DeviceName, in.Platform, in.AppVersion,
+		expiresAt, secretHash)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			// The code was claimed by another pending pairing between
+			// the generation and the insert: try a fresh one.
+			return false, nil
+		}
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// lockPairingCode serializes every reader/writer of a code's quarantine
+// state behind one transaction-scoped advisory lock keyed on the code
+// (Greptile PR #61 P2). pg_advisory_xact_lock releases automatically at
+// commit/rollback.
+//
+// ORDERING RULE: always take this lock BEFORE any device_pairings row lock
+// (FOR UPDATE, a guarded UPDATE, or an insert that can hit the partial
+// unique index). The lock inverts nothing on its own - two transactions
+// holding different codes never contend - but mixing the code-level and
+// row-level orders would open a deadlock: one transaction holding a row
+// lock and waiting for a code lock while another holds the code lock and
+// waits for the row.
+func lockPairingCode(ctx context.Context, tx pgx.Tx, code string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, code)
+	return err
+}
+
+// rowQuerier is the read surface shared by *pgxpool.Pool and pgx.Tx:
+// codeQuarantined runs both outside a transaction (tests, direct gate
+// checks) and inside the Start attempt transaction.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // codeQuarantined reports whether code is inside its quarantine window at
 // the given instant: some device_pairings row carries the code with
 // code_quarantined_until > now (a NULL marker is never quarantined). This
 // is the explicit availability gate from the plan - the partial unique
-// index covers pending codes only, released codes need this check.
-func (s *PairingService) codeQuarantined(ctx context.Context, code string, now time.Time) (bool, error) {
+// index covers pending codes only, released codes need this check. The
+// executor is the Start attempt transaction (the gate must run under the
+// code's advisory lock there) or the pool directly.
+func (s *PairingService) codeQuarantined(ctx context.Context, q rowQuerier, code string, now time.Time) (bool, error) {
 	var quarantined bool
-	err := s.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`SELECT EXISTS(
 			SELECT 1 FROM device_pairings
 			WHERE user_code = $1 AND code_quarantined_until > $2
@@ -309,32 +373,21 @@ func decryptDeviceToken(key, sealed []byte) ([]byte, error) {
 //
 //   - pending and not yet expired      -> {pending}
 //   - pending and expires_at < now     -> transition to expired (+quarantine
-//     the code) and report {expired}
+//     the code, under the code's advisory lock) and report {expired}; a
+//     concurrent Approve/Cancel/expiry that won the transition is re-read
+//     and reported as-is (an approve within grace delivers the token)
 //   - approved within the grace window -> {approved, token, binding}
 //   - approved past the grace window   -> errPairingNotFound (404)
 //   - cancelled                        -> {cancelled}
+//   - expired (retry, valid secret)    -> {expired}: the stored status stays
+//     answerable after the first expiry (CodeRabbit PR #61 Minor: a TV that
+//     lost the first expired response must not fall through to 404)
 //
 // Every "not available" outcome returns errPairingNotFound or a bare status;
 // only infrastructure failures return a raw error (the handler maps those to
 // 500, not 404).
 func (s *PairingService) Poll(ctx context.Context, pairingID string, pollSecret string) (PollResult, error) {
-	var (
-		status     string
-		expiresAt  time.Time
-		hashStored string
-		accountID  *uuid.UUID
-		profileID  *uuid.UUID
-		sourceURL  *string
-		approvedAt *time.Time
-		tokenEnc   []byte // NULL for non-approved pairings (LEFT JOIN)
-	)
-	err := s.pool.QueryRow(ctx, `
-		SELECT p.status, p.expires_at, p.poll_secret_hash, p.account_id, p.profile_id,
-		       p.source_url, p.approved_at, dt.token_enc
-		FROM device_pairings p
-		LEFT JOIN device_tokens dt ON dt.id = p.device_token_id
-		WHERE p.pairing_id = $1`, pairingID).
-		Scan(&status, &expiresAt, &hashStored, &accountID, &profileID, &sourceURL, &approvedAt, &tokenEnc)
+	r, err := s.loadPollRow(ctx, pairingID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PollResult{}, errPairingNotFound
 	}
@@ -345,51 +398,153 @@ func (s *PairingService) Poll(ctx context.Context, pairingID string, pollSecret 
 	// compare in constant time. A missing/wrong secret is indistinguishable
 	// from an unknown pairing.
 	presented := sha256.Sum256([]byte(pollSecret))
-	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(presented[:])), []byte(hashStored)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(presented[:])), []byte(r.hashStored)) != 1 {
 		return PollResult{}, errPairingNotFound
 	}
 
 	now := s.now()
-	switch status {
+	switch r.status {
 	case "pending":
-		if expiresAt.Before(now) {
-			// Transition to expired and quarantine the code. The status guard
-			// keeps it one-shot: a concurrent approve (task 5) would win the
-			// race and this update affects 0 rows (this poll still reports
-			// expired, which is accurate for the instant it read).
-			if _, err := s.pool.Exec(ctx, `
-				UPDATE device_pairings
-				SET status = 'expired', code_quarantined_until = $2
-				WHERE pairing_id = $1 AND status = 'pending'`,
-				pairingID, now.Add(DefaultPairingQuarantine)); err != nil {
-				return PollResult{}, err
-			}
-			return PollResult{Status: "expired"}, nil
+		if !r.expiresAt.Before(now) {
+			return PollResult{Status: "pending"}, nil
 		}
-		return PollResult{Status: "pending"}, nil
-	case "approved":
-		if approvedAt == nil {
-			return PollResult{}, errPairingNotFound // corrupt row: approved without approved_at
-		}
-		if approvedAt.Add(DefaultPairingGrace).Before(now) {
-			return PollResult{}, errPairingNotFound // grace window over
-		}
-		token, err := decryptDeviceToken(s.tokenKey, tokenEnc)
+		// Transition to expired and quarantine the code, serialized by the
+		// code's advisory lock (the same lock the release paths and Start
+		// take). The status guard keeps it one-shot.
+		won, err := s.expirePending(ctx, pairingID, r.code, now)
 		if err != nil {
 			return PollResult{}, err
 		}
-		return PollResult{
-			Status:      "approved",
-			DeviceToken: string(token),
-			AccountID:   uuidStringOrEmpty(accountID),
-			ProfileID:   uuidStringOrEmpty(profileID),
-			SourceURL:   stringOrEmpty(sourceURL),
-		}, nil
+		if won {
+			return PollResult{Status: "expired"}, nil
+		}
+		// A concurrent Approve/Cancel/expiry won the transition: re-read and
+		// report the winner (CodeRabbit PR #61 Minor: the old code reported
+		// "expired" even when the guarded update changed 0 rows, hiding a
+		// concurrent approve that already delivered a token to another
+		// poller).
+		return s.resolvePollRow(ctx, pairingID, now)
+	case "approved":
+		return s.approvedPollResult(r, now)
 	case "cancelled":
 		return PollResult{Status: "cancelled"}, nil
+	case "expired":
+		// CodeRabbit PR #61 Minor: a repeat poll with the valid secret keeps
+		// answering the stored status. No transition, no re-quarantine.
+		return PollResult{Status: "expired"}, nil
 	default:
 		return PollResult{}, errPairingNotFound // unknown status: corrupt row
 	}
+}
+
+// pollRow is one device_pairings row as Poll resolves it, plus the sealed
+// token from the LEFT JOIN device_tokens.
+type pollRow struct {
+	status     string
+	expiresAt  time.Time
+	hashStored string
+	code       string
+	accountID  *uuid.UUID
+	profileID  *uuid.UUID
+	sourceURL  *string
+	approvedAt *time.Time
+	tokenEnc   []byte // NULL for non-approved pairings (LEFT JOIN)
+}
+
+func (s *PairingService) loadPollRow(ctx context.Context, pairingID string) (pollRow, error) {
+	var r pollRow
+	err := s.pool.QueryRow(ctx, `
+		SELECT p.status, p.expires_at, p.poll_secret_hash, p.user_code,
+		       p.account_id, p.profile_id, p.source_url, p.approved_at, dt.token_enc
+		FROM device_pairings p
+		LEFT JOIN device_tokens dt ON dt.id = p.device_token_id
+		WHERE p.pairing_id = $1`, pairingID).
+		Scan(&r.status, &r.expiresAt, &r.hashStored, &r.code, &r.accountID, &r.profileID,
+			&r.sourceURL, &r.approvedAt, &r.tokenEnc)
+	return r, err
+}
+
+// expirePending transitions a pending row past its expiry to expired and
+// fills the code's quarantine marker, in ONE transaction serialized by the
+// code's advisory lock (Greptile PR #61 P2 / CodeRabbit PR #61: the release
+// paths must not interleave with Start's check-and-insert). The status guard
+// keeps it one-shot; the return value reports whether THIS call won the
+// transition (a concurrent winner means 0 rows changed).
+func (s *PairingService) expirePending(ctx context.Context, pairingID string, code string, now time.Time) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	if err := lockPairingCode(ctx, tx, code); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE device_pairings
+		SET status = 'expired', code_quarantined_until = $2
+		WHERE pairing_id = $1 AND status = 'pending'`,
+		pairingID, now.Add(DefaultPairingQuarantine))
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() != 1 {
+		// A concurrent Approve/Cancel/expiry won: the caller re-reads and
+		// resolves the winner.
+		return false, nil
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// resolvePollRow re-reads a pairing row after an expiry transition lost a
+// race and resolves it WITHOUT attempting another transition: the concurrent
+// winner is reported as-is (an approve within grace delivers the token), and
+// a row that is somehow still pending reports pending - the next poll
+// retries the transition.
+func (s *PairingService) resolvePollRow(ctx context.Context, pairingID string, now time.Time) (PollResult, error) {
+	r, err := s.loadPollRow(ctx, pairingID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PollResult{}, errPairingNotFound
+	}
+	if err != nil {
+		return PollResult{}, err
+	}
+	switch r.status {
+	case "pending":
+		return PollResult{Status: "pending"}, nil
+	case "approved":
+		return s.approvedPollResult(r, now)
+	case "cancelled", "expired":
+		return PollResult{Status: r.status}, nil
+	default:
+		return PollResult{}, errPairingNotFound // unknown status: corrupt row
+	}
+}
+
+// approvedPollResult resolves an approved row: within the grace window it
+// decrypts and delivers the device token plus the binding stored at approve;
+// past the grace window the pairing is gone (errPairingNotFound).
+func (s *PairingService) approvedPollResult(r pollRow, now time.Time) (PollResult, error) {
+	if r.approvedAt == nil {
+		return PollResult{}, errPairingNotFound // corrupt row: approved without approved_at
+	}
+	if r.approvedAt.Add(DefaultPairingGrace).Before(now) {
+		return PollResult{}, errPairingNotFound // grace window over
+	}
+	token, err := decryptDeviceToken(s.tokenKey, r.tokenEnc)
+	if err != nil {
+		return PollResult{}, err
+	}
+	return PollResult{
+		Status:      "approved",
+		DeviceToken: string(token),
+		AccountID:   uuidStringOrEmpty(r.accountID),
+		ProfileID:   uuidStringOrEmpty(r.profileID),
+		SourceURL:   stringOrEmpty(r.sourceURL),
+	}, nil
 }
 
 func uuidStringOrEmpty(u *uuid.UUID) string {
@@ -475,6 +630,14 @@ func (s *PairingService) Preview(ctx context.Context, accountID uuid.UUID, userC
 		err        error
 	)
 	if pairingID != "" {
+		// CodeRabbit PR #61 Minor: a malformed pairingId must answer
+		// pairing_code_invalid like an unknown one. Left unparsed, the
+		// string would reach the uuid column as a PostgreSQL cast error -
+		// a 500-class response that differentiates the malformed case.
+		// pairingId keeps precedence over userCode.
+		if _, err := uuid.Parse(pairingID); err != nil {
+			return PreviewResult{}, errPairingCodeInvalid
+		}
 		err = s.pool.QueryRow(ctx, `
 			SELECT pairing_id, device_name, platform, app_version, expires_at, status
 			FROM device_pairings WHERE pairing_id = $1`, pairingID).
@@ -512,8 +675,9 @@ func (s *PairingService) Preview(ctx context.Context, accountID uuid.UUID, userC
 }
 
 // Approve binds a pending pairing to an account profile in ONE transaction:
-// row lock (FOR UPDATE) -> TTL/status -> profile ownership -> SSRF gate ->
-// device token generation -> devices/device_tokens insert -> pairing update.
+// advisory code lock -> row lock (FOR UPDATE) -> TTL/status -> profile
+// ownership -> SSRF gate -> device token generation -> devices/device_tokens
+// insert -> pairing update.
 //
 // The profile is hard-bound server-side (owner decision п.6): profileId is
 // ownership-checked against the approving session's account, and the device
@@ -531,11 +695,30 @@ func (s *PairingService) Approve(ctx context.Context, accountID uuid.UUID, in Ap
 		return ApproveResult{}, errPairingProfileInvalid
 	}
 
+	// The code's advisory lock serializes the approve transition against
+	// Start's check-and-insert and the other release paths (Greptile PR #61
+	// P2). user_code is immutable, so reading it before the transaction is
+	// safe; the lock itself is taken INSIDE the tx, BEFORE the row lock
+	// (the ordering rule on lockPairingCode).
+	var code string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT user_code FROM device_pairings WHERE pairing_id = $1`, pairingID).
+		Scan(&code); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ApproveResult{}, errPairingNotFound
+		}
+		return ApproveResult{}, err
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return ApproveResult{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	if err := lockPairingCode(ctx, tx, code); err != nil {
+		return ApproveResult{}, err
+	}
 
 	// Lock the pairing row: concurrent approves serialize here; the loser
 	// re-reads status != 'pending' and rejects.
@@ -617,13 +800,19 @@ func (s *PairingService) Approve(ctx context.Context, accountID uuid.UUID, in Ap
 	}
 	// The pairing leaves 'pending': the code is released into quarantine. The
 	// status guard keeps this one-shot even if the lock were ever bypassed.
+	// The transition timestamps are sampled FRESH here (CodeRabbit PR #61
+	// Minor): the TTL check above ran earlier in the request, and
+	// approved_at / code_quarantined_until must reflect the moment the row
+	// actually leaves pending - a slow approve must not shorten the grace
+	// window or the quarantine cooldown by the duration of the checks.
+	transitionAt := s.now()
 	tag, err := tx.Exec(ctx, `
 		UPDATE device_pairings
 		SET status = 'approved', account_id = $2, profile_id = $3, source_url = $4,
 		    device_token_id = $5, approved_at = $6, code_quarantined_until = $7
 		WHERE pairing_id = $1 AND status = 'pending'`,
-		pairingID, accountID, profileID, sourceURL, tokenID, now,
-		now.Add(DefaultPairingQuarantine))
+		pairingID, accountID, profileID, sourceURL, tokenID, transitionAt,
+		transitionAt.Add(DefaultPairingQuarantine))
 	if err != nil {
 		return ApproveResult{}, err
 	}
@@ -653,6 +842,8 @@ func (s *PairingService) Approve(ctx context.Context, accountID uuid.UUID, in Ap
 // not a pairing operation. An expired-but-still-pending row cancels as
 // 'cancelled': terminal state + quarantine are identical, and the user's
 // explicit action wins over the passive expiry label (ledger ruling task 6).
+// The guarded transition runs under the code's advisory lock (the same lock
+// Start's check-and-insert takes - Greptile PR #61 P2).
 func (s *PairingService) Cancel(ctx context.Context, pairingID string, pollSecret string, accountID uuid.UUID, hasSession bool) error {
 	pid, err := uuid.Parse(pairingID)
 	if err != nil {
@@ -662,11 +853,12 @@ func (s *PairingService) Cancel(ctx context.Context, pairingID string, pollSecre
 		status     string
 		linkedAcct *uuid.UUID
 		hashStored string
+		code       string
 	)
 	err = s.pool.QueryRow(ctx, `
-		SELECT status, account_id, poll_secret_hash
+		SELECT status, account_id, poll_secret_hash, user_code
 		FROM device_pairings WHERE pairing_id = $1`, pid).
-		Scan(&status, &linkedAcct, &hashStored)
+		Scan(&status, &linkedAcct, &hashStored, &code)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errPairingNotFound
 	}
@@ -692,11 +884,23 @@ func (s *PairingService) Cancel(ctx context.Context, pairingID string, pollSecre
 			return errPairingForbidden
 		}
 	}
-	// Status guard + quarantine. The guard keeps the transition one-shot: a
-	// concurrent Poll expiry or Approve would win the race and this update
-	// affects 0 rows (the actor still gets an accurate 409).
+	// Status guard + quarantine, in ONE transaction serialized by the code's
+	// advisory lock (Greptile PR #61 P2: the same lock Start's
+	// check-and-insert and the other release paths take, so a code released
+	// here cannot be reused inside its quarantine window by a concurrent
+	// Start). The guard keeps the transition one-shot: a concurrent Poll
+	// expiry or Approve would win the race and this update affects 0 rows
+	// (the actor still gets an accurate 409).
 	now := s.now()
-	tag, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	if err := lockPairingCode(ctx, tx, code); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE device_pairings
 		SET status = 'cancelled', code_quarantined_until = $2
 		WHERE pairing_id = $1 AND status = 'pending'`,
@@ -706,6 +910,9 @@ func (s *PairingService) Cancel(ctx context.Context, pairingID string, pollSecre
 	}
 	if tag.RowsAffected() != 1 {
 		return errPairingNotPending
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
 	}
 	return nil
 }

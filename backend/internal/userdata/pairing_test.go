@@ -269,15 +269,16 @@ func TestPairingStartQuarantine(t *testing.T) {
 		a.PairingID, quarantinedUntil)
 
 	// The availability gate (the explicit SELECT Start runs per generated
-	// code): quarantined inside the window, free after it, and never-seen
+	// code, now under the code's advisory lock inside the Start attempt
+	// tx): quarantined inside the window, free after it, and never-seen
 	// codes are free.
-	if q, err := svc.codeQuarantined(ctx, a.UserCode, now); err != nil || !q {
+	if q, err := svc.codeQuarantined(ctx, testPool, a.UserCode, now); err != nil || !q {
 		t.Fatalf("codeQuarantined(%q, inside window) = %v, %v, want true, nil", a.UserCode, q, err)
 	}
-	if q, err := svc.codeQuarantined(ctx, a.UserCode, quarantinedUntil.Add(time.Second)); err != nil || q {
+	if q, err := svc.codeQuarantined(ctx, testPool, a.UserCode, quarantinedUntil.Add(time.Second)); err != nil || q {
 		t.Fatalf("codeQuarantined(%q, after cooldown) = %v, %v, want false, nil", a.UserCode, q, err)
 	}
-	if q, err := svc.codeQuarantined(ctx, "42424242", now); err != nil || q {
+	if q, err := svc.codeQuarantined(ctx, testPool, "42424242", now); err != nil || q {
 		t.Fatalf("codeQuarantined(never issued) = %v, %v, want false, nil", q, err)
 	}
 
@@ -309,6 +310,92 @@ func TestPairingStartQuarantine(t *testing.T) {
 	}
 	if cStatus != "pending" {
 		t.Fatalf("post-cooldown pairing status = %q, want pending", cStatus)
+	}
+}
+
+// TestPairingCancelSerializesOnCodeLock: Greptile PR #61 P2 / CodeRabbit PR
+// #61. The quarantine race: a code that is still pending carries NO
+// quarantine marker, so a Start gate check could pass and then insert INSIDE
+// the quarantine window opened by a concurrent release (Approve/Cancel/
+// expiry) between the check and the insert. Every release path now takes the
+// code's advisory lock before its marker write, and Start's gate check +
+// insert runs under the SAME lock. This test pins the release side: while a
+// second session holds the code's advisory lock, the production Cancel must
+// BLOCK (it writes nothing), and only after the lock is released may it
+// complete the transition and fill the quarantine marker - which is exactly
+// what Start's locked gate check then consults.
+func TestPairingCancelSerializesOnCodeLock(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+
+	// Hold the code's advisory lock on a second connection, as a concurrent
+	// release path would while mid-transition.
+	conn, err := testPool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire conn: %v", err)
+	}
+	defer conn.Release()
+	holder, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin holder tx: %v", err)
+	}
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, res.UserCode); err != nil {
+		t.Fatalf("hold code lock: %v", err)
+	}
+	defer func() { _ = holder.Rollback(ctx) }() // no-op after the explicit rollback below
+
+	// The production Cancel (valid TV poll secret) must block behind the lock.
+	done := make(chan error, 1)
+	go func() {
+		done <- ts.pairing.Cancel(ctx, res.PairingID, res.PollSecret, uuid.Nil, false)
+	}()
+	select {
+	case cerr := <-done:
+		t.Fatalf("Cancel completed while the code lock was held: %v", cerr)
+	case <-time.After(250 * time.Millisecond):
+	}
+	// The blocked Cancel wrote nothing: the row is still pending.
+	var status string
+	if err := testPool.QueryRow(ctx,
+		`SELECT status FROM device_pairings WHERE pairing_id = $1`, res.PairingID).
+		Scan(&status); err != nil {
+		t.Fatalf("scan pairing row: %v", err)
+	}
+	if status != "pending" {
+		t.Fatalf("row status while the lock is held = %q, want pending", status)
+	}
+
+	// Release the lock: the Cancel proceeds and completes the transition.
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatalf("rollback holder tx: %v", err)
+	}
+	select {
+	case cerr := <-done:
+		if cerr != nil {
+			t.Fatalf("Cancel after release: %v", cerr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Cancel did not complete after the lock was released")
+	}
+
+	// The release filled the quarantine marker under the lock, and the gate
+	// Start consults (under the same lock) reports the code quarantined.
+	var qUntil *time.Time
+	if err := testPool.QueryRow(ctx,
+		`SELECT status, code_quarantined_until FROM device_pairings WHERE pairing_id = $1`, res.PairingID).
+		Scan(&status, &qUntil); err != nil {
+		t.Fatalf("scan released row: %v", err)
+	}
+	if status != "cancelled" {
+		t.Fatalf("row status after release = %q, want cancelled", status)
+	}
+	if qUntil == nil || qUntil.Before(time.Now()) {
+		t.Fatalf("code_quarantined_until = %v, want a future instant", qUntil)
+	}
+	q, err := ts.pairing.codeQuarantined(ctx, testPool, res.UserCode, time.Now())
+	if err != nil || !q {
+		t.Fatalf("codeQuarantined after cancel = %v, %v, want true, nil", q, err)
 	}
 }
 
@@ -582,6 +669,48 @@ func TestPairingStartRateLimited(t *testing.T) {
 	}
 }
 
+// TestPairingPollCancelRateLimited: Greptile PR #61 - the unauthenticated
+// poll/cancel surface had no budget while start/preview/approve did. Both now
+// carry the same 5/min/IP limiter as start (owner decision H, 2026-12-18:
+// key = RemoteAddr, XFF not trusted). The first five succeed; the sixth from
+// the same IP is 429 + Retry-After. Repeated cancels of the SAME pairing are
+// fine: the 2nd..5th answer 409 (not pending) but still consume budget.
+func TestPairingPollCancelRateLimited(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+
+	for i := 0; i < 5; i++ {
+		resp := ts.getPairing(t, res.PairingID, res.PollSecret)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("poll %d status = %d, want 200 (body: %s)", i+1, resp.StatusCode, readRespBody(t, resp))
+		}
+	}
+	resp := ts.getPairing(t, res.PairingID, res.PollSecret)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("6th poll status = %d, want 429 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("poll 429 without Retry-After header")
+	}
+
+	for i := 0; i < 5; i++ {
+		cresp := ts.cancelPairing(t, res.PairingID, res.PollSecret, "")
+		if cresp.StatusCode == http.StatusTooManyRequests {
+			t.Fatalf("cancel %d hit 429 early", i+1)
+		}
+		cresp.Body.Close()
+	}
+	cresp := ts.cancelPairing(t, res.PairingID, res.PollSecret, "")
+	defer cresp.Body.Close()
+	if cresp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("6th cancel status = %d, want 429 (body: %s)", cresp.StatusCode, readRespBody(t, cresp))
+	}
+	if cresp.Header.Get("Retry-After") == "" {
+		t.Fatal("cancel 429 without Retry-After header")
+	}
+}
+
 // ---- pairing service: Poll + secret gate + grace (task 4.8) ----
 
 // getPairing issues GET /v1/pairing/{pairingId} with the optional
@@ -786,7 +915,9 @@ func TestPairingPollAfterGrace404(t *testing.T) {
 
 // A pending pairing whose expires_at has passed transitions to expired on
 // poll: status=expired, empty token, and the code enters quarantine
-// (code_quarantined_until set).
+// (code_quarantined_until set). A RETRY with the same valid secret keeps
+// answering {expired} (CodeRabbit PR #61 Minor): the stored status does not
+// fall through to 404, and the quarantine marker is not re-stamped.
 func TestPairingPollExpired(t *testing.T) {
 	ts := newTestServer(t, 1000)
 	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
@@ -820,6 +951,89 @@ func TestPairingPollExpired(t *testing.T) {
 	}
 	if qUntil == nil || qUntil.Before(time.Now()) {
 		t.Fatalf("code_quarantined_until = %v, want a future instant (quarantine set)", qUntil)
+	}
+
+	// Retry with the SAME valid secret after the stored transition: the
+	// "expired" case answers the bare status (the old switch fell through
+	// to 404 pairing_not_found), and the quarantine marker stays put.
+	resp2 := ts.getPairing(t, res.PairingID, res.PollSecret)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("retry poll status = %d, want 200 (body: %s)", resp2.StatusCode, readRespBody(t, resp2))
+	}
+	var pr2 PollResult
+	if err := json.Unmarshal([]byte(readRespBody(t, resp2)), &pr2); err != nil {
+		t.Fatalf("decode retry: %v", err)
+	}
+	if pr2.Status != "expired" {
+		t.Fatalf("retry poll status = %q, want expired", pr2.Status)
+	}
+	var qUntil2 *time.Time
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT code_quarantined_until FROM device_pairings WHERE pairing_id = $1`, res.PairingID).
+		Scan(&qUntil2); err != nil {
+		t.Fatalf("scan quarantine after retry: %v", err)
+	}
+	if qUntil2 == nil || !qUntil2.Equal(*qUntil) {
+		t.Fatalf("retry re-stamped quarantine: code_quarantined_until %v -> %v", qUntil, qUntil2)
+	}
+}
+
+// TestPairingPollExpiryLostRace: CodeRabbit PR #61 Minor (fix E). The expiry
+// transition is guarded (status = 'pending') and serialized by the code's
+// advisory lock. When a concurrent Approve/Cancel/expiry wins the race, the
+// guarded update affects 0 rows - the poll must NOT report "expired" then,
+// it must re-read and report the winner. This test pins both halves:
+// expirePending returns false on a row that is no longer pending, and the
+// re-read resolution reports the winner (cancelled as-is; approved within
+// grace as the token delivery).
+func TestPairingPollExpiryLostRace(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+
+	// Variant 1: a concurrent Cancel wins - the row is cancelled.
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+	mustExec(t, `UPDATE device_pairings SET expires_at = $2 WHERE pairing_id = $1`,
+		res.PairingID, time.Now().Add(-time.Second))
+	// Simulate the winner: the Cancel transition lands first.
+	mustExec(t, `UPDATE device_pairings SET status = 'cancelled', code_quarantined_until = $2 WHERE pairing_id = $1`,
+		res.PairingID, time.Now().Add(DefaultPairingQuarantine))
+
+	won, err := ts.pairing.expirePending(ctx, res.PairingID, res.UserCode, time.Now())
+	if err != nil {
+		t.Fatalf("expirePending on a cancelled row: %v", err)
+	}
+	if won {
+		t.Fatal("expirePending won the race on a cancelled row, want false (0 rows)")
+	}
+	got, err := ts.pairing.resolvePollRow(ctx, res.PairingID, time.Now())
+	if err != nil {
+		t.Fatalf("resolvePollRow: %v", err)
+	}
+	if got.Status != "cancelled" {
+		t.Fatalf("re-read resolution = %+v, want cancelled (the winner)", got)
+	}
+
+	// Variant 2: a concurrent Approve wins within the grace window - the
+	// re-read resolution delivers the token, not "expired".
+	res2 := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV Two", Platform: "tizen", APIHost: "https://api.omp.example"})
+	mustExec(t, `UPDATE device_pairings SET expires_at = $2 WHERE pairing_id = $1`,
+		res2.PairingID, time.Now().Add(-time.Second))
+	approvedAt := time.Now().Add(-time.Second)
+	token, _, _ := seedApprovedPairing(t, ts.pairing, res2, approvedAt)
+
+	won2, err := ts.pairing.expirePending(ctx, res2.PairingID, res2.UserCode, time.Now())
+	if err != nil {
+		t.Fatalf("expirePending on an approved row: %v", err)
+	}
+	if won2 {
+		t.Fatal("expirePending won the race on an approved row, want false (0 rows)")
+	}
+	got2, err := ts.pairing.resolvePollRow(ctx, res2.PairingID, time.Now())
+	if err != nil {
+		t.Fatalf("resolvePollRow approved: %v", err)
+	}
+	if got2.Status != "approved" || got2.DeviceToken != token {
+		t.Fatalf("re-read resolution = %+v, want approved with the delivered token", got2)
 	}
 }
 
@@ -980,6 +1194,25 @@ func TestPairingPreviewPending(t *testing.T) {
 	}
 }
 
+// TestPairingPreviewMalformedPairingID: CodeRabbit PR #61 Minor (fix F). A
+// malformed pairingId must answer the SAME 200 rejected pairing_code_invalid
+// as an unknown one - left unparsed, the raw string would reach the uuid
+// column as a PostgreSQL cast error (a 500-class response that
+// differentiates the malformed case).
+func TestPairingPreviewMalformedPairingID(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	token := ts.token(t, account)
+
+	resp := ts.get(t, "/v1/pairing/preview?pairingId=not-a-uuid", token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("malformed pairingId status = %d, want 200 rejected (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	if st, code := decodeRejected(t, readRespBody(t, resp)); st != "rejected" || code != "pairing_code_invalid" {
+		t.Fatalf("malformed pairingId = (%q,%q), want (rejected,pairing_code_invalid)", st, code)
+	}
+}
+
 func TestPairingApproveHappyPath(t *testing.T) {
 	ts := newTestServer(t, 1000)
 	account := newUUID()
@@ -1087,6 +1320,71 @@ func TestPairingApproveHappyPath(t *testing.T) {
 	}
 	if pr.Status != "approved" || pr.DeviceToken != string(plain) {
 		t.Fatalf("post-approve poll = %+v, want approved with the stored token", pr)
+	}
+}
+
+// TestPairingApproveTransitionTimestampsFresh: CodeRabbit PR #61 Minor
+// (fix G). approved_at / code_quarantined_until must be sampled at the
+// moment the row actually leaves 'pending', NOT at the TTL check earlier in
+// the request: a slow approve must not shorten the grace window or the
+// quarantine cooldown by the duration of the checks. The fake clock advances
+// 30 s per s.now() call, so the TTL check samples T0+30 s and the transition
+// samples T0+60 s; the old code wrote the TTL-check instant and fails this
+// test.
+func TestPairingApproveTransitionTimestampsFresh(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	profile := seedPairingProfile(t, account)
+	token := ts.token(t, account)
+	res := startPairingForTest(t, ts.pairing, StartInput{
+		DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example",
+	})
+
+	base := time.Now()
+	calls := 0
+	ts.pairing.now = func() time.Time {
+		calls++
+		return base.Add(time.Duration(calls) * 30 * time.Second)
+	}
+
+	resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res.PairingID,
+		"profileId": profile.String(),
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var ar struct {
+		Status   string `json:"status"`
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &ar); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	approveCleanup(t, res.PairingID, ar.DeviceID)
+
+	var pApprovedAt, pQuarantined *time.Time
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT approved_at, code_quarantined_until
+		FROM device_pairings WHERE pairing_id = $1`, res.PairingID).
+		Scan(&pApprovedAt, &pQuarantined); err != nil {
+		t.Fatalf("pairing row: %v", err)
+	}
+	if pApprovedAt == nil || pQuarantined == nil {
+		t.Fatalf("approved_at/quarantine = %v/%v, want both set", pApprovedAt, pQuarantined)
+	}
+	// The transition timestamp must be strictly later than the TTL-check
+	// sample (the first s.now() call of the request): the old code reused
+	// that earlier instant for approved_at.
+	if !pApprovedAt.After(base.Add(30 * time.Second)) {
+		t.Fatalf("approved_at = %v, want a FRESH transition sample after %v (the TTL-check instant)",
+			pApprovedAt, base.Add(30*time.Second))
+	}
+	if !pQuarantined.Equal(pApprovedAt.Add(DefaultPairingQuarantine)) {
+		t.Fatalf("code_quarantined_until = %v, want approved_at + %v", pQuarantined, DefaultPairingQuarantine)
+	}
+	if calls < 2 {
+		t.Fatalf("s.now() calls = %d, want at least 2 (TTL check + transition)", calls)
 	}
 }
 
@@ -1448,17 +1746,21 @@ func TestPairingCancelWrongActor403(t *testing.T) {
 	}
 
 	// An approved pairing: a FOREIGN session is 403; the OWNER session passes
-	// the actor gate but hits the terminal-status guard -> 409.
-	res2 := startPairingForTest(t, ts.pairing, StartInput{
+	// the actor gate but hits the terminal-status guard -> 409. Fresh server:
+	// the four gate checks above already spent the 5/min/IP cancel budget
+	// (the limiter counts REQUESTS, not outcomes - same pattern as the
+	// approve/start rate-limit tests).
+	ts2 := newTestServer(t, 1000)
+	res2 := startPairingForTest(t, ts2.pairing, StartInput{
 		DeviceName: "TV Two", Platform: "webos", APIHost: "https://api.omp.example",
 	})
-	_, ownerAccount, _ := seedApprovedPairing(t, ts.pairing, res2, time.Now())
-	foreign := ts.token(t, newUUID())
-	if resp := ts.cancelPairing(t, res2.PairingID, "", foreign); resp.StatusCode != http.StatusForbidden {
+	_, ownerAccount, _ := seedApprovedPairing(t, ts2.pairing, res2, time.Now())
+	foreign := ts2.token(t, newUUID())
+	if resp := ts2.cancelPairing(t, res2.PairingID, "", foreign); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("foreign-session cancel of approved = %d, want 403", resp.StatusCode)
 	}
-	owner := ts.token(t, ownerAccount)
-	if resp := ts.cancelPairing(t, res2.PairingID, "", owner); resp.StatusCode != http.StatusConflict {
+	owner := ts2.token(t, ownerAccount)
+	if resp := ts2.cancelPairing(t, res2.PairingID, "", owner); resp.StatusCode != http.StatusConflict {
 		t.Fatalf("owner-session cancel of approved = %d, want 409", resp.StatusCode)
 	}
 }

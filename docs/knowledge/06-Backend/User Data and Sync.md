@@ -937,7 +937,8 @@ identity и reconciliation); фаза 2 реализована в backend (се�
   `userCode` - 8 цифр (CSPRNG); `pollSecret` - 32 CSPRNG-байта (hex в
   ответе, выдаётся один раз; в БД - только SHA-256-хэш); TTL = 300 секунд.
 - `GET /v1/pairing/{pairingId}` (TV polling; TV предъявляет `pollSecret`
-  заголовком `X-Pairing-Secret` - механизм гейта CWE-287)
+  заголовком `X-Pairing-Secret` - механизм гейта CWE-287; rate limit
+  5/мин на IP; при превышении 429 `rate_limited` + `Retry-After`)
   response: `{ status: pending|approved|expired|cancelled, deviceToken?, accountId?, profileId?, sourceUrl? }`
   Без секрета / с неверным секретом / после grace - 404 `pairing_not_found`
   БЕЗ раскрытия существования пейринга (CWE-287). Grace после approved =
@@ -970,7 +971,8 @@ identity и reconciliation); фаза 2 реализована в backend (се�
   принадлежит аккаунту / virtual family sentinel),
   422 `pairing_source_url_invalid` (SSRF-валидация).
   response: `{ status, deviceId }`
-- `POST /v1/pairing/{pairingId}/cancel` (TV или телефон). Гейт актора:
+- `POST /v1/pairing/{pairingId}/cancel` (TV или телефон; rate limit 5/мин
+  на IP; при превышении 429 `rate_limited` + `Retry-After`). Гейт актора:
   TV по валидному `X-Pairing-Secret` проходит всегда; user-сессия
   проходит для pending (capability-модель: у pending нет account-привязки)
   и для approved только при совпадении account сессии с `account_id`;
@@ -1024,13 +1026,17 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 4. `approve` требует валидную сессию; профиль принадлежит аккаунту.
 5. Rate limits (fixed-window, 429 + `Retry-After`): start - 5/мин на IP;
    preview - 10/мин на IP; approve - 10/мин на аккаунт (ключ
-   `account:<uuid>`). «Блокировка после N неудач» = то же фиксированное
-   окно 429 (бюджет восстанавливается по истечении окна); персистентный
-   lockout кодов/IP - вне объёма 4.8 (follow-up task). Ключ IP -
-   RemoteAddr БЕЗ доверия к `X-Forwarded-For` (решение владельца
-   2026-12-18): за reverse proxy все IP сливаются в один ключ (строже,
-   known limitation); доверие к XFF - отдельная задача после
-   определения deploy-конфига.
+   `account:<uuid>`); poll - 5/мин на IP; cancel - 5/мин на IP
+   (Greptile PR #61: poll/cancel не имели бюджета, пока start/preview/
+   approve имели; неаутентифицированная read/cancel-поверхность бьёт в
+   PostgreSQL на каждый запрос, а cancel ещё и реплейится украденным
+   секретом - решение владельца H, 2026-12-18). «Блокировка после N
+   неудач» = то же фиксированное окно 429 (бюджет восстанавливается по
+   истечении окна); персистентный lockout кодов/IP - вне объёма 4.8
+   (follow-up task). Ключ IP - RemoteAddr БЕЗ доверия к
+   `X-Forwarded-For` (решение владельца 2026-12-18): за reverse proxy все
+   IP сливаются в один ключ (строже, known limitation); доверие к XFF -
+   отдельная задача после определения deploy-конфига.
 6. Аудит привязки/отзыва; `pairingId`/`userCode` не логируются в связке с
    accountId. Отдельной audit-таблицы нет (решение 4.8): источниками
    фактов привязки/отзыва служат сами строки `device_pairings`
@@ -1044,7 +1050,11 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
      привязан к TV-only секрету (poll secret, выданный в start и не
      попадающий в QR), иначе любой, узнавший pairingId, подменит результат;
      механизм: `pollSecret` в ответе start, TV предъявляет его заголовком
-     `X-Pairing-Secret`; polling без валидного секрета -> `rejected`;
+     `X-Pairing-Secret`; polling без валидного секрета -> 404
+     `pairing_not_found`, неразличимый от неизвестного pairingId (без
+     раскрытия существования; CodeRabbit PR #61: правило ранее говорило
+     `rejected`, но у poll-контракта нет rejected-тела - только статусы
+     pending/approved/expired/cancelled и 404);
    - CWE-319: deviceToken/credentials - только по TLS; политика пересылки
      credentials на редиректах запрещает HTTPS-to-HTTP downgrade с creds.
      Развёрнутая заметка (финализация 4.8): backend сам TLS НЕ
@@ -1086,8 +1096,11 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
    429 `rate_limited` + `Retry-After`; preview rejected body - 200
    `{"status":"rejected","code":"pairing_code_invalid"|
    "pairing_not_pending"}`; push per-op - `PROFILE_SCOPE_MISMATCH`
-   (device token с привязкой к другому профилю; unbound device
-   fail-closed). `POST /v1/sync/consent` входит в scope device token
+   (device token с привязкой к другому профилю; для lists/listItems гейт
+   решает по ХРАНЕННОМУ владельцу родительского списка - submitted
+   fields.profileId не доверяется при записи в существующую строку,
+   listItems без родительского списка fail-closed (Greptile PR #61 P1);
+   unbound device fail-closed). `POST /v1/sync/consent` входит в scope device token
    (п.6, Greptile PR #60 P2), но эндпоинт не реализован - вне объёма
    4.8 (follow-up: enforcement правила 15).
 

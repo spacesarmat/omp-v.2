@@ -26,12 +26,15 @@ type testServer struct {
 	auditor  *MemoryDeletionAuditor
 	svc      *Service
 	hub      *Hub
-	// pairing + the three IP limiters back the /v1/pairing/* surface
+	// pairing + the IP limiters back the /v1/pairing/* surface
 	// (task 4.8 poll now; start/preview/approve routes in task 5).
+	// pollLimiter/cancelLimiter landed with the PR #61 Greptile finding.
 	pairing        *PairingService
 	startLimiter   *IPLimiter
 	previewLimiter *IPLimiter
 	approveLimiter *IPLimiter
+	pollLimiter    *IPLimiter
+	cancelLimiter  *IPLimiter
 	// devices backs the /v1/devices surface (task 6).
 	devices *DeviceRegistry
 }
@@ -59,16 +62,20 @@ func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit, wipeLimit int)
 		pairing:  pairingSvc,
 		devices:  NewDeviceRegistry(testPool),
 		// Limits per the plan Global Constraints (start 5/min/IP, preview
-		// 10/min/IP, approve 10/min/account); task 5 wires the routes.
+		// 10/min/IP, approve 10/min/account; poll/cancel 5/min/IP per the
+		// PR #61 Greptile finding); task 5 wires the routes.
 		startLimiter:   NewIPLimiter(5, time.Minute),
 		previewLimiter: NewIPLimiter(10, time.Minute),
 		approveLimiter: NewIPLimiter(10, time.Minute),
+		pollLimiter:    NewIPLimiter(DefaultPollLimitPerIP, time.Minute),
+		cancelLimiter:  NewIPLimiter(DefaultCancelLimitPerIP, time.Minute),
 	}
 	h := NewHandler(svc, ts.sessions,
 		NewPushLimiter(pushLimit, time.Minute),
 		NewPushLimiter(bootstrapLimit, time.Minute),
 		NewPushLimiter(wipeLimit, time.Minute),
-		ts.hub, ts.pairing, ts.startLimiter, ts.previewLimiter, ts.approveLimiter, ts.devices)
+		ts.hub, ts.pairing, ts.startLimiter, ts.previewLimiter, ts.approveLimiter,
+		ts.pollLimiter, ts.cancelLimiter, ts.devices)
 	ts.handler = h
 	ts.srv = httptest.NewServer(h)
 	t.Cleanup(ts.srv.Close)

@@ -184,6 +184,19 @@ const DefaultBootstrapLimitPerMin = 10
 // Over budget: 429 + Retry-After, like push/bootstrap.
 const DefaultWipeLimitPerMin = 3
 
+// DefaultPollLimitPerIP / DefaultCancelLimitPerIP are the default per-IP
+// budgets for the UNAUTHENTICATED pairing read/cancel surface (Greptile PR
+// #61: poll and cancel had no rate limit while start/preview/approve had
+// one). Poll is a cheap status read and cancel a guarded transition, but
+// both hit PostgreSQL on every request and cancel can be replayed with a
+// stolen poll secret, so both get the same strict per-IP budget as start
+// (owner decision H, 2026-12-18: 5/min/IP, key = RemoteAddr, XFF not
+// trusted). Over budget: 429 + Retry-After, like the other pairing limits.
+const (
+	DefaultPollLimitPerIP   = 5
+	DefaultCancelLimitPerIP = 5
+)
+
 // pushWindow is one fixed-window counter.
 type pushWindow struct {
 	count   int
@@ -399,12 +412,17 @@ type Handler struct {
 	mux              *http.ServeMux
 	// pairing serves the unauthenticated /v1/pairing/* surface (task 4.8).
 	pairing *PairingService
-	// startLimiter / previewLimiter / approveLimiter throttle the pairing
-	// mutation endpoints (task 5 wires the routes; the fields and the
-	// NewHandler params are fixed here so the signature stays stable).
+	// startLimiter / previewLimiter / approveLimiter / pollLimiter /
+	// cancelLimiter throttle the pairing endpoints (task 5 wires the routes;
+	// the fields and the NewHandler params are fixed here so the signature
+	// stays stable). pollLimiter/cancelLimiter landed with the PR #61
+	// Greptile finding: the unauthenticated read/cancel surface had no
+	// budget while start/preview/approve did.
 	startLimiter   *IPLimiter
 	previewLimiter *IPLimiter
 	approveLimiter *IPLimiter
+	pollLimiter    *IPLimiter
+	cancelLimiter  *IPLimiter
 	// devices serves the /v1/devices surface (task 6): session-only list +
 	// revoke; the device-token actor routing lands in task 7.
 	devices *DeviceRegistry
@@ -418,7 +436,7 @@ type Handler struct {
 }
 
 // NewHandler wires the sync HTTP surface.
-func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter, devices *DeviceRegistry) *Handler {
+func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter, pollLimiter *IPLimiter, cancelLimiter *IPLimiter, devices *DeviceRegistry) *Handler {
 	h := &Handler{
 		svc:                 svc,
 		sessions:            sessions,
@@ -430,6 +448,8 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 		startLimiter:        startLimiter,
 		previewLimiter:      previewLimiter,
 		approveLimiter:      approveLimiter,
+		pollLimiter:         pollLimiter,
+		cancelLimiter:       cancelLimiter,
 		devices:             devices,
 		wsKeepaliveInterval: wsKeepaliveIntervalDefault,
 		wsPongTimeout:       wsPongTimeoutDefault,
@@ -555,8 +575,17 @@ const pairingSecretHeader = "X-Pairing-Secret"
 // outcome - unknown id, malformed id, missing/wrong secret, grace expired -
 // collapses onto 404 pairing_not_found with an identical body, so the gate
 // cannot reveal whether a pairing exists (spec pairing rule; CWE-287 family).
-// Only infrastructure failures return 500.
+// Only infrastructure failures return 500. Rate limit: pollLimiter by client
+// IP (Greptile PR #61: the unauthenticated read surface had no budget while
+// start/preview/approve did; 5/min/IP, owner decision H).
 func (h *Handler) handlePairingPoll(w http.ResponseWriter, r *http.Request) {
+	// Rate limit BEFORE anything else: the limiter is the cheapest gate on
+	// an unauthenticated surface (same posture as start).
+	if allowed, retry := h.pollLimiter.Allow(clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
 	// Malformed id: reject as not-found WITHOUT a DB hit (a non-uuid path
 	// value would otherwise surface as a 500-class cast error, which would
 	// itself differentiate the malformed case).
@@ -768,8 +797,17 @@ func (h *Handler) handlePairingApprove(w http.ResponseWriter, r *http.Request) {
 // phone; task 6). The TV presents the poll secret, a phone presents a session.
 // An unresolvable bearer is NOT 401 here: cancel accepts the secret path, so
 // a failed session resolution simply means "no session" and the service
-// answers 403 (errPairingForbidden).
+// answers 403 (errPairingForbidden). Rate limit: cancelLimiter by client IP
+// (Greptile PR #61: the unauthenticated surface had no budget while
+// start/preview/approve did; 5/min/IP, owner decision H).
 func (h *Handler) handlePairingCancel(w http.ResponseWriter, r *http.Request) {
+	// Rate limit BEFORE anything else: cancel hits PostgreSQL on every
+	// request and can be replayed with a stolen poll secret.
+	if allowed, retry := h.cancelLimiter.Allow(clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
 	accountID, _, ok := h.auth(r)
 	err := h.pairing.Cancel(r.Context(), r.PathValue("pairingId"),
 		r.Header.Get(pairingSecretHeader), accountID, ok)

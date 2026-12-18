@@ -1296,9 +1296,10 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 	// is bound to ONE profile server-side at approve; every profile-scoped
 	// op must target exactly that profile, otherwise it is rejected per-op
 	// (the op is NOT cached, so a later session replay of the same opId still
-	// applies). Entities without a profile owner (listItems, torrent,
-	// torrentMediaLinks) pass - the account comes from the token binding.
-	// An unbound device (scope.profileID == uuid.Nil) fails closed on every
+	// applies). Account-scoped entities (torrent, torrentMediaLinks) pass -
+	// the account comes from the token binding; listItems has no owner of its
+	// own and is gated on the PARENT list's stored owner below. An unbound
+	// device (scope.profileID == uuid.Nil) fails closed on every
 	// profile-scoped op. The explicit uuid.Nil guard also blocks an op whose
 	// owner is the all-zeros UUID from matching the nil binding and slipping
 	// through (unreachable via the API - approve always binds a real profile -
@@ -1306,6 +1307,39 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 	if scope != nil && profileScopedEntity(op.Entity) &&
 		(scope.profileID == uuid.Nil || owner != scope.profileID) {
 		return rejected(op.OpID, CodeProfileScopeMismatch), false, nil
+	}
+
+	// Stored-owner gate (Greptile PR #61 P1 / CodeRabbit PR #61): the check
+	// above trusts the SUBMITTED fields.profileId, but the write targets the
+	// row keyed by entityKey. A device bound to profile B could submit a
+	// lists op with fields.profileId = B whose listId stores under profile A
+	// - the upsert would MOVE A's list to B - and listItems carry no owner at
+	// all, so they skipped the gate entirely and could write into ANY list of
+	// the account. For both, the STORED parent owner decides (owner decision
+	// A, 2026-12-18: fail closed). A lists op CREATING a new row (no stored
+	// owner yet) falls through to the submitted-owner check above; a
+	// listItems op whose parent list is missing is rejected outright.
+	// keyValues[0] is the validated uuid listId key for both entities.
+	if scope != nil && (op.Entity == "lists" || op.Entity == "listItems") {
+		listID, _ := keyValues[0].(uuid.UUID)
+		var storedOwner uuid.UUID
+		err := tx.QueryRow(ctx, `
+			SELECT profile_id FROM user_lists WHERE account_id = $1 AND list_id = $2`,
+			accountID, listID).Scan(&storedOwner)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			if op.Entity == "listItems" {
+				// Fail closed: an item without a parent list has no
+				// owner to bind it to.
+				return rejected(op.OpID, CodeProfileScopeMismatch), false, nil
+			}
+			// New list: nothing stored yet; the submitted-owner check
+			// above already bound fields.profileId to the device scope.
+		case err != nil:
+			return PushResultItem{}, false, err
+		case storedOwner != scope.profileID:
+			return rejected(op.OpID, CodeProfileScopeMismatch), false, nil
+		}
 	}
 
 	st, err := readRow(ctx, tx, spec, accountID, keyValues)

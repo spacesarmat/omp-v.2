@@ -285,6 +285,189 @@ func TestDeviceTokenPushProfileBinding(t *testing.T) {
 	})
 }
 
+// seedUserList inserts one live list owned by profile via direct SQL (the
+// cascade-test seeding path): the seq comes from the production allocator
+// (nextSeqInTx), so it is valid and monotonic. Cleanup is the caller's job.
+func seedUserList(t *testing.T, account, profile uuid.UUID, name string) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	listID := newUUID()
+	tx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	seq, err := nextSeqInTx(ctx, tx, account)
+	if err != nil {
+		t.Fatalf("list seq: %v", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO user_lists (account_id, list_id, profile_id, name, created_at, deleted, seq)
+		 VALUES ($1, $2, $3, $4, now(), false, $5)`,
+		account, listID, profile, name, seq); err != nil {
+		t.Fatalf("seed list: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit seed tx: %v", err)
+	}
+	return listID
+}
+
+// TestDeviceTokenPushListsStoredOwnerGate: Greptile PR #61 P1 / CodeRabbit
+// PR #61. The submitted-owner gate trusts fields.profileId, but the WRITE
+// targets the row keyed by entityKey: a device bound to profile B could
+// submit a lists op with fields.profileId = B whose listId stores under
+// profile A and the upsert would MOVE A's list to B. listItems carry no
+// owner of their own and previously skipped the gate entirely, allowing
+// writes into ANY list of the account. The stored-owner gate resolves the
+// parent owner from user_lists and fails closed (owner decision A,
+// 2026-12-18).
+func TestDeviceTokenPushListsStoredOwnerGate(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	profileA := seedPairingProfile(t, account)
+	profileB := seedPairingProfile(t, account)
+	_, devToken := seedDeviceWithToken(t, account, "TV One", "tizen", &profileB)
+
+	listA := seedUserList(t, account, profileA, "A List")
+	listB := seedUserList(t, account, profileB, "B List")
+	newListID := newUUID()
+	ghostListID := newUUID() // never seeded: no parent row
+	t.Cleanup(func() {
+		ids := []uuid.UUID{listA, listB, newListID, ghostListID}
+		mustExec(t, `DELETE FROM user_list_items WHERE account_id = $1 AND list_id = ANY($2)`, account, ids)
+		mustExec(t, `DELETE FROM user_lists WHERE account_id = $1 AND list_id = ANY($2)`, account, ids)
+	})
+
+	pushOneDev := func(t *testing.T, token string, op PushOp) PushResultItem {
+		t.Helper()
+		resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("push status = %d (body: %s)", resp.StatusCode, readRespBody(t, resp))
+		}
+		var body PushResponse
+		if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(body.Results) != 1 {
+			t.Fatalf("results = %+v, want exactly 1", body.Results)
+		}
+		return body.Results[0]
+	}
+
+	// 1. Move attack: a lists op under the BOUND profile B whose listId
+	// stores under A. Rejected, and A's row keeps owner A + its name.
+	move := pushOneDev(t, devToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "lists",
+		EntityKey: listA.String(),
+		Fields: map[string]any{
+			"profileId": profileB.String(), "name": "moved", "createdAt": float64(1700000000),
+		},
+	})
+	if move.Status != "rejected" || move.Code != CodeProfileScopeMismatch {
+		t.Fatalf("move-list result = %+v, want rejected %s", move, CodeProfileScopeMismatch)
+	}
+	var storedOwner uuid.UUID
+	var storedName string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT profile_id, name FROM user_lists WHERE account_id = $1 AND list_id = $2`,
+		account, listA).Scan(&storedOwner, &storedName); err != nil {
+		t.Fatalf("scan listA: %v", err)
+	}
+	if storedOwner != profileA || storedName != "A List" {
+		t.Fatalf("listA after move attempt = (%v, %q), want (%v, %q)", storedOwner, storedName, profileA, "A List")
+	}
+
+	// 2. listItems into A's list (parent owner mismatch): rejected, no row.
+	itemA := pushOneDev(t, devToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "listItems",
+		EntityKey: composite(listA.String(), "movie", 550),
+		Fields:    map[string]any{"addedAt": float64(1700000001)},
+	})
+	if itemA.Status != "rejected" || itemA.Code != CodeProfileScopeMismatch {
+		t.Fatalf("item-into-A result = %+v, want rejected %s", itemA, CodeProfileScopeMismatch)
+	}
+	var itemsA int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_list_items WHERE account_id = $1 AND list_id = $2`,
+		account, listA).Scan(&itemsA); err != nil {
+		t.Fatalf("count items A: %v", err)
+	}
+	if itemsA != 0 {
+		t.Fatalf("listA has %d items, want 0 (rejected op must not write)", itemsA)
+	}
+
+	// 3. listItems into the BOUND profile's own list: applied.
+	itemB := pushOneDev(t, devToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "listItems",
+		EntityKey: composite(listB.String(), "movie", 551),
+		Fields:    map[string]any{"addedAt": float64(1700000002)},
+	})
+	if itemB.Status != "applied" {
+		t.Fatalf("item-into-B result = %+v, want applied", itemB)
+	}
+
+	// 4. listItems without a parent list: fail closed (no owner to bind).
+	ghost := pushOneDev(t, devToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "listItems",
+		EntityKey: composite(ghostListID.String(), "movie", 552),
+		Fields:    map[string]any{"addedAt": float64(1700000003)},
+	})
+	if ghost.Status != "rejected" || ghost.Code != CodeProfileScopeMismatch {
+		t.Fatalf("item-ghost result = %+v, want rejected %s (fail closed)", ghost, CodeProfileScopeMismatch)
+	}
+
+	// 5. Creating a NEW list under the bound profile: applied (nothing
+	// stored yet; the submitted-owner check binds fields.profileId).
+	fresh := pushOneDev(t, devToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "lists",
+		EntityKey: newListID.String(),
+		Fields: map[string]any{
+			"profileId": profileB.String(), "name": "B List 2", "createdAt": float64(1700000004),
+		},
+	})
+	if fresh.Status != "applied" {
+		t.Fatalf("fresh-list result = %+v, want applied", fresh)
+	}
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT profile_id FROM user_lists WHERE account_id = $1 AND list_id = $2`,
+		account, newListID).Scan(&storedOwner); err != nil {
+		t.Fatalf("scan fresh list: %v", err)
+	}
+	if storedOwner != profileB {
+		t.Fatalf("fresh list owner = %v, want %v", storedOwner, profileB)
+	}
+
+	// 6. An UNBOUND device fails closed on both: a new lists op (the
+	// submitted-owner gate) and listItems (the parent-owner gate).
+	_, unboundToken := seedDeviceWithToken(t, account, "Speaker", "webos", nil)
+	unboundList := pushOneDev(t, unboundToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "lists",
+		EntityKey: newUUID().String(),
+		Fields: map[string]any{
+			"profileId": profileB.String(), "name": "Unbound", "createdAt": float64(1700000005),
+		},
+	})
+	if unboundList.Status != "rejected" || unboundList.Code != CodeProfileScopeMismatch {
+		t.Fatalf("unbound lists result = %+v, want rejected %s", unboundList, CodeProfileScopeMismatch)
+	}
+	unboundItem := pushOneDev(t, unboundToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "listItems",
+		EntityKey: composite(listB.String(), "movie", 553),
+		Fields:    map[string]any{"addedAt": float64(1700000006)},
+	})
+	if unboundItem.Status != "rejected" || unboundItem.Code != CodeProfileScopeMismatch {
+		t.Fatalf("unbound listItems result = %+v, want rejected %s", unboundItem, CodeProfileScopeMismatch)
+	}
+}
+
 // After revocation the device token no longer authenticates: 401 on the sync
 // subset.
 func TestDeviceTokenRevoked401(t *testing.T) {
