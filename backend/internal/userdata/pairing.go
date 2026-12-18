@@ -710,6 +710,16 @@ func (s *PairingService) Approve(ctx context.Context, accountID uuid.UUID, in Ap
 	if err != nil {
 		return ApproveResult{}, errPairingProfileInvalid
 	}
+	// CodeRabbit PR #61 wave-4 Minor: the all-zeros UUID parses and can even
+	// own a profile row (the ownership count below accepts it - the profile
+	// validation rejects only the FamilyProfileID sentinel), but it is not a
+	// real profile: the device-token push gate fails closed on uuid.Nil, so
+	// an approved token bound to it would be dead on arrival. Reject before
+	// the device and token are created; the fail-closed push guard stays as
+	// defense in depth.
+	if profileID == uuid.Nil {
+		return ApproveResult{}, errPairingProfileInvalid
+	}
 
 	// The code's advisory lock serializes the approve transition against
 	// Start's check-and-insert and the other release paths (Greptile PR #61

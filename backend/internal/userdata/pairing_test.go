@@ -902,6 +902,36 @@ func TestPairingPollApprovedIdempotentToken(t *testing.T) {
 	}
 }
 
+// TestPairingPollNoStoreHeader: CodeRabbit PR #61 wave-4 Minor. The approved
+// poll response carries the bearer deviceToken; a shared cache keyed by URL
+// must never store it. no-store is set on EVERY poll outcome - both the
+// pending and the token-bearing approved responses are checked here (error
+// outcomes share the same handler-level header). start/approve are POST
+// (not cacheable per RFC 9111), so poll is the only GET surface that needs it.
+func TestPairingPollNoStoreHeader(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+
+	resp := ts.getPairing(t, res.PairingID, res.PollSecret)
+	body := readRespBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pending poll status = %d (body: %s)", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("pending poll Cache-Control = %q, want no-store", got)
+	}
+
+	seedApprovedPairing(t, ts.pairing, res, time.Now())
+	resp2 := ts.getPairing(t, res.PairingID, res.PollSecret)
+	body2 := readRespBody(t, resp2)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("approved poll status = %d (body: %s)", resp2.StatusCode, body2)
+	}
+	if got := resp2.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("approved poll Cache-Control = %q, want no-store", got)
+	}
+}
+
 // Past the grace window (approved_at + 60s) the approved pairing is gone:
 // 404, indistinguishable from unknown.
 func TestPairingPollAfterGrace404(t *testing.T) {
@@ -1485,6 +1515,79 @@ func TestPairingApproveProfileNotOwned(t *testing.T) {
 	if status != "pending" {
 		t.Fatalf("pairing status = %q, want pending (rejected approve must not consume it)", status)
 	}
+}
+
+// TestPairingApproveZeroProfileRejected: CodeRabbit PR #61 wave-4 Minor.
+// The all-zeros UUID parses, can own a profile row and is not a tombstone,
+// so the ownership check alone accepts it - but it is not a real profile:
+// the device-token push gate fails closed on uuid.Nil (every profile-scoped
+// op rejected PROFILE_SCOPE_MISMATCH), so approving would issue a token
+// whose pushes are all dead on arrival. Approve must reject the zero UUID
+// before creating the device/token; the fail-closed push guard stays as
+// defense in depth.
+func TestPairingApproveZeroProfileRejected(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	mustExec(t, `INSERT INTO profiles (account_id, profile_id, name, kind, seq) VALUES ($1, $2, $3, 'adult', 1)`,
+		account, uuid.Nil, "Zero Profile")
+	t.Cleanup(func() {
+		mustExec(t, `DELETE FROM profiles WHERE profile_id = $1`, uuid.Nil)
+	})
+	token := ts.token(t, account)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+	approveCleanup(t, res.PairingID)
+
+	resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res.PairingID,
+		"profileId": uuid.Nil.String(),
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	if body := readRespBody(t, resp); body != "{\"error\":\"pairing_profile_invalid\"}\n" {
+		t.Fatalf("body = %q, want the pairing_profile_invalid error", body)
+	}
+	ctx := context.Background()
+	var devices, tokens int
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM devices WHERE account_id = $1`, account).Scan(&devices); err != nil {
+		t.Fatalf("count devices: %v", err)
+	}
+	if err := testPool.QueryRow(ctx, `
+		SELECT count(*) FROM device_tokens dt JOIN devices d ON d.id = dt.device_id WHERE d.account_id = $1`, account).Scan(&tokens); err != nil {
+		t.Fatalf("count device tokens: %v", err)
+	}
+	if devices != 0 || tokens != 0 {
+		t.Fatalf("rejected approve created devices=%d tokens=%d, want 0/0", devices, tokens)
+	}
+	var status string
+	if err := testPool.QueryRow(ctx, `SELECT status FROM device_pairings WHERE pairing_id = $1`, res.PairingID).Scan(&status); err != nil {
+		t.Fatalf("pairing row: %v", err)
+	}
+	if status != "pending" {
+		t.Fatalf("pairing status = %q, want pending (rejected approve must not consume it)", status)
+	}
+
+	// The guard must not corrupt the flow: the same pairing approves with a
+	// real profile right after.
+	profile := seedPairingProfile(t, account)
+	resp2 := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res.PairingID,
+		"profileId": profile.String(),
+	})
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second approve status = %d, want 200 (body: %s)", resp2.StatusCode, readRespBody(t, resp2))
+	}
+	var ar struct {
+		Status   string `json:"status"`
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.Unmarshal([]byte(readRespBody(t, resp2)), &ar); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if ar.Status != "approved" || ar.DeviceID == "" {
+		t.Fatalf("second approve result = %+v, want approved with a deviceId", ar)
+	}
+	approveCleanup(t, res.PairingID, ar.DeviceID)
 }
 
 func TestPairingApproveSourceURLInvalid(t *testing.T) {

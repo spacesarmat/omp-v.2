@@ -608,6 +608,12 @@ const pairingSecretHeader = "X-Pairing-Secret"
 // IP (Greptile PR #61: the unauthenticated read surface had no budget while
 // start/preview/approve did; 5/min/IP, owner decision H).
 func (h *Handler) handlePairingPoll(w http.ResponseWriter, r *http.Request) {
+	// CodeRabbit PR #61 wave-4 Minor: the approved poll response carries the
+	// bearer deviceToken. no-store goes on EVERY outcome (the header is set
+	// before any write): a shared cache keyed by URL must never store the
+	// credential. start/approve are POST (not cacheable per RFC 9111), so
+	// poll is the only GET surface on the pairing path that needs this.
+	w.Header().Set("Cache-Control", "no-store")
 	// Rate limit BEFORE anything else: the limiter is the cheapest gate on
 	// an unauthenticated surface (same posture as start).
 	if allowed, retry := h.pollLimiter.Allow(clientIP(r)); !allowed {
