@@ -26,6 +26,21 @@ ADR amend'ит: правило bootstrap-создания спеки
 backend/internal/userdata/service.go). Противоречия с утверждёнными
 документами закрыты решениями владельца (Q1/Q3/Q8 — вариант А).
 
+Статус реализации (2026-12-17): фаза 1 — модульная часть пункта 1
+«Implementation / Migration» (клиент, `modules/userdata`, backward-
+compatible) — выполнена и смержена: PR #55 → merge `34a7ff4` (head
+`285ecb2`; 276/276 тестов, wire-контракты не изменились, сервер не тронут).
+В рамках пункта 1 ещё не выполнены (app-слой; follow-up #3 плана):
+инъекция CSPRNG-провайдера через composition root (Hermes, D4.1),
+подключение `ensureDeviceId` → SyncEngine и UI reconciliation-флоу.
+Трекер Finding E (тред CodeRabbit PR #51 `PRRT_kwDOWGLb7M7E7v7w`) закрыт
+на клиенте: ответ со ссылками на ADR-030 + план + PR #55, затем resolve
+(2026-12-17). Пункты 2–3 (backend: удаление серверной генерации из
+`EnsureFirstProfile`, endpoint регистрации устройств + верификация
+deviceId) и пункт 4 (legacy-миграция 4.7) — отдельные задачи с разрешением
+владельца; до них серверное поведение текущее (спека 141-145,
+`EnsureFirstProfile`).
+
 Amendment 1 (2026-12-16, утверждено владельцем): уточнения по 4 findings
 CodeRabbit re-review коммита `30848d9` (PR #51; dbId 4947296465,
 4947296482, 4947296498, 4947296516) — docs-only, решения D1–D7 не
