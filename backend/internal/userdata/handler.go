@@ -17,6 +17,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -415,6 +416,10 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	mux.HandleFunc("GET /v1/sync/state", h.handleSyncState)
 	mux.HandleFunc("DELETE /v1/userdata", h.handleWipeUserData)
 	mux.HandleFunc("GET /v1/events", h.handleEvents)
+	// Pairing surface (task 4.8). The literal preview/approve routes win over
+	// the {pairingId} wildcard by Go 1.22+ ServeMux precedence.
+	mux.HandleFunc("GET /v1/pairing/preview", h.handlePairingPreview)
+	mux.HandleFunc("POST /v1/pairing/approve", h.handlePairingApprove)
 	mux.HandleFunc("GET /v1/pairing/{pairingId}", h.handlePairingPoll)
 	h.mux = mux
 	return h
@@ -488,6 +493,129 @@ func (h *Handler) handlePairingPoll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// clientIP extracts the client IP for the pairing rate-limit keys. The port
+// is stripped: an ephemeral source port would fragment the per-IP budget.
+// X-Forwarded-For is NOT trusted (owner decision 2026-12-18; see iplimiter.go
+// for the reverse-proxy limitation and its follow-up).
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// handlePairingPreview serves GET /v1/pairing/preview?userCode=|pairingId=
+// (spec pairing contract; CodeRabbit PR #8 round 2: the pre-approval display
+// lookup). Session-only - a device token is not valid here (owner decision
+// п.6; the real device-token auth layer lands in task 7). Rate limit:
+// previewLimiter by client IP. Rejections are 200 {status:"rejected",code:...}
+// bodies per the spec (lowercase snake codes per the task 2 ruling).
+func (h *Handler) handlePairingPreview(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if allowed, retry := h.previewLimiter.Allow(clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	userCode := r.URL.Query().Get("userCode")
+	pairingID := r.URL.Query().Get("pairingId")
+	if userCode == "" && pairingID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	res, err := h.pairing.Preview(r.Context(), accountID, userCode, pairingID)
+	if err != nil {
+		switch {
+		case errors.Is(err, errPairingCodeInvalid):
+			writeJSON(w, http.StatusOK, map[string]string{"status": "rejected", "code": "pairing_code_invalid"})
+		case errors.Is(err, errPairingNotPending):
+			writeJSON(w, http.StatusOK, map[string]string{"status": "rejected", "code": "pairing_not_pending"})
+		default:
+			writeError(w, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// maxApproveBodyBytes caps the approve wire body: the contract is three
+// short strings, so a kilobyte-scale cap already bounds abuse (same
+// size-before-parse discipline as the push body, Greptile PR #43).
+const maxApproveBodyBytes = 4096
+
+// approveRequest is the POST /v1/pairing/approve body. pairingId is REQUIRED
+// (CodeRabbit PR #8 round 2: confirmation and approval bind to ONE pending
+// pairing instance - a bare userCode is rejected with 400).
+type approveRequest struct {
+	PairingID string `json:"pairingId"`
+	ProfileID string `json:"profileId"`
+	SourceURL string `json:"sourceUrl"`
+}
+
+// handlePairingApprove serves POST /v1/pairing/approve (spec pairing
+// contract). Session-only, rate limited PER ACCOUNT (plan Global Constraints:
+// 10/min; the IPLimiter key is a string, the account id namespaces it). Wire
+// codes are lowercase snake per the task 2 ruling (the plan's SCREAMING
+// spellings for the 422s are superseded).
+func (h *Handler) handlePairingApprove(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if allowed, retry := h.approveLimiter.Allow("account:" + accountID.String()); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxApproveBodyBytes)
+	// Pointer decode + trailing-object check: the push-body discipline (the
+	// null literal must not pass as a valid request; trailing bytes would
+	// escape the size cap).
+	var req *approveRequest
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req == nil || req.PairingID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeDecodeError(w, err)
+		return
+	}
+	res, err := h.pairing.Approve(r.Context(), accountID, ApproveInput{
+		PairingID: req.PairingID,
+		ProfileID: req.ProfileID,
+		SourceURL: req.SourceURL,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, errPairingNotFound):
+			writeError(w, http.StatusNotFound, "pairing_not_found")
+		case errors.Is(err, errPairingNotPending):
+			writeError(w, http.StatusConflict, "pairing_not_pending")
+		case errors.Is(err, errPairingExpired):
+			writeError(w, http.StatusGone, "pairing_expired")
+		case errors.Is(err, errPairingProfileInvalid):
+			writeError(w, http.StatusUnprocessableEntity, "pairing_profile_invalid")
+		case errors.Is(err, ErrPairingSourceURLInvalid):
+			writeError(w, http.StatusUnprocessableEntity, "pairing_source_url_invalid")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal")
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

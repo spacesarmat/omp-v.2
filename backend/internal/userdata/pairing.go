@@ -392,3 +392,233 @@ func stringOrEmpty(s *string) string {
 	}
 	return *s
 }
+
+// ---- pairing service: Preview + Approve (task 4.8) ----
+
+// PreviewResult is the preview response body (spec pairing contract): the
+// pending pairing's DISPLAY data only - no secrets, no userCode, no account
+// binding (that appears after approve).
+type PreviewResult struct {
+	PairingID  string    `json:"pairingId"`
+	DeviceName string    `json:"deviceName"`
+	Platform   string    `json:"platform"`
+	AppVersion string    `json:"appVersion,omitempty"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+}
+
+// ApproveInput is the POST /v1/pairing/approve body. SourceURL is optional
+// (spec: sourceUrl?); an empty value stores NULL.
+type ApproveInput struct {
+	PairingID string
+	ProfileID string
+	SourceURL string
+}
+
+// ApproveResult is the approve response body (spec: { status, deviceId }).
+type ApproveResult struct {
+	Status   string `json:"status"`
+	DeviceID string `json:"deviceId"`
+}
+
+// Preview/Approve rejection sentinels. The handler maps each onto its wire
+// contract; preview rejections surface as 200 {status:"rejected",code:...}
+// bodies, approve rejections as 4xx {"error":...} (lowercase snake per the
+// task 2 ruling - the plan's SCREAMING spellings are superseded).
+var (
+	// errPairingCodeInvalid: an identifier that resolves to no live pending
+	// pairing (unknown code/id, or an expired pending row).
+	errPairingCodeInvalid = errors.New("userdata: pairing code invalid")
+	// errPairingNotPending: the pairing exists but already left 'pending'
+	// (approved/cancelled/expired status row).
+	errPairingNotPending = errors.New("userdata: pairing not pending")
+	// errPairingExpired: a pending pairing past its TTL.
+	errPairingExpired = errors.New("userdata: pairing expired")
+	// errPairingProfileInvalid: the profileId is unparseable, not owned by the
+	// approving account, or a tombstone (the FamilyProfileID sentinel has no
+	// profile row and is rejected here too).
+	errPairingProfileInvalid = errors.New("userdata: pairing profile invalid")
+)
+
+// Preview resolves the pre-approval display lookup (spec pairing contract:
+// GET /v1/pairing/preview?userCode=|pairingId=; CodeRabbit PR #8 round 2).
+//
+// pairingId takes precedence when both params are present. accountID is the
+// approving session's account: it does NOT scope the lookup - a pending
+// pairing has no account yet and the code/id IS the capability (the QR flow
+// lets any authorized phone preview it) - and spec rule 6 forbids logging
+// pairingId/userCode bound to accountId, so it stays unused here.
+//
+// Rejections (both 200 rejected bodies, decided by the handler):
+//   - unknown identifier, or a pending row past its expiry -> errPairingCodeInvalid
+//   - identifier resolves to a non-pending row             -> errPairingNotPending
+func (s *PairingService) Preview(ctx context.Context, accountID uuid.UUID, userCode, pairingID string) (PreviewResult, error) {
+	var (
+		id         string
+		deviceName string
+		platform   string
+		appVersion *string
+		expiresAt  time.Time
+		status     string
+		err        error
+	)
+	if pairingID != "" {
+		err = s.pool.QueryRow(ctx, `
+			SELECT pairing_id, device_name, platform, app_version, expires_at, status
+			FROM device_pairings WHERE pairing_id = $1`, pairingID).
+			Scan(&id, &deviceName, &platform, &appVersion, &expiresAt, &status)
+	} else if userCode != "" {
+		// Pending-only: the partial unique index (0002) keeps at most one
+		// pending row per code, but released rows share the code space over
+		// time - they must not resolve here.
+		err = s.pool.QueryRow(ctx, `
+			SELECT pairing_id, device_name, platform, app_version, expires_at, status
+			FROM device_pairings WHERE user_code = $1 AND status = 'pending'`, userCode).
+			Scan(&id, &deviceName, &platform, &appVersion, &expiresAt, &status)
+	} else {
+		return PreviewResult{}, errPairingCodeInvalid
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PreviewResult{}, errPairingCodeInvalid
+	}
+	if err != nil {
+		return PreviewResult{}, err
+	}
+	if status != "pending" {
+		return PreviewResult{}, errPairingNotPending
+	}
+	if expiresAt.Before(s.now()) {
+		return PreviewResult{}, errPairingCodeInvalid // expired code
+	}
+	return PreviewResult{
+		PairingID:  id,
+		DeviceName: deviceName,
+		Platform:   platform,
+		AppVersion: stringOrEmpty(appVersion),
+		ExpiresAt:  expiresAt,
+	}, nil
+}
+
+// Approve binds a pending pairing to an account profile in ONE transaction:
+// row lock (FOR UPDATE) -> TTL/status -> profile ownership -> SSRF gate ->
+// device token generation -> devices/device_tokens insert -> pairing update.
+//
+// The profile is hard-bound server-side (owner decision п.6): profileId is
+// ownership-checked against the approving session's account, and the device
+// row carries it so sync auth resolves the profile from the device, never
+// from a request body. Leaving 'pending' releases the code into quarantine
+// (spec pairing rule 1). The expired transition (+quarantine) is NOT done
+// here - Poll (task 4) and Cancel (task 6) own it; approve only rejects.
+func (s *PairingService) Approve(ctx context.Context, accountID uuid.UUID, in ApproveInput) (ApproveResult, error) {
+	pairingID, err := uuid.Parse(in.PairingID)
+	if err != nil {
+		return ApproveResult{}, errPairingNotFound
+	}
+	profileID, err := uuid.Parse(in.ProfileID)
+	if err != nil {
+		return ApproveResult{}, errPairingProfileInvalid
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ApproveResult{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	// Lock the pairing row: concurrent approves serialize here; the loser
+	// re-reads status != 'pending' and rejects.
+	var (
+		status     string
+		expiresAt  time.Time
+		deviceName string
+		platform   string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT status, expires_at, device_name, platform
+		FROM device_pairings WHERE pairing_id = $1 FOR UPDATE`, pairingID).
+		Scan(&status, &expiresAt, &deviceName, &platform)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ApproveResult{}, errPairingNotFound
+	}
+	if err != nil {
+		return ApproveResult{}, err
+	}
+	now := s.now()
+	if status != "pending" {
+		return ApproveResult{}, errPairingNotPending
+	}
+	if expiresAt.Before(now) {
+		return ApproveResult{}, errPairingExpired
+	}
+
+	// Profile ownership: must belong to the approving account and must not be
+	// a tombstone. count(*) = 0 covers unknown ids, foreign accounts, deleted
+	// profiles and the FamilyProfileID sentinel (no row) alike.
+	var owned int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM profiles
+		WHERE account_id = $1 AND profile_id = $2 AND deleted = false`,
+		accountID, profileID).Scan(&owned); err != nil {
+		return ApproveResult{}, err
+	}
+	if owned == 0 {
+		return ApproveResult{}, errPairingProfileInvalid
+	}
+
+	// SSRF gate (spec pairing rule 2); an empty sourceUrl is allowed and
+	// stored as NULL.
+	var sourceURL *string
+	if in.SourceURL != "" {
+		if err := validateSourceURL(in.SourceURL); err != nil {
+			return ApproveResult{}, err // ErrPairingSourceURLInvalid
+		}
+		sourceURL = &in.SourceURL
+	}
+
+	// Device token: 32 CSPRNG bytes, hex-encoded. The DB stores the SHA-256
+	// hash over the hex STRING (the poll-secret verification convention, task
+	// 2) and the AES-256-GCM sealed plaintext (Poll decrypts it for delivery;
+	// owner decision п.6 keeps the token sync-scoped and revocable).
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return ApproveResult{}, err
+	}
+	token := hex.EncodeToString(buf)
+	tokenSum := sha256.Sum256([]byte(token))
+	sealed, err := encryptDeviceToken(s.tokenKey, []byte(token))
+	if err != nil {
+		return ApproveResult{}, err
+	}
+
+	deviceID, tokenID := uuid.New(), uuid.New()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO devices (id, account_id, name, platform, profile_id)
+		VALUES ($1, $2, $3, $4, $5)`,
+		deviceID, accountID, deviceName, platform, profileID); err != nil {
+		return ApproveResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO device_tokens (id, device_id, token_hash, token_enc, status)
+		VALUES ($1, $2, $3, $4, 'active')`,
+		tokenID, deviceID, hex.EncodeToString(tokenSum[:]), sealed); err != nil {
+		return ApproveResult{}, err
+	}
+	// The pairing leaves 'pending': the code is released into quarantine. The
+	// status guard keeps this one-shot even if the lock were ever bypassed.
+	tag, err := tx.Exec(ctx, `
+		UPDATE device_pairings
+		SET status = 'approved', account_id = $2, profile_id = $3, source_url = $4,
+		    device_token_id = $5, approved_at = $6, code_quarantined_until = $7
+		WHERE pairing_id = $1 AND status = 'pending'`,
+		pairingID, accountID, profileID, sourceURL, tokenID, now,
+		now.Add(DefaultPairingQuarantine))
+	if err != nil {
+		return ApproveResult{}, err
+	}
+	if tag.RowsAffected() != 1 {
+		return ApproveResult{}, errPairingNotPending
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ApproveResult{}, err
+	}
+	return ApproveResult{Status: "approved", DeviceID: deviceID.String()}, nil
+}

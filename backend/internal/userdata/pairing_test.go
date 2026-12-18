@@ -630,3 +630,466 @@ func TestPairingStateSurvivesRestart(t *testing.T) {
 		t.Fatalf("wrong secret after restart = %v, want errPairingNotFound", err)
 	}
 }
+
+// ---- pairing service: Preview + Approve (task 4.8) ----
+
+// seedPairingProfile inserts a live profile owned by account and registers
+// its cleanup. The profile name embeds the id: the (account, lower(name))
+// unique index (0002) must never collide across tests sharing the DB.
+func seedPairingProfile(t *testing.T, account uuid.UUID) uuid.UUID {
+	t.Helper()
+	profile := newUUID()
+	mustExec(t, `INSERT INTO profiles (account_id, profile_id, name, kind, seq) VALUES ($1, $2, $3, 'adult', 1)`,
+		account, profile, "Pairing Profile "+profile.String())
+	t.Cleanup(func() {
+		mustExec(t, `DELETE FROM profiles WHERE profile_id = $1`, profile)
+	})
+	return profile
+}
+
+// approveCleanup removes everything an approve created, in FK-safe order
+// (pairing first: it references device_tokens; device_tokens reference
+// devices). Registered AFTER startPairingForTest's cleanup so it runs FIRST
+// (LIFO); the pairing delete is idempotent for the later cleanup run.
+func approveCleanup(t *testing.T, pairingID string, deviceIDs ...string) {
+	t.Helper()
+	t.Cleanup(func() {
+		mustExec(t, `DELETE FROM device_pairings WHERE pairing_id = $1`, pairingID)
+		for _, id := range deviceIDs {
+			mustExec(t, `DELETE FROM device_tokens WHERE device_id = $1`, id)
+			mustExec(t, `DELETE FROM devices WHERE id = $1`, id)
+		}
+	})
+}
+
+// decodeRejected reads a preview rejected body: {"status":"rejected","code":...}.
+func decodeRejected(t *testing.T, body string) (status, code string) {
+	t.Helper()
+	var r struct {
+		Status string `json:"status"`
+		Code   string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(body), &r); err != nil {
+		t.Fatalf("decode rejected body %q: %v", body, err)
+	}
+	return r.Status, r.Code
+}
+
+func TestPairingPreviewPending(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	token := ts.token(t, account)
+	res := startPairingForTest(t, ts.pairing, StartInput{
+		DeviceName: "TV One", Platform: "tizen", AppVersion: "1.2.3",
+		APIHost: "https://api.omp.example",
+	})
+
+	// By userCode: the display data, nothing else.
+	resp := ts.get(t, "/v1/pairing/preview?userCode="+res.UserCode, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	body := readRespBody(t, resp)
+	var pr map[string]any
+	if err := json.Unmarshal([]byte(body), &pr); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	// Exact key set (spec preview response): no secrets, no userCode echo.
+	if len(pr) != 5 {
+		t.Fatalf("preview keys = %v, want exactly pairingId/deviceName/platform/appVersion/expiresAt", pr)
+	}
+	if pr["pairingId"] != res.PairingID || pr["deviceName"] != "TV One" ||
+		pr["platform"] != "tizen" || pr["appVersion"] != "1.2.3" {
+		t.Fatalf("preview data = %v, want the pending pairing's display data", pr)
+	}
+	if _, err := time.Parse(time.RFC3339, pr["expiresAt"].(string)); err != nil {
+		t.Fatalf("expiresAt %v is not RFC3339: %v", pr["expiresAt"], err)
+	}
+	if strings.Contains(body, res.PollSecret) || strings.Contains(body, "pollSecret") {
+		t.Fatalf("preview leaks the poll secret: %q", body)
+	}
+
+	// By pairingId: the same data.
+	resp2 := ts.get(t, "/v1/pairing/preview?pairingId="+res.PairingID, token)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("preview by pairingId status = %d, want 200", resp2.StatusCode)
+	}
+	var pr2 map[string]any
+	if err := json.Unmarshal([]byte(readRespBody(t, resp2)), &pr2); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if pr2["pairingId"] != res.PairingID || pr2["deviceName"] != "TV One" {
+		t.Fatalf("preview by pairingId = %v, want the same pairing", pr2)
+	}
+
+	// Unknown code -> 200 rejected pairing_code_invalid (no existence leak
+	// beyond the code itself; the surface is session-gated anyway).
+	mustExec(t, `DELETE FROM device_pairings WHERE user_code = '11111111' AND status = 'pending'`)
+	resp3 := ts.get(t, "/v1/pairing/preview?userCode=11111111", token)
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("unknown code status = %d, want 200 rejected", resp3.StatusCode)
+	}
+	if st, code := decodeRejected(t, readRespBody(t, resp3)); st != "rejected" || code != "pairing_code_invalid" {
+		t.Fatalf("unknown code = (%q,%q), want (rejected,pairing_code_invalid)", st, code)
+	}
+
+	// Expired pending code -> rejected pairing_code_invalid.
+	res2 := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV Two", Platform: "webos", APIHost: "https://api.omp.example"})
+	mustExec(t, `UPDATE device_pairings SET expires_at = $2 WHERE pairing_id = $1`,
+		res2.PairingID, time.Now().Add(-time.Second))
+	resp4 := ts.get(t, "/v1/pairing/preview?userCode="+res2.UserCode, token)
+	if st, code := decodeRejected(t, readRespBody(t, resp4)); resp4.StatusCode != http.StatusOK || st != "rejected" || code != "pairing_code_invalid" {
+		t.Fatalf("expired code = (%d,%q,%q), want (200,rejected,pairing_code_invalid)", resp4.StatusCode, st, code)
+	}
+
+	// No lookup parameter -> 400 (request shape, not a pairing error).
+	resp5 := ts.get(t, "/v1/pairing/preview", token)
+	if resp5.StatusCode != http.StatusBadRequest {
+		t.Fatalf("no-params status = %d, want 400", resp5.StatusCode)
+	}
+
+	// A device token (any non-session bearer) is NOT valid here: 401 (the
+	// scope gate; the real device-token auth lands in task 7).
+	resp6 := ts.get(t, "/v1/pairing/preview?userCode="+res.UserCode, strings.Repeat("ab", 32))
+	if resp6.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("device-token preview status = %d, want 401", resp6.StatusCode)
+	}
+}
+
+func TestPairingApproveHappyPath(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	profile := seedPairingProfile(t, account)
+	token := ts.token(t, account)
+	res := startPairingForTest(t, ts.pairing, StartInput{
+		DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example",
+	})
+
+	resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res.PairingID,
+		"profileId": profile.String(),
+		"sourceUrl": "http://192.168.1.5:8090",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var ar struct {
+		Status   string `json:"status"`
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &ar); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if ar.Status != "approved" || ar.DeviceID == "" {
+		t.Fatalf("approve result = %+v, want approved with a deviceId", ar)
+	}
+	approveCleanup(t, res.PairingID, ar.DeviceID)
+	ctx := context.Background()
+
+	// devices row: account from the session, name/platform from the pairing,
+	// profile_id bound server-side (owner decision п.6).
+	var dAccount, dProfile uuid.UUID
+	var dName, dPlatform string
+	if err := testPool.QueryRow(ctx,
+		`SELECT account_id, name, platform, profile_id FROM devices WHERE id = $1`, ar.DeviceID).
+		Scan(&dAccount, &dName, &dPlatform, &dProfile); err != nil {
+		t.Fatalf("devices row: %v", err)
+	}
+	if dAccount != account || dName != "TV One" || dPlatform != "tizen" || dProfile != profile {
+		t.Fatalf("devices row = %v/%q/%q/%v, want %v/TV One/tizen/%v", dAccount, dName, dPlatform, dProfile, account, profile)
+	}
+
+	// device_tokens row: active, hash over the plaintext hex string, enc sealed.
+	var tokenID uuid.UUID
+	var tokenHash string
+	var tokenEnc []byte
+	var tStatus string
+	if err := testPool.QueryRow(ctx,
+		`SELECT id, token_hash, token_enc, status FROM device_tokens WHERE device_id = $1`, ar.DeviceID).
+		Scan(&tokenID, &tokenHash, &tokenEnc, &tStatus); err != nil {
+		t.Fatalf("device_tokens row: %v", err)
+	}
+	if tStatus != "active" || tokenEnc == nil {
+		t.Fatalf("token status/enc = %q/%v, want active/NOT NULL", tStatus, tokenEnc)
+	}
+	if len(tokenHash) != 64 {
+		t.Fatalf("token_hash = %q, want 64-char hex", tokenHash)
+	}
+	plain, err := decryptDeviceToken(ts.pairing.tokenKey, tokenEnc)
+	if err != nil {
+		t.Fatalf("decrypt stored token: %v", err)
+	}
+	if sum := sha256.Sum256(plain); hex.EncodeToString(sum[:]) != tokenHash {
+		t.Fatal("token_hash != sha256(decrypted plaintext): hash derivation broken")
+	}
+	if string(plain) == tokenHash {
+		t.Fatal("token_hash equals the plaintext token")
+	}
+
+	// device_pairings row: fully bound, code quarantined.
+	var (
+		pStatus                      string
+		pAccount, pProfile, pTokenID uuid.UUID
+		pSourceURL                   *string
+		pApprovedAt, pQuarantined    *time.Time
+	)
+	if err := testPool.QueryRow(ctx, `
+		SELECT status, account_id, profile_id, source_url, approved_at, device_token_id, code_quarantined_until
+		FROM device_pairings WHERE pairing_id = $1`, res.PairingID).
+		Scan(&pStatus, &pAccount, &pProfile, &pSourceURL, &pApprovedAt, &pTokenID, &pQuarantined); err != nil {
+		t.Fatalf("pairing row: %v", err)
+	}
+	if pStatus != "approved" || pAccount != account || pProfile != profile || pTokenID != tokenID {
+		t.Fatalf("pairing row = %q/%v/%v/%v, want approved/%v/%v/%v", pStatus, pAccount, pProfile, pTokenID, account, profile, tokenID)
+	}
+	if pSourceURL == nil || *pSourceURL != "http://192.168.1.5:8090" {
+		t.Fatalf("pairing source_url = %v, want the approved value", pSourceURL)
+	}
+	if pApprovedAt == nil {
+		t.Fatal("pairing approved_at is NULL")
+	}
+	if pQuarantined == nil || pQuarantined.Before(time.Now()) {
+		t.Fatalf("code_quarantined_until = %v, want a future instant", pQuarantined)
+	}
+
+	// End-to-end: the TV's poll now delivers the very same token.
+	presp := ts.getPairing(t, res.PairingID, res.PollSecret)
+	if presp.StatusCode != http.StatusOK {
+		t.Fatalf("post-approve poll status = %d, want 200", presp.StatusCode)
+	}
+	var pr PollResult
+	if err := json.Unmarshal([]byte(readRespBody(t, presp)), &pr); err != nil {
+		t.Fatalf("decode poll: %v", err)
+	}
+	if pr.Status != "approved" || pr.DeviceToken != string(plain) {
+		t.Fatalf("post-approve poll = %+v, want approved with the stored token", pr)
+	}
+}
+
+func TestPairingApproveProfileNotOwned(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	seedPairingProfile(t, account)
+	foreign := seedPairingProfile(t, newUUID())
+	token := ts.token(t, account)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+	approveCleanup(t, res.PairingID)
+
+	resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res.PairingID,
+		"profileId": foreign.String(),
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	if body := readRespBody(t, resp); body != "{\"error\":\"pairing_profile_invalid\"}\n" {
+		t.Fatalf("body = %q, want the pairing_profile_invalid error", body)
+	}
+	ctx := context.Background()
+	var devices, tokens int
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM devices WHERE account_id = $1`, account).Scan(&devices); err != nil {
+		t.Fatalf("count devices: %v", err)
+	}
+	if err := testPool.QueryRow(ctx, `
+		SELECT count(*) FROM device_tokens dt JOIN devices d ON d.id = dt.device_id WHERE d.account_id = $1`, account).Scan(&tokens); err != nil {
+		t.Fatalf("count device tokens: %v", err)
+	}
+	if devices != 0 || tokens != 0 {
+		t.Fatalf("rejected approve created devices=%d tokens=%d, want 0/0", devices, tokens)
+	}
+	var status string
+	if err := testPool.QueryRow(ctx, `SELECT status FROM device_pairings WHERE pairing_id = $1`, res.PairingID).Scan(&status); err != nil {
+		t.Fatalf("pairing row: %v", err)
+	}
+	if status != "pending" {
+		t.Fatalf("pairing status = %q, want pending (rejected approve must not consume it)", status)
+	}
+}
+
+func TestPairingApproveSourceURLInvalid(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	profile := seedPairingProfile(t, account)
+	token := ts.token(t, account)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+	approveCleanup(t, res.PairingID)
+
+	resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res.PairingID,
+		"profileId": profile.String(),
+		"sourceUrl": "file:///x",
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("file:// status = %d, want 422 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	if body := readRespBody(t, resp); body != "{\"error\":\"pairing_source_url_invalid\"}\n" {
+		t.Fatalf("body = %q, want the pairing_source_url_invalid error", body)
+	}
+	var status string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT status FROM device_pairings WHERE pairing_id = $1`, res.PairingID).Scan(&status); err != nil {
+		t.Fatalf("pairing row: %v", err)
+	}
+	if status != "pending" {
+		t.Fatalf("pairing status = %q, want pending", status)
+	}
+
+	// A LAN candidate passes the SSRF gate and is stored verbatim.
+	res2 := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV Two", Platform: "webos", APIHost: "https://api.omp.example"})
+	approveCleanup(t, res2.PairingID)
+	resp2 := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res2.PairingID,
+		"profileId": profile.String(),
+		"sourceUrl": "http://192.168.1.5:8090",
+	})
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("LAN candidate status = %d, want 200 (body: %s)", resp2.StatusCode, readRespBody(t, resp2))
+	}
+	var ar struct {
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.Unmarshal([]byte(readRespBody(t, resp2)), &ar); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	var sourceURL *string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT source_url FROM device_pairings WHERE pairing_id = $1`, res2.PairingID).Scan(&sourceURL); err != nil {
+		t.Fatalf("pairing row: %v", err)
+	}
+	if sourceURL == nil || *sourceURL != "http://192.168.1.5:8090" {
+		t.Fatalf("stored source_url = %v, want the LAN candidate", sourceURL)
+	}
+}
+
+func TestPairingApproveTwice(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	profile := seedPairingProfile(t, account)
+	token := ts.token(t, account)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+
+	resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res.PairingID,
+		"profileId": profile.String(),
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first approve status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var ar struct {
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &ar); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	approveCleanup(t, res.PairingID, ar.DeviceID)
+
+	resp2 := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res.PairingID,
+		"profileId": profile.String(),
+	})
+	if resp2.StatusCode != http.StatusConflict {
+		t.Fatalf("second approve status = %d, want 409 (body: %s)", resp2.StatusCode, readRespBody(t, resp2))
+	}
+	if body := readRespBody(t, resp2); body != "{\"error\":\"pairing_not_pending\"}\n" {
+		t.Fatalf("body = %q, want the pairing_not_pending error", body)
+	}
+}
+
+func TestPairingApproveExpired(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	profile := seedPairingProfile(t, account)
+	token := ts.token(t, account)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+	approveCleanup(t, res.PairingID)
+	// Past the TTL (300s): approve answers 410 pairing_expired. The expired
+	// transition (+quarantine) stays owned by Poll/Cancel - approve only
+	// rejects (ledger ruling, task 5).
+	mustExec(t, `UPDATE device_pairings SET expires_at = $2 WHERE pairing_id = $1`,
+		res.PairingID, time.Now().Add(-time.Second))
+
+	resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": res.PairingID,
+		"profileId": profile.String(),
+	})
+	if resp.StatusCode != http.StatusGone {
+		t.Fatalf("status = %d, want 410 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	if body := readRespBody(t, resp); body != "{\"error\":\"pairing_expired\"}\n" {
+		t.Fatalf("body = %q, want the pairing_expired error", body)
+	}
+	var devices int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM devices WHERE account_id = $1`, account).Scan(&devices); err != nil {
+		t.Fatalf("count devices: %v", err)
+	}
+	if devices != 0 {
+		t.Fatalf("expired approve created %d devices, want 0", devices)
+	}
+}
+
+func TestPairingApproveBareCodeRejected(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	token := ts.token(t, account)
+
+	// Approve by a bare userCode is NOT accepted (CodeRabbit PR #8 round 2:
+	// confirmation and approval bind to ONE pending pairing instance; the
+	// pairingId must come from the preview of that instance).
+	resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"userCode": "12345678",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bare-code status = %d, want 400 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+}
+
+func TestPairingApproveRateLimited(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	token := ts.token(t, account)
+
+	// 10 approves/min per account (plan Global Constraints). The first ten
+	// carry unknown pairing ids (404 each) - the limiter counts requests,
+	// not outcomes.
+	for i := 0; i < 10; i++ {
+		resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+			"pairingId": uuid.NewString(),
+			"profileId": uuid.NewString(),
+		})
+		if resp.StatusCode == http.StatusTooManyRequests {
+			t.Fatalf("request %d rate-limited early (want the 11th)", i+1)
+		}
+		resp.Body.Close()
+	}
+	resp := ts.post(t, "/v1/pairing/approve", token, map[string]any{
+		"pairingId": uuid.NewString(),
+		"profileId": uuid.NewString(),
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("11th approve status = %d, want 429", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("429 without Retry-After header")
+	}
+}
+
+func TestPairingApproveRequiresSession(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	body := map[string]any{"pairingId": uuid.NewString(), "profileId": uuid.NewString()}
+
+	resp := ts.post(t, "/v1/pairing/approve", "", body)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no-session status = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// A device token is NOT a session on this surface (scope gate, п.6; the
+	// real device-token auth lands in task 7).
+	resp2 := ts.post(t, "/v1/pairing/approve", strings.Repeat("ab", 32), body)
+	if resp2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("device-token status = %d, want 401", resp2.StatusCode)
+	}
+	resp2.Body.Close()
+}
