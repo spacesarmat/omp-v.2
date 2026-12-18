@@ -1298,8 +1298,13 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 	// (the op is NOT cached, so a later session replay of the same opId still
 	// applies). Entities without a profile owner (listItems, torrent,
 	// torrentMediaLinks) pass - the account comes from the token binding.
-	// An unbound device (scope.profileID == uuid.Nil) fails closed.
-	if scope != nil && profileScopedEntity(op.Entity) && owner != scope.profileID {
+	// An unbound device (scope.profileID == uuid.Nil) fails closed on every
+	// profile-scoped op. The explicit uuid.Nil guard also blocks an op whose
+	// owner is the all-zeros UUID from matching the nil binding and slipping
+	// through (unreachable via the API - approve always binds a real profile -
+	// but the gate must not depend on that).
+	if scope != nil && profileScopedEntity(op.Entity) &&
+		(scope.profileID == uuid.Nil || owner != scope.profileID) {
 		return rejected(op.OpID, CodeProfileScopeMismatch), false, nil
 	}
 

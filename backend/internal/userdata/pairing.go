@@ -239,11 +239,15 @@ func (s *PairingService) codeQuarantined(ctx context.Context, code string, now t
 // status only; approved additionally carries the device token (decrypted from
 // token_enc) and the account/profile/sourceUrl bound at approve time.
 type PollResult struct {
-	Status      string `json:"status"`
-	DeviceToken string `json:"deviceToken"`
-	AccountID   string `json:"accountId"`
-	ProfileID   string `json:"profileId"`
-	SourceURL   string `json:"sourceUrl"`
+	Status string `json:"status"`
+	// Optional fields (spec pairing contract: deviceToken?/accountId?/
+	// profileId?/sourceUrl?): omitted when empty so a pending/expired/
+	// cancelled poll does not serialise empty strings. Phase 4 wire is not
+	// frozen yet; status-first clients are unaffected either way.
+	DeviceToken string `json:"deviceToken,omitempty"`
+	AccountID   string `json:"accountId,omitempty"`
+	ProfileID   string `json:"profileId,omitempty"`
+	SourceURL   string `json:"sourceUrl,omitempty"`
 }
 
 // errPairingNotFound is the SINGLE "not found" sentinel: an unknown pairing,
