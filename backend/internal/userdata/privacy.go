@@ -98,8 +98,8 @@ func (s *Service) WipeUserData(ctx context.Context, accountID uuid.UUID) (WipeRe
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Serialize against concurrent pushes for this account (the same
-	// advisory lock Push and EnsureFirstProfile take): the wipe must not
-	// interleave with an in-flight push committing new rows.
+	// advisory lock Push takes): the wipe must not interleave with an
+	// in-flight push committing new rows.
 	if err := lockAccount(ctx, tx, accountID); err != nil {
 		return WipeResult{}, err
 	}

@@ -463,6 +463,27 @@ func TestProfileLimitOfEight(t *testing.T) {
 	}
 }
 
+// ADR-030 phase 2: the server no longer reserves «Мой профиль» - on a fresh
+// account the first push with that name is applied, and PROFILE_NAME_TAKEN
+// fires only on a REAL collision between live profiles of the account
+// (profiles_name_unique: account_id + lower(name), live rows only). The
+// server-side first-profile generation is gone, so a client-created default
+// profile never meets a phantom reservation.
+func TestFreshAccountDefaultProfileNameNotReserved(t *testing.T) {
+	svc := newSvc(t)
+	account := newUUID()
+
+	first := mkProfileOp(map[string]any{"name": "Мой профиль", "kind": "adult", "familyVisible": true})
+	if got := pushOne(t, svc, account, first); got.Status != "applied" {
+		t.Fatalf("first «Мой профиль» create = %+v, want applied (name not reserved)", got)
+	}
+
+	second := mkProfileOp(map[string]any{"name": "Мой профиль", "kind": "adult", "familyVisible": true})
+	if got := pushOne(t, svc, account, second); got.Status != "rejected" || got.Code != CodeProfileNameTaken {
+		t.Fatalf("duplicate-name create = %+v, want rejected %s (real collision)", got, CodeProfileNameTaken)
+	}
+}
+
 // TestProfileNameUniqueCaseInsensitive: profile names are unique
 // case-insensitively among the account's LIVE profiles (spec «Профили»;
 // profiles_name_unique is the final gate). Renaming into a profile's OWN

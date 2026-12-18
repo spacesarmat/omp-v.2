@@ -1,9 +1,9 @@
 // Package userdata holds the server-side sync domain (plan 4): the per-account
 // seq allocator, the syncable-entity service and the QR-pairing state.
 //
-// Task 4.1 scope: the schema (migrations/0002_userdata.sql), the monotonic
-// per-account seq, and the first personal profile («Мой профиль», adult) an
-// account gets on creation - the virtual FAMILY_PROFILE_ID never stores data.
+// Task 4.1 scope: the schema (migrations/0002_userdata.sql) and the
+// monotonic per-account seq - the virtual FAMILY_PROFILE_ID never stores
+// data.
 package userdata
 
 import (
@@ -17,10 +17,6 @@ import (
 // It aggregates data of familyVisible profiles and never stores data of its
 // own: no profile row, no progress/history/watchlist ownership.
 var FamilyProfileID = uuid.MustParse("00000000-0000-0000-0000-000000000001")
-
-// FirstProfileName is the first personal profile every account gets on
-// creation (spec: legacy data migrates into «Мой профиль», adult).
-const FirstProfileName = "Мой профиль"
 
 // ErrFamilyProfileReadOnly rejects any data ownership under the virtual
 // family screen (spec rule 8 / PROFILE_FAMILY_READONLY).
