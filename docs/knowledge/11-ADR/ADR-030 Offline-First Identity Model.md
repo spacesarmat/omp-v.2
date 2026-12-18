@@ -596,8 +596,9 @@ stateDiagram-v2
   legacy-источника нет (backend не в production; 0002+ `profile_id NOT NULL`).
   При появлении источника — миграция клиентски (принцип 5 + Implementation
   п.4): клиент создаёт первый профиль обычным флоу и пушит legacy-строки;
-  серверный SQL-backfill не используется. Дамп-схема — по контракту
-  (борд adr030-001, «Owner decision п.5»).
+  серверный SQL-backfill не используется. Дамп-схема — по контракту из
+  7 пунктов: «Контракт дампа», Task 4.7 в
+  `docs/superpowers/plans/2026-12-15-userdata-phase4-tasks-4.4-4.8-plan.md`.
 - **Q8.** ✅ Подтверждено: `pairingId` — flow-идентификатор, не Entity UUID
   (противоречие 3 закрыто).
 - **Q9.** ✅ Документация — в текущей ветке `feat/phase4-task-4.5`
