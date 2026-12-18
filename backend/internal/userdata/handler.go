@@ -447,8 +447,9 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	mux.HandleFunc("POST /v1/pairing/approve", h.handlePairingApprove)
 	mux.HandleFunc("POST /v1/pairing/{pairingId}/cancel", h.handlePairingCancel)
 	mux.HandleFunc("GET /v1/pairing/{pairingId}", h.handlePairingPoll)
-	// Device registry (task 6): session-only list + revoke. The device-token
-	// actor routing on DELETE lands in task 7.
+	// Device registry: GET list is session-only (owner decision п.6); DELETE
+	// accepts both kinds - a session revokes any device of the account, a
+	// device token revokes only its own (task 7 actor routing).
 	mux.HandleFunc("GET /v1/devices", h.handleDevicesList)
 	mux.HandleFunc("DELETE /v1/devices/{deviceId}", h.handleDeviceRevoke)
 	h.mux = mux
@@ -462,6 +463,9 @@ const bearerPrefix = "Bearer "
 
 // auth resolves the request's bearer token to an account. It also returns
 // the token itself: /v1/events needs it to watch session revocation.
+// SESSION-ONLY: surfaces outside the device-token sync subset (privacy wipe,
+// pairing preview/approve, GET /v1/devices) stay on auth - a device token
+// never authenticates them (owner decision п.6).
 func (h *Handler) auth(r *http.Request) (account uuid.UUID, token string, ok bool) {
 	hdr := r.Header.Get("Authorization")
 	if !strings.HasPrefix(hdr, bearerPrefix) {
@@ -473,6 +477,50 @@ func (h *Handler) auth(r *http.Request) (account uuid.UUID, token string, ok boo
 	}
 	account, ok = h.sessions.Lookup(token)
 	return account, token, ok
+}
+
+// authPrincipal is the server-side identity a request authenticates to
+// (task 4.8, owner decision п.6): a user session or a paired device's token.
+// Kind selects the scope rules - the sync subset accepts both; every other
+// surface stays session-only via auth.
+type authPrincipal struct {
+	Kind      string // authKindSession | authKindDevice
+	AccountID uuid.UUID
+	DeviceID  uuid.UUID // the device-token's device; zero for sessions
+	ProfileID uuid.UUID // the device-token's server-bound profile; zero for sessions
+}
+
+const (
+	authKindSession = "session"
+	authKindDevice  = "device"
+)
+
+// authSync resolves the request's bearer for the SYNC subset: a user session
+// first, then an active device token. It also returns the raw token -
+// /v1/events needs it to watch revocation (session or device). A revoked,
+// unknown or malformed bearer fails closed as 401 on every caller.
+func (h *Handler) authSync(r *http.Request) (authPrincipal, string, bool) {
+	hdr := r.Header.Get("Authorization")
+	if !strings.HasPrefix(hdr, bearerPrefix) {
+		return authPrincipal{}, "", false
+	}
+	token := strings.TrimSpace(hdr[len(bearerPrefix):])
+	if token == "" {
+		return authPrincipal{}, "", false
+	}
+	if accountID, ok := h.sessions.Lookup(token); ok {
+		return authPrincipal{Kind: authKindSession, AccountID: accountID}, token, true
+	}
+	info, err := h.devices.VerifyToken(r.Context(), token)
+	if err != nil {
+		return authPrincipal{}, "", false
+	}
+	return authPrincipal{
+		Kind:      authKindDevice,
+		AccountID: info.AccountID,
+		DeviceID:  info.DeviceID,
+		ProfileID: info.ProfileID,
+	}, token, true
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -678,7 +726,7 @@ func (h *Handler) handlePairingCancel(w http.ResponseWriter, r *http.Request) {
 
 // handleDevicesList serves GET /v1/devices (spec: the account's device list,
 // user-session only - a device token is not valid here, owner decision п.6;
-// the task 7 auth layer must not widen this surface).
+// the authSync layer of task 7 deliberately does NOT widen this surface).
 func (h *Handler) handleDevicesList(w http.ResponseWriter, r *http.Request) {
 	accountID, _, ok := h.auth(r)
 	if !ok {
@@ -695,22 +743,31 @@ func (h *Handler) handleDevicesList(w http.ResponseWriter, r *http.Request) {
 
 // handleDeviceRevoke serves DELETE /v1/devices/{deviceId} (spec: user-session
 // revokes ANY device of the account; a device token revokes ONLY its own -
-// the device-token routing lands in task 7, so this route passes a nil actor
-// here). On success the device's sessions are revoked too
-// (SessionStore.RevokeDeviceSessions) and its token watchers fired inside the
-// registry, so live sockets end immediately.
+// self-revocation / TV logout, owner decision п.6). Auth accepts BOTH kinds
+// (authSync): the device-token actor rule is enforced by DeviceRegistry.Revoke
+// (cross-account -> 404 first, then same-account siblings -> 403). On success
+// the device's sessions are revoked too (SessionStore.RevokeDeviceSessions)
+// and its token watchers fired inside the registry, so live sockets end
+// immediately.
 func (h *Handler) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
-	accountID, _, ok := h.auth(r)
+	principal, _, ok := h.authSync(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	accountID := principal.AccountID
 	deviceID, err := uuid.Parse(r.PathValue("deviceId"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "device_not_found") // malformed: no DB hit (task 4 ruling)
 		return
 	}
-	if err := h.devices.Revoke(r.Context(), accountID, deviceID, nil); err != nil {
+	// Actor routing: a device token may revoke ONLY its own device; a session
+	// passes a nil actor (any device of the account).
+	var actorDeviceID *uuid.UUID
+	if principal.Kind == authKindDevice {
+		actorDeviceID = &principal.DeviceID
+	}
+	if err := h.devices.Revoke(r.Context(), accountID, deviceID, actorDeviceID); err != nil {
 		switch {
 		case errors.Is(err, errDeviceNotFound):
 			writeError(w, http.StatusNotFound, "device_not_found")
@@ -726,11 +783,12 @@ func (h *Handler) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
-	accountID, _, ok := h.auth(r)
+	principal, _, ok := h.authSync(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	accountID := principal.AccountID
 	if allowed, retry := h.pushLimiter.Allow(accountID); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
 		writeError(w, http.StatusTooManyRequests, "rate_limited")
@@ -762,6 +820,12 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 		// malformed body (CodeRabbit PR #43).
 		writeDecodeError(w, err)
 		return
+	}
+	// Device-token scope (task 4.8, owner decision п.6): thread the
+	// server-side profile binding into the push pipeline. Sessions leave it
+	// nil (full account scope); the binding is NEVER taken from the body.
+	if principal.Kind == authKindDevice {
+		req.deviceScope = &pushScope{profileID: principal.ProfileID}
 	}
 	resp, err := h.svc.Push(r.Context(), accountID, *req)
 	if err != nil {
@@ -816,11 +880,12 @@ func anyApplied(resp PushResponse) bool {
 }
 
 func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
-	accountID, _, ok := h.auth(r)
+	principal, _, ok := h.authSync(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	accountID := principal.AccountID
 	q := r.URL.Query()
 	cursor := int64(0)
 	if raw := q.Get("cursor"); raw != "" {
@@ -867,11 +932,12 @@ func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
-	accountID, _, ok := h.auth(r)
+	principal, _, ok := h.authSync(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	accountID := principal.AccountID
 	// Bootstrap reads the account's WHOLE snapshot in one repeatable-read
 	// transaction: throttle it like push (stricter budget) so one valid
 	// session cannot loop full scans of its own data (Greptile PR #43 P2).
@@ -922,11 +988,12 @@ func (h *Handler) handleWipeUserData(w http.ResponseWriter, r *http.Request) {
 // decisions (spec: pull/push/bootstrap remain the source of truth). No rate
 // limit: a cheap indexed read, like pull.
 func (h *Handler) handleSyncState(w http.ResponseWriter, r *http.Request) {
-	accountID, _, ok := h.auth(r)
+	principal, _, ok := h.authSync(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	accountID := principal.AccountID
 	cursor, err := h.svc.CurrentSeq(r.Context(), accountID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal")
@@ -953,13 +1020,14 @@ const (
 )
 
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
-	accountID, token, ok := h.auth(r)
+	principal, token, ok := h.authSync(r)
 	if !ok {
-		// Reject BEFORE any upgrade so a client without a session never
-		// gets a connection.
+		// Reject BEFORE any upgrade so a client without a valid credential
+		// never gets a connection (session OR device token - task 4.8).
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	accountID := principal.AccountID
 	// Connection caps (per account and server-wide) BEFORE the upgrade:
 	// one token must not be able to exhaust the server with sockets
 	// (Greptile PR #43 P2).
@@ -982,13 +1050,20 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	// Session revocation ends the SOCKET, not just future handshakes:
-	// logout / token rotation / compromise cancels this connection's
-	// context (Greptile PR #43 P1). OnRevoke runs fn immediately when the
-	// token is already gone, so the auth->register race cannot leave a
-	// revoked socket alive either.
-	unwatch := h.sessions.OnRevoke(token, cancel)
-	defer unwatch()
+	// Revocation ends the SOCKET, not just future handshakes: logout /
+	// token rotation / compromise cancels this connection's context
+	// (Greptile PR #43 P1). Both watcher kinds run fn immediately when the
+	// credential is already gone, so the auth->register race cannot leave a
+	// revoked socket alive either (the OnRevoke / WatchToken patterns).
+	if principal.Kind == authKindDevice {
+		// Device-token socket (task 4.8): revoked via device self-revocation
+		// or an owner session's revoke of the device.
+		unwatch := h.devices.WatchToken(r.Context(), token, cancel)
+		defer unwatch()
+	} else {
+		unwatch := h.sessions.OnRevoke(token, cancel)
+		defer unwatch()
+	}
 
 	// Drain client frames (notifications are server->client only); a read
 	// error means the client is gone, which cancels the write loop.
