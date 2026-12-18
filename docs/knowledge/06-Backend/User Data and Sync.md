@@ -472,7 +472,10 @@ identity и reconciliation); фаза 2 реализована в backend (се�
   сессии закрывает и живой сокет (logout/rotation/компрометация обрывают
   канал событий, Greptile PR #43 P1); keepalive-ping (30s) убирает мёртвых
   пиров - нет pong в окне 10s -> сокет закрывается.
-- `POST /v1/sync/consent` (авторизованная сессия устройства) - выдача
+- `POST /v1/sync/consent` (авторизованная сессия устройства ИЛИ device
+  token - решение владельца 2026-12-18, Greptile PR #60 P2; device token
+  строго в рамках своей привязки: свой `profileId` и свой `deviceId`,
+  подтверждение видимости - в UI самого устройства) - выдача
   consent token для profile data op'ов (правило 15; CodeRabbit PR #8
   round 12):
   body: `{ profileId }` - выдаётся только после явного подтверждения
@@ -979,8 +982,12 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
    refresh token пользователя. Scope (решение владельца п.6, 2026-12-18):
    аутентифицирует только sync-подмножество - `POST /v1/sync/push`,
    `GET /v1/sync/pull`, `POST /v1/sync/bootstrap`, `GET /v1/sync/state`,
-   `GET /v1/events` (WS; наблюдение за отзывом device token); profileId-
-   привязка серверно фиксируется при approve (клиент не выбирает профиль;
+   `GET /v1/events` (WS; наблюдение за отзывом device token),
+   `POST /v1/sync/consent` (строго в рамках привязки токена: свой
+   `profileId` и свой `deviceId`; путь восстановления writes на TV после
+   семейной видимости профиля - правило 15; решение владельца 2026-12-18,
+   Greptile PR #60 P2); profileId-привязка серверно фиксируется при
+   approve (клиент не выбирает профиль;
    смена профиля на TV = ре-пейринг); НЕ валиден для `DELETE /v1/userdata`
    (wipe), pairing `preview`/`approve` и управления чужими устройствами;
    логаут TV - self-revocation своего устройства (`DELETE /v1/devices/
