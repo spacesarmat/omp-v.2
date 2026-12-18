@@ -1337,7 +1337,13 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 			// above already bound fields.profileId to the device scope.
 		case err != nil:
 			return PushResultItem{}, false, err
-		case storedOwner != scope.profileID:
+		case scope.profileID == uuid.Nil || storedOwner != scope.profileID:
+			// The explicit uuid.Nil guard (CodeRabbit PR #61 wave-3
+			// Minor) fails closed like the profile-scoped gate above:
+			// the all-zeros UUID is not a real profile, so an unbound
+			// device - or one bound to a zero-UUID profile row - must
+			// not write into a list stored under the zero UUID either
+			// (Nil == Nil would otherwise slip through the comparison).
 			return rejected(op.OpID, CodeProfileScopeMismatch), false, nil
 		}
 	}

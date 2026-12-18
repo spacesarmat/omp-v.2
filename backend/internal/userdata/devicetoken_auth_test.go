@@ -5,13 +5,16 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // randomInfohash builds a fresh 40-hex-char infohash (the torrent entity key
@@ -468,6 +471,96 @@ func TestDeviceTokenPushListsStoredOwnerGate(t *testing.T) {
 	}
 }
 
+// TestDeviceTokenPushListsZeroOwnerGate: CodeRabbit PR #61 wave-3 Minor
+// (fix E). The stored-owner gate compared `storedOwner != scope.profileID`,
+// so a device whose binding is the all-zeros UUID - an unbound device, or
+// one approved against a zero-UUID profile row - writing into a list stored
+// under the all-zeros UUID passed (Nil == Nil). The zero UUID is not a real
+// profile: the gate now carries the same explicit uuid.Nil fail-closed guard
+// as the profile-scoped gate above it.
+func TestDeviceTokenPushListsZeroOwnerGate(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	zero := uuid.Nil
+	// An unbound device (profile_id NULL) and a device bound to the zero-UUID
+	// profile row: both carry scope.profileID == uuid.Nil.
+	_, unboundToken := seedDeviceWithToken(t, account, "TV Unbound", "tizen", nil)
+	_, zeroToken := seedDeviceWithToken(t, account, "TV Zero", "tizen", &zero)
+
+	// A list stored under the all-zeros UUID (user_lists has no FK to
+	// profiles, so the row seeds; production must never create one - Approve
+	// rejects a zero profile and both device gates fail closed on it).
+	listZero := seedUserList(t, account, uuid.Nil, "Zero List")
+	profile := seedPairingProfile(t, account)
+	listReal := seedUserList(t, account, profile, "Real List")
+	t.Cleanup(func() {
+		ids := []uuid.UUID{listZero, listReal}
+		mustExec(t, `DELETE FROM user_list_items WHERE account_id = $1 AND list_id = ANY($2)`, account, ids)
+		mustExec(t, `DELETE FROM user_lists WHERE account_id = $1 AND list_id = ANY($2)`, account, ids)
+	})
+
+	pushOne := func(t *testing.T, token string, op PushOp) PushResultItem {
+		t.Helper()
+		resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("push status = %d (body: %s)", resp.StatusCode, readRespBody(t, resp))
+		}
+		var body PushResponse
+		if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(body.Results) != 1 {
+			t.Fatalf("results = %+v, want exactly 1", body.Results)
+		}
+		return body.Results[0]
+	}
+
+	// 1. Unbound device -> zero-owned list: rejected (was: applied, Nil==Nil).
+	unboundZero := pushOne(t, unboundToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "listItems",
+		EntityKey: composite(listZero.String(), "movie", 601),
+		Fields:    map[string]any{"addedAt": float64(1700000001)},
+	})
+	if unboundZero.Status != "rejected" || unboundZero.Code != CodeProfileScopeMismatch {
+		t.Fatalf("unbound->zero result = %+v, want rejected %s", unboundZero, CodeProfileScopeMismatch)
+	}
+
+	// 2. Zero-bound device -> zero-owned list: rejected the same way.
+	zeroZero := pushOne(t, zeroToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "listItems",
+		EntityKey: composite(listZero.String(), "movie", 602),
+		Fields:    map[string]any{"addedAt": float64(1700000002)},
+	})
+	if zeroZero.Status != "rejected" || zeroZero.Code != CodeProfileScopeMismatch {
+		t.Fatalf("zero-bound->zero result = %+v, want rejected %s", zeroZero, CodeProfileScopeMismatch)
+	}
+
+	// 3. Zero-bound device -> a REAL list: still rejected (stored-owner
+	// mismatch - the real owner is not the device's binding).
+	zeroReal := pushOne(t, zeroToken, PushOp{
+		OpID:      uuid.NewString(),
+		Entity:    "listItems",
+		EntityKey: composite(listReal.String(), "movie", 603),
+		Fields:    map[string]any{"addedAt": float64(1700000003)},
+	})
+	if zeroReal.Status != "rejected" || zeroReal.Code != CodeProfileScopeMismatch {
+		t.Fatalf("zero-bound->real result = %+v, want rejected %s", zeroReal, CodeProfileScopeMismatch)
+	}
+
+	// 4. No item rows were written under the zero-owned list.
+	var items int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_list_items WHERE account_id = $1 AND list_id = $2`,
+		account, listZero).Scan(&items); err != nil {
+		t.Fatalf("count zero-list items: %v", err)
+	}
+	if items != 0 {
+		t.Fatalf("zero list has %d items, want 0 (rejected ops must not write)", items)
+	}
+}
+
 // After revocation the device token no longer authenticates: 401 on the sync
 // subset.
 func TestDeviceTokenRevoked401(t *testing.T) {
@@ -622,4 +715,50 @@ func TestSelfRevokeByDeviceToken(t *testing.T) {
 		t.Fatalf("push after self-revoke status = %d, want 401", resp4.StatusCode)
 	}
 	resp4.Body.Close()
+}
+
+// TestAuthSyncBackendFailureIsNot401: CodeRabbit PR #61 wave-3 Minor (fix A).
+// A device-token verification that fails at the DATABASE level (pool/network)
+// must not collapse onto 401 like an invalid/revoked token: the client would
+// treat a healthy credential as dead and re-pair. authSync reports it as
+// errAuthInfra and writeAuthError answers 5xx; an unknown-but-well-formed
+// token on a healthy pool stays a plain 401.
+func TestAuthSyncBackendFailureIsNot401(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+
+	// A pool that cannot reach PostgreSQL: every VerifyToken query fails at
+	// acquire time (pgxpool.New connects lazily - v5.13).
+	deadPool, err := pgxpool.New(ctx, "postgres://nopwd@127.0.0.1:1/nodb")
+	if err != nil {
+		t.Fatalf("dead pool: %v", err)
+	}
+	defer deadPool.Close()
+	h := &Handler{sessions: ts.sessions, devices: NewDeviceRegistry(deadPool)}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/sync/state", nil)
+	req.Header.Set("Authorization", "Bearer "+strings.Repeat("ab", 32))
+	_, _, err = h.authSync(req)
+	if !errors.Is(err, errAuthInfra) {
+		t.Fatalf("authSync with a dead backend = %v, want errAuthInfra", err)
+	}
+
+	// The wire mapping: infra -> 5xx, invalid credential -> 401.
+	rec := httptest.NewRecorder()
+	writeAuthError(rec, err)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("writeAuthError(infra) = %d, want 500", rec.Code)
+	}
+	rec2 := httptest.NewRecorder()
+	writeAuthError(rec2, errAuthUnauthorized)
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("writeAuthError(unauthorized) = %d, want 401", rec2.Code)
+	}
+
+	// Regression: an unknown-but-well-formed token on the REAL pool is still
+	// a plain invalid credential (401), not an infra failure.
+	_, _, err = ts.handler.authSync(req)
+	if !errors.Is(err, errAuthUnauthorized) {
+		t.Fatalf("authSync unknown token = %v, want errAuthUnauthorized", err)
+	}
 }

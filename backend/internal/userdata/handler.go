@@ -516,32 +516,61 @@ const (
 	authKindDevice  = "device"
 )
 
+// authSync failure sentinels. errAuthUnauthorized covers a missing,
+// malformed, unknown or revoked bearer (401); errAuthInfra covers a FAILURE
+// OF THE TOKEN BACKEND itself (pool/network) - callers must answer that as
+// 5xx so the client retries with the same bearer instead of treating a
+// healthy credential as dead and re-pairing (CodeRabbit PR #61 wave-3 Minor).
+var (
+	errAuthUnauthorized = errors.New("userdata: unauthorized")
+	errAuthInfra        = errors.New("userdata: auth backend failure")
+)
+
 // authSync resolves the request's bearer for the SYNC subset: a user session
 // first, then an active device token. It also returns the raw token -
 // /v1/events needs it to watch revocation (session or device). A revoked,
-// unknown or malformed bearer fails closed as 401 on every caller.
-func (h *Handler) authSync(r *http.Request) (authPrincipal, string, bool) {
+// unknown or malformed bearer fails closed as errAuthUnauthorized; a
+// token-backend failure returns a wrapped errAuthInfra instead (the two map
+// onto 401 and 5xx respectively - writeAuthError).
+func (h *Handler) authSync(r *http.Request) (authPrincipal, string, error) {
 	hdr := r.Header.Get("Authorization")
 	if !strings.HasPrefix(hdr, bearerPrefix) {
-		return authPrincipal{}, "", false
+		return authPrincipal{}, "", errAuthUnauthorized
 	}
 	token := strings.TrimSpace(hdr[len(bearerPrefix):])
 	if token == "" {
-		return authPrincipal{}, "", false
+		return authPrincipal{}, "", errAuthUnauthorized
 	}
 	if accountID, ok := h.sessions.Lookup(token); ok {
-		return authPrincipal{Kind: authKindSession, AccountID: accountID}, token, true
+		return authPrincipal{Kind: authKindSession, AccountID: accountID}, token, nil
 	}
 	info, err := h.devices.VerifyToken(r.Context(), token)
 	if err != nil {
-		return authPrincipal{}, "", false
+		if errors.Is(err, errDeviceTokenInvalid) {
+			return authPrincipal{}, "", errAuthUnauthorized
+		}
+		// Pool/network failure: NOT an invalid credential. errors.Join keeps
+		// the sentinel for errors.Is and the cause in the message.
+		return authPrincipal{}, "", errors.Join(errAuthInfra, err)
 	}
 	return authPrincipal{
 		Kind:      authKindDevice,
 		AccountID: info.AccountID,
 		DeviceID:  info.DeviceID,
 		ProfileID: info.ProfileID,
-	}, token, true
+	}, token, nil
+}
+
+// writeAuthError maps an authSync failure onto the wire contract: a dead or
+// missing credential is 401 "unauthorized"; a token-backend failure is 500
+// "internal" (the handler's generic 5xx) so the client can retry with the
+// same bearer instead of re-pairing (CodeRabbit PR #61 wave-3 Minor).
+func writeAuthError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errAuthInfra) {
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeError(w, http.StatusUnauthorized, "unauthorized")
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -853,9 +882,9 @@ func (h *Handler) handleDevicesList(w http.ResponseWriter, r *http.Request) {
 // and its token watchers fired inside the registry, so live sockets end
 // immediately.
 func (h *Handler) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
-	principal, _, ok := h.authSync(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
 		return
 	}
 	accountID := principal.AccountID
@@ -886,9 +915,9 @@ func (h *Handler) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
-	principal, _, ok := h.authSync(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
 		return
 	}
 	accountID := principal.AccountID
@@ -983,9 +1012,9 @@ func anyApplied(resp PushResponse) bool {
 }
 
 func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
-	principal, _, ok := h.authSync(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
 		return
 	}
 	accountID := principal.AccountID
@@ -1035,9 +1064,9 @@ func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
-	principal, _, ok := h.authSync(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
 		return
 	}
 	accountID := principal.AccountID
@@ -1091,9 +1120,9 @@ func (h *Handler) handleWipeUserData(w http.ResponseWriter, r *http.Request) {
 // decisions (spec: pull/push/bootstrap remain the source of truth). No rate
 // limit: a cheap indexed read, like pull.
 func (h *Handler) handleSyncState(w http.ResponseWriter, r *http.Request) {
-	principal, _, ok := h.authSync(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
 		return
 	}
 	accountID := principal.AccountID
@@ -1123,11 +1152,17 @@ const (
 )
 
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
-	principal, token, ok := h.authSync(r)
-	if !ok {
+	principal, token, err := h.authSync(r)
+	if err != nil {
 		// Reject BEFORE any upgrade so a client without a valid credential
-		// never gets a connection (session OR device token - task 4.8).
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		// never gets a connection (session OR device token - task 4.8). A
+		// token-backend failure is 5xx, not 401 (CodeRabbit PR #61
+		// wave-3 Minor): the client retries instead of re-pairing.
+		if errors.Is(err, errAuthInfra) {
+			http.Error(w, "internal", http.StatusInternalServerError)
+		} else {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
 		return
 	}
 	accountID := principal.AccountID

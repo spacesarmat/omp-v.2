@@ -998,14 +998,14 @@ func TestPairingPollExpiryLostRace(t *testing.T) {
 	mustExec(t, `UPDATE device_pairings SET status = 'cancelled', code_quarantined_until = $2 WHERE pairing_id = $1`,
 		res.PairingID, time.Now().Add(DefaultPairingQuarantine))
 
-	won, err := ts.pairing.expirePending(ctx, res.PairingID, res.UserCode, time.Now())
+	won, err := ts.pairing.expirePending(ctx, res.PairingID, res.UserCode)
 	if err != nil {
 		t.Fatalf("expirePending on a cancelled row: %v", err)
 	}
 	if won {
 		t.Fatal("expirePending won the race on a cancelled row, want false (0 rows)")
 	}
-	got, err := ts.pairing.resolvePollRow(ctx, res.PairingID, time.Now())
+	got, err := ts.pairing.resolvePollRow(ctx, res.PairingID)
 	if err != nil {
 		t.Fatalf("resolvePollRow: %v", err)
 	}
@@ -1021,19 +1021,51 @@ func TestPairingPollExpiryLostRace(t *testing.T) {
 	approvedAt := time.Now().Add(-time.Second)
 	token, _, _ := seedApprovedPairing(t, ts.pairing, res2, approvedAt)
 
-	won2, err := ts.pairing.expirePending(ctx, res2.PairingID, res2.UserCode, time.Now())
+	won2, err := ts.pairing.expirePending(ctx, res2.PairingID, res2.UserCode)
 	if err != nil {
 		t.Fatalf("expirePending on an approved row: %v", err)
 	}
 	if won2 {
 		t.Fatal("expirePending won the race on an approved row, want false (0 rows)")
 	}
-	got2, err := ts.pairing.resolvePollRow(ctx, res2.PairingID, time.Now())
+	got2, err := ts.pairing.resolvePollRow(ctx, res2.PairingID)
 	if err != nil {
 		t.Fatalf("resolvePollRow approved: %v", err)
 	}
 	if got2.Status != "approved" || got2.DeviceToken != token {
 		t.Fatalf("re-read resolution = %+v, want approved with the delivered token", got2)
+	}
+}
+
+// TestResolvePollRowFreshClockGrace: CodeRabbit PR #61 wave-3 Minor (fix C).
+// resolvePollRow samples the clock AFTER the re-read, so the grace window is
+// measured from the resolution's OWN clock: a resolution that ran long (its
+// caller waited for the advisory lock) must not deliver the token for an
+// approve whose grace window elapsed in the meantime.
+func TestResolvePollRowFreshClockGrace(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+
+	var fakeNow time.Time
+	ts.pairing.now = func() time.Time { return fakeNow }
+
+	// The approve "happens" at fakeNow: within grace the re-read delivers.
+	fakeNow = time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	token, _, _ := seedApprovedPairing(t, ts.pairing, res, fakeNow)
+	got, err := ts.pairing.resolvePollRow(ctx, res.PairingID)
+	if err != nil {
+		t.Fatalf("resolvePollRow within grace: %v", err)
+	}
+	if got.Status != "approved" || got.DeviceToken != token {
+		t.Fatalf("resolvePollRow within grace = %+v, want approved with the delivered token", got)
+	}
+
+	// The clock advances PAST the grace window before the re-read: the fresh
+	// sample inside resolvePollRow must reject, not a caller-side stale one.
+	fakeNow = fakeNow.Add(DefaultPairingGrace + time.Second)
+	if _, err := ts.pairing.resolvePollRow(ctx, res.PairingID); !errors.Is(err, errPairingNotFound) {
+		t.Fatalf("resolvePollRow past grace = %v, want errPairingNotFound", err)
 	}
 }
 
@@ -1210,6 +1242,28 @@ func TestPairingPreviewMalformedPairingID(t *testing.T) {
 	}
 	if st, code := decodeRejected(t, readRespBody(t, resp)); st != "rejected" || code != "pairing_code_invalid" {
 		t.Fatalf("malformed pairingId = (%q,%q), want (rejected,pairing_code_invalid)", st, code)
+	}
+
+	// CodeRabbit PR #61 wave-3 Minor (fix D): a pairingId in an ALTERNATE but
+	// valid UUID spelling parses in Go while PostgreSQL's uuid input rejects
+	// the raw string - binding the raw value would 500 on exactly those. The
+	// PARSED uuid binds, so every spelling resolves the same pending pairing.
+	res := startPairingForTest(t, ts.pairing, StartInput{DeviceName: "TV One", Platform: "tizen", APIHost: "https://api.omp.example"})
+	for _, spelling := range []string{
+		"urn:uuid:" + res.PairingID,
+		strings.ReplaceAll(res.PairingID, "-", ""),
+	} {
+		resp2 := ts.get(t, "/v1/pairing/preview?pairingId="+spelling, token)
+		if resp2.StatusCode != http.StatusOK {
+			t.Fatalf("preview %q status = %d, want 200 (body: %s)", spelling, resp2.StatusCode, readRespBody(t, resp2))
+		}
+		var pr map[string]any
+		if err := json.Unmarshal([]byte(readRespBody(t, resp2)), &pr); err != nil {
+			t.Fatalf("decode preview %q: %v", spelling, err)
+		}
+		if pr["pairingId"] != res.PairingID {
+			t.Fatalf("preview %q = %v, want the pairing's canonical id %q", spelling, pr["pairingId"], res.PairingID)
+		}
 	}
 }
 
