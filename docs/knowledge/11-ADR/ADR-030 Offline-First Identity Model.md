@@ -35,11 +35,24 @@ compatible) — выполнена и смержена: PR #55 → merge `34a7ff
 подключение `ensureDeviceId` → SyncEngine и UI reconciliation-флоу.
 Трекер Finding E (тред CodeRabbit PR #51 `PRRT_kwDOWGLb7M7E7v7w`) закрыт
 на клиенте: ответ со ссылками на ADR-030 + план + PR #55, затем resolve
-(2026-12-17). Пункты 2–3 (backend: удаление серверной генерации из
-`EnsureFirstProfile`, endpoint регистрации устройств + верификация
-deviceId) и пункт 4 (legacy-миграция 4.7) — отдельные задачи с разрешением
-владельца; до них серверное поведение текущее (спека 141-145,
-`EnsureFirstProfile`).
+(2026-12-17). Пункты 2–4 — отдельные задачи с разрешением владельца.
+
+Статус реализации (2026-12-18): фаза 2 — пункт 2 «Implementation /
+Migration» (backend) — выполнена и смержена: PR #57 → merge `5138de7`
+(head `f46a082`; TDD RED→GREEN, 5 новых тестов, 124 top-level; wire-
+контракт `BootstrapResponse` не изменился, клиентский модуль не тронут).
+Удалены `EnsureFirstProfile`/`ProfileCreation`, retry-цикл, 503-маппинг и
+publish'ы создания (п.5 санкционирует); `Bootstrap` возвращает
+`(BootstrapResponse, error)`; пустой/tombstone-only snapshot легален
+(D6.2c/Q6); «Мой профиль» сервером не резервируется. Спека 06-Backend
+(amend правила bootstrap + преамбула identity-модели) — тем же PR.
+Greptile clean; CodeRabbit: 1 Minor (клиентский сценарий двух sync-
+консьюмеров на одном store — предусловие в приложении отсутствует),
+no-code ответ опубликован по решению владельца, клиентский guard
+зарегистрирован follow-up'ом (борд adr030-002). Пункт 3 (endpoint
+регистрации устройств + верификация deviceId, ротация `device_token`) и
+пункт 4 (legacy-миграция 4.7; ждёт п.5 владельца — формат дампа) —
+следующие задачи.
 
 Amendment 1 (2026-12-16, утверждено владельцем): уточнения по 4 findings
 CodeRabbit re-review коммита `30848d9` (PR #51; dbId 4947296465,

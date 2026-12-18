@@ -577,6 +577,9 @@ MAP-путь (атомарно — одна IDB-транзакция повер�
 
 **Фаза 2 — backend: удаление серверной генерации профиля** (ADR-030 «Implementation» п.2):
 
+Статус: **ВЫПОЛНЕНО 2026-12-18** — PR #57 → merge `5138de7` (head
+`f46a082`); детальный план: `docs/superpowers/plans/2026-12-18-userdata-adr030-phase2-backend-plan.md`.
+
 - `backend/internal/userdata/service.go:33-79` — `EnsureFirstProfile` теряет `uuid.New()`
   (:71); advisory-lock (:45) и `ProfileCreation` (:18-21) — ретируются вместе с вызовами;
 - `sync.go` — retry-цикл «no live profile» (:2542-2583; в ADR :2038-2051),

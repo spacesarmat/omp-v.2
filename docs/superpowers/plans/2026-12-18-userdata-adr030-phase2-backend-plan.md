@@ -186,15 +186,15 @@ service_test.go:29-83 поднимает testcontainers postgres:17-alpine и п
 
 ## Task 1 — Ветка и baseline
 
-- [ ] 1.1. В primary worktree (`C:\Users\ANDYBUM\Projects\omp v.2`; текущая
+- [x] 1.1. В primary worktree (`C:\Users\ANDYBUM\Projects\omp v.2`; текущая
   ветка `docs/adr030-phase1-tracker-close` смержена, tree clean кроме
   untracked `.qwen/`): `git fetch origin` → `git switch -c
   feat/adr030-phase2-backend-first-profile origin/main`. Верифицировать:
   `git rev-parse HEAD` == `450887f...`, `git status --short` чист.
-- [ ] 1.2. Baseline (Docker должен работать): из `backend/` —
+- [x] 1.2. Baseline (Docker должен работать): из `backend/` —
   `go test ./internal/userdata/...` → все green; зафиксировать количество
   тестов/пакетов для отчёта. Затем `go vet ./internal/userdata/...`.
-- [ ] 1.3. Коммитов нет.
+- [x] 1.3. Коммитов нет.
 
 ## Task 2 — RED: тесты целевого поведения (сначала падают)
 
@@ -446,10 +446,10 @@ func TestBootstrapPublishesNothing(t *testing.T) {
 
 ## Task 3 — GREEN: удаление механизмов (атомарный коммит с Task 2)
 
-- [ ] 3.1. `service.go`: удалить `ProfileCreation` (:11-21) +
+- [x] 3.1. `service.go`: удалить `ProfileCreation` (:11-21) +
   `EnsureFirstProfile` (:23-79); `nextSeqInTx` оставить; почистить импорты
   (`pgxpool` больше не нужен; `context`/`uuid`/`pgx` нужны `nextSeqInTx`).
-- [ ] 3.2. `sync.go`:
+- [x] 3.2. `sync.go`:
   - удалить `ErrBootstrapNoLiveProfile` (:186-195) и seam
     `bootstrapAttempt` (:219-225);
   - `Bootstrap` (:2525-2550) + `bootstrapOnce` (:2586-2678) → ОДНА функция
@@ -471,19 +471,19 @@ func TestBootstrapPublishesNothing(t *testing.T) {
   - комментарий `lockAccount` (:821-825): убрать «and EnsureFirstProfile
     (concurrent first-profile creation)» → «Push (baseSeq/tombstone races,
     the sync_ops PK race, profile-name uniqueness) and WipeUserData».
-- [ ] 3.3. `handler.go` `handleBootstrap` (:594-642): удалить publish-при-
+- [x] 3.3. `handler.go` `handleBootstrap` (:594-642): удалить publish-при-
   ошибке (:610-618), 503-маппинг (:619-627), publish-при-успехе (:631-640);
   остаётся: auth → limiter → `resp, err := h.svc.Bootstrap(r.Context(),
   accountID)` → `if err != nil { writeError(500, "internal"); return }` →
   `writeJSON(200, resp)`. Проверить импорты (`errors`, `strconv`, `math` —
   используются и другими хендлерами; удалить только реально осиротевшие).
-- [ ] 3.4. `model.go`: удалить `FirstProfileName` (:21-23). Grep-контроль:
+- [x] 3.4. `model.go`: удалить `FirstProfileName` (:21-23). Grep-контроль:
   `FirstProfileName` — 0 hits в `backend/`.
-- [ ] 3.5. `privacy.go` :100-102: комментарий → «the same advisory lock Push
+- [x] 3.5. `privacy.go` :100-102: комментарий → «the same advisory lock Push
   takes».
-- [ ] 3.6. Удалить устаревшие тесты (список в «Текущее состояние»; перед
+- [x] 3.6. Удалить устаревшие тесты (список в «Текущее состояние»; перед
   удалением сверить точные границы блоков).
-- [ ] 3.7. Обновить оставшиеся тесты (список в «Текущее состояние»:
+- [x] 3.7. Обновить оставшиеся тесты (список в «Текущее состояние»:
   privacy_test :158-185 — новый код блока:
 
 ```go
@@ -515,11 +515,11 @@ func TestBootstrapPublishesNothing(t *testing.T) {
   ; generation_test :294 — сигнатура; pushpull_test :369-384 — сигнатура +
   cursor 2 + комментарий; :1199 — сигнатура; :1415-1444 — 1 profile row +
   комментарий).
-- [ ] 3.8. Прогон: `go build ./...` + `go vet ./internal/userdata/...` +
+- [x] 3.8. Прогон: `go build ./...` + `go vet ./internal/userdata/...` +
   `go test ./internal/userdata/...` → ALL GREEN (сверить число тестов с
   baseline Task 1: ушло ~9, добавилось 5+3 подтеста — расхождение expected,
   зафиксировать в отчёте).
-- [ ] 3.9. Коммит (одно целое; сообщение через файл, conventional, EN, без
+- [x] 3.9. Коммит (одно целое; сообщение через файл, conventional, EN, без
   Co-Authored-By):
 
 ```
@@ -559,7 +559,7 @@ in production - ADR-030).
 
 ## Task 4 — Спека: amend правила bootstrap (отдельный docs-коммит)
 
-- [ ] 4.1. `docs/knowledge/06-Backend/User Data and Sync.md` :141-145 —
+- [x] 4.1. `docs/knowledge/06-Backend/User Data and Sync.md` :141-145 —
   заменить буллет на (RU, стиль спеки; сверить EOL файла перед правкой —
   byte-check до/после по протоколу):
 
@@ -574,7 +574,7 @@ in production - ADR-030).
   публикует `userdata.changed` (создавать серверу нечего).
 ```
 
-- [ ] 4.2. :149-151 (преамбула секции «Клиентская identity-модель») —
+- [x] 4.2. :149-151 (преамбула секции «Клиентская identity-модель») —
   заменить на:
 
 ```
@@ -585,48 +585,60 @@ identity и reconciliation); фаза 2 реализована в backend (се�
 регистрация устройств, scope device token) - следующая фаза.
 ```
 
-- [ ] 4.3. Grep-контроль спеки: «Мой профиль», «создаёт профиль»,
+- [x] 4.3. Grep-контроль спеки: «Мой профиль», «создаёт профиль»,
   «bootstrap_no_live_profile», «503» — убеделиться, что других stale-ссылок
   на серверное создание нет (:140 legacy, :163 очередь создания, :536
   клиентский retry — СОХРАНИТЬ, проверено).
-- [ ] 4.4. Коммит: `docs(spec): bootstrap delivers empty snapshots; first profile is client-owned (ADR-030 phase 2)`
+- [x] 4.4. Коммит: `docs(spec): bootstrap delivers empty snapshots; first profile is client-owned (ADR-030 phase 2)`
   (сообщение через файл; EN; conventional).
 
 ## Task 5 — Полная верификация
 
-- [ ] 5.1. Из `backend/`: `go test ./...` (весь модуль — CI-команда
+- [x] 5.1. Из `backend/`: `go test ./...` (весь модуль — CI-команда
   ci.yml:95-96) + `go vet ./...` → green.
-- [ ] 5.2. Byte/EOL-проверка всех изменённых файлов (скрипт
+- [x] 5.2. Byte/EOL-проверка всех изменённых файлов (скрипт
   `check-one-eol.mjs`: BOM=false, EOL как в оригинале; Go-файлы репо —
   LF? сверить с origin-версией каждого файла; спека/план — CRLF).
-- [ ] 5.3. `git diff --stat origin/main` — только заявленные файлы
+- [x] 5.3. `git diff --stat origin/main` — только заявленные файлы
   (backend/internal/userdata/*, docs/knowledge/06-Backend/User Data and
   Sync.md); `.opencode/`, `.qwen/` — не в коммите.
-- [ ] 5.4. Wire-контроль: `BootstrapResponse` JSON-shape не изменился
+- [x] 5.4. Wire-контроль: `BootstrapResponse` JSON-shape не изменился
   (snapshot/cursor/generation); `PushRequest`/`PushResponse`/`PullResponse`
   не тронуты.
 
 ## Task 6 — Push/PR/merge (гейты владельца)
 
-- [ ] 6.1. ЗАПРОСИТЬ разрешение у владельца → push ветки, верификация remote
+- [x] 6.1. ЗАПРОСИТЬ разрешение у владельца → push ветки, верификация remote
   ref.
-- [ ] 6.2. PR (merge-commit, ветку сохранить): title
+- [x] 6.2. PR (merge-commit, ветку сохранить): title
   `feat(userdata): ADR-030 phase 2 - remove server-side first-profile generation`;
   body: scope (ADR-030 п.2+5), поведение (пустой snapshot легален, 503-кода
   больше нет, имя не резервируется), тест-evidence (числа прогонов), ссылки
   ADR-030/спека/план фазы 1. Шаблона в репо нет — body вручную.
-- [ ] 6.3. Review-раунды по policy: каждый CodeRabbit/Greptile finding —
+- [x] 6.3. Review-раунды по policy: каждый CodeRabbit/Greptile finding —
   verify-then-fix (или обоснованный no-code ответ), ответ EN в тред + resolve;
   фиксы батчем в один коммит/push; ждать CI green на финальном head.
-- [ ] 6.4. Merge `--merge` (БЕЗ `--delete-branch`) после зелёного CI и
+- [x] 6.4. Merge `--merge` (БЕЗ `--delete-branch`) после зелёного CI и
   resolved-тредов; верификация: state=MERGED, mergeCommit, remote main,
   ветка сохранена.
-- [ ] 6.5. Борд (local-only, не коммитить): `state.md` (history + Active
+- [x] 6.5. Борд (local-only, не коммитить): `state.md` (history + Active
   tasks), `tasks/adr030-001.md` (dispatch/context — фаза 2 DONE, фаза 3
   pending), `reports/adr030-001-report.md` (Follow-ups).
-- [ ] 6.6. Follow-up (отдельный docs tracker-close PR по образцу #56):
+- [x] 6.6. Follow-up (отдельный docs tracker-close PR по образцу #56):
   статус-абзац ADR-030 (пункт 2 → выполнен) + секция «Фазы 2-3» плана фазы 1
   (отметить фазу 2). Делается ПОСЛЕ merge (merge-коммит неизвестен до merge).
+
+**Итог Task 6 (live-tracker, 2026-12-18):** 6.1 — ветка запушена, remote ref
+`f46a082` верифицирован (`git ls-remote`); 6.2 — PR #57 создан (title по
+плану, body вручную — шаблона в репо нет); 6.3 — review-раунд: Greptile clean
+(Review + Security), CodeRabbit review-pass + 1 Minor architecture finding
+(клиентский сценарий двух sync-консьюмеров; механизм верифицирован против
+`modules/userdata`, предусловие в приложении отсутствует) → no-code ответ EN
+(комментарий `7828271213`) по решению владельца, фиксов кода не потребовалось;
+CI green 9/9; 6.4 — merge `--merge` 2026-12-18 → `5138de7` (state=MERGED,
+origin/main обновлён, ветка сохранена); 6.5 — борд обновлён (local-only:
+state.md, adr030-001, отчёт; follow-up adr030-002 заведён); 6.6 — этот
+tracker-close PR.
 
 ---
 
@@ -655,15 +667,19 @@ identity и reconciliation); фаза 2 реализована в backend (се�
 - Тексты ADR-020/ADR-017 (исторические; amend зафиксирован в ADR-030
   «Противоречия» п.1) и статус-абзац ADR-030 (tracker-close PR после merge).
 - Спека :536 (клиентский bootstrap-retry, 3 попытки) — не серверный цикл.
+- Клиентский guard «не пересоздавать default-profile, пока его creation-op не
+  ack'нута» (CodeRabbit PR #57 Minor → follow-up, no-code ответ
+  `7828271213`): борд adr030-002, отдельный клиентский PR.
 
 ## Реестр отклонений (deviations)
 
 | Задача | Отклонение от плана | Причина | Решение владельца |
 |---|---|---|---|
-| — | — | — | — |
+| 2 (RED) | Race-тест упал раньше прогноза: на первом bootstrap устройства B (до пуша A), а не после | Та же первопричина — серверная генерация; тест ловит её на более раннем шаге | Не требовалось; зафиксировано в RED-evidence отчёта |
+| 3 (GREEN) | `FirstProfileName` отсутствовал в scope-списке п.5.3 | Ноль ссылок после чистки тестов; grep-контроль 0 хитов в `backend/` | Включено в `db30d20` (minor, зафиксировано в отчёте) |
 
-(Пусто на момент создания. Любое отклонение — строка здесь + секция Deviations
-отчёта.)
+(Отклонения зафиксированы постфактум по итогам Task 2–3; секция Deviations
+отчёта adr030-001 содержит обе записи.)
 
 ## Владелец: открытые решения, блокирующие фазу 2
 
