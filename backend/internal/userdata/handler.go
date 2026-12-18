@@ -17,6 +17,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -139,6 +140,27 @@ func (s *SessionStore) OnRevoke(token string, fn func()) func() {
 	}
 }
 
+// RevokeDeviceSessions revokes every session bound to a device: a device
+// revoke (task 6) must not leave the device's own sessions alive. The
+// sessions map is in-memory and bounded by its issuers' lifetime, so the
+// full scan under the mutex is acceptable (plan task 6); watchers fire
+// outside the lock, exactly like Revoke.
+func (s *SessionStore) RevokeDeviceSessions(deviceID string) {
+	s.mu.Lock()
+	var ws []*revokeWatcher
+	for token, e := range s.sessions {
+		if e.deviceID == deviceID {
+			ws = append(ws, s.watchers[token]...)
+			delete(s.sessions, token) // deleting during range is safe in Go
+			delete(s.watchers, token)
+		}
+	}
+	s.mu.Unlock()
+	for _, w := range ws {
+		w.fn() // outside the lock: fn cancels a socket context
+	}
+}
+
 // ---- push rate limit ----
 
 // DefaultPushLimitPerMin is the default per-account push budget (plan 4.3:
@@ -161,6 +183,19 @@ const DefaultBootstrapLimitPerMin = 10
 // pool connection for the transaction's lifetime (Greptile PR #46 P2).
 // Over budget: 429 + Retry-After, like push/bootstrap.
 const DefaultWipeLimitPerMin = 3
+
+// DefaultPollLimitPerIP / DefaultCancelLimitPerIP are the default per-IP
+// budgets for the UNAUTHENTICATED pairing read/cancel surface (Greptile PR
+// #61: poll and cancel had no rate limit while start/preview/approve had
+// one). Poll is a cheap status read and cancel a guarded transition, but
+// both hit PostgreSQL on every request and cancel can be replayed with a
+// stolen poll secret, so both get the same strict per-IP budget as start
+// (owner decision H, 2026-12-18: 5/min/IP, key = RemoteAddr, XFF not
+// trusted). Over budget: 429 + Retry-After, like the other pairing limits.
+const (
+	DefaultPollLimitPerIP   = 5
+	DefaultCancelLimitPerIP = 5
+)
 
 // pushWindow is one fixed-window counter.
 type pushWindow struct {
@@ -375,6 +410,22 @@ type Handler struct {
 	wipeLimiter      *PushLimiter
 	hub              *Hub
 	mux              *http.ServeMux
+	// pairing serves the unauthenticated /v1/pairing/* surface (task 4.8).
+	pairing *PairingService
+	// startLimiter / previewLimiter / approveLimiter / pollLimiter /
+	// cancelLimiter throttle the pairing endpoints (task 5 wires the routes;
+	// the fields and the NewHandler params are fixed here so the signature
+	// stays stable). pollLimiter/cancelLimiter landed with the PR #61
+	// Greptile finding: the unauthenticated read/cancel surface had no
+	// budget while start/preview/approve did.
+	startLimiter   *IPLimiter
+	previewLimiter *IPLimiter
+	approveLimiter *IPLimiter
+	pollLimiter    *IPLimiter
+	cancelLimiter  *IPLimiter
+	// devices serves the /v1/devices surface (task 6): session-only list +
+	// revoke; the device-token actor routing lands in task 7.
+	devices *DeviceRegistry
 	// wsKeepaliveInterval / wsPongTimeout drive the /v1/events keepalive:
 	// one ping per interval, and a peer that misses the pong window (dead or
 	// silently gone) has its socket closed (Greptile PR #43 P2: without an
@@ -385,7 +436,7 @@ type Handler struct {
 }
 
 // NewHandler wires the sync HTTP surface.
-func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub) *Handler {
+func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter, pollLimiter *IPLimiter, cancelLimiter *IPLimiter, devices *DeviceRegistry) *Handler {
 	h := &Handler{
 		svc:                 svc,
 		sessions:            sessions,
@@ -393,6 +444,13 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 		bootstrapLimiter:    bootstrapLimiter,
 		wipeLimiter:         wipeLimiter,
 		hub:                 hub,
+		pairing:             pairing,
+		startLimiter:        startLimiter,
+		previewLimiter:      previewLimiter,
+		approveLimiter:      approveLimiter,
+		pollLimiter:         pollLimiter,
+		cancelLimiter:       cancelLimiter,
+		devices:             devices,
 		wsKeepaliveInterval: wsKeepaliveIntervalDefault,
 		wsPongTimeout:       wsPongTimeoutDefault,
 	}
@@ -403,6 +461,18 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	mux.HandleFunc("GET /v1/sync/state", h.handleSyncState)
 	mux.HandleFunc("DELETE /v1/userdata", h.handleWipeUserData)
 	mux.HandleFunc("GET /v1/events", h.handleEvents)
+	// Pairing surface (task 4.8). The literal start/preview/approve routes win
+	// over the {pairingId} wildcard by Go 1.22+ ServeMux precedence.
+	mux.HandleFunc("POST /v1/pairing/start", h.handlePairingStart)
+	mux.HandleFunc("GET /v1/pairing/preview", h.handlePairingPreview)
+	mux.HandleFunc("POST /v1/pairing/approve", h.handlePairingApprove)
+	mux.HandleFunc("POST /v1/pairing/{pairingId}/cancel", h.handlePairingCancel)
+	mux.HandleFunc("GET /v1/pairing/{pairingId}", h.handlePairingPoll)
+	// Device registry: GET list is session-only (owner decision п.6); DELETE
+	// accepts both kinds - a session revokes any device of the account, a
+	// device token revokes only its own (task 7 actor routing).
+	mux.HandleFunc("GET /v1/devices", h.handleDevicesList)
+	mux.HandleFunc("DELETE /v1/devices/{deviceId}", h.handleDeviceRevoke)
 	h.mux = mux
 	return h
 }
@@ -414,6 +484,9 @@ const bearerPrefix = "Bearer "
 
 // auth resolves the request's bearer token to an account. It also returns
 // the token itself: /v1/events needs it to watch session revocation.
+// SESSION-ONLY: surfaces outside the device-token sync subset (privacy wipe,
+// pairing preview/approve, GET /v1/devices) stay on auth - a device token
+// never authenticates them (owner decision п.6).
 func (h *Handler) auth(r *http.Request) (account uuid.UUID, token string, ok bool) {
 	hdr := r.Header.Get("Authorization")
 	if !strings.HasPrefix(hdr, bearerPrefix) {
@@ -425,6 +498,79 @@ func (h *Handler) auth(r *http.Request) (account uuid.UUID, token string, ok boo
 	}
 	account, ok = h.sessions.Lookup(token)
 	return account, token, ok
+}
+
+// authPrincipal is the server-side identity a request authenticates to
+// (task 4.8, owner decision п.6): a user session or a paired device's token.
+// Kind selects the scope rules - the sync subset accepts both; every other
+// surface stays session-only via auth.
+type authPrincipal struct {
+	Kind      string // authKindSession | authKindDevice
+	AccountID uuid.UUID
+	DeviceID  uuid.UUID // the device-token's device; zero for sessions
+	ProfileID uuid.UUID // the device-token's server-bound profile; zero for sessions
+}
+
+const (
+	authKindSession = "session"
+	authKindDevice  = "device"
+)
+
+// authSync failure sentinels. errAuthUnauthorized covers a missing,
+// malformed, unknown or revoked bearer (401); errAuthInfra covers a FAILURE
+// OF THE TOKEN BACKEND itself (pool/network) - callers must answer that as
+// 5xx so the client retries with the same bearer instead of treating a
+// healthy credential as dead and re-pairing (CodeRabbit PR #61 wave-3 Minor).
+var (
+	errAuthUnauthorized = errors.New("userdata: unauthorized")
+	errAuthInfra        = errors.New("userdata: auth backend failure")
+)
+
+// authSync resolves the request's bearer for the SYNC subset: a user session
+// first, then an active device token. It also returns the raw token -
+// /v1/events needs it to watch revocation (session or device). A revoked,
+// unknown or malformed bearer fails closed as errAuthUnauthorized; a
+// token-backend failure returns a wrapped errAuthInfra instead (the two map
+// onto 401 and 5xx respectively - writeAuthError).
+func (h *Handler) authSync(r *http.Request) (authPrincipal, string, error) {
+	hdr := r.Header.Get("Authorization")
+	if !strings.HasPrefix(hdr, bearerPrefix) {
+		return authPrincipal{}, "", errAuthUnauthorized
+	}
+	token := strings.TrimSpace(hdr[len(bearerPrefix):])
+	if token == "" {
+		return authPrincipal{}, "", errAuthUnauthorized
+	}
+	if accountID, ok := h.sessions.Lookup(token); ok {
+		return authPrincipal{Kind: authKindSession, AccountID: accountID}, token, nil
+	}
+	info, err := h.devices.VerifyToken(r.Context(), token)
+	if err != nil {
+		if errors.Is(err, errDeviceTokenInvalid) {
+			return authPrincipal{}, "", errAuthUnauthorized
+		}
+		// Pool/network failure: NOT an invalid credential. errors.Join keeps
+		// the sentinel for errors.Is and the cause in the message.
+		return authPrincipal{}, "", errors.Join(errAuthInfra, err)
+	}
+	return authPrincipal{
+		Kind:      authKindDevice,
+		AccountID: info.AccountID,
+		DeviceID:  info.DeviceID,
+		ProfileID: info.ProfileID,
+	}, token, nil
+}
+
+// writeAuthError maps an authSync failure onto the wire contract: a dead or
+// missing credential is 401 "unauthorized"; a token-backend failure is 500
+// "internal" (the handler's generic 5xx) so the client can retry with the
+// same bearer instead of re-pairing (CodeRabbit PR #61 wave-3 Minor).
+func writeAuthError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errAuthInfra) {
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeError(w, http.StatusUnauthorized, "unauthorized")
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -450,12 +596,337 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
+// pairingSecretHeader carries the one-time poll secret on GET /v1/pairing/{id}.
+const pairingSecretHeader = "X-Pairing-Secret"
+
+// handlePairingPoll serves GET /v1/pairing/{pairingId}. The poll secret is the
+// ONLY credential (this surface is unauthenticated). Every "not available"
+// outcome - unknown id, malformed id, missing/wrong secret, grace expired -
+// collapses onto 404 pairing_not_found with an identical body, so the gate
+// cannot reveal whether a pairing exists (spec pairing rule; CWE-287 family).
+// Only infrastructure failures return 500. Rate limit: pollLimiter by client
+// IP (Greptile PR #61: the unauthenticated read surface had no budget while
+// start/preview/approve did; 5/min/IP, owner decision H).
+func (h *Handler) handlePairingPoll(w http.ResponseWriter, r *http.Request) {
+	// CodeRabbit PR #61 wave-4 Minor: the approved poll response carries the
+	// bearer deviceToken. no-store goes on EVERY outcome (the header is set
+	// before any write): a shared cache keyed by URL must never store the
+	// credential. start/approve are POST (not cacheable per RFC 9111), so
+	// poll is the only GET surface on the pairing path that needs this.
+	w.Header().Set("Cache-Control", "no-store")
+	// Rate limit BEFORE anything else: the limiter is the cheapest gate on
+	// an unauthenticated surface (same posture as start).
+	if allowed, retry := h.pollLimiter.Allow(clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	// Malformed id: reject as not-found WITHOUT a DB hit (a non-uuid path
+	// value would otherwise surface as a 500-class cast error, which would
+	// itself differentiate the malformed case).
+	pairingID, err := uuid.Parse(r.PathValue("pairingId"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "pairing_not_found")
+		return
+	}
+	res, err := h.pairing.Poll(r.Context(), pairingID.String(), r.Header.Get(pairingSecretHeader))
+	if err != nil {
+		if errors.Is(err, errPairingNotFound) {
+			writeError(w, http.StatusNotFound, "pairing_not_found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// clientIP extracts the client IP for the pairing rate-limit keys. The port
+// is stripped: an ephemeral source port would fragment the per-IP budget.
+// X-Forwarded-For is NOT trusted (owner decision 2026-12-18; see iplimiter.go
+// for the reverse-proxy limitation and its follow-up).
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// startRequest is the POST /v1/pairing/start body. deviceName and platform
+// are REQUIRED (the pairing row stores them NOT NULL and the phone's preview
+// shows them to the user before approving); appVersion is optional.
+type startRequest struct {
+	DeviceName string `json:"deviceName"`
+	Platform   string `json:"platform"`
+	AppVersion string `json:"appVersion"`
+}
+
+// handlePairingStart serves POST /v1/pairing/start (spec pairing contract;
+// tracker 4.8). Unauthenticated BY DESIGN: the TV has no credentials before
+// pairing, so the per-IP rate limiter is the abuse control (owner decision
+// 2026-12-18: key = RemoteAddr, XFF not trusted). The QR api= field derives
+// from the request origin (r.TLS scheme + r.Host); forwarded headers are NOT
+// trusted (same owner decision), so behind a TLS-terminating proxy the api
+// field would carry http:// - the client's origin cross-check (spec rule 9)
+// then rejects the pairing fail-closed until a deploy-config public origin
+// lands (follow-up, same category as the XFF decision).
+func (h *Handler) handlePairingStart(w http.ResponseWriter, r *http.Request) {
+	if allowed, retry := h.startLimiter.Allow(clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	// Same size-before-parse discipline as the approve body: the contract is
+	// three short strings, so the shared 4 KiB cap already bounds abuse.
+	r.Body = http.MaxBytesReader(w, r.Body, maxApproveBodyBytes)
+	// Pointer decode + trailing-object check (approve/push discipline: the
+	// null literal must not pass as a valid request).
+	var req *startRequest
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req == nil || req.DeviceName == "" || req.Platform == "" {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeDecodeError(w, err)
+		return
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	res, err := h.pairing.Start(r.Context(), StartInput{
+		DeviceName: req.DeviceName,
+		Platform:   req.Platform,
+		AppVersion: req.AppVersion,
+		APIHost:    scheme + "://" + r.Host,
+		ClientIP:   clientIP(r),
+	})
+	if err != nil {
+		// ErrPairingCodesExhausted and infrastructure failures land here
+		// alike: the TV simply retries (no pairing row is left behind).
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handlePairingPreview serves GET /v1/pairing/preview?userCode=|pairingId=
+// (spec pairing contract; CodeRabbit PR #8 round 2: the pre-approval display
+// lookup). Session-only - a device token is not valid here (owner decision
+// п.6; the real device-token auth layer lands in task 7). Rate limit:
+// previewLimiter by client IP. Rejections are 200 {status:"rejected",code:...}
+// bodies per the spec (lowercase snake codes per the task 2 ruling).
+func (h *Handler) handlePairingPreview(w http.ResponseWriter, r *http.Request) {
 	accountID, _, ok := h.auth(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	if allowed, retry := h.previewLimiter.Allow(clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	userCode := r.URL.Query().Get("userCode")
+	pairingID := r.URL.Query().Get("pairingId")
+	if userCode == "" && pairingID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	res, err := h.pairing.Preview(r.Context(), accountID, userCode, pairingID)
+	if err != nil {
+		switch {
+		case errors.Is(err, errPairingCodeInvalid):
+			writeJSON(w, http.StatusOK, map[string]string{"status": "rejected", "code": "pairing_code_invalid"})
+		case errors.Is(err, errPairingNotPending):
+			writeJSON(w, http.StatusOK, map[string]string{"status": "rejected", "code": "pairing_not_pending"})
+		default:
+			writeError(w, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// maxApproveBodyBytes caps the approve wire body: the contract is three
+// short strings, so a kilobyte-scale cap already bounds abuse (same
+// size-before-parse discipline as the push body, Greptile PR #43).
+const maxApproveBodyBytes = 4096
+
+// approveRequest is the POST /v1/pairing/approve body. pairingId is REQUIRED
+// (CodeRabbit PR #8 round 2: confirmation and approval bind to ONE pending
+// pairing instance - a bare userCode is rejected with 400).
+type approveRequest struct {
+	PairingID string `json:"pairingId"`
+	ProfileID string `json:"profileId"`
+	SourceURL string `json:"sourceUrl"`
+}
+
+// handlePairingApprove serves POST /v1/pairing/approve (spec pairing
+// contract). Session-only, rate limited PER ACCOUNT (plan Global Constraints:
+// 10/min; the IPLimiter key is a string, the account id namespaces it). Wire
+// codes are lowercase snake per the task 2 ruling (the plan's SCREAMING
+// spellings for the 422s are superseded).
+func (h *Handler) handlePairingApprove(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if allowed, retry := h.approveLimiter.Allow("account:" + accountID.String()); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxApproveBodyBytes)
+	// Pointer decode + trailing-object check: the push-body discipline (the
+	// null literal must not pass as a valid request; trailing bytes would
+	// escape the size cap).
+	var req *approveRequest
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req == nil || req.PairingID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeDecodeError(w, err)
+		return
+	}
+	res, err := h.pairing.Approve(r.Context(), accountID, ApproveInput{
+		PairingID: req.PairingID,
+		ProfileID: req.ProfileID,
+		SourceURL: req.SourceURL,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, errPairingNotFound):
+			writeError(w, http.StatusNotFound, "pairing_not_found")
+		case errors.Is(err, errPairingNotPending):
+			writeError(w, http.StatusConflict, "pairing_not_pending")
+		case errors.Is(err, errPairingExpired):
+			writeError(w, http.StatusGone, "pairing_expired")
+		case errors.Is(err, errPairingProfileInvalid):
+			writeError(w, http.StatusUnprocessableEntity, "pairing_profile_invalid")
+		case errors.Is(err, ErrPairingSourceURLInvalid):
+			writeError(w, http.StatusUnprocessableEntity, "pairing_source_url_invalid")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handlePairingCancel serves POST /v1/pairing/{pairingId}/cancel (spec: TV or
+// phone; task 6). The TV presents the poll secret, a phone presents a session.
+// An unresolvable bearer is NOT 401 here: cancel accepts the secret path, so
+// a failed session resolution simply means "no session" and the service
+// answers 403 (errPairingForbidden). Rate limit: cancelLimiter by client IP
+// (Greptile PR #61: the unauthenticated surface had no budget while
+// start/preview/approve did; 5/min/IP, owner decision H).
+func (h *Handler) handlePairingCancel(w http.ResponseWriter, r *http.Request) {
+	// Rate limit BEFORE anything else: cancel hits PostgreSQL on every
+	// request and can be replayed with a stolen poll secret.
+	if allowed, retry := h.cancelLimiter.Allow(clientIP(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	accountID, _, ok := h.auth(r)
+	err := h.pairing.Cancel(r.Context(), r.PathValue("pairingId"),
+		r.Header.Get(pairingSecretHeader), accountID, ok)
+	if err != nil {
+		switch {
+		case errors.Is(err, errPairingNotFound):
+			writeError(w, http.StatusNotFound, "pairing_not_found")
+		case errors.Is(err, errPairingForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
+		case errors.Is(err, errPairingNotPending):
+			writeError(w, http.StatusConflict, "pairing_not_pending")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+}
+
+// handleDevicesList serves GET /v1/devices (spec: the account's device list,
+// user-session only - a device token is not valid here, owner decision п.6;
+// the authSync layer of task 7 deliberately does NOT widen this surface).
+func (h *Handler) handleDevicesList(w http.ResponseWriter, r *http.Request) {
+	accountID, _, ok := h.auth(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	devices, err := h.devices.List(r.Context(), accountID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
+}
+
+// handleDeviceRevoke serves DELETE /v1/devices/{deviceId} (spec: user-session
+// revokes ANY device of the account; a device token revokes ONLY its own -
+// self-revocation / TV logout, owner decision п.6). Auth accepts BOTH kinds
+// (authSync): the device-token actor rule is enforced by DeviceRegistry.Revoke
+// (cross-account -> 404 first, then same-account siblings -> 403). On success
+// the device's sessions are revoked too (SessionStore.RevokeDeviceSessions)
+// and its token watchers fired inside the registry, so live sockets end
+// immediately.
+func (h *Handler) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
+		return
+	}
+	accountID := principal.AccountID
+	deviceID, err := uuid.Parse(r.PathValue("deviceId"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "device_not_found") // malformed: no DB hit (task 4 ruling)
+		return
+	}
+	// Actor routing: a device token may revoke ONLY its own device; a session
+	// passes a nil actor (any device of the account).
+	var actorDeviceID *uuid.UUID
+	if principal.Kind == authKindDevice {
+		actorDeviceID = &principal.DeviceID
+	}
+	if err := h.devices.Revoke(r.Context(), accountID, deviceID, actorDeviceID); err != nil {
+		switch {
+		case errors.Is(err, errDeviceNotFound):
+			writeError(w, http.StatusNotFound, "device_not_found")
+		case errors.Is(err, errDeviceForbidden):
+			writeError(w, http.StatusForbidden, "device_forbidden")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	h.sessions.RevokeDeviceSessions(deviceID.String())
+	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+}
+
+func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
+		return
+	}
+	accountID := principal.AccountID
 	if allowed, retry := h.pushLimiter.Allow(accountID); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
 		writeError(w, http.StatusTooManyRequests, "rate_limited")
@@ -487,6 +958,12 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 		// malformed body (CodeRabbit PR #43).
 		writeDecodeError(w, err)
 		return
+	}
+	// Device-token scope (task 4.8, owner decision п.6): thread the
+	// server-side profile binding into the push pipeline. Sessions leave it
+	// nil (full account scope); the binding is NEVER taken from the body.
+	if principal.Kind == authKindDevice {
+		req.deviceScope = &pushScope{profileID: principal.ProfileID}
 	}
 	resp, err := h.svc.Push(r.Context(), accountID, *req)
 	if err != nil {
@@ -541,11 +1018,12 @@ func anyApplied(resp PushResponse) bool {
 }
 
 func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
-	accountID, _, ok := h.auth(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
 		return
 	}
+	accountID := principal.AccountID
 	q := r.URL.Query()
 	cursor := int64(0)
 	if raw := q.Get("cursor"); raw != "" {
@@ -592,11 +1070,12 @@ func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
-	accountID, _, ok := h.auth(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
 		return
 	}
+	accountID := principal.AccountID
 	// Bootstrap reads the account's WHOLE snapshot in one repeatable-read
 	// transaction: throttle it like push (stricter budget) so one valid
 	// session cannot loop full scans of its own data (Greptile PR #43 P2).
@@ -647,11 +1126,12 @@ func (h *Handler) handleWipeUserData(w http.ResponseWriter, r *http.Request) {
 // decisions (spec: pull/push/bootstrap remain the source of truth). No rate
 // limit: a cheap indexed read, like pull.
 func (h *Handler) handleSyncState(w http.ResponseWriter, r *http.Request) {
-	accountID, _, ok := h.auth(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
 		return
 	}
+	accountID := principal.AccountID
 	cursor, err := h.svc.CurrentSeq(r.Context(), accountID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal")
@@ -678,13 +1158,20 @@ const (
 )
 
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
-	accountID, token, ok := h.auth(r)
-	if !ok {
-		// Reject BEFORE any upgrade so a client without a session never
-		// gets a connection.
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	principal, token, err := h.authSync(r)
+	if err != nil {
+		// Reject BEFORE any upgrade so a client without a valid credential
+		// never gets a connection (session OR device token - task 4.8). A
+		// token-backend failure is 5xx, not 401 (CodeRabbit PR #61
+		// wave-3 Minor): the client retries instead of re-pairing.
+		if errors.Is(err, errAuthInfra) {
+			http.Error(w, "internal", http.StatusInternalServerError)
+		} else {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
 		return
 	}
+	accountID := principal.AccountID
 	// Connection caps (per account and server-wide) BEFORE the upgrade:
 	// one token must not be able to exhaust the server with sockets
 	// (Greptile PR #43 P2).
@@ -707,13 +1194,20 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	// Session revocation ends the SOCKET, not just future handshakes:
-	// logout / token rotation / compromise cancels this connection's
-	// context (Greptile PR #43 P1). OnRevoke runs fn immediately when the
-	// token is already gone, so the auth->register race cannot leave a
-	// revoked socket alive either.
-	unwatch := h.sessions.OnRevoke(token, cancel)
-	defer unwatch()
+	// Revocation ends the SOCKET, not just future handshakes: logout /
+	// token rotation / compromise cancels this connection's context
+	// (Greptile PR #43 P1). Both watcher kinds run fn immediately when the
+	// credential is already gone, so the auth->register race cannot leave a
+	// revoked socket alive either (the OnRevoke / WatchToken patterns).
+	if principal.Kind == authKindDevice {
+		// Device-token socket (task 4.8): revoked via device self-revocation
+		// or an owner session's revoke of the device.
+		unwatch := h.devices.WatchToken(r.Context(), token, cancel)
+		defer unwatch()
+	} else {
+		unwatch := h.sessions.OnRevoke(token, cancel)
+		defer unwatch()
+	}
 
 	// Drain client frames (notifications are server->client only); a read
 	// error means the client is gone, which cancels the write loop.

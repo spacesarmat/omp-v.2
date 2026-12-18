@@ -31,6 +31,23 @@ type PushRequest struct {
 	Cursor     int64    `json:"cursor"`
 	Generation int64    `json:"generation"`
 	Ops        []PushOp `json:"ops"`
+
+	// deviceScope carries the server-side device-token binding into the push
+	// pipeline (task 4.8, owner decision п.6). The handler sets it for
+	// device-token principals; it stays nil for user sessions and for every
+	// direct Service.Push caller (the test suite). Unexported on purpose:
+	// encoding/json never populates it, so a wire body cannot smuggle a
+	// scope in (the account always comes from the authenticated principal).
+	deviceScope *pushScope
+}
+
+// pushScope is the device-token binding a push runs under. ProfileID is
+// uuid.Nil for an unbound device: profile-scoped ops then fail closed
+// (PROFILE_SCOPE_MISMATCH - the pairing flow always binds a profile, so an
+// unbound token can only originate from direct DB seeding), while
+// account-scoped entities (torrents, torrent links, list items) stay allowed.
+type pushScope struct {
+	profileID uuid.UUID
 }
 
 // PushOp is one op in the push body (wire shape; device-local metadata is
@@ -161,6 +178,11 @@ const (
 	// rejected per-op instead of being silently coerced (same raw-field
 	// rationale as the TORRENT_*_INVALID codes above).
 	CodeTorrentAckInvalid = "TORRENT_ACK_INVALID"
+	// Owner decision п.6 (task 4.8): a device token is bound to ONE profile
+	// server-side at approve; a profile-scoped op whose owner differs from
+	// the token's binding is rejected per-op. SCREAMING like every other
+	// per-op reject code above.
+	CodeProfileScopeMismatch = "PROFILE_SCOPE_MISMATCH"
 )
 
 var (
@@ -914,7 +936,7 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 	var auditEntries []DeletionAuditEntry
 	txSink, inTxAudit := s.auditor.(TxDeletionAuditor)
 	for _, op := range req.Ops {
-		result, wasDeletion, err := commitOp(ctx, tx, accountID, op)
+		result, wasDeletion, err := commitOp(ctx, tx, accountID, op, req.deviceScope)
 		if err != nil {
 			return PushResponse{}, err
 		}
@@ -1053,6 +1075,19 @@ func ownerProfileID(spec entitySpec, op PushOp, keyValues []any) (uuid.UUID, err
 		return u, nil
 	}
 	return uuid.UUID{}, nil // listItems/torrents: no profile owner
+}
+
+// profileScopedEntity reports whether an entity stores data under a profile
+// owner - exactly ownerProfileID's domain. The device-token push gate
+// (task 4.8) checks its binding against these entities only; the list
+// mirrors ownerProfileID's switch and must stay in sync with it.
+func profileScopedEntity(entity string) bool {
+	switch entity {
+	case "profile", "progress", "history", "watchlist", "favorites", "ratings", "lists", "prefs":
+		return true
+	default:
+		return false
+	}
 }
 
 // Spec «Профили»: maturityRating allowlist (owner decision 2026-12-16):
@@ -1203,14 +1238,17 @@ func validateProfileCommit(ctx context.Context, tx pgx.Tx, accountID, owner uuid
 
 // commitOp applies one op and caches applied ops in sync_ops (rule 2).
 // Validation order (spec rules 2/7/11/16): entity -> family owner -> epoch
-// format -> key parts -> owner UUID -> current row -> epoch staleness ->
-// opId idempotence -> tombstone/revival -> intent -> baseSeq LWW -> write.
-// The epoch checks run BEFORE the cached-result return (rule 2 exception:
-// a stale-epoch progress/history replay is rejected, not acknowledged).
-// wasDeletion reports whether THIS call committed a deletion (fresh commit
-// only - a cached idempotent replay was already audited at its original
-// commit); revival ops are not deletions.
-func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (PushResultItem, bool, error) {
+// format -> key parts -> owner UUID -> device-token scope -> current row ->
+// epoch staleness -> opId idempotence -> tombstone/revival -> intent ->
+// baseSeq LWW -> write. The epoch checks run BEFORE the cached-result return
+// (rule 2 exception: a stale-epoch progress/history replay is rejected, not
+// acknowledged). wasDeletion reports whether THIS call committed a deletion
+// (fresh commit only - a cached idempotent replay was already audited at its
+// original commit); revival ops are not deletions.
+//
+// scope is the device-token binding (task 4.8, owner decision п.6) or nil
+// for a user session / a direct service call.
+func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, scope *pushScope) (PushResultItem, bool, error) {
 	spec, ok := entitySpecs[op.Entity]
 	if !ok {
 		return rejected(op.OpID, CodeEntityUnknown), false, nil
@@ -1252,6 +1290,62 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp) (P
 	}
 	if err := ValidateDataProfileID(owner); err != nil {
 		return rejected(op.OpID, CodeFamilyReadOnly), false, nil
+	}
+
+	// Device-token scope gate (task 4.8, owner decision п.6): a device token
+	// is bound to ONE profile server-side at approve; every profile-scoped
+	// op must target exactly that profile, otherwise it is rejected per-op
+	// (the op is NOT cached, so a later session replay of the same opId still
+	// applies). Account-scoped entities (torrent, torrentMediaLinks) pass -
+	// the account comes from the token binding; listItems has no owner of its
+	// own and is gated on the PARENT list's stored owner below. An unbound
+	// device (scope.profileID == uuid.Nil) fails closed on every
+	// profile-scoped op. The explicit uuid.Nil guard also blocks an op whose
+	// owner is the all-zeros UUID from matching the nil binding and slipping
+	// through (unreachable via the API - approve always binds a real profile -
+	// but the gate must not depend on that).
+	if scope != nil && profileScopedEntity(op.Entity) &&
+		(scope.profileID == uuid.Nil || owner != scope.profileID) {
+		return rejected(op.OpID, CodeProfileScopeMismatch), false, nil
+	}
+
+	// Stored-owner gate (Greptile PR #61 P1 / CodeRabbit PR #61): the check
+	// above trusts the SUBMITTED fields.profileId, but the write targets the
+	// row keyed by entityKey. A device bound to profile B could submit a
+	// lists op with fields.profileId = B whose listId stores under profile A
+	// - the upsert would MOVE A's list to B - and listItems carry no owner at
+	// all, so they skipped the gate entirely and could write into ANY list of
+	// the account. For both, the STORED parent owner decides (owner decision
+	// A, 2026-12-18: fail closed). A lists op CREATING a new row (no stored
+	// owner yet) falls through to the submitted-owner check above; a
+	// listItems op whose parent list is missing is rejected outright.
+	// keyValues[0] is the validated uuid listId key for both entities.
+	if scope != nil && (op.Entity == "lists" || op.Entity == "listItems") {
+		listID, _ := keyValues[0].(uuid.UUID)
+		var storedOwner uuid.UUID
+		err := tx.QueryRow(ctx, `
+			SELECT profile_id FROM user_lists WHERE account_id = $1 AND list_id = $2`,
+			accountID, listID).Scan(&storedOwner)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			if op.Entity == "listItems" {
+				// Fail closed: an item without a parent list has no
+				// owner to bind it to.
+				return rejected(op.OpID, CodeProfileScopeMismatch), false, nil
+			}
+			// New list: nothing stored yet; the submitted-owner check
+			// above already bound fields.profileId to the device scope.
+		case err != nil:
+			return PushResultItem{}, false, err
+		case scope.profileID == uuid.Nil || storedOwner != scope.profileID:
+			// The explicit uuid.Nil guard (CodeRabbit PR #61 wave-3
+			// Minor) fails closed like the profile-scoped gate above:
+			// the all-zeros UUID is not a real profile, so an unbound
+			// device - or one bound to a zero-UUID profile row - must
+			// not write into a list stored under the zero UUID either
+			// (Nil == Nil would otherwise slip through the comparison).
+			return rejected(op.OpID, CodeProfileScopeMismatch), false, nil
+		}
 	}
 
 	st, err := readRow(ctx, tx, spec, accountID, keyValues)

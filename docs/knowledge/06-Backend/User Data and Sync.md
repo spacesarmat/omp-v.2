@@ -930,27 +930,56 @@ identity и reconciliation); фаза 2 реализована в backend (се�
 
 ## Контракт `/v1/pairing/*` (QR)
 
-- `POST /v1/pairing/start` (TV, без сессии, rate limit)
+- `POST /v1/pairing/start` (TV, без сессии, rate limit 5/мин на IP;
+  при превышении 429 `rate_limited` + `Retry-After`)
   body: `{ deviceName, platform, appVersion }`
-  response: `{ pairingId, userCode, pollSecret, expiresAt, qrPayload }`
+  response: `{ pairingId, userCode, pollSecret, expiresAt, qrPayload }`;
+  `userCode` - 8 цифр (CSPRNG); `pollSecret` - 32 CSPRNG-байта (hex в
+  ответе, выдаётся один раз; в БД - только SHA-256-хэш); TTL = 300 секунд.
 - `GET /v1/pairing/{pairingId}` (TV polling; TV предъявляет `pollSecret`
-  заголовком `X-Pairing-Secret` - механизм гейта CWE-287)
+  заголовком `X-Pairing-Secret` - механизм гейта CWE-287; rate limit
+  5/мин на IP; при превышении 429 `rate_limited` + `Retry-After`)
   response: `{ status: pending|approved|expired|cancelled, deviceToken?, accountId?, profileId?, sourceUrl? }`
+  Без секрета / с неверным секретом / после grace - 404 `pairing_not_found`
+  БЕЗ раскрытия существования пейринга (CWE-287). Grace после approved =
+  60 секунд (секрет ещё валиден для доставки токена); device token
+  одноразовая выдача: внутри grace-окна повторный polling возвращает тот
+  же токен (идемпотентно), после - 404.
 - `GET /v1/pairing/preview?userCode=<code>` или `?pairingId=<id>`
-  (phone/desktop, авторизован, rate limit) - pre-approval lookup
+  (phone/desktop, авторизован, rate limit 10/мин на IP;
+  при превышении 429 `rate_limited` + `Retry-After`) - pre-approval lookup
   (CodeRabbit PR #8 round 2): данные pending-пейринга для показа
-  пользователю до подтверждения.
+  пользователю до подтверждения. Отсутствующие параметры - 400
+  `invalid_request`.
   response: `{ pairingId, deviceName, platform, appVersion?, expiresAt }`
-  (без секретов; неверный/истёкший код -> `rejected` с кодом)
-- `POST /v1/pairing/approve` (phone/desktop, авторизован)
+  (без секретов; неверный/истёкший код -> 200 `{"status":"rejected",
+  "code":"pairing_code_invalid"|"pairing_not_pending"}` - без раскрытия
+  деталей)
+- `POST /v1/pairing/approve` (phone/desktop, авторизован, rate limit
+  10/мин на аккаунт; при превышении 429 `rate_limited` + `Retry-After`)
   body: `{ pairingId, profileId, sourceUrl? }` - `pairingId` берётся из
   preview текущего pending-пейринга; `userCode` используется только для
   preview-lookup, approve по голому коду не принимается (подтверждение и
   одобрение привязаны к одному instance, CodeRabbit PR #8 round 2);
   сервер проверяет pairingId с теми же TTL/rate limit/одноразовостью;
   истёкший или чужой pairingId -> `rejected` с кодом.
+  Коды: 400 `invalid_body` (нет pairingId / null-body),
+  404 `pairing_not_found` (неизвестный/malformed pairingId),
+  409 `pairing_not_pending` (повторный approve),
+  410 `pairing_expired` (истёкший; approve read-only - expired-переход
+  принадлежит polling), 422 `pairing_profile_invalid` (профиль не
+  принадлежит аккаунту / virtual family sentinel),
+  422 `pairing_source_url_invalid` (SSRF-валидация).
   response: `{ status, deviceId }`
-- `POST /v1/pairing/{pairingId}/cancel` (TV или телефон)
+- `POST /v1/pairing/{pairingId}/cancel` (TV или телефон; rate limit 5/мин
+  на IP; при превышении 429 `rate_limited` + `Retry-After`). Гейт актора:
+  TV по валидному `X-Pairing-Secret` проходит всегда; user-сессия
+  проходит для pending (capability-модель: у pending нет account-привязки)
+  и для approved только при совпадении account сессии с `account_id`;
+  остальные акторы - 403 `forbidden`. Отменяется только `pending`
+  (иначе 409 `pairing_not_pending`); expired-но-pending отменяется как
+  `cancelled` (явное действие пользователя). Неизвестный/malformed
+  pairingId - 404 `pairing_not_found`.
 - `DELETE /v1/devices/{deviceId}` - отзыв устройства (user-сессия - любое
   устройство; device token - только своё, self-revocation/логаут, решение
   владельца п.6).
@@ -961,20 +990,21 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 
 Правила:
 
-1. `pairingId` - uuid, `userCode` - 6-8 цифр, TTL 2-5 минут, одноразовый
-   (unique index на code только для pending). Bounded reuse кода (CodeRabbit
-   PR #8 rounds 3+5): код освобождается, когда его пейринг вышел из
-   pending (истёк/отменён/одобрен), и попадает в quarantine - не
-   назначается заново, пока не истечёт cooldown не меньше максимального
-   TTL пейринга плюс запас (например, 15 минут); после этого код может
-   использоваться новым пейрингом; не более одного pending-пейринга на
-   код. Quarantine не даёт коду, который показывал один TV, сразу
-   привязаться к другому TV (защита от одобрения unintended устройства,
-   когда `deviceName`/`platform` сообщает TV и могут быть подставлены под
-   другой TV). Reuse сохраняет preview-to-`pairingId` биндинг:
-   `preview(code)` возвращает текущий pending pairingId, `approve` требует
-   именно его, а preview показывает `expiresAt`, чтобы пользователь
-   подтвердил свежесть пейринга.
+1. `pairingId` - uuid, `userCode` - 8 цифр (CSPRNG), TTL 300 секунд,
+   одноразовый (unique index на code только для pending). Bounded reuse
+   кода (CodeRabbit PR #8 rounds 3+5): код освобождается, когда его
+   пейринг вышел из pending (истёк/отменён/одобрен), и попадает в
+   quarantine - не назначается заново, пока не истечёт cooldown
+   900 секунд (`DefaultPairingQuarantine`: не меньше максимального TTL
+   пейринга плюс запас); после этого код может использоваться новым
+   пейрингом; не более одного pending-пейринга на код. Quarantine не даёт
+   коду, который показывал один TV, сразу привязаться к другому TV
+   (защита от одобрения unintended устройства, когда `deviceName`/
+   `platform` сообщает TV и могут быть подставлены под другой TV). Reuse
+   сохраняет preview-to-`pairingId` биндинг: `preview(code)` возвращает
+   текущий pending pairingId, `approve` требует именно его, а preview
+   показывает `expiresAt`, чтобы пользователь подтвердил свежесть
+   пейринга.
 2. В QR нет пароля/сессии/URL с credentials; `sourceUrl` передаётся только
    после подтверждения на телефоне и проходит SSRF-валидацию (http/https;
    локальные адреса - только как LAN-кандидат).
@@ -994,17 +1024,46 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
    {deviceId}`, где deviceId - своё, или отдельный endpoint - деталь
    реализации).
 4. `approve` требует валидную сессию; профиль принадлежит аккаунту.
-5. Rate limit на start/approve; после N неудач - блокировка.
+5. Rate limits (fixed-window, 429 + `Retry-After`): start - 5/мин на IP;
+   preview - 10/мин на IP; approve - 10/мин на аккаунт (ключ
+   `account:<uuid>`); poll - 5/мин на IP; cancel - 5/мин на IP
+   (Greptile PR #61: poll/cancel не имели бюджета, пока start/preview/
+   approve имели; неаутентифицированная read/cancel-поверхность бьёт в
+   PostgreSQL на каждый запрос, а cancel ещё и реплейится украденным
+   секретом - решение владельца H, 2026-12-18). «Блокировка после N
+   неудач» = то же фиксированное окно 429 (бюджет восстанавливается по
+   истечении окна); персистентный lockout кодов/IP - вне объёма 4.8
+   (follow-up task). Ключ IP - RemoteAddr БЕЗ доверия к
+   `X-Forwarded-For` (решение владельца 2026-12-18): за reverse proxy все
+   IP сливаются в один ключ (строже, known limitation); доверие к XFF -
+   отдельная задача после определения deploy-конфига.
 6. Аудит привязки/отзыва; `pairingId`/`userCode` не логируются в связке с
-   accountId.
+   accountId. Отдельной audit-таблицы нет (решение 4.8): источниками
+   фактов привязки/отзыва служат сами строки `device_pairings`
+   (account_id, profile_id, device_token_id, approved_at, status) и
+   `device_tokens` (status, revoked_at, created_at) - каждая привязка и
+   отзыв уже записаны как факт в БД; log-hygiene - только через запрет
+   лог-пар pairingId/userCode+accountId. Append-only поток событий -
+   при необходимости отдельная задача.
 7. Security-гейты CodeRabbit PR #5 (блокирующие для Phase 3):
    - CWE-287: poll-ответ (`GET /v1/pairing/{pairingId}`) должен быть
      привязан к TV-only секрету (poll secret, выданный в start и не
      попадающий в QR), иначе любой, узнавший pairingId, подменит результат;
      механизм: `pollSecret` в ответе start, TV предъявляет его заголовком
-     `X-Pairing-Secret`; polling без валидного секрета -> `rejected`;
+     `X-Pairing-Secret`; polling без валидного секрета -> 404
+     `pairing_not_found`, неразличимый от неизвестного pairingId (без
+     раскрытия существования; CodeRabbit PR #61: правило ранее говорило
+     `rejected`, но у poll-контракта нет rejected-тела - только статусы
+     pending/approved/expired/cancelled и 404);
    - CWE-319: deviceToken/credentials - только по TLS; политика пересылки
      credentials на редиректах запрещает HTTPS-to-HTTP downgrade с creds.
+     Развёрнутая заметка (финализация 4.8): backend сам TLS НЕ
+     терминирует - TLS завершается на reverse proxy (deploy-конфиг),
+     backend работает за прокси. Клиентское правило на редиректах:
+     credentials (Bearer-токены, `pollSecret`/`X-Pairing-Secret`) не
+     пересылаются при редиректе на другой origin и при downgrade до
+     HTTP; `sourceUrl` из approve - не credential, а данные
+     media-server-кандидата, под это правило не подпадает.
 8. Механизм `pollSecret`/`X-Pairing-Secret` - уточнение спеки поверх плана
    (план поддерживается внешне): при синхронизации плана этот пункт должен
    быть внесён в исходный план до Phase 3.
@@ -1024,6 +1083,28 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
      пейринга; введённый в заблуждение пользователь может одобрить
      unintended устройство (принятое ограничение с митигациями, owner
      подтвердил).
+
+11. Wire-коды (финализация 4.8; HTTP-уровневые коды в `{"error":...}` -
+   lowercase snake, per-op reject-коды push - SCREAMING_SNAKE, конвенция
+   sync.go): 401 `unauthorized`; 403 `forbidden` (cancel) /
+   `device_forbidden` (revoke чужого устройства device-token'ом);
+   404 `pairing_not_found` (неизвестный/malformed pairingId; polling без
+   секрета / с неверным секретом / после grace - тоже 404, без раскрытия
+   существования, CWE-287); 409 `pairing_not_pending`; 410
+   `pairing_expired`; 422 `pairing_profile_invalid` /
+   `pairing_source_url_invalid`; 400 `invalid_body` / `invalid_request`;
+   429 `rate_limited` + `Retry-After`; preview rejected body - 200
+   `{"status":"rejected","code":"pairing_code_invalid"|
+   "pairing_not_pending"}`; push per-op - `PROFILE_SCOPE_MISMATCH`
+   (device token с привязкой к другому профилю; для lists гейт
+   проверяет ОБА владельца - submitted fields.profileId и, если строка
+   уже существует, ХРАНЕННЫЙ владелец - и требует совпадения каждого с
+   привязкой устройства; listItems своего владельца не имеет -
+   область определяет ХРАНЕННЫЙ владелец родительского списка, запись
+   без родителя fail-closed (Greptile PR #61 P1);
+   unbound device fail-closed). `POST /v1/sync/consent` входит в scope device token
+   (п.6, Greptile PR #60 P2), но эндпоинт не реализован - вне объёма
+   4.8 (follow-up: enforcement правила 15).
 
 ## Контракт `DELETE /v1/userdata` (privacy wipe, task 4.4)
 
