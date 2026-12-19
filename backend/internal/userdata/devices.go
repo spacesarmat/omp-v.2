@@ -18,6 +18,7 @@ import (
 	"errors"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -32,6 +33,13 @@ var (
 	errDeviceNotFound     = errors.New("userdata: device not found")
 	errDeviceForbidden    = errors.New("userdata: device revoke forbidden")
 	errDeviceTokenInvalid = errors.New("userdata: device token invalid")
+	// ADR-030 phase 3 register sentinels (the task 2 HTTP layer maps them to
+	// wire codes): errDeviceAccountConflict -> 409 "device_account_conflict"
+	// (decision 1, fail-closed); errRegisterNameInvalid / errRegisterPlatformInvalid
+	// -> 400 "invalid_name" / "invalid_platform" (decision 4 field limits).
+	errDeviceAccountConflict   = errors.New("userdata: device account conflict")
+	errRegisterNameInvalid     = errors.New("userdata: device register name invalid")
+	errRegisterPlatformInvalid = errors.New("userdata: device register platform invalid")
 )
 
 // DeviceInfo is one GET /v1/devices entry. ProfileID is empty for devices not
@@ -60,7 +68,8 @@ type tokenWatcher struct {
 	fn func()
 }
 
-// DeviceRegistry lists an account's devices and revokes their tokens.
+// DeviceRegistry registers an account's devices, lists them and revokes
+// their tokens.
 type DeviceRegistry struct {
 	pool *pgxpool.Pool
 	mu   sync.Mutex
@@ -197,6 +206,92 @@ func (r *DeviceRegistry) Revoke(ctx context.Context, accountID, deviceID uuid.UU
 	// token's watcher is harmless - its socket is already closed).
 	r.fireTokenWatchers(hashes)
 	return nil
+}
+
+// RegisterInput is one POST /v1/devices/register payload (ADR-030 phase 3):
+// the client's device UUID and its self-reported name/platform.
+type RegisterInput struct {
+	DeviceID uuid.UUID
+	Name     string
+	Platform string
+}
+
+// Register field limits (ADR-030 phase 3 decision 4): name 1..100 runes,
+// platform 1..50 runes - counted in RUNES (unicode/utf8), not bytes.
+const (
+	MaxDeviceNameRunes     = 100
+	MaxDevicePlatformRunes = 50
+)
+
+// Register upserts one device row for the account (ADR-030 phase 3:
+// POST /v1/devices/register, idempotent).
+//
+// Semantics (owner decisions 1-2, D3.4):
+//   - Fresh UUID: the row is created with accountID as owner and
+//     last_seen_at = now (the registration is the first "seen" signal).
+//   - Same account re-registers: name/platform/last_seen_at refresh AND the
+//     device's active tokens are ROTATED (revoked) - the same revocation SQL
+//     Revoke uses. Register issues NO new token (decision 2: only pairing
+//     approve issues tokens); already-revoked tokens stay revoked (D3.3 -
+//     revocation is the user's intent, no resurrection here).
+//   - Foreign account's UUID: errDeviceAccountConflict (fail-closed,
+//     decision 1 - no account transfer through the session endpoint;
+//     transfer requires re-pairing, D3.5/F2). The foreign row is never
+//     touched.
+//
+// Field validation (decision 4) runs BEFORE any DB work. The whole upsert is
+// ONE transaction; SELECT ... FOR UPDATE serializes concurrent re-registers
+// of an EXISTING device. For a concurrent FIRST registration the row does
+// not exist yet, so the primary key is the arbiter: the loser of the INSERT
+// race surfaces a unique-violation error (the only acceptable failure there;
+// the committed row is always one caller's consistent value pair).
+func (r *DeviceRegistry) Register(ctx context.Context, accountID uuid.UUID, in RegisterInput) error {
+	if nameRunes := utf8.RuneCountInString(in.Name); nameRunes < 1 || nameRunes > MaxDeviceNameRunes {
+		return errRegisterNameInvalid
+	}
+	if platformRunes := utf8.RuneCountInString(in.Platform); platformRunes < 1 || platformRunes > MaxDevicePlatformRunes {
+		return errRegisterPlatformInvalid
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	var owner uuid.UUID
+	err = tx.QueryRow(ctx, `
+		SELECT account_id FROM devices WHERE id = $1 FOR UPDATE`, in.DeviceID).
+		Scan(&owner)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// Fresh device: create it under this account.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO devices (id, account_id, name, platform, last_seen_at)
+			VALUES ($1, $2, $3, $4, now())`,
+			in.DeviceID, accountID, in.Name, in.Platform); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	case owner != accountID:
+		return errDeviceAccountConflict // fail-closed: no cross-account transfer
+	default:
+		// Owner re-registration: refresh the row and rotate the tokens
+		// (D3.4 clone protection). Idempotent: an already-revoked device
+		// matches zero active token rows.
+		if _, err := tx.Exec(ctx, `
+			UPDATE devices SET name = $2, platform = $3, last_seen_at = now()
+			WHERE id = $1`, in.DeviceID, in.Name, in.Platform); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE device_tokens SET status = 'revoked', revoked_at = $2
+			WHERE device_id = $1 AND status = 'active'`, in.DeviceID, time.Now().UTC()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // fireTokenWatchers runs and unregisters the watchers of the given token

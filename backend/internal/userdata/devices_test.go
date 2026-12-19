@@ -9,11 +9,13 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ---- device registry tests (task 4.8: list/revoke/self-revocation/watchers) ----
@@ -298,5 +300,349 @@ func TestDeviceRevokeKillsSessionsAndWS(t *testing.T) {
 	un2() // double-unregister is a no-op
 	if !lateFired.Load() {
 		t.Fatal("late WatchToken on a revoked token did not fire immediately")
+	}
+}
+
+// ---- ADR-030 phase 3: DeviceRegistry.Register (device registration) ----
+
+// cleanupDevice removes a devices row created by a Register call (Register
+// creates no tokens, so no token cleanup is needed).
+func cleanupDevice(t *testing.T, deviceID uuid.UUID) {
+	t.Helper()
+	t.Cleanup(func() {
+		mustExec(t, `DELETE FROM devices WHERE id = $1`, deviceID)
+	})
+}
+
+// A fresh UUID registers: the devices row is created with the session
+// account as owner and a non-null last_seen_at (the registration is the
+// first "seen" signal).
+func TestDeviceRegistryRegisterCreates(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID := newUUID()
+	cleanupDevice(t, deviceID)
+
+	err := ts.devices.Register(ctx, account, RegisterInput{
+		DeviceID: deviceID,
+		Name:     "Living Room TV",
+		Platform: "tizen",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	var (
+		owner    uuid.UUID
+		name     string
+		platform string
+		lastSeen *time.Time
+	)
+	if err := testPool.QueryRow(ctx,
+		`SELECT account_id, name, platform, last_seen_at FROM devices WHERE id = $1`,
+		deviceID).Scan(&owner, &name, &platform, &lastSeen); err != nil {
+		t.Fatalf("devices row: %v", err)
+	}
+	if owner != account {
+		t.Fatalf("owner = %v, want %v", owner, account)
+	}
+	if name != "Living Room TV" || platform != "tizen" {
+		t.Fatalf("row = %q/%q, want the registered name/platform", name, platform)
+	}
+	if lastSeen == nil {
+		t.Fatal("last_seen_at is NULL, want the registration timestamp")
+	}
+}
+
+// Re-registration by the SAME account is an idempotent UPDATE: one row,
+// name/platform refreshed and last_seen_at rewritten (a backdated
+// last_seen_at makes the refresh observable - the pairing tests' backdate
+// pattern).
+func TestDeviceRegistryRegisterIdempotentUpdate(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID := newUUID()
+	cleanupDevice(t, deviceID)
+
+	if err := ts.devices.Register(ctx, account, RegisterInput{
+		DeviceID: deviceID, Name: "TV One", Platform: "tizen",
+	}); err != nil {
+		t.Fatalf("first register: %v", err)
+	}
+	// Backdate last_seen_at so the second register's refresh is observable.
+	mustExec(t, `UPDATE devices SET last_seen_at = now() - interval '1 hour' WHERE id = $1`, deviceID)
+
+	if err := ts.devices.Register(ctx, account, RegisterInput{
+		DeviceID: deviceID, Name: "TV Two", Platform: "webos",
+	}); err != nil {
+		t.Fatalf("second register: %v", err)
+	}
+
+	var n int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM devices WHERE id = $1`, deviceID).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("rows = %d, want exactly 1 (idempotent upsert)", n)
+	}
+	var (
+		name     string
+		platform string
+		lastSeen *time.Time
+	)
+	if err := testPool.QueryRow(ctx,
+		`SELECT name, platform, last_seen_at FROM devices WHERE id = $1`, deviceID).
+		Scan(&name, &platform, &lastSeen); err != nil {
+		t.Fatalf("devices row: %v", err)
+	}
+	if name != "TV Two" || platform != "webos" {
+		t.Fatalf("row = %q/%q, want the second register's values", name, platform)
+	}
+	if lastSeen == nil || lastSeen.Before(time.Now().Add(-time.Minute)) {
+		t.Fatalf("last_seen_at = %v, want refreshed to now (the backdated value must be gone)", lastSeen)
+	}
+}
+
+// D3.4 rotation: re-registration revokes the device's ACTIVE tokens - the
+// old plaintext no longer verifies. Register issues no new token (decision
+// 2: only pairing approve issues), so the token count stays at the seeded one.
+func TestDeviceRegistryRegisterRotatesTokens(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID, plain := seedDeviceWithToken(t, account, "TV One", "tizen", nil)
+
+	if err := ts.devices.Register(ctx, account, RegisterInput{
+		DeviceID: deviceID, Name: "TV One (re-registered)", Platform: "tizen",
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	var status string
+	var revokedAt *time.Time
+	if err := testPool.QueryRow(ctx,
+		`SELECT status, revoked_at FROM device_tokens WHERE device_id = $1`, deviceID).
+		Scan(&status, &revokedAt); err != nil {
+		t.Fatalf("token row: %v", err)
+	}
+	if status != "revoked" || revokedAt == nil {
+		t.Fatalf("token = %q/%v, want revoked with revoked_at (D3.4 rotation)", status, revokedAt)
+	}
+	// The rotated token no longer authenticates.
+	if _, err := ts.devices.VerifyToken(ctx, plain); !errors.Is(err, errDeviceTokenInvalid) {
+		t.Fatalf("VerifyToken after rotation = %v, want errDeviceTokenInvalid", err)
+	}
+	// No new token was created by the register.
+	var n int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM device_tokens WHERE device_id = $1`, deviceID).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("tokens = %d, want 1 (register revokes, never issues)", n)
+	}
+}
+
+// Review Focus 6: a revoked device re-registers - the row updates but the
+// tokens STAY revoked (revocation is the user's intent, D3.3; no token
+// resurrection through the session endpoint) and no new token appears.
+func TestDeviceRegistryRegisterRevokedStaysRevoked(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID, plain := seedDeviceWithToken(t, account, "TV One", "tizen", nil)
+
+	if err := ts.devices.Revoke(ctx, account, deviceID, nil); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	var before int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM device_tokens WHERE device_id = $1`, deviceID).Scan(&before); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+
+	if err := ts.devices.Register(ctx, account, RegisterInput{
+		DeviceID: deviceID, Name: "TV Two", Platform: "webos",
+	}); err != nil {
+		t.Fatalf("register after revoke: %v", err)
+	}
+
+	var status string
+	var revokedAt *time.Time
+	if err := testPool.QueryRow(ctx,
+		`SELECT status, revoked_at FROM device_tokens WHERE device_id = $1`, deviceID).
+		Scan(&status, &revokedAt); err != nil {
+		t.Fatalf("token row: %v", err)
+	}
+	if status != "revoked" || revokedAt == nil {
+		t.Fatalf("token = %q/%v after re-register, want still revoked", status, revokedAt)
+	}
+	var after int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM device_tokens WHERE device_id = $1`, deviceID).Scan(&after); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if after != before {
+		t.Fatalf("tokens = %d after register, want %d (no new token, no resurrection)", after, before)
+	}
+	// The old token still does not authenticate.
+	if _, err := ts.devices.VerifyToken(ctx, plain); !errors.Is(err, errDeviceTokenInvalid) {
+		t.Fatalf("VerifyToken after re-register = %v, want errDeviceTokenInvalid", err)
+	}
+	// The devices row itself was refreshed.
+	var name string
+	if err := testPool.QueryRow(ctx,
+		`SELECT name FROM devices WHERE id = $1`, deviceID).Scan(&name); err != nil {
+		t.Fatalf("devices row: %v", err)
+	}
+	if name != "TV Two" {
+		t.Fatalf("name = %q, want the re-register value (the row updates even when tokens stay revoked)", name)
+	}
+}
+
+// Review Focus 2 / decision 1 (fail-closed): a UUID owned by ANOTHER account
+// cannot be re-registered through a session - the conflict sentinel, and the
+// foreign row stays untouched (no transfer through the session endpoint;
+// transfer requires re-pairing, D3.5/F2).
+func TestDeviceRegistryRegisterCrossAccountConflict(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	accountA := newUUID()
+	accountB := newUUID()
+	deviceID := seedDevice(t, accountA, "Family TV", "tizen", nil)
+
+	err := ts.devices.Register(ctx, accountB, RegisterInput{
+		DeviceID: deviceID, Name: "Hijacked", Platform: "webos",
+	})
+	if !errors.Is(err, errDeviceAccountConflict) {
+		t.Fatalf("cross-account register = %v, want errDeviceAccountConflict", err)
+	}
+
+	// Account A's row is unchanged: owner, name and platform all intact.
+	var (
+		owner    uuid.UUID
+		name     string
+		platform string
+	)
+	if err := testPool.QueryRow(ctx,
+		`SELECT account_id, name, platform FROM devices WHERE id = $1`, deviceID).
+		Scan(&owner, &name, &platform); err != nil {
+		t.Fatalf("devices row: %v", err)
+	}
+	if owner != accountA || name != "Family TV" || platform != "tizen" {
+		t.Fatalf("row = %v/%q/%q, want account A's original values untouched", owner, name, platform)
+	}
+}
+
+// Decision 4 field limits (RUNES, not bytes): name 1..100, platform 1..50.
+// Violations are rejected BEFORE any DB work (sentinels; task 2 maps them to
+// 400 invalid_name / invalid_platform).
+func TestDeviceRegistryRegisterValidation(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+
+	for _, tc := range []struct {
+		name    string
+		in      RegisterInput
+		wantErr error
+	}{
+		{"empty name", RegisterInput{DeviceID: newUUID(), Name: "", Platform: "tizen"}, errRegisterNameInvalid},
+		{"name over 100 runes", RegisterInput{DeviceID: newUUID(), Name: strings.Repeat("я", 101), Platform: "tizen"}, errRegisterNameInvalid},
+		{"empty platform", RegisterInput{DeviceID: newUUID(), Name: "TV", Platform: ""}, errRegisterPlatformInvalid},
+		{"platform over 50 runes", RegisterInput{DeviceID: newUUID(), Name: "TV", Platform: strings.Repeat("я", 51)}, errRegisterPlatformInvalid},
+		// Boundaries are VALID; multibyte runes count as one each (a
+		// byte-counting implementation would reject the 60-rune name below).
+		{"name at 100 runes", RegisterInput{DeviceID: newUUID(), Name: strings.Repeat("я", 100), Platform: "tizen"}, nil},
+		{"platform at 50 runes", RegisterInput{DeviceID: newUUID(), Name: "TV", Platform: strings.Repeat("я", 50)}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ts.devices.Register(ctx, account, tc.in)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("register = %v, want nil", err)
+				}
+				cleanupDevice(t, tc.in.DeviceID)
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("register = %v, want %v", err, tc.wantErr)
+			}
+			// Rejected inputs never reach the DB.
+			var n int
+			if err := testPool.QueryRow(ctx,
+				`SELECT count(*) FROM devices WHERE id = $1`, tc.in.DeviceID).Scan(&n); err != nil {
+				t.Fatalf("count: %v", err)
+			}
+			if n != 0 {
+				t.Fatalf("devices rows = %d for a rejected register, want 0", n)
+			}
+		})
+	}
+}
+
+// Review Focus 8: two concurrent registers of the SAME fresh UUID converge
+// on one row. FOR UPDATE serializes re-registers of an EXISTING row; for a
+// concurrent FIRST registration the row does not exist yet, so the primary
+// key is the arbiter - the loser of the INSERT race may surface a
+// unique-violation error, which is the only acceptable failure. The
+// committed row is always one caller's consistent (name, platform) pair.
+func TestDeviceRegistryRegisterConcurrentSameUUID(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID := newUUID()
+	cleanupDevice(t, deviceID)
+
+	names := [2]string{"TV Alpha", "TV Beta"}
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = ts.devices.Register(ctx, account, RegisterInput{
+				DeviceID: deviceID, Name: names[i], Platform: "tizen",
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			t.Fatalf("concurrent register %d = %v, want nil or a unique-violation (23505)", i, err)
+		}
+	}
+
+	var n int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM devices WHERE id = $1`, deviceID).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("rows = %d, want exactly 1 (concurrent registers converge)", n)
+	}
+	var (
+		owner    uuid.UUID
+		name     string
+		platform string
+	)
+	if err := testPool.QueryRow(ctx,
+		`SELECT account_id, name, platform FROM devices WHERE id = $1`, deviceID).
+		Scan(&owner, &name, &platform); err != nil {
+		t.Fatalf("devices row: %v", err)
+	}
+	if owner != account {
+		t.Fatalf("owner = %v, want %v", owner, account)
+	}
+	if (name != names[0] || platform != "tizen") && (name != names[1] || platform != "tizen") {
+		t.Fatalf("row = %q/%q, want exactly one caller's name (consistent state)", name, platform)
 	}
 }
