@@ -39,6 +39,23 @@ type PushRequest struct {
 	// encoding/json never populates it, so a wire body cannot smuggle a
 	// scope in (the account always comes from the authenticated principal).
 	deviceScope *pushScope
+
+	// clientVersion carries the push request's X-Client-Version header
+	// (ADR-030 phase 3, D5.2/F4): the client's self-declared app version
+	// that gates the deviceId verification. Unexported on purpose:
+	// encoding/json never populates it - only the handler sets it from the
+	// header - so a wire body cannot smuggle a version into the gate. Empty
+	// means the client declared no version (legacy: the gate stays off for
+	// it).
+	clientVersion string
+	// principalDeviceID is the device a device-token principal authenticates
+	// with (the token's own device); the handler sets it for device-token
+	// principals, it stays nil for user sessions and for every direct
+	// Service.Push caller. Under an active verification gate the body's
+	// deviceId must equal it (owner decision 3: attribution + consent rule
+	// 15). Unexported for the same reason as clientVersion: never taken
+	// from the wire body.
+	principalDeviceID *uuid.UUID
 }
 
 // pushScope is the device-token binding a push runs under. ProfileID is
@@ -196,6 +213,15 @@ const (
 	// surfaces "profile deleted - re-pairing required"). Session and unbound
 	// devices are unaffected (D5); reads are unaffected (D4).
 	CodeDeviceProfileNotLive = "DEVICE_PROFILE_NOT_LIVE"
+	// ADR-030 phase 3 (D5.2/F4): under an ACTIVE verification gate, a push
+	// whose deviceId is not a registered device of the actor's account - or,
+	// for a device-token principal, whose body deviceId is not the token's own
+	// device (owner decision 3) - holds the WHOLE batch under this code. Like
+	// the consent/staleEpoch holds above, the op is NOT discarded: the client
+	// keeps it in the outbox and retries after registering the device (D7.4:
+	// an unparseable/empty deviceId fails closed as unknown). Sessions and
+	// ungated (legacy) clients are unaffected.
+	CodeDeviceUnknown = "DEVICE_UNKNOWN"
 )
 
 var (
@@ -241,6 +267,11 @@ func (e *PostCommitAuditError) Unwrap() error { return e.Err }
 type Service struct {
 	pool    *pgxpool.Pool
 	auditor DeletionAuditor
+	// deviceVerifyMinVersion is the minimum client version subject to push
+	// deviceId verification (ADR-030 phase 3, D5.2/F4). Empty (default) =
+	// the gate is OFF: every client keeps the legacy behavior (no
+	// verification). Dark launch: no client sends X-Client-Version yet.
+	deviceVerifyMinVersion string
 }
 
 // NewService builds the sync service over a pgx pool.
@@ -258,6 +289,13 @@ func NewService(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
 // account / entity / seq / timestamp ONLY - never personal data (privacy
 // rule).
 func (s *Service) SetDeletionAuditor(a DeletionAuditor) { s.auditor = a }
+
+// SetDeviceVerifyMinVersion installs the minimum client version subject to
+// push deviceId verification (ADR-030 phase 3, D5.2/F4): a push is
+// verified only when it declares X-Client-Version >= v (versionAtLeast).
+// Empty (the default) disables verification entirely - legacy behavior for
+// every client. Called at production wiring; tests call it directly.
+func (s *Service) SetDeviceVerifyMinVersion(v string) { s.deviceVerifyMinVersion = v }
 
 // ---- entity registry: wire entity <-> typed table mapping ----
 
@@ -886,6 +924,31 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 		return PushResponse{}, err
 	}
 
+	// ADR-030 phase 3 (D5.2/F4): push deviceId verification. The gate is
+	// ACTIVE only when a minimum version is configured AND the request
+	// declares a version at or above it (dark launch: clients that do not
+	// send X-Client-Version keep the legacy behavior). Under an active gate
+	// the push's deviceId must be a registered device of the actor's
+	// account; a device-token principal must ALSO push under its own
+	// token's device (owner decision 3). An unknown/malformed/mismatched
+	// deviceId holds EVERY op of the batch with DEVICE_UNKNOWN: nothing
+	// commits and the response renders the account's CURRENT cursor/
+	// generation exactly like the other non-committing outcomes - the
+	// client keeps the ops in its outbox and retries after registering the
+	// device (hold semantics, ADR-030 F4). Identity is checked before the
+	// sync-state gates below: a push from an unknown device has no
+	// authority over the account's state at all. Read inside the lock: one
+	// consistent read point, like every other gate.
+	if s.deviceVerifyMinVersion != "" && versionAtLeast(req.clientVersion, s.deviceVerifyMinVersion) {
+		unknown, err := pushDeviceUnknown(ctx, tx, accountID, req)
+		if err != nil {
+			return PushResponse{}, err
+		}
+		if unknown {
+			return deviceUnknownHold(ctx, tx, accountID, req.Ops)
+		}
+	}
+
 	// Rule 6: a push whose cursor is below retained_seq sits behind purged
 	// revisions - the client can never reconcile them by pulling, so the
 	// WHOLE batch is rejected with the full-resync signal instead of being
@@ -1007,6 +1070,99 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 		}
 	}
 	return PushResponse{Results: results, Cursor: cursor, Generation: committedGen}, nil
+}
+
+// ---- Push deviceId verification (ADR-030 phase 3, D5/D7.4) ----
+
+// pushDeviceUnknown reports whether a gated push's deviceId must be held:
+// the body's deviceId must parse as a UUID (D7.4: malformed/empty fails
+// closed as unknown - never a 500), a device-token principal must push
+// under its OWN token's device (owner decision 3: attribution + consent
+// rule 15 - a mismatch holds even when the claimed device is registered),
+// and the device must be a row of the actor's account (id + account_id: a
+// device UUID is not a credential, D7.2 - account ownership decides).
+func pushDeviceUnknown(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, req PushRequest) (bool, error) {
+	bodyDevice, err := uuid.Parse(req.DeviceID)
+	if err != nil {
+		return true, nil // malformed/empty deviceId: unknown (fail closed, D7.4)
+	}
+	if req.principalDeviceID != nil && bodyDevice != *req.principalDeviceID {
+		return true, nil // device token claiming another device (owner decision 3)
+	}
+	var one int
+	err = tx.QueryRow(ctx,
+		`SELECT 1 FROM devices WHERE id = $1 AND account_id = $2`,
+		bodyDevice, accountID).Scan(&one)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return true, nil // not a device of this account
+	case err != nil:
+		return false, err
+	}
+	return false, nil
+}
+
+// deviceUnknownHold renders the DEVICE_UNKNOWN hold for a whole batch:
+// every op comes back rejected with CodeDeviceUnknown and no seq, and
+// nothing commits - the transaction wrote nothing, so the account's
+// CURRENT last_seq/wipe_generation are rendered exactly like the other
+// non-committing outcomes (the per-op rejection paths in commitOp). The
+// client keeps the ops in its outbox and retries after registering the
+// device (ADR-030 F4: no silent drop).
+func deviceUnknownHold(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, ops []PushOp) (PushResponse, error) {
+	results := make([]PushResultItem, 0, len(ops))
+	for _, op := range ops {
+		results = append(results, rejected(op.OpID, CodeDeviceUnknown))
+	}
+	var cursor, generation int64
+	_ = tx.QueryRow(ctx, `SELECT last_seq, wipe_generation FROM sync_seq WHERE account_id = $1`, accountID).Scan(&cursor, &generation)
+	if err := tx.Commit(ctx); err != nil {
+		return PushResponse{}, err
+	}
+	return PushResponse{Results: results, Cursor: cursor, Generation: generation}, nil
+}
+
+// versionAtLeast reports whether client >= min under the server's own
+// semver comparison (major.minor.patch, non-negative integers; own helper
+// per ADR-030 phase 3 - no external dependency). An empty or malformed
+// client version yields false: an unknown client never activates the gate
+// (legacy behavior). An empty or malformed minimum also yields false: a
+// misconfigured rollout knob disables verification instead of blocking
+// every client (fail-safe for the dark-launch gate).
+func versionAtLeast(client, min string) bool {
+	cv, ok := parseVersion(client)
+	if !ok {
+		return false
+	}
+	mv, ok := parseVersion(min)
+	if !ok {
+		return false
+	}
+	for i := range cv {
+		if cv[i] != mv[i] {
+			return cv[i] > mv[i]
+		}
+	}
+	return true
+}
+
+// parseVersion splits a dotted version into exactly three non-empty
+// decimal parts (major.minor.patch). Anything else - a two-part version, a
+// pre-release suffix, a sign, an overflow - is malformed.
+func parseVersion(v string) ([3]uint64, bool) {
+	var out [3]uint64
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return out, false
+	}
+	for i, p := range parts {
+		n, err := strconv.ParseUint(p, 10, 64)
+		if err != nil {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
 }
 
 // rowState is the current server state of one entity key: what commitOp

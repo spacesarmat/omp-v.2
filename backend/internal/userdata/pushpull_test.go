@@ -1,9 +1,11 @@
 package userdata
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -1917,5 +1919,371 @@ func TestServiceCurrentSeq(t *testing.T) {
 	}
 	if got != pushResp.Cursor || got <= 0 {
 		t.Fatalf("CurrentSeq after push = %d, want push cursor %d (> 0)", got, pushResp.Cursor)
+	}
+}
+
+// ---- ADR-030 phase 3 (task 3): push deviceId verification ----
+//
+// The verification gate is version-gated (D5.2/F4): ACTIVE only when the
+// Service carries a minimum version AND the push declares X-Client-Version
+// >= it. Dark launch: no client sends the header yet, so the gate is off by
+// default and every existing push test stays green untouched. Under an
+// active gate an unregistered/malformed deviceId - or a device-token
+// principal pushing under someone else's deviceId (owner decision 3) -
+// holds EVERY op of the batch with DEVICE_UNKNOWN: nothing commits, the
+// response renders the current cursor/generation, and the client keeps the
+// ops in its outbox (hold semantics, ADR-030 F4).
+
+func TestVersionAtLeast(t *testing.T) {
+	for _, tc := range []struct {
+		client string
+		min    string
+		want   bool
+	}{
+		{"1.0.0", "1.0.0", true},
+		{"1.2.0", "1.1.9", true},
+		{"1.1.0", "1.2.0", false},
+		{"", "1.0.0", false},
+		{"abc", "1.0.0", false},
+		{"1.0.0", "", false},
+	} {
+		if got := versionAtLeast(tc.client, tc.min); got != tc.want {
+			t.Errorf("versionAtLeast(%q, %q) = %v, want %v", tc.client, tc.min, got, tc.want)
+		}
+	}
+}
+
+// TestPushDeviceVerifyGateDisabledByDefault: the gate is OFF unless
+// SetDeviceVerifyMinVersion was called - an unregistered OR empty deviceId
+// pushes as before (legacy; Review Focus 3). This is the dark-launch
+// invariant every existing push test relies on.
+func TestPushDeviceVerifyGateDisabledByDefault(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t) // no SetDeviceVerifyMinVersion: gate OFF
+	account := newUUID()
+	profile := newUUID()
+
+	// Unregistered deviceId: applied (legacy).
+	op1 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 41), 41, 1700000000)
+	resp1, err := svc.Push(ctx, account, PushRequest{
+		DeviceID: newUUID().String(),
+		Ops:      []PushOp{op1},
+	})
+	if err != nil {
+		t.Fatalf("legacy unregistered push: %v", err)
+	}
+	if len(resp1.Results) != 1 || resp1.Results[0].Status != "applied" {
+		t.Fatalf("legacy unregistered result = %+v, want applied", resp1.Results)
+	}
+
+	// Empty deviceId: applied too (legacy).
+	op2 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 42), 42, 1700000001)
+	resp2, err := svc.Push(ctx, account, PushRequest{
+		DeviceID: "",
+		Cursor:   resp1.Cursor,
+		Ops:      []PushOp{op2},
+	})
+	if err != nil {
+		t.Fatalf("legacy empty-deviceId push: %v", err)
+	}
+	if len(resp2.Results) != 1 || resp2.Results[0].Status != "applied" {
+		t.Fatalf("legacy empty-deviceId result = %+v, want applied", resp2.Results)
+	}
+}
+
+// TestPushDeviceVerifyUnknownDeviceHoldsAllOps: under an active gate a push
+// from an UNREGISTERED deviceId holds every op with DEVICE_UNKNOWN;
+// sync_ops does not grow, the response carries the CURRENT cursor/
+// generation, and no data row is written (Review Focus 4).
+func TestPushDeviceVerifyUnknownDeviceHoldsAllOps(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	svc.SetDeviceVerifyMinVersion("1.0.0")
+	account := newUUID()
+	profile := newUUID()
+	key := watchlistKey(profile, 51)
+
+	// Baseline: one applied op pins the account's current cursor/seq and
+	// gives sync_ops one cached row to compare against.
+	base := mkWatchlistOp(uuid.NewString(), key, 51, 1700000000)
+	respBase, err := svc.Push(ctx, account, PushRequest{Ops: []PushOp{base}})
+	if err != nil {
+		t.Fatalf("baseline push: %v", err)
+	}
+	if len(respBase.Results) != 1 || respBase.Results[0].Status != "applied" {
+		t.Fatalf("baseline result = %+v, want applied", respBase.Results)
+	}
+	cursorBefore := respBase.Cursor
+	var opsBefore int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM sync_ops WHERE account_id = $1`, account).Scan(&opsBefore); err != nil {
+		t.Fatal(err)
+	}
+	if opsBefore != 1 {
+		t.Fatalf("sync_ops rows before hold = %d, want 1 (the baseline op)", opsBefore)
+	}
+
+	// The gated push from an unregistered device: TWO ops, both held.
+	held1 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 52), 52, 1700000001)
+	held2 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 53), 53, 1700000002)
+	resp, err := svc.Push(ctx, account, PushRequest{
+		DeviceID:      newUUID().String(),
+		clientVersion: "1.0.0",
+		Cursor:        cursorBefore,
+		Ops:           []PushOp{held1, held2},
+	})
+	if err != nil {
+		t.Fatalf("hold push must answer, not error: %v", err)
+	}
+	if len(resp.Results) != 2 {
+		t.Fatalf("hold results = %+v, want exactly 2", resp.Results)
+	}
+	for i, want := range []string{held1.OpID, held2.OpID} {
+		r := resp.Results[i]
+		if r.OpID != want || r.Status != "rejected" || r.Code != CodeDeviceUnknown {
+			t.Fatalf("held result %d = %+v, want rejected %s for op %s", i, r, CodeDeviceUnknown, want)
+		}
+		if r.Seq != 0 {
+			t.Fatalf("held result %d carries seq %d, want none", i, r.Seq)
+		}
+	}
+	// Review Focus 4: nothing committed - the response renders the CURRENT
+	// cursor/generation and no row was written.
+	if resp.Cursor != cursorBefore {
+		t.Fatalf("hold cursor = %d, want the current %d (nothing committed)", resp.Cursor, cursorBefore)
+	}
+	if resp.Generation != respBase.Generation {
+		t.Fatalf("hold generation = %d, want the current %d", resp.Generation, respBase.Generation)
+	}
+	var opsAfter int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM sync_ops WHERE account_id = $1`, account).Scan(&opsAfter); err != nil {
+		t.Fatal(err)
+	}
+	if opsAfter != opsBefore {
+		t.Fatalf("sync_ops rows after hold = %d, want %d (held ops must not be cached)", opsAfter, opsBefore)
+	}
+	var wlRows int
+	if err := testPool.QueryRow(ctx,
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1`, account).Scan(&wlRows); err != nil {
+		t.Fatal(err)
+	}
+	if wlRows != 1 {
+		t.Fatalf("watchlist rows after hold = %d, want 1 (only the baseline op)", wlRows)
+	}
+}
+
+// TestPushDeviceVerifyRegisteredDeviceApplies: the same gate, but the
+// deviceId IS a registered device of the account: the ops apply and get a
+// seq (the register-then-sync happy path).
+func TestPushDeviceVerifyRegisteredDeviceApplies(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	svc.SetDeviceVerifyMinVersion("1.0.0")
+	account := newUUID()
+	profile := newUUID()
+	deviceID := seedDevice(t, account, "Phone", "android", nil)
+
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 61), 61, 1700000000)
+	resp, err := svc.Push(ctx, account, PushRequest{
+		DeviceID:      deviceID.String(),
+		clientVersion: "2.0.0", // above the minimum: gate active, device registered
+		Ops:           []PushOp{op},
+	})
+	if err != nil {
+		t.Fatalf("registered push: %v", err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].Status != "applied" || resp.Results[0].Seq != 1 {
+		t.Fatalf("registered result = %+v, want applied seq 1", resp.Results)
+	}
+}
+
+// TestPushDeviceVerifyLegacyClientsNotVerified: with the threshold set, a
+// client that sends NO version or an OLD one keeps the legacy behavior -
+// even an unregistered deviceId is accepted (D5.2 clients-first; Review
+// Focus 3).
+func TestPushDeviceVerifyLegacyClientsNotVerified(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	svc.SetDeviceVerifyMinVersion("1.0.0")
+	account := newUUID()
+	profile := newUUID()
+
+	// No header at all (empty clientVersion): legacy.
+	op1 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 71), 71, 1700000000)
+	resp1, err := svc.Push(ctx, account, PushRequest{
+		DeviceID:      newUUID().String(),
+		clientVersion: "",
+		Ops:           []PushOp{op1},
+	})
+	if err != nil {
+		t.Fatalf("no-version push: %v", err)
+	}
+	if len(resp1.Results) != 1 || resp1.Results[0].Status != "applied" {
+		t.Fatalf("no-version result = %+v, want applied (legacy)", resp1.Results)
+	}
+
+	// Old client below the threshold: legacy too.
+	op2 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 72), 72, 1700000001)
+	resp2, err := svc.Push(ctx, account, PushRequest{
+		DeviceID:      newUUID().String(),
+		clientVersion: "0.9.0",
+		Cursor:        resp1.Cursor,
+		Ops:           []PushOp{op2},
+	})
+	if err != nil {
+		t.Fatalf("old-version push: %v", err)
+	}
+	if len(resp2.Results) != 1 || resp2.Results[0].Status != "applied" {
+		t.Fatalf("old-version result = %+v, want applied (legacy)", resp2.Results)
+	}
+}
+
+// TestPushDeviceVerifyMalformedDeviceIDHolds: under an active gate a
+// malformed (or empty) deviceId fails closed as unknown - DEVICE_UNKNOWN
+// hold, never a 500 (D7.4; Review Focus 7).
+func TestPushDeviceVerifyMalformedDeviceIDHolds(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	svc.SetDeviceVerifyMinVersion("1.0.0")
+	account := newUUID()
+	profile := newUUID()
+
+	for _, deviceID := range []string{"not-a-uuid", ""} {
+		op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 81), 81, 1700000000)
+		resp, err := svc.Push(ctx, account, PushRequest{
+			DeviceID:      deviceID,
+			clientVersion: "1.0.0",
+			Ops:           []PushOp{op},
+		})
+		if err != nil {
+			t.Fatalf("deviceId %q: hold push must answer, not error: %v", deviceID, err)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].Status != "rejected" || resp.Results[0].Code != CodeDeviceUnknown {
+			t.Fatalf("deviceId %q result = %+v, want rejected %s (fail closed)", deviceID, resp.Results, CodeDeviceUnknown)
+		}
+	}
+}
+
+// TestPushDeviceVerifyDeviceTokenMismatchHolds: owner decision 3 - a
+// device-token principal must push under its OWN token's device. A body
+// deviceId that differs from the token's device holds with DEVICE_UNKNOWN
+// even when it IS a registered device of the same account (attribution D5 +
+// consent rule 15; Review Focus 5). The matching push applies.
+func TestPushDeviceVerifyDeviceTokenMismatchHolds(t *testing.T) {
+	ctx := context.Background()
+	svc := newSvc(t)
+	svc.SetDeviceVerifyMinVersion("1.0.0")
+	account := newUUID()
+	profile := newUUID()
+	// Both devices registered - the mismatch is about WHICH device the
+	// token belongs to, not about registration.
+	tokenDevice := seedDevice(t, account, "TV One", "tizen", nil)
+	bodyDevice := seedDevice(t, account, "Phone", "android", nil)
+
+	// Mismatch: the token belongs to tokenDevice, the body claims bodyDevice.
+	mismatch := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 91), 91, 1700000000)
+	resp1, err := svc.Push(ctx, account, PushRequest{
+		DeviceID:          bodyDevice.String(),
+		clientVersion:     "1.0.0",
+		principalDeviceID: &tokenDevice,
+		Ops:               []PushOp{mismatch},
+	})
+	if err != nil {
+		t.Fatalf("mismatch push must answer, not error: %v", err)
+	}
+	if len(resp1.Results) != 1 || resp1.Results[0].Status != "rejected" || resp1.Results[0].Code != CodeDeviceUnknown {
+		t.Fatalf("mismatch result = %+v, want rejected %s", resp1.Results, CodeDeviceUnknown)
+	}
+
+	// Match: the body declares the token's own device - applied.
+	match := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 92), 92, 1700000001)
+	resp2, err := svc.Push(ctx, account, PushRequest{
+		DeviceID:          tokenDevice.String(),
+		clientVersion:     "1.0.0",
+		principalDeviceID: &tokenDevice,
+		Cursor:            resp1.Cursor,
+		Ops:               []PushOp{match},
+	})
+	if err != nil {
+		t.Fatalf("match push: %v", err)
+	}
+	if len(resp2.Results) != 1 || resp2.Results[0].Status != "applied" {
+		t.Fatalf("match result = %+v, want applied", resp2.Results)
+	}
+}
+
+// postPushWithClientVersion posts a push body carrying an explicit
+// X-Client-Version header (the push version-gate contract, ADR-030 phase
+// 3). An empty clientVersion sends NO header - the legacy-client shape.
+func postPushWithClientVersion(t *testing.T, ts *testServer, token, clientVersion string, body any) *http.Response {
+	t.Helper()
+	buf, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal body: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, ts.srv.URL+"/v1/sync/push", bytes.NewReader(buf))
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	if clientVersion != "" {
+		req.Header.Set(clientVersionHeader, clientVersion)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	return resp
+}
+
+// TestHandlePushReadsClientVersionHeader: the handler integration - the
+// X-Client-Version header actually reaches the gated Service. Without the
+// header the push stays legacy (unregistered deviceId applied); with a
+// header at/above the minimum the same push is held with DEVICE_UNKNOWN.
+func TestHandlePushReadsClientVersionHeader(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	ts.svc.SetDeviceVerifyMinVersion("1.0.0")
+	account := newUUID()
+	session := ts.token(t, account)
+	profile := newUUID()
+
+	// No header: legacy - the unregistered deviceId applies.
+	op1 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 101), 101, 1700000000)
+	resp1 := ts.post(t, "/v1/sync/push", session, map[string]any{
+		"deviceId": newUUID().String(),
+		"ops":      []PushOp{op1},
+	})
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("no-header push status = %d (body: %s)", resp1.StatusCode, readRespBody(t, resp1))
+	}
+	var body1 PushResponse
+	if err := json.Unmarshal([]byte(readRespBody(t, resp1)), &body1); err != nil {
+		t.Fatalf("decode no-header push: %v", err)
+	}
+	if len(body1.Results) != 1 || body1.Results[0].Status != "applied" {
+		t.Fatalf("no-header result = %+v, want applied (legacy)", body1.Results)
+	}
+
+	// With the header: the gate activates - the same unregistered deviceId
+	// is held, per-op, with the CURRENT cursor/generation rendered.
+	op2 := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 102), 102, 1700000001)
+	resp2 := postPushWithClientVersion(t, ts, session, "1.0.0", map[string]any{
+		"deviceId": newUUID().String(),
+		"ops":      []PushOp{op2},
+	})
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("gated push status = %d (body: %s), want 200 with per-op holds", resp2.StatusCode, readRespBody(t, resp2))
+	}
+	var body2 PushResponse
+	if err := json.Unmarshal([]byte(readRespBody(t, resp2)), &body2); err != nil {
+		t.Fatalf("decode gated push: %v", err)
+	}
+	if len(body2.Results) != 1 || body2.Results[0].Status != "rejected" || body2.Results[0].Code != CodeDeviceUnknown {
+		t.Fatalf("gated result = %+v, want rejected %s", body2.Results, CodeDeviceUnknown)
+	}
+	if body2.Cursor != body1.Cursor {
+		t.Fatalf("gated cursor = %d, want the current %d (nothing committed)", body2.Cursor, body1.Cursor)
 	}
 }

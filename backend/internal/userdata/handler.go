@@ -493,6 +493,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.Serv
 
 const bearerPrefix = "Bearer "
 
+// clientVersionHeader carries the client's self-declared app version on
+// push requests (ADR-030 phase 3, D5.2/F4): it gates the deviceId
+// verification in Service.Push. Absent or old = legacy behavior (the gate
+// stays off for that client - dark launch).
+const clientVersionHeader = "X-Client-Version"
+
 // auth resolves the request's bearer token to an account. It also returns
 // the token itself: /v1/events needs it to watch session revocation.
 // SESSION-ONLY: surfaces outside the device-token sync subset (privacy wipe,
@@ -1071,7 +1077,16 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	// nil (full account scope); the binding is NEVER taken from the body.
 	if principal.Kind == authKindDevice {
 		req.deviceScope = &pushScope{profileID: principal.ProfileID}
+		// Owner decision 3 (ADR-030 phase 3): a device-token principal must
+		// push under its OWN token's device. Threaded as an unexported field
+		// (never from the body); Service.Push enforces it under an active
+		// verification gate.
+		req.principalDeviceID = &principal.DeviceID
 	}
+	// ADR-030 phase 3 (D5.2/F4): the client's self-declared version gates
+	// the deviceId verification. Unexported field: the wire body cannot
+	// smuggle a version in (see PushRequest.clientVersion).
+	req.clientVersion = r.Header.Get(clientVersionHeader)
 	resp, err := h.svc.Push(r.Context(), accountID, *req)
 	if err != nil {
 		// A post-commit audit failure carries the COMMITTED result (typed
