@@ -963,8 +963,10 @@ type registerRequest struct {
 // Wire codes (decision 5): 400 invalid_body / invalid_device_id /
 // invalid_name / invalid_platform; 403 forbidden; 409 device_account_conflict
 // (fail-closed, decision 1 - transfer only via re-pairing); 429 rate_limited
-// + Retry-After. Only the registry sentinels are mapped: driver errors never
-// escape Register (it absorbs the 23505 race) and land on the generic 500.
+// + Retry-After. Only the registry sentinels are mapped: Register absorbs
+// the common 23505 race with a bounded retry, and any driver error that
+// still escapes lands on the generic 500 (the client retries and
+// converges).
 // The handler issues no token and does not fire watchers - Register owns
 // both (D3.4 rotation fires the token watchers post-commit).
 func (h *Handler) handleDeviceRegister(w http.ResponseWriter, r *http.Request) {
