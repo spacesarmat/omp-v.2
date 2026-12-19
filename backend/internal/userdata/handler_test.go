@@ -1309,6 +1309,36 @@ func TestHandleDeviceRegisterInvalidBody(t *testing.T) {
 	}
 }
 
+// A register wire body over the 4 KiB cap fails in Decode with
+// *http.MaxBytesError: the handler must answer 413 body_too_large, not
+// 400 invalid_body - the SIZE cap trips BEFORE the rune-count field
+// validation (a 5000-char name would otherwise answer 400 invalid_name),
+// the same size-before-parse discipline as the approve body (Greptile
+// PR #43). No devices row is created.
+func TestHandleDeviceRegisterBodyTooLarge(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID := newUUID()
+	cleanupDevice(t, deviceID)
+
+	resp := ts.post(t, "/v1/devices/register", ts.token(t, account), map[string]any{
+		"deviceId": deviceID.String(),
+		"name":     strings.Repeat("a", 5000),
+		"platform": "tizen",
+	})
+	assertRegisterError(t, resp, http.StatusRequestEntityTooLarge, "body_too_large")
+
+	// The cap rejects before any DB work: no row for the body's UUID.
+	var rows int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM devices WHERE id = $1`, deviceID).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("devices rows = %d, want 0 (an over-cap body must not register)", rows)
+	}
+}
+
 // Over-limit name/platform answer the decision-5 wire codes (the registry
 // sentinels errRegisterNameInvalid / errRegisterPlatformInvalid mapped by
 // the handler); rejected inputs never reach the DB.

@@ -249,10 +249,12 @@ const (
 // of an EXISTING device. For a concurrent FIRST registration the row does
 // not exist yet, so the INSERT race loser would surface a unique violation
 // (23505): Register absorbs it with a bounded retry - the retry sees the
-// winner's committed row and takes the locked UPDATE path. The contract
-// stays success|sentinel (no driver-internal error escapes to task 2's
-// wire-code mapping), and the committed row is always one caller's
-// consistent value pair.
+// winner's committed row and takes the locked UPDATE path. Exhaustion is
+// unreachable in practice (devices.id is the only unique constraint and
+// the tx window is short); a persistent 23505 would escape as the raw
+// driver error and land on the handler's generic 500 - the client retries
+// and converges. The committed row is always one caller's consistent
+// value pair.
 func (r *DeviceRegistry) Register(ctx context.Context, accountID uuid.UUID, in RegisterInput) error {
 	if nameRunes := utf8.RuneCountInString(in.Name); nameRunes < 1 || nameRunes > MaxDeviceNameRunes {
 		return errRegisterNameInvalid
