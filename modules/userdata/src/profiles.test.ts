@@ -454,4 +454,64 @@ describe('default creation re-issue guard (adr030-002, ADR-030 D2.3)', () => {
     expect(second.profileId).not.toBe(first.profileId);
     expect(await store.getDefaultProfileId()).toBe(second.profileId);
   });
+
+  it('a tombstoned row is never revived: the guard restores a MISSING row only (Greptile P1, PR #63)', async () => {
+    const first = await ensureFirstProfile(store);
+    await renameProfile(store, first.profileId, 'Рабочий');
+    // A server-side deletion arrived through bootstrap: the local row is now
+    // the server's tombstone while the rename op is still queued (rule 12).
+    await putRaw(store, 'profiles', {
+      ...first,
+      name: 'Рабочий',
+      deleted: true,
+      updatedAt: Date.now(),
+    });
+
+    const result = await ensureFirstProfile(store);
+
+    // The tombstone is NOT revived: the creation path re-issues a fresh
+    // default profile and moves the marker; the tombstone row stays intact.
+    expect(result.profileId).not.toBe(first.profileId);
+    const rows = await readAll<ProfileRow>(store, 'profiles');
+    expect(rows.find((r) => r.profileId === first.profileId)?.deleted).toBe(true);
+    expect(await store.getDefaultProfileId()).toBe(result.profileId);
+  });
+
+  it('orders mixed stamped/unstamped ops like the push queue byQueueOrder (Greptile P2, PR #63)', async () => {
+    const first = await ensureFirstProfile(store); // stamped creation op
+    // An UNSTAMPED op with a NEWER clock value (the device clock moved
+    // backward between the two writes): byQueueOrder counts unstamped ops
+    // as 0 (oldest), so the stamped creation op is the LAST one.
+    await putRaw(store, 'outbox', {
+      opId: 'unstamped-op',
+      entity: 'profile',
+      entityKey: first.profileId,
+      fields: { ...first, name: 'Устаревшее' },
+      createdAt: Date.now() + 10_000,
+    });
+    await clearProfilesStore();
+
+    const restored = await ensureFirstProfile(store);
+
+    expect(restored.profileId).toBe(first.profileId);
+    // The stamped op wins: a backward clock jump must not let an older
+    // unstamped op restore an outdated name.
+    expect(restored.name).toBe('Мой профиль');
+  });
+
+  it('repairs a dangling activeProfileId when restoring (CodeRabbit Minor, PR #63)', async () => {
+    const first = await ensureFirstProfile(store); // P: marker=P, active=P
+    const second = await createProfile(store, { kind: 'adult', name: 'Второй' });
+    await setActiveProfile(store, second.profileId); // active=Q
+    // Empty bootstrap: BOTH rows are cleared, but marker=P and active=Q survive.
+    await clearProfilesStore();
+
+    const restored = await ensureFirstProfile(store);
+
+    // P is restored from its pending creation op...
+    expect(restored.profileId).toBe(first.profileId);
+    // ...and the dangling active selection (Q has no row) is repaired to P
+    // in the SAME transaction: P is the only live profile after the restore.
+    expect(await getActiveProfileId(store)).toBe(first.profileId);
+  });
 });
