@@ -2287,3 +2287,105 @@ func TestHandlePushReadsClientVersionHeader(t *testing.T) {
 		t.Fatalf("gated cursor = %d, want the current %d (nothing committed)", body2.Cursor, body1.Cursor)
 	}
 }
+
+// TestHandlePushDeviceTokenMismatchHeldEndToEnd: the HTTP-level wiring of
+// owner decision 3 (ADR-030 phase 3) - handlePush threads the token's OWN
+// device into PushRequest.principalDeviceID for device principals. Case 1:
+// a device-token push whose body deviceId DIFFERS from the token's device
+// (both registered on the account) is held per-op with DEVICE_UNKNOWN and
+// nothing commits. Case 2: the matching push (body declares the token's own
+// device) applies - the guard does not blanket-reject device tokens.
+// Without this end-to-end coverage, moving the assignment outside the
+// authKindDevice guard or dropping it entirely would pass the suite (the
+// service-level mismatch test constructs PushRequest directly).
+func TestHandlePushDeviceTokenMismatchHeldEndToEnd(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	ts.svc.SetDeviceVerifyMinVersion("1.0.0") // gate ACTIVE for >= 1.0.0
+	account := newUUID()
+	profile := seedPairingProfile(t, account)
+	// The token belongs to tokenDevice; bodyDevice is ANOTHER registered
+	// device of the same account - the mismatch is about WHICH device the
+	// token belongs to, not about registration.
+	tokenDevice, devToken := seedDeviceWithToken(t, account, "TV One", "tizen", &profile)
+	bodyDevice := seedDevice(t, account, "Phone", "android", nil)
+
+	// Case 1: mismatch - held per-op, nothing committed (fresh account:
+	// the hold renders cursor 0 and writes no data row).
+	mismatch := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 111), 111, 1700000000)
+	resp1 := postPushWithClientVersion(t, ts, devToken, "1.0.0", map[string]any{
+		"deviceId": bodyDevice.String(),
+		"ops":      []PushOp{mismatch},
+	})
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("mismatch push status = %d (body: %s), want 200 with per-op holds", resp1.StatusCode, readRespBody(t, resp1))
+	}
+	var body1 PushResponse
+	if err := json.Unmarshal([]byte(readRespBody(t, resp1)), &body1); err != nil {
+		t.Fatalf("decode mismatch push: %v", err)
+	}
+	if len(body1.Results) != 1 || body1.Results[0].Status != "rejected" || body1.Results[0].Code != CodeDeviceUnknown {
+		t.Fatalf("mismatch result = %+v, want rejected %s", body1.Results, CodeDeviceUnknown)
+	}
+	if body1.Cursor != 0 {
+		t.Fatalf("mismatch cursor = %d, want 0 (nothing committed)", body1.Cursor)
+	}
+	var rows int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1`, account).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("watchlist rows after mismatch hold = %d, want 0 (held op must not write)", rows)
+	}
+
+	// Case 2: match - the body declares the token's OWN device: applied.
+	match := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 112), 112, 1700000001)
+	resp2 := postPushWithClientVersion(t, ts, devToken, "1.0.0", map[string]any{
+		"deviceId": tokenDevice.String(),
+		"ops":      []PushOp{match},
+	})
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("match push status = %d (body: %s)", resp2.StatusCode, readRespBody(t, resp2))
+	}
+	var body2 PushResponse
+	if err := json.Unmarshal([]byte(readRespBody(t, resp2)), &body2); err != nil {
+		t.Fatalf("decode match push: %v", err)
+	}
+	if len(body2.Results) != 1 || body2.Results[0].Status != "applied" || body2.Results[0].Seq != 1 {
+		t.Fatalf("match result = %+v, want applied seq 1 (device tokens are not blanket-rejected)", body2.Results)
+	}
+}
+
+// TestHandlePushGatedSessionRegisteredDeviceApplies pins the SESSION side
+// of the principalDeviceID wiring (ADR-030 phase 3, owner decision 3): a
+// user session has no principal device, so handlePush must leave
+// PushRequest.principalDeviceID nil for sessions - the match rule only
+// fires for device tokens. A gated session push declaring a REGISTERED
+// device applies. If the handler ever set principalDeviceID for sessions
+// (e.g. the assignment moved outside the authKindDevice guard, where it
+// would be &uuid.Nil), this push would be held with DEVICE_UNKNOWN and the
+// test fails.
+func TestHandlePushGatedSessionRegisteredDeviceApplies(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	ts.svc.SetDeviceVerifyMinVersion("1.0.0") // gate ACTIVE for >= 1.0.0
+	account := newUUID()
+	session := ts.token(t, account)
+	profile := newUUID()
+	deviceID := seedDevice(t, account, "Phone", "android", nil)
+
+	op := mkWatchlistOp(uuid.NewString(), watchlistKey(profile, 121), 121, 1700000000)
+	resp := postPushWithClientVersion(t, ts, session, "1.0.0", map[string]any{
+		"deviceId": deviceID.String(),
+		"ops":      []PushOp{op},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("gated session push status = %d (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var body PushResponse
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+		t.Fatalf("decode gated session push: %v", err)
+	}
+	if len(body.Results) != 1 || body.Results[0].Status != "applied" || body.Results[0].Seq != 1 {
+		t.Fatalf("gated session result = %+v, want applied seq 1 (sessions have no principal device)", body.Results)
+	}
+}
