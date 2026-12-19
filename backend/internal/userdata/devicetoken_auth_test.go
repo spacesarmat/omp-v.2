@@ -927,9 +927,10 @@ func TestDeviceTokenPushRevivalReleasesHold(t *testing.T) {
 	}
 
 	newListID := newUUID()
+	heldOpID := newUUID()
 	listOp := func() PushOp {
 		return PushOp{
-			OpID:      uuid.NewString(),
+			OpID:      heldOpID.String(),
 			Entity:    "lists",
 			EntityKey: newListID.String(),
 			Fields: map[string]any{
@@ -939,11 +940,23 @@ func TestDeviceTokenPushRevivalReleasesHold(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		mustExec(t, `DELETE FROM user_lists WHERE account_id = $1 AND list_id = $2`, account, newListID)
+		mustExec(t, `DELETE FROM sync_ops WHERE account_id = $1 AND op_id = $2`, account, heldOpID)
 	})
 
 	// Under the dead binding: held.
 	if r := pushOneDev(t, devToken, listOp()); r.Status != "rejected" || r.Code != CodeDeviceProfileNotLive {
 		t.Fatalf("held list result = %+v, want rejected %s", r, CodeDeviceProfileNotLive)
+	}
+	// D2 pin: the held op is NOT cached - a later retry with the SAME opId
+	// must re-evaluate, not replay a cached hold.
+	var cached int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM sync_ops WHERE account_id = $1 AND op_id = $2`,
+		account, heldOpID).Scan(&cached); err != nil {
+		t.Fatalf("scan sync_ops for held op: %v", err)
+	}
+	if cached != 0 {
+		t.Fatalf("held op cached in sync_ops: %d rows, want 0 (D2: holds are not cached)", cached)
 	}
 
 	// Revival through the session: explicit re-add bound to the tombstone
@@ -963,8 +976,9 @@ func TestDeviceTokenPushRevivalReleasesHold(t *testing.T) {
 		t.Fatalf("profile revival = %+v, want applied", r)
 	}
 
-	// The same list op shape (fresh opId, same list key): applied - the
-	// revival released the hold (the held op was never cached, D2).
+	// The SAME held op retried (same OpID): applied - the revival released
+	// the hold and the held result was never cached (D2), so the retry
+	// re-evaluated instead of replaying a cached hold.
 	if r := pushOneDev(t, devToken, listOp()); r.Status != "applied" {
 		t.Fatalf("post-revival list result = %+v, want applied", r)
 	}
