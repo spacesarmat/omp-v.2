@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ---- device registry tests (task 4.8: list/revoke/self-revocation/watchers) ----
@@ -446,6 +445,46 @@ func TestDeviceRegistryRegisterRotatesTokens(t *testing.T) {
 	}
 }
 
+// Fix round 1 (F1): rotation must end the SOCKET too - the invariant Revoke
+// establishes ("revocation ends the SOCKET, not just future handshakes").
+// A cloned device's live WS/SSE socket authenticated with the old token
+// would otherwise keep streaming after the legitimate re-registration,
+// weakening D3.4 clone protection. Register fires the rotated tokens'
+// watchers after the commit, exactly mirroring Revoke - pinned here with
+// the same watcher-observation mechanism as
+// TestDeviceRevokeKillsSessionsAndWS (atomic.Bool + WatchToken).
+func TestDeviceRegistryRegisterFiresWatchers(t *testing.T) {
+	ctx := context.Background()
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID, plain := seedDeviceWithToken(t, account, "TV One", "tizen", nil)
+
+	var tokFired atomic.Bool
+	unwatch := ts.devices.WatchToken(ctx, plain, func() { tokFired.Store(true) })
+	defer unwatch()
+
+	if err := ts.devices.Register(ctx, account, RegisterInput{
+		DeviceID: deviceID, Name: "TV One (re-registered)", Platform: "tizen",
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// The rotated token's watcher fired synchronously inside Register
+	// (after the commit, mirroring Revoke).
+	if !tokFired.Load() {
+		t.Fatal("device-token watcher did not fire on Register rotation (a cloned socket would survive)")
+	}
+	// After Register returned the token is revoked in the DB: a watcher
+	// registered now fires immediately (the race-closing pattern
+	// TestDeviceRevokeKillsSessionsAndWS pins).
+	var lateFired atomic.Bool
+	un2 := ts.devices.WatchToken(ctx, plain, func() { lateFired.Store(true) })
+	un2() // double-unregister is a no-op
+	if !lateFired.Load() {
+		t.Fatal("late WatchToken on a rotated token did not fire immediately")
+	}
+}
+
 // Review Focus 6: a revoked device re-registers - the row updates but the
 // tokens STAY revoked (revocation is the user's intent, D3.3; no token
 // resurrection through the session endpoint) and no new token appears.
@@ -560,12 +599,15 @@ func TestDeviceRegistryRegisterValidation(t *testing.T) {
 		{"platform at 50 runes", RegisterInput{DeviceID: newUUID(), Name: "TV", Platform: strings.Repeat("я", 50)}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Register the cleanup BEFORE the call: an unexpected success
+			// must not leak the row before cleanup is registered (fix
+			// round 1, F3).
+			cleanupDevice(t, tc.in.DeviceID)
 			err := ts.devices.Register(ctx, account, tc.in)
 			if tc.wantErr == nil {
 				if err != nil {
 					t.Fatalf("register = %v, want nil", err)
 				}
-				cleanupDevice(t, tc.in.DeviceID)
 				return
 			}
 			if !errors.Is(err, tc.wantErr) {
@@ -584,12 +626,14 @@ func TestDeviceRegistryRegisterValidation(t *testing.T) {
 	}
 }
 
-// Review Focus 8: two concurrent registers of the SAME fresh UUID converge
-// on one row. FOR UPDATE serializes re-registers of an EXISTING row; for a
-// concurrent FIRST registration the row does not exist yet, so the primary
-// key is the arbiter - the loser of the INSERT race may surface a
-// unique-violation error, which is the only acceptable failure. The
-// committed row is always one caller's consistent (name, platform) pair.
+// Review Focus 8 (fix round 1, F2): two concurrent registers of the SAME
+// fresh UUID converge on one row AND BOTH callers succeed. FOR UPDATE
+// serializes re-registers of an EXISTING row; for a concurrent FIRST
+// registration the row does not exist yet, so the INSERT race loser would
+// surface a raw 23505 - Register absorbs that race with a bounded retry
+// (the retry sees the committed row and takes the locked UPDATE path).
+// The committed (name, platform) is one caller's pair: eventual
+// consistency, the final writer wins.
 func TestDeviceRegistryRegisterConcurrentSameUUID(t *testing.T) {
 	ctx := context.Background()
 	ts := newTestServer(t, 1000)
@@ -612,12 +656,8 @@ func TestDeviceRegistryRegisterConcurrentSameUUID(t *testing.T) {
 	wg.Wait()
 
 	for i, err := range errs {
-		if err == nil {
-			continue
-		}
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
-			t.Fatalf("concurrent register %d = %v, want nil or a unique-violation (23505)", i, err)
+		if err != nil {
+			t.Fatalf("concurrent register %d = %v, want nil (Register must absorb the 23505 race)", i, err)
 		}
 	}
 
@@ -643,6 +683,6 @@ func TestDeviceRegistryRegisterConcurrentSameUUID(t *testing.T) {
 		t.Fatalf("owner = %v, want %v", owner, account)
 	}
 	if (name != names[0] || platform != "tizen") && (name != names[1] || platform != "tizen") {
-		t.Fatalf("row = %q/%q, want exactly one caller's name (consistent state)", name, platform)
+		t.Fatalf("row = %q/%q, want one caller's (name, platform) pair (eventual consistency)", name, platform)
 	}
 }

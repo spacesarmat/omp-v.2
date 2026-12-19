@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -230,21 +231,28 @@ const (
 //   - Fresh UUID: the row is created with accountID as owner and
 //     last_seen_at = now (the registration is the first "seen" signal).
 //   - Same account re-registers: name/platform/last_seen_at refresh AND the
-//     device's active tokens are ROTATED (revoked) - the same revocation SQL
-//     Revoke uses. Register issues NO new token (decision 2: only pairing
-//     approve issues tokens); already-revoked tokens stay revoked (D3.3 -
-//     revocation is the user's intent, no resurrection here).
+//     device's active tokens are ROTATED (revoked) - the same revocation
+//     SQL Revoke uses, and the rotated tokens' watchers fire after the
+//     commit exactly like Revoke's: rotation ends the SOCKET too, not just
+//     future handshakes (a cloned device's live device-token socket closes
+//     on re-registration, D3.4 clone protection). Register issues NO new
+//     token (decision 2: only pairing approve issues tokens);
+//     already-revoked tokens stay revoked (D3.3 - revocation is the user's
+//     intent, no resurrection here).
 //   - Foreign account's UUID: errDeviceAccountConflict (fail-closed,
 //     decision 1 - no account transfer through the session endpoint;
 //     transfer requires re-pairing, D3.5/F2). The foreign row is never
 //     touched.
 //
-// Field validation (decision 4) runs BEFORE any DB work. The whole upsert is
+// Field validation (decision 4) runs BEFORE any DB work. Each attempt is
 // ONE transaction; SELECT ... FOR UPDATE serializes concurrent re-registers
 // of an EXISTING device. For a concurrent FIRST registration the row does
-// not exist yet, so the primary key is the arbiter: the loser of the INSERT
-// race surfaces a unique-violation error (the only acceptable failure there;
-// the committed row is always one caller's consistent value pair).
+// not exist yet, so the INSERT race loser would surface a unique violation
+// (23505): Register absorbs it with a bounded retry - the retry sees the
+// winner's committed row and takes the locked UPDATE path. The contract
+// stays success|sentinel (no driver-internal error escapes to task 2's
+// wire-code mapping), and the committed row is always one caller's
+// consistent value pair.
 func (r *DeviceRegistry) Register(ctx context.Context, accountID uuid.UUID, in RegisterInput) error {
 	if nameRunes := utf8.RuneCountInString(in.Name); nameRunes < 1 || nameRunes > MaxDeviceNameRunes {
 		return errRegisterNameInvalid
@@ -252,7 +260,28 @@ func (r *DeviceRegistry) Register(ctx context.Context, accountID uuid.UUID, in R
 	if platformRunes := utf8.RuneCountInString(in.Platform); platformRunes < 1 || platformRunes > MaxDevicePlatformRunes {
 		return errRegisterPlatformInvalid
 	}
+	for attempt := 0; ; attempt++ {
+		err := r.registerOnce(ctx, accountID, in)
+		var pgErr *pgconn.PgError
+		if err != nil && attempt < registerRaceRetries &&
+			errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			continue // lost a concurrent first-registration race: retry
+		}
+		return err
+	}
+}
 
+// registerRaceRetries bounds the retry on the 23505 INSERT race (Register):
+// one lost race converges on the next attempt - the winner's committed row
+// now exists, so the retry takes the locked UPDATE path. The bound only
+// caps a pathological multi-writer race.
+const registerRaceRetries = 2
+
+// registerOnce runs ONE Register transaction attempt. On commit it fires
+// the rotated tokens' watchers (Revoke's invariant: after the commit, never
+// on a state that could roll back) and returns nil; otherwise it returns
+// the sentinel / driver error for Register's retry loop or caller.
+func (r *DeviceRegistry) registerOnce(ctx context.Context, accountID uuid.UUID, in RegisterInput) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -263,6 +292,7 @@ func (r *DeviceRegistry) Register(ctx context.Context, accountID uuid.UUID, in R
 	err = tx.QueryRow(ctx, `
 		SELECT account_id FROM devices WHERE id = $1 FOR UPDATE`, in.DeviceID).
 		Scan(&owner)
+	hashes := []string{}
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		// Fresh device: create it under this account.
@@ -278,8 +308,28 @@ func (r *DeviceRegistry) Register(ctx context.Context, accountID uuid.UUID, in R
 		return errDeviceAccountConflict // fail-closed: no cross-account transfer
 	default:
 		// Owner re-registration: refresh the row and rotate the tokens
-		// (D3.4 clone protection). Idempotent: an already-revoked device
-		// matches zero active token rows.
+		// (D3.4 clone protection). The token-hash read stays inside the
+		// same transaction (Revoke's pattern) so the watcher fan-out
+		// matches the state the UPDATE applies to. Idempotent: an
+		// already-revoked device matches zero active token rows.
+		rows, err := tx.Query(ctx, `SELECT token_hash FROM device_tokens WHERE device_id = $1`, in.DeviceID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return err
+			}
+			hashes = append(hashes, h)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
 		if _, err := tx.Exec(ctx, `
 			UPDATE devices SET name = $2, platform = $3, last_seen_at = now()
 			WHERE id = $1`, in.DeviceID, in.Name, in.Platform); err != nil {
@@ -291,7 +341,14 @@ func (r *DeviceRegistry) Register(ctx context.Context, accountID uuid.UUID, in R
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	// Fire AFTER the commit (Revoke's invariant): a watcher must never
+	// close a socket on a state that could still roll back. Empty on the
+	// INSERT paths (a fresh device has no tokens yet) - a no-op.
+	r.fireTokenWatchers(hashes)
+	return nil
 }
 
 // fireTokenWatchers runs and unregisters the watchers of the given token
