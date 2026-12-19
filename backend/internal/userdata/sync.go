@@ -1329,11 +1329,15 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 
 	// ADR-031 D1: a dead binding (tombstoned/wiped profile) is a more
 	// fundamental failure than a scope mismatch: hold with the dedicated
-	// code BEFORE the owner comparison, the epoch gate and rule 2. Only the
-	// op's OWN bound profile can be dead, so this fires exactly when the
-	// submitted owner equals the binding.
+	// code BEFORE the owner comparison, the epoch gate and rule 2. The
+	// verdict applies to EVERY profile-scoped entity of the dead-bound
+	// device (the same domain the device-scope gate below judges), so a
+	// foreign-profile op is held with the liveness code too - not dropped
+	// as a plain scope mismatch (D2 hold semantics; CodeRabbit PR #62).
+	// listItems carry no owner of their own and are not profile-scoped
+	// here; the stored-owner gate below holds them under a dead binding.
 	if scope != nil && scope.profileID != uuid.Nil && !scope.bindingLive &&
-		owner == scope.profileID {
+		profileScopedEntity(op.Entity) {
 		return rejected(op.OpID, CodeDeviceProfileNotLive), false, nil
 	}
 

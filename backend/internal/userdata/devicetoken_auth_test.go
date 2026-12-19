@@ -1300,3 +1300,56 @@ func TestDeviceTokenPushListItemsDeadBindingHeld(t *testing.T) {
 		t.Fatalf("held op cached %d sync_ops rows, want 0 (D2: holds are not cached)", cached)
 	}
 }
+
+// TestDeviceTokenPushDeadBindingForeignProfileHeld: ADR-031 D1 precedence -
+// the liveness verdict applies to EVERY profile-scoped op of a dead-bound
+// device, BEFORE the owner comparison: an op targeting a DIFFERENT (live)
+// profile is held with DEVICE_PROFILE_NOT_LIVE, not PROFILE_SCOPE_MISMATCH -
+// a dead binding is a more fundamental failure than a scope mismatch, and
+// the op stays held (D2) until re-pairing/revival instead of being dropped
+// as a plain rejection.
+func TestDeviceTokenPushDeadBindingForeignProfileHeld(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	bound := seedPairingProfile(t, account)
+	other := seedPairingProfile(t, account)
+	session := ts.token(t, account)
+	_, devToken := seedDeviceWithToken(t, account, "TV One", "tizen", &bound)
+
+	pushOneDev := func(t *testing.T, token string, op PushOp) PushResultItem {
+		t.Helper()
+		resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("push status = %d (body: %s)", resp.StatusCode, readRespBody(t, resp))
+		}
+		var body PushResponse
+		if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(body.Results) != 1 {
+			t.Fatalf("results = %+v, want exactly 1", body.Results)
+		}
+		return body.Results[0]
+	}
+
+	// Tombstone the BOUND profile through the session (D5: ungated).
+	if r := pushOneDev(t, session, mkProfileDeleteOp(bound)); r.Status != "applied" {
+		t.Fatalf("session profile delete = %+v, want applied", r)
+	}
+
+	// A watchlist op under ANOTHER (live) profile: held with the liveness
+	// code, and no row is committed under the other profile.
+	wlRes := pushOneDev(t, devToken, mkWatchlistOp(uuid.NewString(), watchlistKey(other, 553), 553, 1700000007))
+	if wlRes.Status != "rejected" || wlRes.Code != CodeDeviceProfileNotLive {
+		t.Fatalf("dead-binding foreign-profile watchlist = %+v, want rejected %s", wlRes, CodeDeviceProfileNotLive)
+	}
+	var rows int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_watchlist WHERE account_id = $1 AND profile_id = $2`,
+		account, other).Scan(&rows); err != nil {
+		t.Fatalf("count foreign watchlist rows: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("dead binding committed %d rows under the foreign profile, want 0 (held op must not write)", rows)
+	}
+}
