@@ -199,6 +199,17 @@ export async function ensureFirstProfile(store: UserDataStore): Promise<Profile>
     }
     return first;
   }
+  // Re-issue guard (adr030-002, ADR-030 D2.3): before allocating a NEW
+  // identity, check whether the default marker points at a profile whose
+  // creation op is still pending - an empty-snapshot bootstrap (legal since
+  // ADR-030 phase 2) clears the syncable stores but leaves the outbox
+  // (rule 12) and the device-local meta intact, so the marker can outlive
+  // its row. Restoring that identity keeps the marker, the active profile
+  // and the queued op consistent; re-issuing would lose the original one.
+  const restored = await restorePendingDefaultProfile(store);
+  if (restored !== undefined) {
+    return restored;
+  }
   // Creation path: the default marker is written in the SAME transaction as
   // the profile row and its creation op, so no gap exists in which sync can
   // see a queued first-profile creation without its marker. It also
@@ -208,6 +219,138 @@ export async function ensureFirstProfile(store: UserDataStore): Promise<Profile>
     setActive: true,
     markDefault: true,
   });
+}
+
+/**
+ * Restores the default profile's row from its LAST pending outbox op when
+ * the default marker points at a MISSING row (adr030-002, ADR-030 D2.3).
+ * Without this, a second sync consumer bootstrapping with an empty snapshot
+ * would take the creation path, allocate a NEW UUID and move the marker;
+ * the queued creation op would then no longer match the marker in the push
+ * queue's reconciliation hold and the original identity would be lost
+ * (CodeRabbit Minor, PR #57 follow-up). The row is restored from the last
+ * op (owner decision 2026-12-19) and the op STAYS queued: it reaches the
+ * server through the normal push flow (ack or reconciliation hold), so the
+ * guard never acks or drops anything itself.
+ *
+ * The marker's row is re-read INSIDE the transaction (Greptile P1 /
+ * CodeRabbit Major, PR #63): a row that only LOOKS missing to the pre-check
+ * is never overwritten - a server-delivered tombstone (a pull can deliver a
+ * profile deletion while an offline rename op is queued) goes to the
+ * replacement path, a live row committed concurrently is returned unchanged,
+ * and only a genuinely absent row is restored from the outbox.
+ *
+ * Returns undefined when there is nothing to restore: no marker, a live or
+ * tombstoned marker row, no pending profile ops for the marker, or the
+ * marker profile's last op is a tombstone (the sole profile was deleted -
+ * the creation path may legitimately re-issue and overwrite the stale
+ * marker; a wiped or acked account is legitimately empty and creates a
+ * fresh default).
+ */
+async function restorePendingDefaultProfile(
+  store: UserDataStore,
+): Promise<Profile | undefined> {
+  const db = store.database;
+  const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
+  let restored: Profile | undefined;
+  const metaRequest = tx.objectStore('meta').get(DEFAULT_PROFILE_META_KEY);
+  metaRequest.onsuccess = () => {
+    const metaRow = metaRequest.result as
+      | { key: string; value: string }
+      | undefined;
+    const marker = metaRow?.value;
+    if (marker === undefined) {
+      return;
+    }
+    // Re-read the marker's row INSIDE the transaction: only a genuinely
+    // absent row is restored; a tombstone goes to the replacement path and
+    // a live row is returned unchanged (CodeRabbit Major, PR #63).
+    const rowRequest = tx.objectStore('profiles').get(marker);
+    rowRequest.onsuccess = () => {
+      const row = rowRequest.result as Profile | undefined;
+      if (row !== undefined) {
+        if (row.deleted !== true) {
+          restored = row; // live row: return unchanged, never overwrite
+        }
+        return; // tombstone: the replacement path re-issues the default
+      }
+      const opsRequest = tx.objectStore('outbox').getAll();
+      opsRequest.onsuccess = () => {
+        const ops = (opsRequest.result as OutboxOp[]).filter(
+          (op) => op.entity === 'profile' && op.entityKey === marker,
+        );
+        // The last op carries the latest local state of the profile.
+        // Ordering mirrors the push queue's byQueueOrder (sync/pushQueue.ts):
+        // queueOrder (the durable counter; unstamped ops count as 0, i.e.
+        // oldest) defines replay order and createdAt breaks ties ONLY - a
+        // backward clock jump must not let an older unstamped op win
+        // (Greptile P2 / CodeRabbit Minor, PR #63).
+        const last = ops.reduce<OutboxOp | undefined>((best, op) => {
+          if (best === undefined) {
+            return op;
+          }
+          const bestIsOlder =
+            (best.queueOrder ?? 0) - (op.queueOrder ?? 0) ||
+            best.createdAt - op.createdAt;
+          return bestIsOlder >= 0 ? best : op;
+        }, undefined);
+        if (last === undefined || last.deleted === true) {
+          return; // nothing pending, or the profile was deleted
+        }
+        // A live op means the profile is live: the restored row never
+        // carries the tombstone flag. The op's fields are the full local
+        // row shape.
+        const profile: Profile = {
+          ...(last.fields as unknown as Profile),
+          deleted: false,
+        };
+        tx.objectStore('profiles').put(profile);
+        restored = profile;
+        // Repair a dangling activeProfileId in the SAME transaction
+        // (CodeRabbit Minor, PR #63): an empty bootstrap clears rows but
+        // keeps device-local meta, so the active selection can point at a
+        // row that no longer exists while the restore makes this profile
+        // the only live one.
+        repairActiveProfile(tx, profile.profileId);
+      };
+      opsRequest.onerror = () => tx.abort();
+    };
+    rowRequest.onerror = () => tx.abort();
+  };
+  metaRequest.onerror = () => tx.abort();
+  await txDone(tx);
+  return restored;
+}
+
+/**
+ * Points activeProfileId at the restored default profile when the current
+ * selection is dangling (undefined, or a missing/tombstoned row); an active
+ * selection that still resolves to a LIVE row is preserved - the user's
+ * choice wins (CodeRabbit Minor, PR #63). Runs inside the restore
+ * transaction.
+ */
+function repairActiveProfile(tx: IDBTransaction, restoredProfileId: string): void {
+  const meta = tx.objectStore('meta');
+  const activeRequest = meta.get(ACTIVE_PROFILE_META_KEY);
+  activeRequest.onsuccess = () => {
+    const active = (activeRequest.result as
+      | { key: string; value: string }
+      | undefined)?.value;
+    if (active === undefined || active === restoredProfileId) {
+      meta.put({ key: ACTIVE_PROFILE_META_KEY, value: restoredProfileId });
+      return;
+    }
+    const activeProfileRequest = tx.objectStore('profiles').get(active);
+    activeProfileRequest.onsuccess = () => {
+      const activeProfile = activeProfileRequest.result as Profile | undefined;
+      if (activeProfile === undefined || activeProfile.deleted === true) {
+        meta.put({ key: ACTIVE_PROFILE_META_KEY, value: restoredProfileId });
+      }
+      // A live active row is preserved: the user's selection wins.
+    };
+    activeProfileRequest.onerror = () => tx.abort();
+  };
+  activeRequest.onerror = () => tx.abort();
 }
 
 /** Creates a personal profile (name trimmed, 1-40 chars, unique, limit 8). */

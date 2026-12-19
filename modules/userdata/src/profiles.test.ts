@@ -373,3 +373,145 @@ describe('profiles entity ids (ADR-030 D4.1, phase 1 Task 2)', () => {
     }
   });
 });
+
+describe('default creation re-issue guard (adr030-002, ADR-030 D2.3)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    store = new UserDataStore({ factory });
+    await store.init('acc1');
+  });
+
+  /**
+   * Simulates the empty-snapshot branch of applyBootstrapSnapshot: the
+   * syncable stores are cleared while the outbox (rule 12) and the
+   * device-local meta (default marker, activeProfileId) survive.
+   */
+  async function clearProfilesStore(): Promise<void> {
+    const tx = store.database.db.transaction('profiles', 'readwrite');
+    tx.objectStore('profiles').clear();
+    await txDone(tx);
+  }
+
+  it('a pending creation op blocks re-issue: the original row and identity are restored, the op stays queued', async () => {
+    const first = await ensureFirstProfile(store);
+    await clearProfilesStore();
+
+    const again = await ensureFirstProfile(store);
+
+    // Same identity: no new UUID, no duplicate.
+    expect(again.profileId).toBe(first.profileId);
+    // The row is restored from the pending creation op.
+    const rows = await readAll<ProfileRow>(store, 'profiles');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.profileId).toBe(first.profileId);
+    // The creation op is still queued (neither acked nor dropped): it reaches
+    // the server through the normal push flow.
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    const creation = ops.filter(
+      (o) => o.entity === 'profile' && o.entityKey === first.profileId,
+    );
+    expect(creation).toHaveLength(1);
+    expect(creation[0]?.deleted).not.toBe(true);
+    // Marker and active profile are untouched (device-local meta survived).
+    expect(await store.getDefaultProfileId()).toBe(first.profileId);
+    expect(await getActiveProfileId(store)).toBe(first.profileId);
+  });
+
+  it('restores the latest local state: a rename before the wipe survives', async () => {
+    const first = await ensureFirstProfile(store);
+    await renameProfile(store, first.profileId, 'Рабочий');
+    await clearProfilesStore();
+
+    const restored = await ensureFirstProfile(store);
+
+    expect(restored.profileId).toBe(first.profileId);
+    expect(restored.name).toBe('Рабочий');
+  });
+
+  it('a tombstoned last op does not block re-issue: a deleted sole profile is replaced', async () => {
+    const first = await ensureFirstProfile(store);
+    await deleteProfile(store, first.profileId);
+    // The purge layer (app-layer) removes the tombstoned row after retention.
+    await clearProfilesStore();
+
+    const second = await ensureFirstProfile(store);
+
+    expect(second.profileId).not.toBe(first.profileId);
+    expect(await store.getDefaultProfileId()).toBe(second.profileId);
+  });
+
+  it('an acked creation op does not block re-issue (a wiped account is legitimately empty)', async () => {
+    const first = await ensureFirstProfile(store);
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    await store.ackOps(ops.map((o) => o.opId));
+    await clearProfilesStore();
+
+    const second = await ensureFirstProfile(store);
+
+    expect(second.profileId).not.toBe(first.profileId);
+    expect(await store.getDefaultProfileId()).toBe(second.profileId);
+  });
+
+  it('a tombstoned row is never revived: the guard restores a MISSING row only (Greptile P1, PR #63)', async () => {
+    const first = await ensureFirstProfile(store);
+    await renameProfile(store, first.profileId, 'Рабочий');
+    // A server-side deletion arrived through bootstrap: the local row is now
+    // the server's tombstone while the rename op is still queued (rule 12).
+    await putRaw(store, 'profiles', {
+      ...first,
+      name: 'Рабочий',
+      deleted: true,
+      updatedAt: Date.now(),
+    });
+
+    const result = await ensureFirstProfile(store);
+
+    // The tombstone is NOT revived: the creation path re-issues a fresh
+    // default profile and moves the marker; the tombstone row stays intact.
+    expect(result.profileId).not.toBe(first.profileId);
+    const rows = await readAll<ProfileRow>(store, 'profiles');
+    expect(rows.find((r) => r.profileId === first.profileId)?.deleted).toBe(true);
+    expect(await store.getDefaultProfileId()).toBe(result.profileId);
+  });
+
+  it('orders mixed stamped/unstamped ops like the push queue byQueueOrder (Greptile P2, PR #63)', async () => {
+    const first = await ensureFirstProfile(store); // stamped creation op
+    // An UNSTAMPED op with a NEWER clock value (the device clock moved
+    // backward between the two writes): byQueueOrder counts unstamped ops
+    // as 0 (oldest), so the stamped creation op is the LAST one.
+    await putRaw(store, 'outbox', {
+      opId: 'unstamped-op',
+      entity: 'profile',
+      entityKey: first.profileId,
+      fields: { ...first, name: 'Устаревшее' },
+      createdAt: Date.now() + 10_000,
+    });
+    await clearProfilesStore();
+
+    const restored = await ensureFirstProfile(store);
+
+    expect(restored.profileId).toBe(first.profileId);
+    // The stamped op wins: a backward clock jump must not let an older
+    // unstamped op restore an outdated name.
+    expect(restored.name).toBe('Мой профиль');
+  });
+
+  it('repairs a dangling activeProfileId when restoring (CodeRabbit Minor, PR #63)', async () => {
+    const first = await ensureFirstProfile(store); // P: marker=P, active=P
+    const second = await createProfile(store, { kind: 'adult', name: 'Второй' });
+    await setActiveProfile(store, second.profileId); // active=Q
+    // Empty bootstrap: BOTH rows are cleared, but marker=P and active=Q survive.
+    await clearProfilesStore();
+
+    const restored = await ensureFirstProfile(store);
+
+    // P is restored from its pending creation op...
+    expect(restored.profileId).toBe(first.profileId);
+    // ...and the dangling active selection (Q has no row) is repaired to P
+    // in the SAME transaction: P is the only live profile after the restore.
+    expect(await getActiveProfileId(store)).toBe(first.profileId);
+  });
+});

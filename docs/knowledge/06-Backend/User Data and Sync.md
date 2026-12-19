@@ -167,6 +167,33 @@ identity и reconciliation); фаза 2 реализована в backend (се�
 - Первый профиль: `ensureFirstProfile` пишет `defaultProfileId` в той же
   записи, что создаёт профиль и его op создания, - очередь создания не
   остаётся без маркера по умолчанию (нет gap между двумя записями).
+- Guard перевыпуска дефолтного профиля (adr030-002, ADR-030 D2.3; CodeRabbit
+  Minor PR #57 follow-up): если маркер `defaultProfileId` указывает на
+  профиль, чья строка исчезла (bootstrap с пустым snapshot - легален с фазы 2
+  - очищает syncable-сторы, но оставляет outbox по правилу 12 и device-local
+  meta), а ПОСЛЕДНИЙ op этого профиля ещё в очереди и не tombstone,
+  `ensureFirstProfile` НЕ создаёт новый UUID: строка восстанавливается из
+  последнего op'а (решение владельца 2026-12-19) в той же транзакции, где
+  маркер перечитывается, и op остаётся в очереди (ack или reconciliation -
+  штатный push-поток; guard ничего не ack'ит и не дропает сам). Строка
+  маркера перечитывается ВНУТРИ той же транзакции (Greptile P1 / CodeRabbit
+  Major, PR #63): tombstone-строка (серверное удаление, доставленное pull'ом,
+  пока offline-rename op ещё в очереди) НЕ восстанавливается - она уходит на
+  replacement-путь; живая строка (конкурентный коммит) возвращается без
+  изменений; из outbox восстанавливается ТОЛЬКО действительно отсутствующая
+  строка. Порядок «последнего op'а» зеркалит push-очередь `byQueueOrder`
+  (отсутствующий `queueOrder` считается 0 - т.е. самым старым; `createdAt` -
+  только tie-breaker; backward-скачок часов не может выдать старое состояние;
+  Greptile P2 / CodeRabbit Minor, PR #63). Висящий `activeProfileId` (пустой
+  bootstrap очищает строки, но оставляет device-local meta) чинится на
+  восстановленный профиль В той же транзакции; активный выбор, который всё
+  ещё резолвится в живую строку, сохраняется (CodeRabbit Minor, PR #63). Если
+  последний op - tombstone (единственный профиль удалён) или op'ов нет
+  (ack'нут / wiped-аккаунт легально пуст), действует обычная creation-ветка,
+  перезаписывающая устаревший маркер. Без guard'а второй sync-консьюмер,
+  bootstrapping'ся до ack'а creation-op'а, получал бы НОВУЮ идентичность, а
+  op в очереди больше не совпадал бы с маркером в reconciliation-hold
+  push-очереди (`entityKey === defaultProfileId`) - идентичность терялась бы.
 - Push-очередь (`src/sync/pushQueue.ts`): durable holds - `consent`,
   `staleEpoch`, `revivalConflict`, `deviceUnknown` (ожидает регистрации
   устройства, D5.2/F4), `reconciliation` (ожидает явного map/rename
