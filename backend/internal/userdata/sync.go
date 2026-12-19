@@ -48,6 +48,12 @@ type PushRequest struct {
 // account-scoped entities (torrents, torrent links, list items) stay allowed.
 type pushScope struct {
 	profileID uuid.UUID
+	// bindingLive is the per-request liveness verdict (ADR-031 D1): true
+	// while the bound profile row exists and is not tombstoned. Computed
+	// once per Push after lockAccount; flipped dead mid-batch when the
+	// bound profile's delete-op commits (Task 2, builder check Q1). Never
+	// read for an unbound scope (profileID == uuid.Nil) or a session.
+	bindingLive bool
 }
 
 // PushOp is one op in the push body (wire shape; device-local metadata is
@@ -183,6 +189,13 @@ const (
 	// the token's binding is rejected per-op. SCREAMING like every other
 	// per-op reject code above.
 	CodeProfileScopeMismatch = "PROFILE_SCOPE_MISMATCH"
+	// ADR-031 D1/D2: a device token bound to a profile that is no longer live
+	// (tombstoned or wiped) loses write authority: every profile-scoped op that
+	// the device-scope gate would otherwise judge is rejected per-op with this
+	// HOLD code (the op is NOT cached; the client keeps it in the outbox and
+	// surfaces "profile deleted - re-pairing required"). Session and unbound
+	// devices are unaffected (D5); reads are unaffected (D4).
+	CodeDeviceProfileNotLive = "DEVICE_PROFILE_NOT_LIVE"
 )
 
 var (
@@ -922,6 +935,27 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 		return PushResponse{}, ErrFullResyncRequired
 	}
 
+	// ADR-031 D1: compute the binding liveness verdict ONCE per request,
+	// inside the transaction and under lockAccount (single consistent read
+	// point, like every other gate). A missing row (privacy wipe hard-deletes
+	// profiles) or deleted=true (tombstone) means the bound profile is not
+	// live: the device keeps authentication and reads (D4) but loses write
+	// authority (the gates in commitOp hold such ops).
+	if req.deviceScope != nil && req.deviceScope.profileID != uuid.Nil {
+		var deleted bool
+		err = tx.QueryRow(ctx,
+			`SELECT deleted FROM profiles WHERE account_id = $1 AND profile_id = $2`,
+			accountID, req.deviceScope.profileID).Scan(&deleted)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			req.deviceScope.bindingLive = false
+		case err != nil:
+			return PushResponse{}, err
+		default:
+			req.deviceScope.bindingLive = !deleted
+		}
+	}
+
 	results := make([]PushResultItem, 0, len(req.Ops))
 	// Task 4.3/4.4: deletion audit. Sinks implementing TxDeletionAuditor
 	// (task 4.4, e.g. PGDeletionAuditor) are recorded INTO this transaction
@@ -1238,8 +1272,9 @@ func validateProfileCommit(ctx context.Context, tx pgx.Tx, accountID, owner uuid
 
 // commitOp applies one op and caches applied ops in sync_ops (rule 2).
 // Validation order (spec rules 2/7/11/16): entity -> family owner -> epoch
-// format -> key parts -> owner UUID -> device-token scope -> current row ->
-// epoch staleness -> opId idempotence -> tombstone/revival -> intent ->
+// format -> key parts -> owner UUID -> binding liveness (ADR-031 D1) ->
+// device-token scope -> current row -> epoch staleness -> opId idempotence ->
+// tombstone/revival -> intent ->
 // baseSeq LWW -> write. The epoch checks run BEFORE the cached-result return
 // (rule 2 exception: a stale-epoch progress/history replay is rejected, not
 // acknowledged). wasDeletion reports whether THIS call committed a deletion
@@ -1292,6 +1327,20 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 		return rejected(op.OpID, CodeFamilyReadOnly), false, nil
 	}
 
+	// ADR-031 D1: a dead binding (tombstoned/wiped profile) is a more
+	// fundamental failure than a scope mismatch: hold with the dedicated
+	// code BEFORE the owner comparison, the epoch gate and rule 2. The
+	// verdict applies to EVERY profile-scoped entity of the dead-bound
+	// device (the same domain the device-scope gate below judges), so a
+	// foreign-profile op is held with the liveness code too - not dropped
+	// as a plain scope mismatch (D2 hold semantics; CodeRabbit PR #62).
+	// listItems carry no owner of their own and are not profile-scoped
+	// here; the stored-owner gate below holds them under a dead binding.
+	if scope != nil && scope.profileID != uuid.Nil && !scope.bindingLive &&
+		profileScopedEntity(op.Entity) {
+		return rejected(op.OpID, CodeDeviceProfileNotLive), false, nil
+	}
+
 	// Device-token scope gate (task 4.8, owner decision п.6): a device token
 	// is bound to ONE profile server-side at approve; every profile-scoped
 	// op must target exactly that profile, otherwise it is rejected per-op
@@ -1321,6 +1370,11 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 	// listItems op whose parent list is missing is rejected outright.
 	// keyValues[0] is the validated uuid listId key for both entities.
 	if scope != nil && (op.Entity == "lists" || op.Entity == "listItems") {
+		// ADR-031 D1: dead binding - hold before the stored-owner query;
+		// lists/listItems writes are profile-scoped through the binding.
+		if scope.profileID != uuid.Nil && !scope.bindingLive {
+			return rejected(op.OpID, CodeDeviceProfileNotLive), false, nil
+		}
 		listID, _ := keyValues[0].(uuid.UUID)
 		var storedOwner uuid.UUID
 		err := tx.QueryRow(ctx, `
@@ -1782,6 +1836,15 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 		}
 		if err := cascadeProfileDelete(ctx, tx, accountID, owner); err != nil {
 			return PushResultItem{}, false, err
+		}
+		// ADR-031 D1 (builder check Q1): the bound profile's own delete committed
+		// in THIS batch - every later op in the same batch must see the binding as
+		// dead, even though the request started with a live verdict. Mutating the
+		// scope needs no extra query: this commit IS the signal. (Scope is the
+		// per-request pointer the handler built; mutation cannot leak across
+		// requests.)
+		if scope != nil && scope.profileID == owner {
+			scope.bindingLive = false
 		}
 	}
 

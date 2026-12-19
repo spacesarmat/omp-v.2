@@ -927,6 +927,26 @@ identity и reconciliation); фаза 2 реализована в backend (се�
       Автоматический штамп текущим epoch сохраняется, если удаление не
       обнаружено (профиль создан и не удалялся) - зачищенных записей
       тогда нет (CodeRabbit PR #8 round 16).
+17. Liveness-гейт привязки профиля для device-token (ADR-031 D1): push,
+    аутентифицированный device-token с привязкой к профилю, сервер один
+    раз на запрос - после lockAccount и generation-гейта (правило 6) -
+    вычисляет вердикт живости привязанного профиля: строка профиля
+    отсутствует (privacy wipe) ИЛИ tombstone (`deleted=true`) ->
+    привязка НЕ жива; устройство теряет write authority для
+    profile-scoped op'ов под этим профилем, и такой op отклоняется per-op
+    кодом `rejected DEVICE_PROFILE_NOT_LIVE` - hold-код: op НЕ кэшируется
+    сервером (не plain-rejection) и остаётся в outbox клиента; обработка
+    и эскалация клиентом - отдельная фаза (ADR-031 follow-ups).
+    Проверка живости выполняется ДО owner-сравнения (submitted/stored),
+    epoch-гейта (правило 16) и идемпотентности `opId` (правило 2):
+    мёртвая привязка есть более фундаментальный отказ, чем
+    рассогласование скоупа или устаревший epoch. Intra-batch: delete-op
+    привязанного профиля, применённый в том же батче, переводит вердикт
+    в «мертва» для остатка батча. Границы: session-авторизация и
+    непривязанные устройства не затрагиваются; account-scoped сущности
+    (`torrents`, `torrentMediaLinks`) - вне гейта; чтение
+    (pull/bootstrap/preview/VerifyToken) - без изменений (ADR-031 D4,
+    D5).
 
 ## Контракт `/v1/pairing/*` (QR)
 
@@ -1102,7 +1122,9 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
    привязкой устройства; listItems своего владельца не имеет -
    область определяет ХРАНЕННЫЙ владелец родительского списка, запись
    без родителя fail-closed (Greptile PR #61 P1);
-   unbound device fail-closed). `POST /v1/sync/consent` входит в scope device token
+   unbound device fail-closed). Привязка может быть НЕжива (удаление/wipe
+   профиля) - см. `DEVICE_PROFILE_NOT_LIVE` (правило 17 раздела
+   «Контракт `/v1/sync/*`») и ADR-031. `POST /v1/sync/consent` входит в scope device token
    (п.6, Greptile PR #60 P2), но эндпоинт не реализован - вне объёма
    4.8 (follow-up: enforcement правила 15).
 
