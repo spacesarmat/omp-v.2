@@ -63,6 +63,44 @@ creation-op не ack'нута (решение владельца 2026-12-19; tom
 владельца 2026-12-18 (п.5): legacy-источника нет (backend не в production);
 при появлении источника — миграция клиентски (принцип 5).
 
+Статус реализации (2026-12-19): фаза 3 — пункт 3 «Implementation /
+Migration» (backend) — выполнена: ветка
+`feat/adr030-phase3-device-registration`; 5 коммитов: `e2614c4`
+DeviceRegistry.Register с ротацией токенов, `bf47a90` fire token watchers
+на ротации Register + абсорбция гонки 23505, `a066108` endpoint
+POST /v1/devices/register, `9d27680` верификация deviceId на push с
+DEVICE_UNKNOWN hold + version gate, `ae7205a` e2e-тесты wiring
+principalDeviceID device-token. Реализовано: endpoint регистрации
+устройств (идемпотентный upsert; повторная регистрация ротирует ВСЕ
+активные device_tokens и стреляет их watchers; 409 device_account_conflict
+для чужого UUID - fail-closed; rate limit 10/мин на аккаунт), верификация
+deviceId на push (per-op `rejected DEVICE_UNKNOWN` - hold, F4) и
+version-gated rollout (D5.2: гейт активен только при заданной минимальной
+версии И заявленной версии клиента >= неё; по умолчанию выключен - dark
+launch, legacy-поведение не изменилось). Миграции БД не потребовались
+(таблицы `devices`/`device_tokens` пригодны); клиентский модуль не тронут
+(`modules/userdata` - hold уже реализован в фазе 1). Тесты: 25 новых
+top-level тест-функций (+8 `devices_test.go`, +7 `handler_test.go`, +10
+`pushpull_test.go`; 57 -> 82 в этих трёх файлах, 209 top-level во всём
+пакете), весь пакет `internal/userdata` зелёный (`go test`,
+testcontainers). Решения владельца 1-6 в контракте: (1) 409
+`device_account_conflict` для чужого UUID - перенос только через
+ре-пейринг (D3.5); (2) регистрация токенов не выдаёт (только pairing
+approve); (3) device-token principal под чужим deviceId - hold; (4)
+лимиты `name`/`platform` в рунах (1..100 / 1..50); (5) wire-коды: 400
+`invalid_body` / `invalid_device_id` / `invalid_name` / `invalid_platform`,
+403 `forbidden`, 409 `device_account_conflict`, 413 `body_too_large`
+(> 4096 байт - санкционированное расширение, прецедент approve), 429
+`rate_limited`; (6) `X-Client-Version` - только push, собственный
+semver-хелпер (без внешних зависимостей). Findings-политика: все
+замечания CodeRabbit/Greptile любой severity исправляются до merge
+(правило владельца); PR ещё не создан. Follow-up'ы: production-wiring
+(в production нет call-site `NewHandler`/`Service`;
+`SetDeviceVerifyMinVersion` не вызывается; бюджет register-лимита 10/мин
+заведён только тестами); app-wiring (клиенты вызывают register и шлют
+`X-Client-Version`); production-issuance сессий (SessionStore). Спека
+06-Backend обновлена тем же коммитом.
+
 Amendment 1 (2026-12-16, утверждено владельцем): уточнения по 4 findings
 CodeRabbit re-review коммита `30848d9` (PR #51; dbId 4947296465,
 4947296482, 4947296498, 4947296516) — docs-only, решения D1–D7 не

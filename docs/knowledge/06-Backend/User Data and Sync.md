@@ -153,7 +153,8 @@ QR (ADR-021).
 identity и reconciliation); фаза 2 реализована в backend (серверная
 генерация первого профиля удалена - bootstrap отдаёт пустой snapshot,
 имя «Мой профиль» не резервируется). Backend-фаза 3 ADR-030 (серверная
-регистрация устройств, scope device token) - следующая фаза.
+регистрация устройств, scope device token) - реализована 2026-12-19
+(ветка `feat/adr030-phase3-device-registration`; контракты - ниже).
 
 - UUIDv7 (`src/uuid.ts`): id сущностей (профили, устройства) по RFC 9562 -
   48-бит timestamp + 74-битный счётчик, засеваемый CSPRNG-байтами при каждом
@@ -447,6 +448,26 @@ identity и reconciliation); фаза 2 реализована в backend (се�
   - транспортная валидация тела (Greptile PR #43): тело - ровно один
     JSON-объект; хвостовые байты (мусор или второй объект) -> `400
     invalid_body`; тело больше 256 KiB -> `413 body_too_large` (не `400`).
+  - заголовок `X-Client-Version` (опциональный; читается ТОЛЬКО на push -
+    ADR-030 фаза 3): заявленная клиентом версия приложения, используется
+    для version-gated верификации deviceId (D5.2). Верификация АКТИВНА
+    только когда на сервере задана минимальная версия И заявленная версия
+    клиента >= неё; по умолчанию гейт ВЫКЛЮЧЕН (dark launch - клиенты пока
+    не отправляют заголовок, legacy-поведение не меняется); невалидная
+    версия (в том числе отсутствующая/пустая) гейт не активирует
+    (fail-safe). Под активным гейтом `deviceId` push обязан быть
+    зарегистрированным устройством аккаунта актора (id + account_id);
+    device-token principal обязан пушить под устройством своего токена
+    (решение 3). Неизвестный/malformed/пустой deviceId (или несовпадение
+    device-token) -> все op'ы батча получают per-op `rejected
+    DEVICE_UNKNOWN` (hold, F4): ничего не коммитится, `cursor`/
+    `generation` в ответе - текущие значения аккаунта, op'ы остаются в
+    outbox клиента и ретраятся после регистрации устройства (клиентский
+    hold реализован в фазе 1). Проверка идентичности выполняется ДО
+    гейтов retained/cursor/generation (`FULL_RESYNC_REQUIRED`):
+    неизвестное устройство под активным гейтом получает DEVICE_UNKNOWN
+    даже со старым курсором (fail-closed; восстановление: register ->
+    retry -> resync-сигнал).
   response: `{ results: [{ opId, status: applied|conflict|rejected, seq?, server?, code? }], cursor, generation }`
   - `cursor` в ответе push - информационный серверный seq на момент
     коммита, это не безопасный курсор для pull: двигать `syncState.cursor`
@@ -1027,6 +1048,31 @@ identity и reconciliation); фаза 2 реализована в backend (се�
   (иначе 409 `pairing_not_pending`); expired-но-pending отменяется как
   `cancelled` (явное действие пользователя). Неизвестный/malformed
   pairingId - 404 `pairing_not_found`.
+- `POST /v1/devices/register` (ADR-030 фаза 3) - идемпотентная регистрация
+  устройства (upsert строки `devices`; миграции БД не потребовались).
+  SESSION-ONLY: device-token principal отклоняется 403 `forbidden` ДО
+  чтения тела (решение 2; регистрация токенов НЕ выдаёт - новый токен
+  только через approve пейринга). `account_id` берётся только из
+  верифицированной сессии. Body: `{ deviceId, name, platform }` - все три
+  поля обязательны. Лимиты полей (решение 4, в РУНАХ, не в байтах): `name`
+  1..100, `platform` 1..50. response: 200
+  `{ "status": "registered", "deviceId": "<uuid>" }`. Идемпотентность и
+  ротация (D3.4): повторная регистрация тем же аккаунтом обновляет
+  name/platform/last_seen_at и отзывает (ротирует) ВСЕ активные
+  `device_tokens` устройства; watchers ротированных токенов срабатывают
+  после коммита - живой WS-сокет на ротированном токене закрывается
+  (защита от клонирования); уже отозванные токены остаются отозванными
+  (D3.3). UUID чужого аккаунта -> 409 `device_account_conflict`
+  (fail-closed, решение 1; перенос между аккаунтами только через
+  ре-пейринг, D3.5/F2). Rate limit 10/мин на аккаунт -> 429 `rate_limited`
+  + `Retry-After`. Коды: 400 `invalid_body` (пустое/null-поле или
+  null-body), 400 `invalid_device_id` (невалидный UUID), 400 `invalid_name`
+  / 400 `invalid_platform` (лимит руны), 403 `forbidden` (device token),
+  409 `device_account_conflict` (чужой UUID), 413 `body_too_large` (тело >
+  4096 байт - санкционированное защитное расширение, прецедент: approve),
+  429 `rate_limited`. Конкурентная гонка первичных регистраций одного
+  UUID абсорбируется сервером (bounded retry): контракт - success|sentinel,
+  ошибки драйвера на wire не утекают.
 - `DELETE /v1/devices/{deviceId}` - отзыв устройства (user-сессия - любое
   устройство; device token - только своё, self-revocation/логаут, решение
   владельца п.6).
