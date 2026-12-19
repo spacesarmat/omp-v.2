@@ -373,3 +373,85 @@ describe('profiles entity ids (ADR-030 D4.1, phase 1 Task 2)', () => {
     }
   });
 });
+
+describe('default creation re-issue guard (adr030-002, ADR-030 D2.3)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    store = new UserDataStore({ factory });
+    await store.init('acc1');
+  });
+
+  /**
+   * Simulates the empty-snapshot branch of applyBootstrapSnapshot: the
+   * syncable stores are cleared while the outbox (rule 12) and the
+   * device-local meta (default marker, activeProfileId) survive.
+   */
+  async function clearProfilesStore(): Promise<void> {
+    const tx = store.database.db.transaction('profiles', 'readwrite');
+    tx.objectStore('profiles').clear();
+    await txDone(tx);
+  }
+
+  it('a pending creation op blocks re-issue: the original row and identity are restored, the op stays queued', async () => {
+    const first = await ensureFirstProfile(store);
+    await clearProfilesStore();
+
+    const again = await ensureFirstProfile(store);
+
+    // Same identity: no new UUID, no duplicate.
+    expect(again.profileId).toBe(first.profileId);
+    // The row is restored from the pending creation op.
+    const rows = await readAll<ProfileRow>(store, 'profiles');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.profileId).toBe(first.profileId);
+    // The creation op is still queued (neither acked nor dropped): it reaches
+    // the server through the normal push flow.
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    const creation = ops.filter(
+      (o) => o.entity === 'profile' && o.entityKey === first.profileId,
+    );
+    expect(creation).toHaveLength(1);
+    expect(creation[0]?.deleted).not.toBe(true);
+    // Marker and active profile are untouched (device-local meta survived).
+    expect(await store.getDefaultProfileId()).toBe(first.profileId);
+    expect(await getActiveProfileId(store)).toBe(first.profileId);
+  });
+
+  it('restores the latest local state: a rename before the wipe survives', async () => {
+    const first = await ensureFirstProfile(store);
+    await renameProfile(store, first.profileId, 'Рабочий');
+    await clearProfilesStore();
+
+    const restored = await ensureFirstProfile(store);
+
+    expect(restored.profileId).toBe(first.profileId);
+    expect(restored.name).toBe('Рабочий');
+  });
+
+  it('a tombstoned last op does not block re-issue: a deleted sole profile is replaced', async () => {
+    const first = await ensureFirstProfile(store);
+    await deleteProfile(store, first.profileId);
+    // The purge layer (app-layer) removes the tombstoned row after retention.
+    await clearProfilesStore();
+
+    const second = await ensureFirstProfile(store);
+
+    expect(second.profileId).not.toBe(first.profileId);
+    expect(await store.getDefaultProfileId()).toBe(second.profileId);
+  });
+
+  it('an acked creation op does not block re-issue (a wiped account is legitimately empty)', async () => {
+    const first = await ensureFirstProfile(store);
+    const ops = await readAll<OutboxOp>(store, 'outbox');
+    await store.ackOps(ops.map((o) => o.opId));
+    await clearProfilesStore();
+
+    const second = await ensureFirstProfile(store);
+
+    expect(second.profileId).not.toBe(first.profileId);
+    expect(await store.getDefaultProfileId()).toBe(second.profileId);
+  });
+});
