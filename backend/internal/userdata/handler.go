@@ -408,8 +408,12 @@ type Handler struct {
 	pushLimiter      *PushLimiter
 	bootstrapLimiter *PushLimiter
 	wipeLimiter      *PushLimiter
-	hub              *Hub
-	mux              *http.ServeMux
+	// registerLimiter throttles POST /v1/devices/register per account
+	// (ADR-030 phase 3, owner decision 5: 10/min - the same fixed-window
+	// PushLimiter as push/bootstrap/wipe).
+	registerLimiter *PushLimiter
+	hub             *Hub
+	mux             *http.ServeMux
 	// pairing serves the unauthenticated /v1/pairing/* surface (task 4.8).
 	pairing *PairingService
 	// startLimiter / previewLimiter / approveLimiter / pollLimiter /
@@ -424,7 +428,9 @@ type Handler struct {
 	pollLimiter    *IPLimiter
 	cancelLimiter  *IPLimiter
 	// devices serves the /v1/devices surface (task 6): session-only list +
-	// revoke; the device-token actor routing lands in task 7.
+	// revoke; the device-token actor routing lands in task 7. ADR-030 phase
+	// 3 extends it with POST /v1/devices/register (session-only, throttled
+	// by registerLimiter).
 	devices *DeviceRegistry
 	// wsKeepaliveInterval / wsPongTimeout drive the /v1/events keepalive:
 	// one ping per interval, and a peer that misses the pong window (dead or
@@ -436,13 +442,14 @@ type Handler struct {
 }
 
 // NewHandler wires the sync HTTP surface.
-func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter, pollLimiter *IPLimiter, cancelLimiter *IPLimiter, devices *DeviceRegistry) *Handler {
+func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, registerLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter, pollLimiter *IPLimiter, cancelLimiter *IPLimiter, devices *DeviceRegistry) *Handler {
 	h := &Handler{
 		svc:                 svc,
 		sessions:            sessions,
 		pushLimiter:         pushLimiter,
 		bootstrapLimiter:    bootstrapLimiter,
 		wipeLimiter:         wipeLimiter,
+		registerLimiter:     registerLimiter,
 		hub:                 hub,
 		pairing:             pairing,
 		startLimiter:        startLimiter,
@@ -473,6 +480,10 @@ func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, 
 	// device token revokes only its own (task 7 actor routing).
 	mux.HandleFunc("GET /v1/devices", h.handleDevicesList)
 	mux.HandleFunc("DELETE /v1/devices/{deviceId}", h.handleDeviceRevoke)
+	// ADR-030 phase 3: session-only device registration. The literal route
+	// wins over the {deviceId} wildcard by Go 1.22+ ServeMux precedence;
+	// a device-token principal is rejected with 403 BEFORE the body read.
+	mux.HandleFunc("POST /v1/devices/register", h.handleDeviceRegister)
 	h.mux = mux
 	return h
 }
@@ -918,6 +929,102 @@ func (h *Handler) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	h.sessions.RevokeDeviceSessions(deviceID.String())
 	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+}
+
+// maxRegisterBodyBytes caps the register wire body: the contract is three
+// short strings (name up to 100 runes, platform up to 50), so the shared
+// 4 KiB cap already bounds abuse - the same size-before-parse discipline as
+// the approve body (Greptile PR #43). An over-cap body fails as 413 via
+// writeDecodeError.
+const maxRegisterBodyBytes = 4096
+
+// registerRequest is the POST /v1/devices/register body (ADR-030 phase 3):
+// the client's device UUID and its self-reported name/platform. All three
+// fields are REQUIRED (empty -> 400 invalid_body; a malformed deviceId ->
+// 400 invalid_device_id; over-limit name/platform -> the Register sentinels
+// mapped to 400 invalid_name / invalid_platform).
+type registerRequest struct {
+	DeviceID string `json:"deviceId"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+}
+
+// handleDeviceRegister serves POST /v1/devices/register (ADR-030 phase 3,
+// owner decisions 1-5). SESSION-ONLY: a device-token principal is rejected
+// with 403 BEFORE the body is read - registration is a session-scope action
+// and token issuance stays with pairing approve (decision 2). Rate limited
+// PER ACCOUNT (registerLimiter, 10/min, owner decision 5) like push.
+// Wire codes (decision 5): 400 invalid_body / invalid_device_id /
+// invalid_name / invalid_platform; 403 forbidden; 409 device_account_conflict
+// (fail-closed, decision 1 - transfer only via re-pairing); 429 rate_limited
+// + Retry-After. Only the registry sentinels are mapped: driver errors never
+// escape Register (it absorbs the 23505 race) and land on the generic 500.
+// The handler issues no token and does not fire watchers - Register owns
+// both (D3.4 rotation fires the token watchers post-commit).
+func (h *Handler) handleDeviceRegister(w http.ResponseWriter, r *http.Request) {
+	principal, _, err := h.authSync(r)
+	if err != nil {
+		writeAuthError(w, err)
+		return
+	}
+	if principal.Kind == authKindDevice {
+		// Registration is session-scope only: reject BEFORE reading the
+		// body (a device token must never re-register - not even its own
+		// device; re-pairing is the only token path).
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	accountID := principal.AccountID
+	if allowed, retry := h.registerLimiter.Allow(accountID); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRegisterBodyBytes)
+	// Pointer decode + trailing-object check (the approve/push discipline:
+	// the null literal must not pass as a valid request; trailing bytes would
+	// escape the size cap).
+	var req *registerRequest
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req == nil || req.DeviceID == "" || req.Name == "" || req.Platform == "" {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeDecodeError(w, err)
+		return
+	}
+	deviceID, err := uuid.Parse(req.DeviceID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_device_id")
+		return
+	}
+	if err := h.devices.Register(r.Context(), accountID, RegisterInput{
+		DeviceID: deviceID,
+		Name:     req.Name,
+		Platform: req.Platform,
+	}); err != nil {
+		switch {
+		case errors.Is(err, errRegisterNameInvalid):
+			writeError(w, http.StatusBadRequest, "invalid_name")
+		case errors.Is(err, errRegisterPlatformInvalid):
+			writeError(w, http.StatusBadRequest, "invalid_platform")
+		case errors.Is(err, errDeviceAccountConflict):
+			writeError(w, http.StatusConflict, "device_account_conflict")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":   "registered",
+		"deviceId": deviceID.String(),
+	})
 }
 
 func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {

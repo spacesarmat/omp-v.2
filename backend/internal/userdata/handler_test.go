@@ -74,6 +74,10 @@ func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit, wipeLimit int)
 		NewPushLimiter(pushLimit, time.Minute),
 		NewPushLimiter(bootstrapLimit, time.Minute),
 		NewPushLimiter(wipeLimit, time.Minute),
+		// ADR-030 phase 3 (owner decision 5): the register budget is
+		// 10/min per account; TestHandleDeviceRegisterRateLimited pins
+		// exactly this window.
+		NewPushLimiter(10, time.Minute),
 		ts.hub, ts.pairing, ts.startLimiter, ts.previewLimiter, ts.approveLimiter,
 		ts.pollLimiter, ts.cancelLimiter, ts.devices)
 	ts.handler = h
@@ -1193,5 +1197,331 @@ func TestPushTorrentConflictRaisePublishesChangedOnce(t *testing.T) {
 	case ev := <-hubSub:
 		t.Fatalf("hub enqueued a notice for a repeat conflict: %+v", ev)
 	default:
+	}
+}
+
+// ---- ADR-030 phase 3: POST /v1/devices/register (HTTP layer, task 2) ----
+
+// assertRegisterError checks the register wire-error contract: status +
+// {"error": <code>} body (readRespBody closes the body, so it is read once).
+func assertRegisterError(t *testing.T, resp *http.Response, wantStatus int, wantCode string) {
+	t.Helper()
+	body := readRespBody(t, resp)
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("status = %d, want %d (body: %s)", resp.StatusCode, wantStatus, body)
+	}
+	var errBody map[string]string
+	if err := json.Unmarshal([]byte(body), &errBody); err != nil {
+		t.Fatalf("decode error body %q: %v", body, err)
+	}
+	if errBody["error"] != wantCode {
+		t.Fatalf("error code = %q, want %q (body: %s)", errBody["error"], wantCode, body)
+	}
+}
+
+// A user session registers a fresh device UUID: 200 {status, deviceId}, the
+// devices row is created under the SESSION account (never a body field -
+// ADR-005) and GET /v1/devices lists it.
+func TestHandleDeviceRegisterOK(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID := newUUID()
+	cleanupDevice(t, deviceID)
+
+	resp := ts.post(t, "/v1/devices/register", ts.token(t, account), map[string]any{
+		"deviceId": deviceID.String(),
+		"name":     "Living Room TV",
+		"platform": "tizen",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register status = %d, want 200 (body: %s)", resp.StatusCode, readRespBody(t, resp))
+	}
+	var body struct {
+		Status   string `json:"status"`
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Status != "registered" || body.DeviceID != deviceID.String() {
+		t.Fatalf("body = %+v, want {registered %s}", body, deviceID)
+	}
+
+	// The row is created under the session account...
+	var owner uuid.UUID
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT account_id FROM devices WHERE id = $1`, deviceID).Scan(&owner); err != nil {
+		t.Fatalf("devices row: %v", err)
+	}
+	if owner != account {
+		t.Fatalf("owner = %v, want the session account %v", owner, account)
+	}
+	// ...and the list surface sees it.
+	listResp := ts.get(t, "/v1/devices", ts.token(t, account))
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("list status = %d, want 200", listResp.StatusCode)
+	}
+	if listBody := readRespBody(t, listResp); !strings.Contains(listBody, deviceID.String()) {
+		t.Fatalf("GET /v1/devices does not list the registered device: %s", listBody)
+	}
+}
+
+// Malformed JSON, a null literal and empty fields answer 400 invalid_body;
+// a non-UUID deviceId answers 400 invalid_device_id. None of the rejected
+// bodies reaches the DB.
+func TestHandleDeviceRegisterInvalidBody(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	token := ts.token(t, account)
+
+	// Malformed JSON / null literal -> invalid_body (the pointer-decode
+	// discipline: the null literal must not pass as a valid request).
+	assertRegisterError(t, rawPost(t, ts, "/v1/devices/register", token, `{"deviceId":`),
+		http.StatusBadRequest, "invalid_body")
+	assertRegisterError(t, rawPost(t, ts, "/v1/devices/register", token, `null`),
+		http.StatusBadRequest, "invalid_body")
+
+	// Missing / empty fields -> invalid_body (decision 5: the wire code for
+	// the body's form, empty fields included).
+	for _, body := range []map[string]any{
+		{"name": "TV", "platform": "tizen"},                   // no deviceId
+		{"deviceId": newUUID().String(), "platform": "tizen"}, // no name
+		{"deviceId": newUUID().String(), "name": "TV"},        // no platform
+		{"deviceId": "", "name": "TV", "platform": "tizen"},   // empty deviceId
+	} {
+		assertRegisterError(t, ts.post(t, "/v1/devices/register", token, body),
+			http.StatusBadRequest, "invalid_body")
+	}
+
+	// Non-UUID deviceId -> invalid_device_id (no DB hit).
+	assertRegisterError(t, ts.post(t, "/v1/devices/register", token, map[string]any{
+		"deviceId": "not-a-uuid", "name": "TV", "platform": "tizen",
+	}), http.StatusBadRequest, "invalid_device_id")
+
+	// Nothing was created by the rejected bodies.
+	var rows int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM devices WHERE account_id = $1`, account).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("devices rows = %d, want 0 (rejected bodies must not register)", rows)
+	}
+}
+
+// Over-limit name/platform answer the decision-5 wire codes (the registry
+// sentinels errRegisterNameInvalid / errRegisterPlatformInvalid mapped by
+// the handler); rejected inputs never reach the DB.
+func TestHandleDeviceRegisterValidation(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	token := ts.token(t, newUUID())
+
+	for _, tc := range []struct {
+		name     string
+		deviceID uuid.UUID
+		body     map[string]any
+		wantCode string
+	}{
+		{
+			name:     "name over 100 runes",
+			deviceID: newUUID(),
+			body: map[string]any{
+				"name":     strings.Repeat("я", MaxDeviceNameRunes+1),
+				"platform": "tizen",
+			},
+			wantCode: "invalid_name",
+		},
+		{
+			name:     "platform over 50 runes",
+			deviceID: newUUID(),
+			body: map[string]any{
+				"name":     "TV",
+				"platform": strings.Repeat("я", MaxDevicePlatformRunes+1),
+			},
+			wantCode: "invalid_platform",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Cleanup BEFORE the request: an unexpected success must not
+			// leak the row (the devices_test.go fix-round pattern).
+			tc.body["deviceId"] = tc.deviceID.String()
+			cleanupDevice(t, tc.deviceID)
+			assertRegisterError(t, ts.post(t, "/v1/devices/register", token, tc.body),
+				http.StatusBadRequest, tc.wantCode)
+			var rows int
+			if err := testPool.QueryRow(context.Background(),
+				`SELECT count(*) FROM devices WHERE id = $1`, tc.deviceID).Scan(&rows); err != nil {
+				t.Fatal(err)
+			}
+			if rows != 0 {
+				t.Fatalf("devices rows = %d, want 0 (rejected register must not create)", rows)
+			}
+		})
+	}
+}
+
+// Registration is session-scope only (owner decision): a device-token
+// principal answers 403 forbidden - BEFORE the body is read (a malformed
+// body with a device token still answers 403, never 400) - and no DB work
+// happens: no row for the body's UUID, the device's own token stays active.
+func TestHandleDeviceRegisterDeviceTokenForbidden(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID, plain := seedDeviceWithToken(t, account, "TV One", "tizen", nil)
+	freshID := newUUID()
+	cleanupDevice(t, freshID)
+
+	assertRegisterError(t, ts.post(t, "/v1/devices/register", plain, map[string]any{
+		"deviceId": freshID.String(),
+		"name":     "Cloned TV",
+		"platform": "tizen",
+	}), http.StatusForbidden, "forbidden")
+
+	// The 403 precedes the body parse: a malformed body never turns into 400.
+	assertRegisterError(t, rawPost(t, ts, "/v1/devices/register", plain, `not-json`),
+		http.StatusForbidden, "forbidden")
+
+	// No DB work happened.
+	var rows int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM devices WHERE id = $1`, freshID).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatal("device-token register created a row despite the 403")
+	}
+	if n := countActiveTokens(t, deviceID); n != 1 {
+		t.Fatalf("device's own tokens = %d active, want 1 (forbidden register must not rotate)", n)
+	}
+}
+
+// A UUID owned by ANOTHER account answers 409 device_account_conflict
+// (decision 1, fail-closed: transfer only via re-pairing) and the foreign
+// row stays untouched.
+func TestHandleDeviceRegisterCrossAccountConflict(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	accountA := newUUID()
+	accountB := newUUID()
+	deviceID := seedDevice(t, accountA, "Family TV", "tizen", nil)
+
+	assertRegisterError(t, ts.post(t, "/v1/devices/register", ts.token(t, accountB), map[string]any{
+		"deviceId": deviceID.String(),
+		"name":     "Hijacked",
+		"platform": "webos",
+	}), http.StatusConflict, "device_account_conflict")
+
+	// Account A's row is unchanged: owner, name and platform all intact.
+	var (
+		owner    uuid.UUID
+		name     string
+		platform string
+	)
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT account_id, name, platform FROM devices WHERE id = $1`, deviceID).
+		Scan(&owner, &name, &platform); err != nil {
+		t.Fatalf("devices row: %v", err)
+	}
+	if owner != accountA || name != "Family TV" || platform != "tizen" {
+		t.Fatalf("row = %v/%q/%q, want account A's original values untouched", owner, name, platform)
+	}
+}
+
+// Register rate limit: 10/min per account (owner decision 5) - over the
+// window the server answers 429 rate_limited + Retry-After (the push
+// rate-limit test pattern).
+func TestHandleDeviceRegisterRateLimited(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	token := ts.token(t, newUUID())
+
+	register := func() *http.Response {
+		t.Helper()
+		deviceID := newUUID()
+		cleanupDevice(t, deviceID)
+		return ts.post(t, "/v1/devices/register", token, map[string]any{
+			"deviceId": deviceID.String(),
+			"name":     "TV",
+			"platform": "tizen",
+		})
+	}
+
+	// The first 10 calls of the window succeed (the fixture wires the
+	// register budget at exactly 10/min per the plan).
+	for i := 1; i <= 10; i++ {
+		resp := register()
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("register %d status = %d, want 200", i, resp.StatusCode)
+		}
+	}
+	// The 11th call over the window is rejected (headers stay readable
+	// after assertRegisterError closed the body).
+	resp := register()
+	assertRegisterError(t, resp, http.StatusTooManyRequests, "rate_limited")
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("429 without Retry-After header")
+	}
+}
+
+// Re-registration over HTTP stays idempotent and integrates with the Task 1
+// registry semantics: the row updates (one row), the device's tokens are
+// ROTATED (D3.4 - the seeded token stops verifying) and no new token is
+// issued (decision 2: only pairing approve issues tokens).
+func TestHandleDeviceRegisterIdempotent(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	deviceID, plain := seedDeviceWithToken(t, account, "TV One", "tizen", nil)
+	token := ts.token(t, account)
+
+	register := func(name string) {
+		t.Helper()
+		resp := ts.post(t, "/v1/devices/register", token, map[string]any{
+			"deviceId": deviceID.String(),
+			"name":     name,
+			"platform": "tizen",
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("register %q status = %d, want 200 (body: %s)", name, resp.StatusCode, readRespBody(t, resp))
+		}
+		var body struct {
+			Status   string `json:"status"`
+			DeviceID string `json:"deviceId"`
+		}
+		if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if body.Status != "registered" || body.DeviceID != deviceID.String() {
+			t.Fatalf("body = %+v, want {registered %s}", body, deviceID)
+		}
+	}
+
+	register("TV One (re-registered)")
+	// D3.4 rotation through the HTTP layer: the seeded token is revoked.
+	if n := countActiveTokens(t, deviceID); n != 0 {
+		t.Fatalf("active tokens after register = %d, want 0 (rotation missing)", n)
+	}
+	if _, err := ts.devices.VerifyToken(context.Background(), plain); !errors.Is(err, errDeviceTokenInvalid) {
+		t.Fatalf("VerifyToken after register = %v, want errDeviceTokenInvalid", err)
+	}
+
+	register("TV One again")
+	// One row, and the token count stays at the seeded one: register never
+	// issues a new token and never resurrects a revoked one.
+	var (
+		rows   int
+		tokens int
+	)
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM devices WHERE id = $1`, deviceID).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("devices rows = %d, want exactly 1 (idempotent upsert)", rows)
+	}
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM device_tokens WHERE device_id = $1`, deviceID).Scan(&tokens); err != nil {
+		t.Fatal(err)
+	}
+	if tokens != 1 {
+		t.Fatalf("device_tokens rows = %d, want 1 (register never issues a token)", tokens)
 	}
 }
