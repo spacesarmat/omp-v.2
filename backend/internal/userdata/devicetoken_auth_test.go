@@ -1203,3 +1203,86 @@ func TestDeviceTokenPushIntraBatchDeleteHoldsRest(t *testing.T) {
 		}
 	}
 }
+
+// TestDeviceTokenPushListItemsDeadBindingHeld: the liveness branch of the
+// stored-owner gate (the lists/listItems block in commitOp) is the ONLY
+// liveness check a listItems op can reach: listItems own no profile owner
+// (Nil), so the owner-match liveness gate above never fires for them, and
+// they are not profile-scoped, so the device-scope gate skips them too.
+// Without this branch a listItems op under a dead binding would pass the
+// stored-owner gate - the cascade-tombstoned parent list row still resolves
+// to the binding's profile - and commit an item row with NO
+// cascade_deleted_by marker: the same unmarked-row revival-leak class the
+// intra-batch flip closes (final whole-branch review Minor #1).
+func TestDeviceTokenPushListItemsDeadBindingHeld(t *testing.T) {
+	ts := newTestServer(t, 1000)
+	account := newUUID()
+	profile := seedPairingProfile(t, account)
+	session := ts.token(t, account)
+	_, devToken := seedDeviceWithToken(t, account, "TV One", "tizen", &profile)
+
+	// A live list under P seeded BEFORE the tombstone: the cascade leaves
+	// the row in place (deleted + cascade_deleted_by), so the stored-owner
+	// query inside the gate still resolves it to P.
+	listID := seedUserList(t, account, profile, "Dead List Items")
+	heldOpID := newUUID()
+	t.Cleanup(func() {
+		mustExec(t, `DELETE FROM user_list_items WHERE account_id = $1 AND list_id = $2`, account, listID)
+		mustExec(t, `DELETE FROM user_lists WHERE account_id = $1 AND list_id = $2`, account, listID)
+	})
+
+	pushOneDev := func(t *testing.T, token string, op PushOp) PushResultItem {
+		t.Helper()
+		resp := ts.post(t, "/v1/sync/push", token, map[string]any{"ops": []PushOp{op}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("push status = %d (body: %s)", resp.StatusCode, readRespBody(t, resp))
+		}
+		var body PushResponse
+		if err := json.Unmarshal([]byte(readRespBody(t, resp)), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(body.Results) != 1 {
+			t.Fatalf("results = %+v, want exactly 1", body.Results)
+		}
+		return body.Results[0]
+	}
+
+	// Tombstone the bound profile through the SESSION: the session path is
+	// not gated (D5), so the delete applies as before.
+	if r := pushOneDev(t, session, mkProfileDeleteOp(profile)); r.Status != "applied" {
+		t.Fatalf("session profile delete = %+v, want applied", r)
+	}
+
+	// The listItems op under the dead binding: held with the liveness code,
+	// and no item row is created.
+	itemRes := pushOneDev(t, devToken, PushOp{
+		OpID:      heldOpID.String(),
+		Entity:    "listItems",
+		EntityKey: composite(listID.String(), "movie", 550),
+		Fields:    map[string]any{"addedAt": float64(1700000001)},
+	})
+	if itemRes.Status != "rejected" || itemRes.Code != CodeDeviceProfileNotLive {
+		t.Fatalf("dead-binding listItems result = %+v, want rejected %s", itemRes, CodeDeviceProfileNotLive)
+	}
+	var items int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_list_items WHERE account_id = $1 AND list_id = $2`,
+		account, listID).Scan(&items); err != nil {
+		t.Fatalf("count dead-binding listItems: %v", err)
+	}
+	if items != 0 {
+		t.Fatalf("dead binding committed %d item rows, want 0 (held op must not write)", items)
+	}
+
+	// Hold semantics D2 (T1-M3): the held op is NOT cached - sync_ops holds
+	// no row for its opId, so the client's later replay still applies.
+	var cached int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM sync_ops WHERE account_id = $1 AND op_id = $2`,
+		account, heldOpID).Scan(&cached); err != nil {
+		t.Fatalf("count held-op cache rows: %v", err)
+	}
+	if cached != 0 {
+		t.Fatalf("held op cached %d sync_ops rows, want 0 (D2: holds are not cached)", cached)
+	}
+}
