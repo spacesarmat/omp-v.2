@@ -241,6 +241,34 @@ export interface SyncApi {
   bootstrap(): Promise<BootstrapResponse>;
 }
 
+// ---------- /v1/devices/register wire contract (spec «Endpoint API», ADR-030 фаза 3) ----------
+
+/** Request body of POST /v1/devices/register (spec: все три поля обязательны). */
+export interface RegisterDeviceRequest {
+  /** UUID устройства (генерируется createUuid7, ADR-030 D4.1); сервер отвергает не-UUID: 400 invalid_device_id. */
+  deviceId: string;
+  /** Отображаемое имя; лимит 1..100 РУН (сервер считает руны, не байты): 400 invalid_name. */
+  name: string;
+  /** Идентификатор платформы (напр. 'webos', 'tizen', 'android', 'ios', 'desktop'); 1..50 РУН: 400 invalid_platform. */
+  platform: string;
+}
+
+/** Ответ 200 POST /v1/devices/register. */
+export interface RegisterDeviceResponse {
+  status: 'registered';
+  deviceId: string;
+}
+
+/**
+ * Транспорт регистрации устройств (POST /v1/devices/register; SESSION-ONLY:
+ * device-token principal сервер отклоняет 403 forbidden). Раздельно от
+ * SyncApi: регистрация не драйвится SyncEngine (движок не держит сессию),
+ * и раздельность сохраняет совместимость существующих реализаций SyncApi.
+ */
+export interface DeviceApi {
+  registerDevice(req: RegisterDeviceRequest): Promise<RegisterDeviceResponse>;
+}
+
 /** Input for enqueue(); opId/createdAt are filled by the store. */
 export type OutboxOpInput = Omit<OutboxOp, 'opId' | 'createdAt'> & {
   opId?: string;

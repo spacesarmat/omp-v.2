@@ -63,3 +63,31 @@ export class UserDataError extends Error {
     this.code = code;
   }
 }
+
+/**
+ * Wire-коды POST /v1/devices/register (spec 06-Backend, ADR-030 фаза 3).
+ * Транспорт маппит HTTP-статусы: 400 invalid_body / invalid_device_id /
+ * invalid_name / invalid_platform; 403 forbidden; 409 device_account_conflict;
+ * 413 body_too_large; 429 rate_limited.
+ */
+export type DeviceRegistrationCode =
+  | 'invalid_body'
+  | 'invalid_device_id'
+  | 'invalid_name'
+  | 'invalid_platform'
+  | 'forbidden'
+  | 'device_account_conflict'
+  | 'body_too_large'
+  | 'rate_limited';
+
+/** Типизированный отказ registerDevice (wire-коды; сообщение без пользовательских данных). */
+export class DeviceRegistrationError extends Error {
+  readonly code: DeviceRegistrationCode;
+
+  constructor(code: DeviceRegistrationCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'DeviceRegistrationError';
+    this.code = code;
+  }
+}
+
