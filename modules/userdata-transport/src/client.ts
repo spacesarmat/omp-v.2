@@ -32,6 +32,12 @@ export interface UserDataTransportOptions {
   getToken: () => string | null | undefined | Promise<string | null | undefined>;
   /** Default X-Client-Version for push (spec 06-Backend, ADR-030 phase 3). */
   clientVersion?: string;
+  /**
+   * Base path prefix for every request path (design §3: «путь = baseUrl +
+   * path»). Default '' — paths stay same-origin relative (e.g.
+   * '/v1/sync/pull?cursor=0&...').
+   */
+  baseUrl?: string;
 }
 
 export interface UserDataTransport extends SyncApi, DeviceApi {}
@@ -56,12 +62,17 @@ function clientVersionHeader(
 }
 
 function requireToken(getToken: UserDataTransportOptions['getToken']): Promise<string> {
-  return Promise.resolve(getToken()).then((token) => {
-    if (token === null || token === undefined || token === '') {
-      throw new UserDataTransportError('NO_TOKEN', 'no auth token available');
-    }
-    return token;
-  });
+  // Promise.resolve().then(...) — a SYNCHRONOUS throw from getToken must
+  // surface as a rejection of the returned promise, never as a sync throw
+  // that bypasses .catch() (Greptile P2 on PR #64).
+  return Promise.resolve()
+    .then(() => getToken())
+    .then((token) => {
+      if (token === null || token === undefined || token === '') {
+        throw new UserDataTransportError('NO_TOKEN', 'no auth token available');
+      }
+      return token;
+    });
 }
 
 type Validator<T> = (parsed: unknown, status: number) => T;
@@ -77,10 +88,27 @@ function badResponse(status: number, what: string, cause?: unknown): UserDataTra
   });
 }
 
+/**
+ * Server wipe_generation (ADR-029). The engine reads generation with `?? 0`
+ * and a STRICT comparison against the stored value, so a non-numeric
+ * generation (e.g. the string "0" from a misconfigured proxy) would trip a
+ * false wipe and clear the outbox. The backend emits int64 JSON (number or
+ * absent, never null); reject anything else as BAD_RESPONSE (CodeRabbit
+ * Major on PR #64).
+ */
+function requireGeneration(parsed: Record<string, unknown>, status: number): void {
+  if (parsed.generation !== undefined && typeof parsed.generation !== 'number') {
+    throw new UserDataTransportError('BAD_RESPONSE', 'generation must be a number when present', {
+      status,
+    });
+  }
+}
+
 function validatePush(parsed: unknown, status: number): PushResponse {
   if (!isPlainObject(parsed) || !Array.isArray(parsed.results) || typeof parsed.cursor !== 'number') {
     throw badResponse(status, 'push');
   }
+  requireGeneration(parsed, status);
   return parsed as unknown as PushResponse;
 }
 
@@ -93,6 +121,7 @@ function validatePull(parsed: unknown, status: number): PullResponse {
   ) {
     throw badResponse(status, 'pull');
   }
+  requireGeneration(parsed, status);
   return parsed as unknown as PullResponse;
 }
 
@@ -100,6 +129,7 @@ function validateBootstrap(parsed: unknown, status: number): BootstrapResponse {
   if (!isPlainObject(parsed) || !isPlainObject(parsed.snapshot) || typeof parsed.cursor !== 'number') {
     throw badResponse(status, 'bootstrap');
   }
+  requireGeneration(parsed, status);
   return parsed as unknown as BootstrapResponse;
 }
 
@@ -121,6 +151,9 @@ export function createUserDataTransport(options: UserDataTransportOptions): User
     throw new Error('userdata-transport: port and getToken are required');
   }
 
+  /** Base path prefix for every request path (design §3); '' = same-origin. */
+  const baseUrl = options.baseUrl ?? '';
+
   /**
    * Core request pipeline: token -> port.request -> status gate -> JSON
    * parse -> shape validation. Two-argument then(): the rejection handler
@@ -137,7 +170,7 @@ export function createUserDataTransport(options: UserDataTransportOptions): User
         ...req.headers,
         Authorization: `Bearer ${token}`,
       };
-      return options.port.request({ ...req, headers }).then(
+      return options.port.request({ ...req, path: baseUrl + req.path, headers }).then(
         (res) => {
           if (res.status < 200 || res.status >= 300) {
             throw mapError(res);

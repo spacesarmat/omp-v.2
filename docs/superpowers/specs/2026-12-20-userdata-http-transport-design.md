@@ -80,8 +80,11 @@ export interface HttpPort {
 ```
 
 Решения:
-- `body` — объект; сериализация в JSON и заголовок `Content-Type:
-  application/json` — забота клиента (порт тупее, тестируемее);
+- `body` — объект; сериализация в JSON — забота адаптера (порт получает
+  объект, а не строку: клиент не вызывает `JSON.stringify` сам).
+  `Content-Type: application/json` — семантику задаёт клиент (ставит на
+  push), адаптер доставляет заголовок только если вызывающая сторона не
+  передала свой (реальный XHR конкатенирует дубликаты — caller wins);
 - заголовки ответа в нижнем регистре — нормализация в адаптерах, клиент
   не зависит от регистра (XHR `getResponseHeader` регистронезависим);
 - baseUrl НЕ в порту: клиент собирает полный путь сам (порт — «голый»
@@ -101,6 +104,9 @@ export interface UserDataTransportOptions {
    *  Передаётся КАЖДЫМ вызовом через opts.clientVersion движком;
    *  опция фабрики — значение по умолчанию, если движок не передал. */
   clientVersion?: string;
+  /** Базовый префикс пути для всех запросов (§3); по умолчанию '' —
+   *  same-origin относительные пути. */
+  baseUrl?: string;
 }
 
 export interface UserDataTransport extends SyncApi, DeviceApi {}
@@ -135,7 +141,10 @@ export function createUserDataTransport(
   register — `status === 'registered'` + `deviceId` строка. Несовпадение
   формы → `BAD_RESPONSE` (защита от silent corruption; сервер — источник
   истины, но кривой ответ не должен протекать в движок как валидные данные).
-  `generation` в ответах — tolerant read (missing == 0), как в типах модуля.
+  `generation` в ответах — tolerant read (missing == 0), как в типах модуля;
+  если present — обязан быть числом (backend шлёт int64-число или отсутствие;
+  строка вроде "0" от кривого прокси триггерила бы ложный wipe в движке →
+  `BAD_RESPONSE`).
 
 ## 5. Ошибки
 

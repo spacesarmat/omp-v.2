@@ -32,6 +32,9 @@ transport-контракты `SyncApi` и `DeviceApi` пакета `@omp/userdat
   `isFullResyncRequired`); прочие не-2xx → `UserDataTransportError` (типизированные
   `status`/`wireCode`/`retryAfterSeconds`); 8 wire-кодов register →
   `DeviceRegistrationTransportError extends DeviceRegistrationError`.
+- Валидация формы 2xx-ответов: push/pull/bootstrap — дополнительно `generation`
+  (если present) обязан быть числом: строка вроде "0" от кривого прокси триггерила
+  бы ложный wipe в движке (`?? 0` + строгое сравнение) → `BAD_RESPONSE`.
 - XHR-адаптер `createXhrPort`: Promise-обёртка над XMLHttpRequest, нижний регистр
   ключей заголовков ответа, `responseType = 'text'`, timeout только при `> 0`,
   фабрика XHR инжектируется (тесты без DOM/сети).
@@ -52,6 +55,7 @@ export interface UserDataTransportOptions {
   port: HttpPort;
   getToken: () => string | null | undefined | Promise<string | null | undefined>;
   clientVersion?: string; // дефолт X-Client-Version для push
+  baseUrl?: string; // префикс пути всех запросов; по умолчанию '' (same-origin)
 }
 export interface UserDataTransport extends SyncApi, DeviceApi {}
 export function createUserDataTransport(options: UserDataTransportOptions): UserDataTransport;
@@ -139,7 +143,7 @@ export class DeviceRegistrationTransportError extends DeviceRegistrationError { 
 
 - vitest 4.1.12 (из root node_modules); запуск: `npm test` в
   `modules/userdata-transport` или `pnpm --filter @omp/userdata-transport test`.
-- 49 тестов / 3 файла: errors 12, client 29, xhr 8.
+- 56 тестов / 3 файла: errors 12, client 36, xhr 8.
 - Фейковый порт (записывает вызовы) и фейковый XHR (руками, без jsdom/DOM/сети).
 - Регрессия: `modules/userdata` — 299/299 (пакет не изменялся).
 

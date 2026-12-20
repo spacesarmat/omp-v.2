@@ -27,8 +27,6 @@ function fakePort(responder: () => HttpPortResponse): { port: HttpPort; calls: C
   return { port, calls };
 }
 
-const OK: HttpPortResponse = { status: 200, bodyText: '{}', headers: {} };
-
 const PUSH_OK: HttpPortResponse = {
   status: 200,
   bodyText: JSON.stringify({ results: [], cursor: 5, generation: 2 }),
@@ -53,8 +51,9 @@ function client(
   port: HttpPort,
   getToken: UserDataTransportOptions['getToken'] = () => 'sess-token',
   clientVersion?: string,
+  extra?: Partial<UserDataTransportOptions>,
 ) {
-  return createUserDataTransport({ port, getToken, clientVersion });
+  return createUserDataTransport({ port, getToken, clientVersion, ...extra });
 }
 
 function pushVersionHeader(factoryVersion: string | undefined, optsVersion?: string): Promise<unknown> {
@@ -236,6 +235,103 @@ describe('bootstrap', () => {
   });
 });
 
+describe('baseUrl', () => {
+  it('defaults to empty string (same-origin behavior unchanged)', () => {
+    const { port, calls } = fakePort(() => PULL_OK);
+    return client(port).pull(0, 100, 0).then(() => {
+      expect(calls[0]?.path).toBe('/v1/sync/pull?cursor=0&limit=100&generation=0');
+    });
+  });
+
+  it('prefixes every method path with baseUrl', () => {
+    const push = fakePort(() => PUSH_OK);
+    const pull = fakePort(() => PULL_OK);
+    const bootstrap = fakePort(() => ({
+      status: 200,
+      bodyText: JSON.stringify({ snapshot: {}, cursor: 0 }),
+      headers: {},
+    }));
+    const register = fakePort(() => REG_OK);
+    const opts = { baseUrl: '/gw' };
+    return Promise.all([
+      client(push.port, undefined, undefined, opts).push(PUSH_REQ).then(() => push.calls[0]?.path),
+      client(pull.port, undefined, undefined, opts).pull(0, 100, 0).then(() => pull.calls[0]?.path),
+      client(bootstrap.port, undefined, undefined, opts).bootstrap().then(() => bootstrap.calls[0]?.path),
+      client(register.port, undefined, undefined, opts)
+        .registerDevice({ deviceId: 'd', name: 'n', platform: 'webos' })
+        .then(() => register.calls[0]?.path),
+    ]).then((paths) => {
+      expect(paths).toEqual([
+        '/gw/v1/sync/push',
+        '/gw/v1/sync/pull?cursor=0&limit=100&generation=0',
+        '/gw/v1/sync/bootstrap',
+        '/gw/v1/devices/register',
+      ]);
+    });
+  });
+});
+
+describe('generation validation (CR Major: string generation must not trip the wipe logic)', () => {
+  it('rejects BAD_RESPONSE when a push response carries a non-numeric generation', async () => {
+    const { port } = fakePort(() => ({
+      status: 200,
+      bodyText: JSON.stringify({ results: [], cursor: 1, generation: '0' }),
+      headers: {},
+    }));
+    let caught: unknown;
+    try {
+      await client(port).push(PUSH_REQ);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(UserDataTransportError);
+    expect((caught as UserDataTransportError).code).toBe('BAD_RESPONSE');
+  });
+
+  it('rejects BAD_RESPONSE when a pull response carries a non-numeric generation', async () => {
+    const { port } = fakePort(() => ({
+      status: 200,
+      bodyText: JSON.stringify({ changes: [], nextCursor: 0, hasMore: false, generation: '7' }),
+      headers: {},
+    }));
+    let caught: unknown;
+    try {
+      await client(port).pull(0, 100, 0);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(UserDataTransportError);
+    expect((caught as UserDataTransportError).code).toBe('BAD_RESPONSE');
+  });
+
+  it('rejects BAD_RESPONSE when a bootstrap response carries a non-numeric generation', async () => {
+    const { port } = fakePort(() => ({
+      status: 200,
+      bodyText: JSON.stringify({ snapshot: {}, cursor: 0, generation: '2' }),
+      headers: {},
+    }));
+    let caught: unknown;
+    try {
+      await client(port).bootstrap();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(UserDataTransportError);
+    expect((caught as UserDataTransportError).code).toBe('BAD_RESPONSE');
+  });
+
+  it('accepts a numeric generation (and a missing one) unchanged', async () => {
+    const { port } = fakePort(() => ({
+      status: 200,
+      bodyText: JSON.stringify({ changes: [], nextCursor: 0, hasMore: false, generation: 7 }),
+      headers: {},
+    }));
+    await expect(client(port).pull(0, 100, 0)).resolves.toEqual({
+      changes: [], nextCursor: 0, hasMore: false, generation: 7,
+    });
+  });
+});
+
 describe('register', () => {
   it('POSTs the three wire fields and passes the success response through', () => {
     const { port, calls } = fakePort(() => REG_OK);
@@ -383,6 +479,22 @@ describe('errors', () => {
     }
     expect(caught).toBe(providerBoom);
     expect(calls).toHaveLength(0);
+  });
+
+  it('routes a SYNC getToken throw through the returned promise (.catch), not a sync throw', () => {
+    // Greptile P2: a getToken that throws synchronously must not bypass
+    // promise semantics; the client factory must still return a promise.
+    const providerBoom = new Error('provider boom');
+    const { port, calls } = fakePort(() => PUSH_OK);
+    const promise = client(port, () => { throw providerBoom; }).push(PUSH_REQ);
+    expect(typeof promise.then).toBe('function');
+    return promise.then(
+      () => { throw new Error('unreachable: must reject'); },
+      (err: unknown) => {
+        expect(err).toBe(providerBoom);
+        expect(calls).toHaveLength(0);
+      },
+    );
   });
 
   it('maps 4xx without JSON body with status and no wireCode', async () => {

@@ -11,7 +11,7 @@ export interface HttpPortRequest {
   method: 'GET' | 'POST';
   /** Path with query, e.g. '/v1/sync/pull?cursor=0&limit=200&generation=3'. */
   path: string;
-  /** JSON-serializable body; absent for GET. */
+  /** JSON-serializable body object (adapters serialize it); absent for GET. */
   body?: unknown;
   headers?: Record<string, string>;
 }
