@@ -63,14 +63,17 @@ creation-op не ack'нута (решение владельца 2026-12-19; tom
 владельца 2026-12-18 (п.5): legacy-источника нет (backend не в production);
 при появлении источника — миграция клиентски (принцип 5).
 
-Статус реализации (2026-12-19): фаза 3 — пункт 3 «Implementation /
-Migration» (backend) — выполнена: ветка
-`feat/adr030-phase3-device-registration`; 5 коммитов: `e2614c4`
+Статус реализации (2026-12-19; обновлено 2026-12-20): фаза 3 — пункт 3
+«Implementation / Migration» (backend) — выполнена: ветка
+`feat/adr030-phase3-device-registration`, 8 коммитов: `e2614c4`
 DeviceRegistry.Register с ротацией токенов, `bf47a90` fire token watchers
 на ротации Register + абсорбция гонки 23505, `a066108` endpoint
 POST /v1/devices/register, `9d27680` верификация deviceId на push с
 DEVICE_UNKNOWN hold + version gate, `ae7205a` e2e-тесты wiring
-principalDeviceID device-token. Реализовано: endpoint регистрации
+principalDeviceID device-token, `7bdf3ad` docs (спека 06-Backend +
+статус-параграф ADR-030), `dcca18a` fix (комментарий Register о
+driver-errors + тест 413 body cap), `2845d07` docs (комментарий
+handler о driver-error escape path). Реализовано: endpoint регистрации
 устройств (идемпотентный upsert; повторная регистрация ротирует ВСЕ
 активные device_tokens и стреляет их watchers; 409 device_account_conflict
 для чужого UUID - fail-closed; rate limit 10/мин на аккаунт), верификация
@@ -94,12 +97,19 @@ approve); (3) device-token principal под чужим deviceId - hold; (4)
 `rate_limited`; (6) `X-Client-Version` - только push, собственный
 semver-хелпер (без внешних зависимостей). Findings-политика: все
 замечания CodeRabbit/Greptile любой severity исправляются до merge
-(правило владельца); PR ещё не создан. Follow-up'ы: production-wiring
+(правило владельца); для этой фазы PR не создавался
+(см. Integration ниже). Follow-up'ы: production-wiring
 (в production нет call-site `NewHandler`/`Service`;
 `SetDeviceVerifyMinVersion` не вызывается; бюджет register-лимита 10/мин
 заведён только тестами); app-wiring (клиенты вызывают register и шлют
 `X-Client-Version`); production-issuance сессий (SessionStore). Спека
-06-Backend обновлена тем же коммитом.
+06-Backend обновлена тем же коммитом. Integration: смерджено в main
+2026-12-19 (fast-forward `f8a66f5`→`2845d07`; решение владельца
+«Смерджить в main локально» — без PR/CodeRabbit-гейта, внутренние
+ревью пройдены); запушено 2026-12-20 (решение владельца «Запушить
+main»): origin/main = `2845d07`, CI architecture-checks — все 6 jobs
+зелёные; feature-ветка удалена после merge (восстановима:
+`git branch feat/adr030-phase3-device-registration 2845d07`).
 
 Amendment 1 (2026-12-16, утверждено владельцем): уточнения по 4 findings
 CodeRabbit re-review коммита `30848d9` (PR #51; dbId 4947296465,
