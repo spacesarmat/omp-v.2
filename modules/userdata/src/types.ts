@@ -234,9 +234,21 @@ export interface BootstrapResponse {
   generation?: number;
 }
 
+/** Транспортные параметры ОДНОГО push-вызова (заголовок X-Client-Version; spec 06-Backend, ADR-030 фаза 3). */
+export interface PushTransportOptions {
+  /**
+   * Заявленная версия приложения; транспорт отправляет её заголовком
+   * X-Client-Version. Формат: босой `major.minor.patch` (БЕЗ префикса 'v';
+   * backend parseVersion требует ровно три непустых числовые части -
+   * невалидное значение fail-safe деактивирует серверный гейт верификации
+   * устройств). Отсутствует = legacy-форма клиента (заголовок не шлётся).
+   */
+  clientVersion?: string;
+}
+
 /** Transport interface the SyncEngine drives (tests inject fakes). */
 export interface SyncApi {
-  push(req: PushRequest): Promise<PushResponse>;
+  push(req: PushRequest, opts?: PushTransportOptions): Promise<PushResponse>;
   pull(cursor: number, limit: number, generation: number): Promise<PullResponse>;
   bootstrap(): Promise<BootstrapResponse>;
 }

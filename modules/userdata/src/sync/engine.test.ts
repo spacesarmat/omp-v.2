@@ -10,7 +10,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it, vi } from 'vitest';
 import { UserDataError } from '../errors.js';
 import { UserDataStore } from '../store.js';
-import type { OutboxOp, SyncApi, WatchlistItem } from '../types.js';
+import type { OutboxOp, PushTransportOptions, SyncApi, WatchlistItem } from '../types.js';
 import { SyncEngine } from './engine.js';
 import { SyncServerSim } from './simServer.testutil.js';
 
@@ -271,5 +271,53 @@ describe('SyncEngine (task 3.4: triggers)', () => {
       expect(pullAttempts).toBe(2);
     });
     engine.stop();
+  });
+
+  describe('SyncEngine clientVersion pass-through (ADR-030 phase 3)', () => {
+    it('forwards the engine clientVersion to the push transport', async () => {
+      await fresh();
+      let seen: PushTransportOptions | undefined;
+      const recordingApi: SyncApi = {
+        push: (req, opts) => {
+          seen = opts;
+          return server.push(req);
+        },
+        pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
+        bootstrap: () => server.bootstrap(),
+      };
+      await store.enqueue({
+        entity: 'watchlist',
+        entityKey: watchlistKey('p1', 1),
+        fields: watchlistRow('p1', 1, 10),
+      });
+      const engine = createEngine(recordingApi, { clientVersion: '2.0.0' });
+
+      await engine.syncOnce('manual');
+
+      expect(seen).toEqual({ clientVersion: '2.0.0' });
+    });
+
+    it('legacy engine (no clientVersion): transport receives no options', async () => {
+      await fresh();
+      let seen: PushTransportOptions | undefined;
+      const recordingApi: SyncApi = {
+        push: (req, opts) => {
+          seen = opts;
+          return server.push(req);
+        },
+        pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
+        bootstrap: () => server.bootstrap(),
+      };
+      await store.enqueue({
+        entity: 'watchlist',
+        entityKey: watchlistKey('p1', 1),
+        fields: watchlistRow('p1', 1, 10),
+      });
+      const engine = createEngine(recordingApi);
+
+      await engine.syncOnce('manual');
+
+      expect(seen).toBeUndefined();
+    });
   });
 });

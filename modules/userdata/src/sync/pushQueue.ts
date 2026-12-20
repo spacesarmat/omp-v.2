@@ -80,6 +80,8 @@ export interface PushQueueOptions {
   backoffMs?: number;
   /** Backoff cap; default DEFAULT_MAX_BACKOFF_MS. */
   maxBackoffMs?: number;
+  /** Заявленная версия приложения -> транспортный opts push-вызова (X-Client-Version); undefined = legacy. */
+  clientVersion?: string;
 }
 
 export interface PushOutcome {
@@ -469,7 +471,10 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
 
   let response: PushResponse;
   try {
-    response = await api.push({ deviceId, cursor, generation, ops });
+    response = await api.push(
+      { deviceId, cursor, generation, ops },
+      options.clientVersion !== undefined ? { clientVersion: options.clientVersion } : undefined,
+    );
   } catch (err) {
     if (isFullResyncRequired(err)) {
       // 409 FULL_RESYNC_REQUIRED (rule 6 cursor gate / ADR-029 generation

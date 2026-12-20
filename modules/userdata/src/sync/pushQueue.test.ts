@@ -16,6 +16,7 @@ import type {
   Progress,
   PushRequest,
   PushResponse,
+  PushTransportOptions,
   SyncApi,
   Torrent,
 } from '../types.js';
@@ -24,6 +25,8 @@ import { SyncServerSim } from './simServer.testutil.js';
 
 interface FakeSyncApi extends SyncApi {
   pushCalls: PushRequest[];
+  /** Transport options seen by each push call (ADR-030 phase 3 X-Client-Version). */
+  pushOptsCalls: Array<PushTransportOptions | undefined>;
   respondWith: (req: PushRequest) => PushResponse;
   failWith: Error | null;
   /** Runs INSIDE the push request, before the response/throw. */
@@ -33,11 +36,13 @@ interface FakeSyncApi extends SyncApi {
 function createFakeApi(): FakeSyncApi {
   const api: FakeSyncApi = {
     pushCalls: [],
+    pushOptsCalls: [],
     respondWith: () => ({ results: [], cursor: 0 }),
     failWith: null,
     onPushCall: null,
-    async push(req) {
+    async push(req, opts) {
       api.pushCalls.push(req);
+      api.pushOptsCalls.push(opts);
       // Concurrent-commit simulation: the hook runs while the request is in
       // flight, before the response (or the throw) is delivered.
       await api.onPushCall?.();
@@ -2136,5 +2141,68 @@ describe('push queue awaitingEpoch status channel (ADR-030 D6.2b, phase 1 Task 8
     expect(outcome.awaitingEpoch).toEqual([]);
     expect(outcome.applied).toEqual(['op-1']);
     expect(api.pushCalls).toHaveLength(1);
+  });
+});
+
+describe('X-Client-Version transport contract (ADR-030 phase 3)', () => {
+  let factory: IDBFactory;
+  let store: UserDataStore;
+  let api: FakeSyncApi;
+  let now: number;
+  let idCounter: number;
+  const nowFn = (): number => now;
+  const randomId = (): string => `op-${(idCounter += 1)}`;
+
+  beforeEach(async () => {
+    factory = new IDBFactory();
+    now = 1000;
+    idCounter = 0;
+    store = new UserDataStore({ factory, now: nowFn, randomId });
+    await store.init('acc1');
+    api = createFakeApi();
+    api.respondWith = (req) => allApplied(req, 1);
+  });
+
+  async function enqueueProgress(): Promise<void> {
+    await store.enqueue({
+      entity: 'progress',
+      entityKey: '["p1","movie",1,0,0]',
+      fields: {
+        profileId: 'p1',
+        mediaType: 'movie',
+        tmdbId: 1,
+        season: 0,
+        episode: 0,
+        positionMs: 1,
+        durationMs: 10,
+        completed: false,
+        updatedAt: 1,
+      },
+      profileDataEpoch: 'epoch-1',
+    });
+  }
+
+  it('pushPending forwards clientVersion to api.push as transport options', async () => {
+    await enqueueProgress();
+
+    await pushPending({ store, api, deviceId: 'dev-1', now: nowFn, clientVersion: '1.2.3' });
+
+    expect(api.pushOptsCalls.at(-1)).toEqual({ clientVersion: '1.2.3' });
+  });
+
+  it('legacy shape: no clientVersion -> api.push receives NO transport options', async () => {
+    await enqueueProgress();
+
+    await pushPending({ store, api, deviceId: 'dev-1', now: nowFn });
+
+    expect(api.pushOptsCalls.at(-1)).toBeUndefined();
+  });
+
+  it('pins the wire format: bare three-part semver passes through unchanged', async () => {
+    await enqueueProgress();
+
+    await pushPending({ store, api, deviceId: 'dev-1', now: nowFn, clientVersion: '10.20.30' });
+
+    expect(api.pushOptsCalls.at(-1)?.clientVersion).toMatch(/^\d+\.\d+\.\d+$/);
   });
 });

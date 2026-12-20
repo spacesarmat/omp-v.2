@@ -70,6 +70,11 @@ export interface SyncEngineOptions {
   /** Epoch-ms clock; injectable for deterministic tests. */
   now?: () => number;
   /**
+   * App version forwarded to every push as X-Client-Version (ADR-030 phase
+   * 3); bare major.minor.patch; undefined = legacy (header not sent).
+   */
+  clientVersion?: string;
+  /**
    * Event source the engine subscribes to for the `online` event.
    * Default: `window` when available (browser); no subscription in Node.
    */
@@ -104,6 +109,7 @@ export class SyncEngine {
   #maxBackoffMs: number | undefined;
   #intervalMs: number;
   #now: () => number;
+  #clientVersion: string | undefined;
   #eventTarget: EventTarget | undefined;
 
   #inFlight: Promise<SyncResult> | undefined;
@@ -121,6 +127,7 @@ export class SyncEngine {
     this.#maxBackoffMs = opts.maxBackoffMs;
     this.#intervalMs = opts.intervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
     this.#now = opts.now ?? Date.now;
+    this.#clientVersion = opts.clientVersion;
     this.#eventTarget =
       opts.eventTarget ??
       (typeof window !== 'undefined' ? (window as unknown as EventTarget) : undefined);
@@ -197,6 +204,7 @@ export class SyncEngine {
         batchSize: this.#batchSize,
         backoffMs: this.#backoffMs,
         maxBackoffMs: this.#maxBackoffMs,
+        clientVersion: this.#clientVersion,
       });
     } catch (err) {
       // pushPending swallows transport errors by contract; reaching here
