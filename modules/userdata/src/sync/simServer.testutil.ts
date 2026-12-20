@@ -58,15 +58,19 @@
  * (ENTITY_NOT_FOUND for update-to-nonexistent, create-if-absent conflict
  * for non-torrent entities), consent gates (rule 15), data-epoch semantics
  * beyond the profile-creation stamp (rule 16), rate limits, same-device
- * revival send-gating (rule 13), hide-op ordering (rule 14).
+ * revival send-gating (rule 13), hide-op ordering (rule 14), device
+ * accounts / 409 device_account_conflict, register rate limits, HTTP
+ * status codes (pinned by fake DeviceApi tests).
  *
  * TEST UTILITY: excluded from the package build (tsconfig exclude).
  */
 
+import { DeviceRegistrationError } from '../errors.js';
 import { ENTITY_STORES } from './conflicts.js';
 import {
   FAMILY_PROFILE_ID,
   type BootstrapResponse,
+  type DeviceApi,
   type OutboxEntity,
   type PullChange,
   type PullResponse,
@@ -74,6 +78,8 @@ import {
   type PushRequest,
   type PushResponse,
   type PushResultItem,
+  type RegisterDeviceRequest,
+  type RegisterDeviceResponse,
   type SyncApi,
 } from '../types.js';
 
@@ -127,7 +133,7 @@ function syncedFieldsEqual(
   return keys.every((key) => a[key] === b[key]);
 }
 
-export class SyncServerSim implements SyncApi {
+export class SyncServerSim implements SyncApi, DeviceApi {
   #seq = 0;
   #logs = new Map<string, EntityLog>();
   /** opId -> first result (rule 2 idempotence cache). */
@@ -140,9 +146,27 @@ export class SyncServerSim implements SyncApi {
     this.#rejectUnknownDevice = opts.rejectUnknownDevice ?? false;
   }
 
-  /** Registers a device id so gated pushes from it are accepted (phase 3 flow). */
-  registerDevice(id: string): void {
-    this.registeredDevices.add(id);
+  /** Записи успешных register-вызовов (для ассертов wire-формы). */
+  readonly registrations: RegisterDeviceRequest[] = [];
+
+  /** POST /v1/devices/register simulation (spec 06-Backend 1051-1075):
+   * форма-валидация (uuid + руны), затем гейт-регистрация. Аккаунты/409/
+   * rate limits НЕ симулируются (см. «Not simulated»). */
+  async registerDevice(req: RegisterDeviceRequest): Promise<RegisterDeviceResponse> {
+    if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(req.deviceId)) {
+      throw new DeviceRegistrationError('invalid_device_id', 'deviceId is not a UUID');
+    }
+    const nameRunes = [...req.name].length;
+    if (nameRunes < 1 || nameRunes > 100) {
+      throw new DeviceRegistrationError('invalid_name', `name must be 1..100 runes (got ${nameRunes})`);
+    }
+    const platformRunes = [...req.platform].length;
+    if (platformRunes < 1 || platformRunes > 50) {
+      throw new DeviceRegistrationError('invalid_platform', `platform must be 1..50 runes (got ${platformRunes})`);
+    }
+    this.registeredDevices.add(req.deviceId);
+    this.registrations.push({ ...req });
+    return { status: 'registered', deviceId: req.deviceId };
   }
 
   pushCalls = 0;

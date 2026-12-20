@@ -23,6 +23,9 @@ import type {
 import { pushPending } from './pushQueue.js';
 import { SyncServerSim } from './simServer.testutil.js';
 
+/** UUID-shaped device id for the two-device register-contract test (Task 3). */
+const DEVICE_B = '019b8f3a-9abc-7def-8123-456789abcdef';
+
 interface FakeSyncApi extends SyncApi {
   pushCalls: PushRequest[];
   /** Transport options seen by each push call (ADR-030 phase 3 X-Client-Version). */
@@ -1529,13 +1532,13 @@ describe('push queue DEVICE_UNKNOWN hold (ADR-030 D5.2/F4, phase 1 Task 4)', () 
     });
     const sim = new SyncServerSim({ rejectUnknownDevice: true });
 
-    const held = await pushPending({ store, api: sim, deviceId: 'dev-B', now: nowFn });
+    const held = await pushPending({ store, api: sim, deviceId: DEVICE_B, now: nowFn });
     expect(held.held).toEqual([{ opId: 'op-1', hold: 'deviceUnknown' }]);
     expect(sim.totalRevisions()).toBe(0);
 
-    sim.registerDevice('dev-B');
+    await sim.registerDevice({ deviceId: DEVICE_B, name: 'Device B', platform: 'test' });
     await store.releaseDeviceHold('op-1');
-    const done = await pushPending({ store, api: sim, deviceId: 'dev-B', now: nowFn });
+    const done = await pushPending({ store, api: sim, deviceId: DEVICE_B, now: nowFn });
     expect(done.applied).toEqual(['op-1']);
     expect(sim.totalRevisions()).toBe(1);
   });
