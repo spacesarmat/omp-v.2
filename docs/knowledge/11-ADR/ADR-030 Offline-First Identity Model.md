@@ -101,8 +101,12 @@ semver-хелпер (без внешних зависимостей). Findings-�
 (см. Integration ниже). Follow-up'ы: production-wiring
 (в production нет call-site `NewHandler`/`Service`;
 `SetDeviceVerifyMinVersion` не вызывается; бюджет register-лимита 10/мин
-заведён только тестами); app-wiring (клиенты вызывают register и шлют
-`X-Client-Version`); production-issuance сессий (SessionStore). Спека
+заведён только тестами); app-wiring (частично выполнено 2026-12-20:
+клиентский контракт уровня модуля — DeviceApi/RegisterDeviceRequest +
+прокидывание clientVersion через push-транспорт, тесты пинят wire-форму;
+следующий шаг — HTTP-транспорт/слой сессий, после чего transport шлёт
+босой `major.minor.patch` БЕЗ 'v'-префикса APP_VERSION);
+production-issuance сессий (SessionStore). Спека
 06-Backend обновлена тем же коммитом. Integration: смерджено в main
 2026-12-19 (fast-forward `f8a66f5`→`2845d07`; решение владельца
 «Смерджить в main локально» — без PR/CodeRabbit-гейта, внутренние
