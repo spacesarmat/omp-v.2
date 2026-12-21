@@ -139,6 +139,21 @@ app-wiring (в т.ч. явный `timeoutMs`), отдельное ТЗ пров�
 реальных устройствах, `SetDeviceVerifyMinVersion` после деплоя клиента,
 бюджет register-лимита.
 
+Статус реализации (2026-12-21; backend production-wiring): follow-up
+production-wiring фазы 3 выполнен — серверный бинарь
+`backend/cmd/omp-server` (composition root, ветка `feat/server-binary`):
+появился production call-site `userdata.NewHandler`/`NewService`/
+`NewPairingService`/`NewDeviceRegistry` (ранее в production не вызывались);
+бюджет register-лимита 10/мин заведён в production-wiring (ранее только
+тестами); janitor-ticker закрыл F7 (`SweepExpiredCodes` + `SweepExpired`
+каждые 5 мин); миграции применяются при старте (`internal/db`,
+`schema_migrations`, fix-forward); security-таймауты + `hijackCleaner` для
+живучести WS `/v1/events`; graceful shutdown по SIGINT/SIGTERM. Остаются
+follow-up'ы: production email-провайдер (ADR-005), `SetDeviceVerifyMinVersion`
+(после деплоя клиента), app-wiring (клиент). Факты —
+`06-Backend/Accounts Billing and Entitlements.md`, запуск и лимиты —
+`backend/cmd/README.md`.
+
 Amendment 1 (2026-12-16, утверждено владельцем): уточнения по 4 findings
 CodeRabbit re-review коммита `30848d9` (PR #51; dbId 4947296465,
 4947296482, 4947296498, 4947296516) — docs-only, решения D1–D7 не

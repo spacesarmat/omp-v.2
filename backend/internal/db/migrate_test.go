@@ -1,0 +1,228 @@
+// Package db holds the backend startup migration runner (server binary
+// wiring: cmd/omp-server). Migrations live in backend/migrations/*.sql and
+// are embedded by package migrations; Migrate applies them per-file with a
+// runner-owned schema_migrations bookkeeping table (resumable, fix-forward).
+package db
+
+import (
+	"context"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/spacesarmat/omp-v.2/backend/migrations"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+// Unlike the auth/userdata harnesses (which apply every migration to a
+// shared DB), the runner tests need EMPTY databases to migrate themselves.
+// TestMain therefore starts the container without applying anything, and
+// every test gets its own fresh database via newTestDB.
+var (
+	adminPool    *pgxpool.Pool
+	adminConnStr string
+)
+
+func TestMain(m *testing.M) {
+	ctx := context.Background()
+	container, err := postgres.Run(ctx, "docker.io/library/postgres:17-alpine",
+		postgres.WithDatabase("omp_db_test"),
+		postgres.WithUsername("omp"),
+		// Throwaway credentials for the ephemeral test container only.
+		postgres.WithPassword("dummy-container-password"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).WithStartupTimeout(90*time.Second)),
+	)
+	if err != nil {
+		panic("start postgres container: " + err.Error())
+	}
+	adminConnStr, err = container.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		_ = container.Terminate(ctx)
+		panic("connection string: " + err.Error())
+	}
+	adminPool, err = pgxpool.New(ctx, adminConnStr)
+	if err != nil {
+		_ = container.Terminate(ctx)
+		panic("pool: " + err.Error())
+	}
+	code := m.Run()
+	adminPool.Close()
+	_ = container.Terminate(context.Background())
+	os.Exit(code)
+}
+
+// newTestDB creates a fresh empty database in the shared container and
+// returns a pool connected to it. Cleanup drops it WITH (FORCE) (PG 13+).
+func newTestDB(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	name := "dbtest_" + strings.NewReplacer("/", "_", " ", "_").Replace(strings.ToLower(t.Name()))
+	ctx := context.Background()
+	if _, err := adminPool.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatalf("create database %s: %v", name, err)
+	}
+	u, err := url.Parse(adminConnStr)
+	if err != nil {
+		t.Fatalf("parse admin connection string: %v", err)
+	}
+	u.Path = "/" + name
+	pool, err := pgxpool.New(ctx, u.String())
+	if err != nil {
+		t.Fatalf("pool for %s: %v", name, err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		t.Fatalf("ping %s: %v", name, err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		if _, err := adminPool.Exec(context.Background(), "DROP DATABASE "+name+" WITH (FORCE)"); err != nil {
+			t.Errorf("drop database %s: %v", name, err)
+		}
+	})
+	return pool
+}
+
+func tableExists(t *testing.T, pool *pgxpool.Pool, table string) bool {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM information_schema.tables
+		  WHERE table_schema = 'public' AND table_name = $1`, table).Scan(&n); err != nil {
+		t.Fatalf("tableExists(%s): %v", table, err)
+	}
+	return n == 1
+}
+
+func migrationCount(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil {
+		t.Fatalf("migrationCount: %v", err)
+	}
+	return n
+}
+
+func sqlFile(content string) *fstest.MapFile { return &fstest.MapFile{Data: []byte(content)} }
+
+// TestMigrateFreshDB: empty DB + three valid fixture files -> all applied,
+// all tables exist, schema_migrations records every file.
+func TestMigrateFreshDB(t *testing.T) {
+	pool := newTestDB(t)
+	fsys := fstest.MapFS{
+		"01_a.sql": sqlFile("CREATE TABLE t_one (id integer primary key);"),
+		"02_b.sql": sqlFile("CREATE TABLE t_two (id integer primary key);"),
+		"03_c.sql": sqlFile("CREATE TABLE t_three (id integer primary key);"),
+	}
+	if err := Migrate(context.Background(), pool, fsys); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	for _, tbl := range []string{"t_one", "t_two", "t_three"} {
+		if !tableExists(t, pool, tbl) {
+			t.Errorf("table %s missing after Migrate", tbl)
+		}
+	}
+	if n := migrationCount(t, pool); n != 3 {
+		t.Errorf("schema_migrations rows = %d, want 3", n)
+	}
+}
+
+// TestMigrateRerunIsNoop: the server-restart case. A second Migrate against
+// an already-migrated DB must succeed without re-executing anything (the
+// fixture CREATE TABLEs lack IF NOT EXISTS, so any re-run would error).
+func TestMigrateRerunIsNoop(t *testing.T) {
+	pool := newTestDB(t)
+	fsys := fstest.MapFS{
+		"01_a.sql": sqlFile("CREATE TABLE t_one (id integer primary key);"),
+		"02_b.sql": sqlFile("CREATE TABLE t_two (id integer primary key);"),
+		"03_c.sql": sqlFile("CREATE TABLE t_three (id integer primary key);"),
+	}
+	if err := Migrate(context.Background(), pool, fsys); err != nil {
+		t.Fatalf("Migrate (first run): %v", err)
+	}
+	if err := Migrate(context.Background(), pool, fsys); err != nil {
+		t.Fatalf("Migrate (rerun): %v", err)
+	}
+	if n := migrationCount(t, pool); n != 3 {
+		t.Errorf("schema_migrations rows = %d, want 3", n)
+	}
+}
+
+// TestMigrateFailureIsFixForward: a failing file aborts the run with an
+// error naming it; earlier files stay applied and recorded; the failed file
+// is NOT recorded; a corrected re-run resumes and does NOT re-execute the
+// earlier file (its CREATE TABLE lacks IF NOT EXISTS, so a re-run would
+// error — success proves the resume).
+func TestMigrateFailureIsFixForward(t *testing.T) {
+	pool := newTestDB(t)
+	bad := fstest.MapFS{
+		"01_ok.sql":  sqlFile("CREATE TABLE t_one (id integer primary key);"),
+		"02_bad.sql": sqlFile("THIS IS NOT SQL;"),
+		"03_ok.sql":  sqlFile("CREATE TABLE t_three (id integer primary key);"),
+	}
+	err := Migrate(context.Background(), pool, bad)
+	if err == nil {
+		t.Fatal("Migrate with invalid 02_bad.sql: expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "02_bad.sql") {
+		t.Errorf("error %q does not name the failing file 02_bad.sql", err)
+	}
+	if !tableExists(t, pool, "t_one") {
+		t.Error("01_ok.sql should have been applied before the failure")
+	}
+	if tableExists(t, pool, "t_two") {
+		t.Error("t_two must not exist: 02_bad.sql is invalid SQL")
+	}
+	if n := migrationCount(t, pool); n != 1 {
+		t.Errorf("schema_migrations rows = %d, want 1 (only 01_ok.sql)", n)
+	}
+
+	fixed := fstest.MapFS{
+		"01_ok.sql":  sqlFile("CREATE TABLE t_one (id integer primary key);"),
+		"02_bad.sql": sqlFile("CREATE TABLE t_two (id integer primary key);"),
+		"03_ok.sql":  sqlFile("CREATE TABLE t_three (id integer primary key);"),
+	}
+	if err := Migrate(context.Background(), pool, fixed); err != nil {
+		t.Fatalf("Migrate after fix: %v (01_ok.sql must not be re-executed)", err)
+	}
+	if !tableExists(t, pool, "t_two") || !tableExists(t, pool, "t_three") {
+		t.Error("t_two/t_three missing after the fix-forward run")
+	}
+	if n := migrationCount(t, pool); n != 3 {
+		t.Errorf("schema_migrations rows = %d, want 3", n)
+	}
+}
+
+// TestMigrateRealMigrations: the embedded production set (0002-0010) applies
+// cleanly to an empty DB, records all 9 files, and reruns without error.
+func TestMigrateRealMigrations(t *testing.T) {
+	pool := newTestDB(t)
+	if err := Migrate(context.Background(), pool, migrations.FS); err != nil {
+		t.Fatalf("Migrate(real migrations): %v", err)
+	}
+	for _, tbl := range []string{
+		"profiles",          // 0002
+		"deletion_audit",    // 0003
+		"accounts",          // 0010
+		"email_login_codes", // 0010
+		"sessions",          // 0010
+		"auth_audit",        // 0010
+	} {
+		if !tableExists(t, pool, tbl) {
+			t.Errorf("table %s missing after real migrations", tbl)
+		}
+	}
+	if n := migrationCount(t, pool); n != 9 {
+		t.Errorf("schema_migrations rows = %d, want 9 (0002-0010)", n)
+	}
+	if err := Migrate(context.Background(), pool, migrations.FS); err != nil {
+		t.Fatalf("Migrate rerun: %v", err)
+	}
+}

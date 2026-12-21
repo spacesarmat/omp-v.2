@@ -76,3 +76,32 @@ email — только хэш; plaintext-код в логах только пр�
 `exposeCodes`, по умолчанию false). Production-провайдер (SMTP /
 транзакционный сервис) — отдельный адаптер следующим ТЗ; интерфейс уже
 готов.
+
+### Серверный бинарь и janitor (2026-12-21, ветка `feat/server-binary`)
+
+Backend стал запускаемым: `backend/cmd/omp-server` — composition root,
+который при старте применяет миграции и поднимает auth + userdata на одном
+mux.
+
+- **Миграции при старте** — `backend/internal/db` (`Migrate`): runner-owned
+  таблица `schema_migrations (name, applied_at)`, per-file `pool.Exec`
+  (один multi-statement запрос = одна implicit-транзакция на файл),
+  fix-forward resume; повторный запуск на уже-мигрированной БД — no-op
+  (проверено smoke-тестом: рестарт без «already exists»).
+- **Janitor (закрывает F7)** — тикер каждые 5 мин: `auth.SweepExpiredCodes`
+  (spent-строки `email_login_codes`) + `auth.Store.SweepExpired` (истёкшие
+  сессии). Сбой sweeping'а логируется и повторяется, процесс не валит.
+- **Конфигурация** — env (`DATABASE_URL`, `ADDR`, `DEV_EMAIL_PROVIDER`,
+  `PAIRING_TOKEN_KEY` = 64 hex); значения секретов никогда не логируются,
+  ошибки называют переменную без значения. Без `DEV_EMAIL_PROVIDER` сервер
+  не стартует (production email-провайдер — follow-up).
+- **Безопасность/таймауты** — ReadHeader 5 s / Read 30 s / Write 30 s /
+  Idle 120 s; обёртка `hijackCleaner` снимает deadlines с hijack-соединений,
+  чтобы долгий WebSocket `/v1/events` не умирал на WriteTimeout. Graceful
+  shutdown по SIGINT/SIGTERM (10 s); оговорка MVP: hijack-соединения
+  (живые WS) `Shutdown` не ждёт — обрыв абортивный (клиент ещё не
+  подключён; WS-drain — follow-up).
+- **Зависимости** — не добавлены (`go.mod`/`go.sum` не менялись; pgx/uuid/
+  stdlib).
+
+Подробности запуска и таблица лимитов — `backend/cmd/README.md`.

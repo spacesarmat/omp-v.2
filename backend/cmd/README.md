@@ -1,5 +1,50 @@
 # cmd
 
-Точки входа исполняемых приложений backend. Добавлять только при создании конкретного runnable component.
+Точки входа исполняемых приложений backend.
 
-Scaffold only; no runnable backend implementation yet.
+## omp-server
+
+Серверный бинарь backend — composition root, который поднимает всё доменное
+API на одном HTTP-mux. Единственный runnable component на сегодня.
+
+**Что обслуживает** (один `http.ServeMux`, два домена без пересечений):
+
+- `/v1/auth/*` — email-login (ADR-005 MVP): `POST /v1/auth/email/code`,
+  `POST /v1/auth/email/verify`, `POST /v1/auth/logout`;
+- всё остальное — userdata/sync (ADR-030): `/v1/sync/*`, `/v1/pairing/*`,
+  `/v1/devices/*`, `/v1/events` (WebSocket), `/v1/userdata`.
+
+**Запуск.** При старте: конфиг из env → пул pgx (Ping) → встроенные миграции
+(`internal/db`, таблица `schema_migrations`, fix-forward) → wiring доменов →
+janitor-ticker (каждые 5 мин чистит истёкшие коды и сессии, закрывает F7) →
+graceful shutdown по SIGINT/SIGTERM (10 s).
+
+**Переменные окружения:**
+
+| Переменная           | Обяз. | По умолчанию | Назначение                                              |
+|----------------------|-------|--------------|---------------------------------------------------------|
+| `DATABASE_URL`       | да    | —            | строка подключения PostgreSQL (pgx)                      |
+| `ADDR`               | нет   | `:8080`      | адрес прослушивания HTTP                                 |
+| `DEV_EMAIL_PROVIDER` | нет   | выкл         | `1`/`true` — log-only email-провайдер (codes в лог)      |
+| `PAIRING_TOKEN_KEY`  | да    | —            | 64 hex-символа = 32 байта, ключ HMAC pairing-токенов     |
+
+Значения `DATABASE_URL` и `PAIRING_TOKEN_KEY` никогда не логируются; ошибки
+конфигурации называют переменную, но не её значение.
+
+Без `DEV_EMAIL_PROVIDER` сервер завершается с ошибкой: production email-
+провайдер ещё не подключён (follow-up ADR-005).
+
+**Лимиты (rate limits):**
+
+- auth: код — 3 / 15 мин на email; code и verify — 5 / мин на IP;
+- sync push — 60 / мин на аккаунт; bootstrap — 10 / мин на аккаунт;
+  wipe (`DELETE /v1/userdata`) — 3 / мин на аккаунт;
+- register устройства — 10 / мин на аккаунт;
+- pairing: start — 5 / мин на IP; preview — 10 / мин на IP; approve — 10 / мин
+  на IP; poll и cancel — 5 / мин на IP.
+
+**Таймауты HTTP-сервера:** ReadHeader 5 s, Read 30 s, Write 30 s, Idle 120 s.
+Write/Read-таймауты совместимы с долгими WebSocket-соединениями `/v1/events`
+благодаря обёртке `hijackCleaner`, снимающей deadlines с hijack-соединения.
+
+**Сборка:** `go build ./cmd/omp-server` (из каталога `backend/`).
