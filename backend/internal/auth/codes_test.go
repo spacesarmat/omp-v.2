@@ -67,7 +67,13 @@ func TestRequestCodeDeactivatesPrevious(t *testing.T) {
 	cleanupCodes(t, email)
 
 	first := mustRequestCode(t, email)
+	// The 6-digit space is small (~1e-6 collision per pair): re-request
+	// until the plaintexts differ so the deactivation assertion below is
+	// deterministic (PR #65 review test hygiene).
 	second := mustRequestCode(t, email)
+	for second == first {
+		second = mustRequestCode(t, email)
+	}
 
 	if res := mustVerifyCode(t, email, first); res != CodeExpired {
 		t.Fatalf("first code: result = %v, want CodeExpired (deactivated by the second request)", res)
@@ -78,7 +84,11 @@ func TestRequestCodeDeactivatesPrevious(t *testing.T) {
 }
 
 // wrongCodeCandidates returns n six-digit plaintexts different from real
-// (deterministic even when real happens to collide with a candidate).
+// (deterministic even when real happens to collide with a candidate). The
+// pool holds 10 literals and excludes `real`, so callers must request at
+// most 9: asking for 10 t.Fatal-s whenever `real` IS one of the literals
+// (a ~1e-5 collision that broke the stale-state test - PR #65 review,
+// Greptile/CR follow-up).
 func wrongCodeCandidates(t *testing.T, real string, n int) []string {
 	candidates := []string{"000000", "111111", "222222", "333333", "444444",
 		"555555", "666666", "777777", "888888", "999999"}
@@ -95,6 +105,25 @@ func wrongCodeCandidates(t *testing.T, real string, n int) []string {
 		t.Fatalf("internal: only %d wrong candidates available", len(out))
 	}
 	return out
+}
+
+// TestWrongCodeCandidatesSurvivesLiteralCollision pins the PR #65 review
+// follow-up: the pool excludes `real`, so a caller may safely ask for at
+// most 9 - even when `real` IS one of the 10 literals (the old n=10 request
+// t.Fatal-ed on that ~1e-5 collision; the stale-state test now asks for 2).
+func TestWrongCodeCandidatesSurvivesLiteralCollision(t *testing.T) {
+	got := wrongCodeCandidates(t, "111111", 2)
+	if len(got) != 2 {
+		t.Fatalf("candidates = %d, want 2", len(got))
+	}
+	for _, c := range got {
+		if c == "111111" {
+			t.Fatal("candidate equals the excluded literal")
+		}
+	}
+	if got[0] == got[1] {
+		t.Fatalf("candidates not distinct: %q", got)
+	}
 }
 
 // TestVerifyCodeWrongAttempts: wrong guesses are charged against the ACTIVE
@@ -247,7 +276,16 @@ func TestVerifyCodeHashLookupKeepsStaleCodeState(t *testing.T) {
 	cleanupCodes(t, email)
 
 	old := mustRequestCode(t, email)
+	// The 6-digit space is small (~1e-6 collision per pair): re-request
+	// until the plaintexts differ, else `second == old` means the second
+	// request does not really supersede and the stale lookup below would
+	// (correctly) return CodeOK instead of CodeExpired (PR #65 review,
+	// Greptile codes_test.go:279 - same pattern as
+	// TestRequestCodeDeactivatesPrevious).
 	second := mustRequestCode(t, email) // supersedes the old code
+	for second == old {
+		second = mustRequestCode(t, email)
+	}
 
 	// Old plaintext -> its own (deactivated) row -> CodeExpired.
 	if res := mustVerifyCode(t, email, old); res != CodeExpired {
@@ -257,23 +295,44 @@ func TestVerifyCodeHashLookupKeepsStaleCodeState(t *testing.T) {
 	// Deactivate everything, then a wrong guess must be a plain CodeInvalid
 	// with no row to charge (no counter is created or incremented). The
 	// guess is derived to differ from BOTH random plaintexts so the probe
-	// can never accidentally hit a real code (~1e-6 flake otherwise).
+	// can never accidentally hit a real code (~1e-6 flake otherwise; the
+	// old "000001" fallback could itself equal `second` - PR #65 review).
+	// n=2 keeps the helper deterministic even when `old` collides with a
+	// candidate literal: the 10-value pool minus `old` always has >= 9, and
+	// at most one of the 2 returned candidates can equal `second`, so a
+	// guess is always found (PR #65 review, Greptile/CR codes_test.go:270).
 	mustExec(t, `UPDATE email_login_codes SET consumed_at = now() WHERE email = $1`, email)
-	guess := "000000"
-	if guess == old || guess == second {
-		guess = "000001"
+	guess := ""
+	for _, c := range wrongCodeCandidates(t, old, 2) {
+		if c != second {
+			guess = c
+			break
+		}
+	}
+	if guess == "" {
+		t.Fatal("internal: no guess distinct from both codes")
+	}
+	// Row-count baseline BEFORE the wrong guess: the re-request loop above
+	// may have added rows (~1e-6 plaintext collision), so the invariant is
+	// "the guess changes NOTHING", not "exactly 2 rows" (PR #65 review,
+	// CodeRabbit codes_test.go:324 follow-up).
+	var rowsBefore int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM email_login_codes WHERE email = $1`, email).
+		Scan(&rowsBefore); err != nil {
+		t.Fatalf("count rows before guess: %v", err)
 	}
 	if res := mustVerifyCode(t, email, guess); res != CodeInvalid {
 		t.Fatalf("wrong guess without active code: result = %v, want CodeInvalid", res)
 	}
-	var rows int
+	var rowsAfter int
 	if err := testPool.QueryRow(context.Background(),
 		`SELECT count(*) FROM email_login_codes WHERE email = $1`, email).
-		Scan(&rows); err != nil {
-		t.Fatalf("count rows: %v", err)
+		Scan(&rowsAfter); err != nil {
+		t.Fatalf("count rows after guess: %v", err)
 	}
-	if rows != 2 {
-		t.Fatalf("rows = %d, want 2 (wrong guess must not create rows)", rows)
+	if rowsAfter != rowsBefore {
+		t.Fatalf("rows = %d before, %d after (wrong guess must not create rows)", rowsBefore, rowsAfter)
 	}
 
 	// Sanity: ErrNoRows from a direct hash probe matches the service's view.
@@ -290,4 +349,142 @@ func TestVerifyCodeHashLookupKeepsStaleCodeState(t *testing.T) {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+// TestVerifyCodeReissuedSamePlaintextActiveWins pins the PR #65 review fix
+// (Greptile codes.go:109): a re-request CAN re-issue the SAME plaintext (the
+// 6-digit space is small), leaving two rows that share (email, code_hash) -
+// one consumed (the superseded delivery), one active (the fresh one). The
+// lookup ORDER BY consumed_at NULLS FIRST must pick the ACTIVE row, so the
+// freshly delivered code verifies as CodeOK instead of being rejected as
+// CodeExpired/CodeExhausted by the historical row.
+func TestVerifyCodeReissuedSamePlaintextActiveWins(t *testing.T) {
+	email := "codes-reissued@example.com"
+	cleanupCodes(t, email)
+
+	plain := "456789"
+	hash := hashLoginCode(plain)
+	// Row 1: the superseded delivery - consumed, older.
+	mustExec(t, `INSERT INTO email_login_codes (id, email, code_hash, expires_at, created_at, consumed_at)
+	              VALUES ($1, $2, $3, now() + interval '10 minutes', now() - interval '5 minutes', now() - interval '4 minutes')`,
+		newUUID(), email, hash)
+	// Row 2: the fresh delivery - active, newer (same plaintext).
+	mustExec(t, `INSERT INTO email_login_codes (id, email, code_hash, expires_at)
+	              VALUES ($1, $2, $3, now() + interval '10 minutes')`,
+		newUUID(), email, hash)
+
+	if res := mustVerifyCode(t, email, plain); res != CodeOK {
+		t.Fatalf("re-issued active code: result = %v, want CodeOK (active row must win the lookup)", res)
+	}
+
+	// The successful verify consumed the ACTIVE row (CodeOK = single use),
+	// so both rows are now spent - but the historical row must be UNTOUCHED:
+	// its consumed_at is still the seeded one (minutes old), not now().
+	var oldRowUntouched bool
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT consumed_at < now() - interval '1 minute'
+		 FROM email_login_codes
+		 WHERE email = $1 AND code_hash = $2 AND created_at < now() - interval '1 minute'`,
+		email, hash).Scan(&oldRowUntouched); err != nil {
+		t.Fatalf("select historical row: %v", err)
+	}
+	if !oldRowUntouched {
+		t.Fatal("the historical consumed row was modified by the successful verify")
+	}
+}
+
+// TestVerifyCodeExpiredRowNotConsumedByGuard pins the DB-clock guard (PR
+// #65 review, CWE-367): a row past expires_at is never CONSUMED - the
+// conditional UPDATE (expires_at > now()) matches zero rows, so the answer
+// is CodeExpired and consumed_at stays NULL. (The SELECT-level app check
+// answers first here; the guard is the authoritative backstop for rows that
+// expire between the SELECT and the UPDATE.)
+func TestVerifyCodeExpiredRowNotConsumedByGuard(t *testing.T) {
+	email := "codes-guard@example.com"
+	cleanupCodes(t, email)
+
+	plain := "135790"
+	mustExec(t, `INSERT INTO email_login_codes (id, email, code_hash, expires_at)
+	              VALUES ($1, $2, $3, now() - interval '1 second')`,
+		newUUID(), email, hashLoginCode(plain))
+
+	if res := mustVerifyCode(t, email, plain); res != CodeExpired {
+		t.Fatalf("result = %v, want CodeExpired", res)
+	}
+	var consumedNull bool
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT consumed_at IS NULL FROM email_login_codes WHERE email = $1`, email).Scan(&consumedNull); err != nil {
+		t.Fatalf("select consumed_at: %v", err)
+	}
+	if !consumedNull {
+		t.Fatal("expired row was consumed: the expires_at > now() guard did not hold")
+	}
+}
+
+// TestSweepExpiredCodes pins the janitor mechanism (PR #65 review,
+// Greptile codes.go:111 - unbounded table growth): spent rows older than
+// codeSweepRetention (consumed, or expired-unconsumed) are deleted; fresh
+// rows - active OR recently spent - survive. Assertions are scoped to the
+// seeded email bucket, so rows other tests leave behind cannot skew them.
+func TestSweepExpiredCodes(t *testing.T) {
+	email := "codes-sweep@example.com"
+	email2 := "codes-sweep2@example.com"
+	cleanupCodes(t, email)
+	cleanupCodes(t, email2)
+
+	// (a) consumed long ago (older than the retention window) -> deleted.
+	oldConsumed := "111111"
+	mustExec(t, `INSERT INTO email_login_codes (id, email, code_hash, expires_at, consumed_at)
+	              VALUES ($1, $2, $3, now() - interval '2 hours', now() - interval '2 hours')`,
+		newUUID(), email, hashLoginCode(oldConsumed))
+	// (b) expired and never consumed, older than retention -> deleted.
+	oldExpired := "222222"
+	mustExec(t, `INSERT INTO email_login_codes (id, email, code_hash, expires_at)
+	              VALUES ($1, $2, $3, now() - interval '2 hours')`,
+		newUUID(), email, hashLoginCode(oldExpired))
+	// (c) fresh ACTIVE row -> survives. Own bucket: the partial unique index
+	// email_login_codes_one_active allows ONE unconsumed row per email.
+	freshActive := "333333"
+	mustExec(t, `INSERT INTO email_login_codes (id, email, code_hash, expires_at)
+	              VALUES ($1, $2, $3, now() + interval '10 minutes')`,
+		newUUID(), email2, hashLoginCode(freshActive))
+	// (d) consumed just now (inside the retention window) -> survives, so
+	// replays keep reporting the pinned R3 state (CodeExpired).
+	freshConsumed := "444444"
+	mustExec(t, `INSERT INTO email_login_codes (id, email, code_hash, expires_at, consumed_at)
+	              VALUES ($1, $2, $3, now() + interval '10 minutes', now())`,
+		newUUID(), email2, hashLoginCode(freshConsumed))
+
+	n, err := SweepExpiredCodes(context.Background(), testPool)
+	if err != nil {
+		t.Fatalf("SweepExpiredCodes: %v", err)
+	}
+	if n < 2 {
+		t.Fatalf("SweepExpiredCodes = %d, want >= 2 (the two old spent rows)", n)
+	}
+
+	for _, tc := range []struct {
+		bucket, plain string
+		want          bool // row still present
+	}{
+		{email, oldConsumed, false},
+		{email, oldExpired, false},
+		{email2, freshActive, true},
+		{email2, freshConsumed, true},
+	} {
+		var count int
+		if err := testPool.QueryRow(context.Background(),
+			`SELECT count(*) FROM email_login_codes WHERE email = $1 AND code_hash = $2`,
+			tc.bucket, hashLoginCode(tc.plain)).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", tc.plain, err)
+		}
+		if (count > 0) != tc.want {
+			t.Fatalf("row %s present = %v, want %v", tc.plain, count > 0, tc.want)
+		}
+	}
+
+	// The fresh active code still verifies after the sweep.
+	if res := mustVerifyCode(t, email2, freshActive); res != CodeOK {
+		t.Fatalf("fresh active code after sweep: result = %v, want CodeOK", res)
+	}
 }

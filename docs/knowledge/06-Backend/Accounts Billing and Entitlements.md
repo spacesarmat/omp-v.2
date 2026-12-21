@@ -28,7 +28,10 @@ Backend-реализация: пакет `backend/internal/auth` (миграци
   схемы), `created_at`;
 - `email_login_codes` — `code_hash` (SHA-256 hex), `attempts`,
   `expires_at`, `consumed_at`; один активный код на email (новый запрос
-  деактивирует предыдущий);
+  деактивирует предыдущий; backstop — частичный уникальный индекс
+  `email_login_codes_one_active ... WHERE consumed_at IS NULL`,
+  замена кодов сериализована per-email advisory xact lock внутри
+  транзакции); spent-строки удаляет `SweepExpiredCodes` (janitor);
 - `sessions` — `token_hash` (SHA-256 hex от 32 байт CSPRNG) PK,
   `account_id` FK, `device_id` (NULL = user-сессия), `last_seen_at`;
   скользящий TTL 30 дней (`SessionTTL`, вычисляется по часам БД при
@@ -47,10 +50,13 @@ Backend-реализация: пакет `backend/internal/auth` (миграци
 - `POST /v1/auth/logout` — Bearer-сессия (session-only; device-токены
   отзываются через `/v1/devices/{id}`) → **204**.
 
-Ошибки — `{"error":"<code>"}`: `invalid_body` (400), `body_too_large`
-(413, cap 4 KB), `invalid_email` (400), `rate_limited` (429 +
-`Retry-After`, целые секунды), `unauthorized` (401), `internal` (500).
-`Cache-Control: no-store` на всех auth-ответах.
+Ошибки — `{"error":"<code>"}`: `invalid_body` (400, в т.ч. «хвостовой
+мусор» после JSON — тело проверяется до обработки, strict decode до
+EOF), `body_too_large` (413, cap 4 KB), `invalid_email` (400),
+`rate_limited` (429 + `Retry-After`, целые секунды), `unauthorized`
+(401), `internal` (500). `Cache-Control: no-store` ставится в
+`ServeHTTP` ДО dispatch — покрывает и mux-default 404/405. Сбой
+persisted-revoke (logout / device-revoke) → 500, а не ложный успех.
 
 ### Лимиты и коды
 

@@ -65,6 +65,14 @@ CREATE TABLE email_login_codes (
 CREATE INDEX email_login_codes_email ON email_login_codes (email);
 -- Один активный код на email: новый запрос кода деактивирует
 -- предыдущий (consumed_at = now()), как quarantine-правило pairings.
+-- DATABASE BACKSTOP (правка PR #65 review): частичный уникальный индекс
+-- делает инвариант schema-enforced — не более ОДНОЙ unconsumed-строки на
+-- email. Сервис сериализует замену per-email (advisory xact lock внутри
+-- транзакции requestCode), поэтому в норме ограничение не срабатывает;
+-- оно превращает будущую логическую ошибку в громкий 23505 вместо двух
+-- одновременно рабочих кодов.
+CREATE UNIQUE INDEX email_login_codes_one_active
+    ON email_login_codes (email) WHERE consumed_at IS NULL;
 
 CREATE TABLE sessions (
     token_hash  text        PRIMARY KEY,    -- SHA-256 hex от 32 байт CSPRNG
@@ -163,17 +171,22 @@ type EmailProvider interface {
 место по итогам проверки architecture-checks):
 
 ```go
-type SessionStore interface {
-    Issue(accountID uuid.UUID, deviceID string) (string, error)
-    Lookup(token string) (uuid.UUID, bool)
-    Revoke(token string)
-    RevokeDeviceSessions(deviceID string)
-    OnRevoke(token string, fn func()) (func(), error)
+// Фактическая поверхность (userdata.Sessions, verified по коду после
+// батча правок PR #65 review): ctx-параметры для pgx-реализации;
+// Revoke/RevokeDeviceSessions возвращают error — сбой DELETE больше не
+// глотается (logout/device-revoke отвечают 500 и клиент ретраит).
+type Sessions interface {
+    Issue(ctx context.Context, accountID uuid.UUID, deviceID string) (string, error)
+    Lookup(ctx context.Context, token string) (uuid.UUID, bool)
+    Revoke(ctx context.Context, token string) error
+    RevokeDeviceSessions(ctx context.Context, deviceID string) error
+    OnRevoke(token string, fn func()) func()
 }
 ```
 
 (поверхность = фактическое использование в userdata, verified
-2026-12-21: handler.go:516,561,936,1332 + тесты).
+2026-12-21: handler.go:516,561,936,1332 + тесты; сигнатуры обновлены
+батчем правок PR #65 review — precedent корректировки спеки: 6e4e151).
 
 - `userdata.Handler`: поле `sessions *SessionStore` → этот интерфейс.
   **In-memory `SessionStore` остаётся** как тестовый двойник ( userdata-
@@ -185,10 +198,18 @@ type SessionStore interface {
     `UPDATE last_seen_at = now()` **только если** старое `last_seen_at`
     старше 1 часа (коалесценция записей — не пишем на каждый запрос);
   - `Revoke`/`RevokeDeviceSessions`: delete + fire OnRevoke-watchers
-    (семантика Greptile PR #43 P1 сохраняется);
+    (семантика Greptile PR #43 P1 сохраняется); ошибка DELETE
+    ВОЗВРАЩАЕТСЯ вызывающему (правка PR #65 review): при сбое
+    in-memory-состояние не трогается, handler отвечает 500;
   - watchers in-memory (WS-сокеты живут в одном процессе — как сейчас);
   - janitor: периодический `DELETE ... WHERE last_seen_at + 30d < now()`
-    (или ленивое удаление при Lookup — решение измерить в плане).
+    (или ленивое удаление при Lookup — решение измерить в плане). Оба
+    пути истечения (ленивое удаление при Lookup и sweep) помечают
+    hash в revoked-set и СТРЕЛЯЮТ watchers (правка PR #65 review,
+    CWE-613). Закрытие — CLEANUP-TRIGGERED, не deadline-triggered:
+    таймера истечения нет, поэтому отзывчивый сокет остаётся открытым,
+    пока следующий Lookup этого токена или janitor-sweep не обработает
+    истечение (автоматический sweep в MVP отложен — план F7).
 - device-сессии (Issue с deviceID) сохраняют поведение pairing/WS-тестов.
 
 ## 6. Rate limiting и audit

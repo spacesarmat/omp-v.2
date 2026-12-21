@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -95,8 +96,14 @@ func NewHandler(store *Store, pool *pgxpool.Pool, provider EmailProvider,
 }
 
 // ServeHTTP routes to the auth endpoints; anything else gets the ServeMux
-// default 404/405.
+// default 404/405. Cache-Control: no-store is set HERE, before dispatch,
+// so EVERY response of the surface - including the mux-generated 404/405
+// that never reaches a handler - is uncacheable (PR #65 review: the
+// per-endpoint copies left the default 404/405 without the header; a
+// shared proxy caching an auth error body would leak it to the next
+// client).
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	h.mux.ServeHTTP(w, r)
 }
 
@@ -147,9 +154,28 @@ func validEmail(email string) bool {
 // decodeAuthBody decodes a size-capped JSON body. Over cap -> 413
 // body_too_large (userdata writeDecodeError precedent); malformed -> 400
 // invalid_body. Returns false after writing the error response.
+//
+// STRICT single-value decode (PR #65 review): after Decode succeeds the
+// decoder must be at EOF - a second JSON value or trailing garbage
+// ({"email":"a@b.c"} {"email":"victim@x.y"}) is rejected as invalid_body
+// instead of being silently ignored. Trailing whitespace/newlines within
+// the cap are tolerated (io.EOF only). The EOF check applies the SAME
+// size-error mapping as the first decode: a trailing body that pushes the
+// total past the cap is body_too_large (413), not invalid_body (PR #65
+// review, Greptile handler.go:178 follow-up).
 func decodeAuthBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_body")
+		}
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large")
@@ -175,9 +201,6 @@ func (h *Handler) writeRateLimited(w http.ResponseWriter, r *http.Request, retry
 func (h *Handler) handleEmailCode(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	ip := clientIP(r)
-	// no-store on every auth response: the code response is uniform, but
-	// the same policy guards the whole surface (verify carries a token).
-	w.Header().Set("Cache-Control", "no-store")
 
 	var body struct {
 		Email string `json:"email"`
@@ -228,7 +251,6 @@ func (h *Handler) handleEmailCode(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleEmailVerify(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	ip := clientIP(r)
-	w.Header().Set("Cache-Control", "no-store")
 
 	var body struct {
 		Email string `json:"email"`
@@ -296,7 +318,6 @@ func (h *Handler) handleEmailVerify(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	ip := clientIP(r)
-	w.Header().Set("Cache-Control", "no-store")
 
 	const bearer = "Bearer "
 	authz := r.Header.Get("Authorization")
@@ -315,7 +336,15 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	h.store.Revoke(ctx, token)
+	// Revoke errors are NOT swallowed (PR #65 review): a failed DELETE
+	// leaves the session ALIVE, so answering 204 would tell the client a
+	// logout that did not happen. The store left the in-memory state
+	// untouched on error, so a retry re-runs the whole revoke.
+	if err := h.store.Revoke(ctx, token); err != nil {
+		slog.Default().Warn("auth_logout_revoke_failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
 	h.auditEvent(ctx, "logout", nil, &accountID, ip)
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -48,8 +48,8 @@ type Event struct {
 type Sessions interface {
 	Issue(ctx context.Context, accountID uuid.UUID, deviceID string) (string, error)
 	Lookup(ctx context.Context, token string) (uuid.UUID, bool)
-	Revoke(ctx context.Context, token string)
-	RevokeDeviceSessions(ctx context.Context, deviceID string)
+	Revoke(ctx context.Context, token string) error
+	RevokeDeviceSessions(ctx context.Context, deviceID string) error
 	OnRevoke(token string, fn func()) func()
 }
 
@@ -114,9 +114,11 @@ func (s *SessionStore) Lookup(_ context.Context, token string) (uuid.UUID, bool)
 
 // Revoke drops a session (logout / token rotation) and fires its revocation
 // watchers, so live sockets (WS /v1/events) end their session instead of
-// keeping a revoked account's notifications (Greptile PR #43 P1).
+// keeping a revoked account's notifications (Greptile PR #43 P1). The
+// in-memory double has no I/O and always returns nil (error channel exists
+// for interface compatibility with auth.Store, PR #65 review).
 // ctx is ignored (Sessions interface; see SessionStore).
-func (s *SessionStore) Revoke(_ context.Context, token string) {
+func (s *SessionStore) Revoke(_ context.Context, token string) error {
 	s.mu.Lock()
 	delete(s.sessions, token)
 	ws := s.watchers[token]
@@ -125,6 +127,7 @@ func (s *SessionStore) Revoke(_ context.Context, token string) {
 	for _, w := range ws {
 		w.fn() // outside the lock: fn cancels a socket context
 	}
+	return nil
 }
 
 // OnRevoke registers fn to run when the token is revoked. If the token is
@@ -162,9 +165,10 @@ func (s *SessionStore) OnRevoke(token string, fn func()) func() {
 // revoke (task 6) must not leave the device's own sessions alive. The
 // sessions map is in-memory and bounded by its issuers' lifetime, so the
 // full scan under the mutex is acceptable (plan task 6); watchers fire
-// outside the lock, exactly like Revoke.
+// outside the lock, exactly like Revoke. The in-memory double always
+// returns nil (error channel for interface compatibility with auth.Store).
 // ctx is ignored (Sessions interface; see SessionStore).
-func (s *SessionStore) RevokeDeviceSessions(_ context.Context, deviceID string) {
+func (s *SessionStore) RevokeDeviceSessions(_ context.Context, deviceID string) error {
 	s.mu.Lock()
 	var ws []*revokeWatcher
 	for token, e := range s.sessions {
@@ -178,6 +182,7 @@ func (s *SessionStore) RevokeDeviceSessions(_ context.Context, deviceID string) 
 	for _, w := range ws {
 		w.fn() // outside the lock: fn cancels a socket context
 	}
+	return nil
 }
 
 // ---- push rate limit ----
@@ -952,7 +957,15 @@ func (h *Handler) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	h.sessions.RevokeDeviceSessions(r.Context(), deviceID.String())
+	// Session revocation is NOT best-effort (PR #65 review): a failed
+	// DELETE leaves the device's sessions ALIVE, so the handler answers
+	// 500 and the client retries (the whole revoke is idempotent -
+	// DeviceRegistry.Revoke and the sessions DELETE are both no-ops on
+	// re-run). Report success only after both commits landed.
+	if err := h.sessions.RevokeDeviceSessions(r.Context(), deviceID.String()); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
 }
 

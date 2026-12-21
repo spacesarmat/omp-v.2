@@ -45,13 +45,27 @@ func newTestHandler(t *testing.T, codeEmailLimit, codeIPLimit, verifyIPLimit int
 }
 
 // cleanupEmail removes every row keyed by the normalized email (sessions
-// first - FK to accounts).
+// first - FK to accounts) AND the auth_audit rows that reference it (the
+// audit trail keeps email_hash/account_id locators; leaving them behind
+// would pollute countAudit assertions of later tests - PR #65 review).
+// auth_audit.email_hash stores hashEmail(email), NOT the plaintext, so the
+// hash is bound SEPARATELY from the plaintext email used by the account
+// lookup - binding the plaintext matched nothing and audit rows survived
+// cleanup (PR #65 review, Greptile handler_test.go:57: they broke
+// `go test -count=2`, where the second run saw the first run's
+// code_requested row).
 func cleanupEmail(t *testing.T, email string) {
 	t.Helper()
 	t.Cleanup(func() {
 		ctx := context.Background()
+		accountID := `SELECT id FROM accounts WHERE email = $1`
+		if _, err := testPool.Exec(ctx,
+			`DELETE FROM auth_audit WHERE email_hash = $1`, hashEmail(email)); err != nil {
+			t.Errorf("cleanup auth_audit email_hash: %v", err)
+		}
 		for _, q := range []string{
-			`DELETE FROM sessions WHERE account_id IN (SELECT id FROM accounts WHERE email = $1)`,
+			`DELETE FROM auth_audit WHERE account_id IN (` + accountID + `)`,
+			`DELETE FROM sessions WHERE account_id IN (` + accountID + `)`,
 			`DELETE FROM email_login_codes WHERE email = $1`,
 			`DELETE FROM accounts WHERE email = $1`,
 		} {
@@ -518,6 +532,86 @@ func TestVerifyRateLimit(t *testing.T) {
 	}
 	if resp.Header.Get("Retry-After") == "" {
 		t.Fatal("Retry-After header missing")
+	}
+}
+
+// TestNoStoreOnMuxDefaultResponses pins PR #65 review: Cache-Control: no-store
+// is set in ServeHTTP BEFORE mux dispatch, so the ServeMux default 404/405
+// responses (which never reach a handler) are uncacheable too.
+func TestNoStoreOnMuxDefaultResponses(t *testing.T) {
+	srv, _, _ := newTestHandler(t, generousLimit, generousLimit, generousLimit)
+
+	cases := []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/v1/auth/email/code", http.StatusMethodNotAllowed}, // 405: wrong method
+		{http.MethodPost, "/v1/auth/nope", http.StatusNotFound},              // 404: unknown path
+	}
+	for _, c := range cases {
+		req, err := http.NewRequest(c.method, srv.URL+c.path, strings.NewReader(""))
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", c.method, c.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != c.want {
+			t.Errorf("%s %s: status = %d, want %d", c.method, c.path, resp.StatusCode, c.want)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s %s: Cache-Control = %q, want no-store", c.method, c.path, got)
+		}
+	}
+}
+
+// TestStrictBodyDecode pins PR #65 review: decodeAuthBody rejects a second
+// JSON value / trailing garbage (body confusion / smuggling attempts) as
+// 400 invalid_body and delivers NOTHING; trailing whitespace is tolerated;
+// a trailing body that pushes the total past the 4 KB cap is 413
+// body_too_large (the EOF check maps MaxBytesError like the first decode).
+func TestStrictBodyDecode(t *testing.T) {
+	srv, fake, _ := newTestHandler(t, generousLimit, generousLimit, generousLimit)
+	email := "strict-decode@example.com"
+	cleanupEmail(t, email)
+
+	// Two concatenated JSON objects: the second one must NOT be ignored.
+	resp := doAuth(t, srv, "/v1/auth/email/code",
+		`{"email":"`+email+`"} {"email":"victim@example.com"}`, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("trailing garbage: status = %d, want 400", resp.StatusCode)
+	}
+	if got := decodeErrorCode(t, resp); got != "invalid_body" {
+		t.Fatalf("trailing garbage: error = %q, want invalid_body", got)
+	}
+	if len(fake.sent) != 0 {
+		t.Fatalf("sent = %d messages, want 0 (rejected body must not deliver)", len(fake.sent))
+	}
+
+	// Trailing whitespace/newline: still valid.
+	resp = doAuth(t, srv, "/v1/auth/email/code", `{"email":"`+email+`"} `+"\n", nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("trailing whitespace: status = %d, want 202", resp.StatusCode)
+	}
+
+	// Valid JSON followed by trailing whitespace that pushes the total past
+	// the 4 KB cap: the EOF check must map MaxBytesError to 413
+	// body_too_large, NOT 400 invalid_body (PR #65 review, Greptile
+	// handler.go:178 follow-up). fake.sent accumulates across cases, so
+	// assert NO GROWTH rather than zero.
+	sentBefore := len(fake.sent)
+	oversized := `{"email":"` + email + `"}` + strings.Repeat(" ", maxAuthBodyBytes+1)
+	resp = doAuth(t, srv, "/v1/auth/email/code", oversized, nil)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized trailing body: status = %d, want 413", resp.StatusCode)
+	}
+	if got := decodeErrorCode(t, resp); got != "body_too_large" {
+		t.Fatalf("oversized trailing body: error = %q, want body_too_large", got)
+	}
+	if len(fake.sent) != sentBefore {
+		t.Fatalf("sent grew from %d to %d (oversized body must not deliver)", sentBefore, len(fake.sent))
 	}
 }
 

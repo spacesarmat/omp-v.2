@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // newTestAccount creates a fresh account for a Store test and registers
@@ -184,7 +185,9 @@ func TestStoreRevokeFiresWatchers(t *testing.T) {
 
 	var calls int32
 	store.OnRevoke(token, func() { atomic.AddInt32(&calls, 1) })
-	store.Revoke(ctx, token)
+	if err := store.Revoke(ctx, token); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
 	if calls != 1 {
 		t.Fatalf("watcher fired %d times, want 1", calls)
 	}
@@ -206,7 +209,9 @@ func TestStoreOnRevokeAfterRevokeFiresImmediately(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	store.Revoke(ctx, token)
+	if err := store.Revoke(ctx, token); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
 
 	var calls int32
 	unwatch := store.OnRevoke(token, func() { atomic.AddInt32(&calls, 1) })
@@ -214,7 +219,9 @@ func TestStoreOnRevokeAfterRevokeFiresImmediately(t *testing.T) {
 		t.Fatalf("OnRevoke after Revoke did not fire fn synchronously (calls = %d, want 1)", calls)
 	}
 	unwatch() // safe no-op
-	store.Revoke(ctx, token)
+	if err := store.Revoke(ctx, token); err != nil {
+		t.Fatalf("second Revoke: %v", err)
+	}
 	if calls != 1 {
 		t.Fatalf("fn fired %d times, want exactly 1", calls)
 	}
@@ -244,7 +251,9 @@ func TestStoreRevokeDeviceSessions(t *testing.T) {
 	store.OnRevoke(dev1, func() { atomic.AddInt32(&dev1Calls, 1) })
 	store.OnRevoke(dev2, func() { atomic.AddInt32(&dev2Calls, 1) })
 
-	store.RevokeDeviceSessions(ctx, "dev-1")
+	if err := store.RevokeDeviceSessions(ctx, "dev-1"); err != nil {
+		t.Fatalf("RevokeDeviceSessions: %v", err)
+	}
 
 	if _, ok := store.Lookup(ctx, dev1); ok {
 		t.Fatal("device session 1 survived RevokeDeviceSessions")
@@ -333,7 +342,9 @@ func TestStoreDeviceIDNullable(t *testing.T) {
 
 	// NULL = '' is not true in SQL: the empty-device revoke must match
 	// nothing, so the user session survives.
-	store.RevokeDeviceSessions(ctx, "")
+	if err := store.RevokeDeviceSessions(ctx, ""); err != nil {
+		t.Fatalf("RevokeDeviceSessions(\"\"): %v", err)
+	}
 	if got, ok := store.Lookup(ctx, token); !ok || got != accountID {
 		t.Fatalf("user session died after RevokeDeviceSessions(\"\"): (%v, %v)", got, ok)
 	}
@@ -355,8 +366,148 @@ func TestStoreOnRevokeUnwatch(t *testing.T) {
 	unwatch := store.OnRevoke(token, func() { atomic.AddInt32(&calls, 1) })
 	unwatch()
 	unwatch() // double-unwatch: no panic
-	store.Revoke(ctx, token)
+	if err := store.Revoke(ctx, token); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
 	if calls != 0 {
 		t.Fatalf("unwatched watcher fired %d times, want 0", calls)
+	}
+}
+
+// Lazy expiry FIRES the token's watchers (PR #65 review, CWE-613): a live
+// socket whose row just expired ends immediately instead of surviving until
+// its next failed Lookup. The expired row is also marked revoked, so a
+// LATER OnRevoke fires fn synchronously.
+func TestStoreLazyExpiryFiresWatchers(t *testing.T) {
+	ctx := context.Background()
+	accountID := newTestAccount(t)
+	store := NewStore(testPool)
+
+	token, err := store.Issue(ctx, accountID, "lazy-expiry")
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	hash := sha256Hex(token)
+	mustExec(t, `UPDATE sessions SET last_seen_at = now() - interval '31 days' WHERE token_hash = $1`, hash)
+
+	var calls int32
+	store.OnRevoke(token, func() { atomic.AddInt32(&calls, 1) })
+
+	if _, ok := store.Lookup(ctx, token); ok {
+		t.Fatal("Lookup of expired session returned true")
+	}
+	if calls != 1 {
+		t.Fatalf("watcher fired %d times on lazy expiry, want 1", calls)
+	}
+
+	// The revoked mark survives the expiry: OnRevoke fires immediately.
+	var later int32
+	store.OnRevoke(token, func() { atomic.AddInt32(&later, 1) })
+	if later != 1 {
+		t.Fatalf("OnRevoke after lazy expiry did not fire fn synchronously (calls = %d, want 1)", later)
+	}
+}
+
+// SweepExpired FIRES the watchers of every row it deletes (PR #65 review,
+// CWE-613) and marks them revoked for later OnRevoke short-circuits.
+func TestStoreSweepExpiredFiresWatchers(t *testing.T) {
+	ctx := context.Background()
+	accountID := newTestAccount(t)
+	store := NewStore(testPool)
+
+	expiredToken := "sweep-fire-" + uuid.New().String()
+	hash := sha256Hex(expiredToken)
+	mustExec(t, `INSERT INTO sessions (token_hash, account_id, device_id, last_seen_at)
+	              VALUES ($1, $2, NULL, now() - interval '31 days')`, hash, accountID)
+
+	var calls int32
+	store.OnRevoke(expiredToken, func() { atomic.AddInt32(&calls, 1) })
+
+	n, err := store.SweepExpired(ctx)
+	if err != nil {
+		t.Fatalf("SweepExpired: %v", err)
+	}
+	if n < 1 {
+		t.Fatalf("SweepExpired = %d, want >= 1 (the seeded expired row)", n)
+	}
+	if calls != 1 {
+		t.Fatalf("watcher fired %d times on sweep, want 1", calls)
+	}
+
+	var later int32
+	store.OnRevoke(expiredToken, func() { atomic.AddInt32(&later, 1) })
+	if later != 1 {
+		t.Fatalf("OnRevoke after sweep did not fire fn synchronously (calls = %d, want 1)", later)
+	}
+}
+
+// pruneRevokedMarkers (via SweepExpired) drops markers older than
+// revokedMarkerRetention but KEEPS fresh ones (PR #65 review replaced the
+// wholesale clear: a token revoked moments before a sweep must still
+// short-circuit OnRevoke).
+func TestStoreSweepExpiredPrunesOldMarkers(t *testing.T) {
+	ctx := context.Background()
+	store := NewStore(testPool)
+
+	freshToken := "marker-fresh-" + uuid.New().String()
+	oldToken := "marker-old-" + uuid.New().String()
+	if err := store.Revoke(ctx, freshToken); err != nil {
+		t.Fatalf("Revoke fresh: %v", err)
+	}
+	if err := store.Revoke(ctx, oldToken); err != nil {
+		t.Fatalf("Revoke old: %v", err)
+	}
+	// Backdate the old marker past the retention window.
+	store.mu.Lock()
+	store.revoked[hashToken(oldToken)] = time.Now().Add(-revokedMarkerRetention - time.Hour)
+	store.mu.Unlock()
+
+	if _, err := store.SweepExpired(ctx); err != nil {
+		t.Fatalf("SweepExpired: %v", err)
+	}
+
+	store.mu.Lock()
+	_, freshKept := store.revoked[hashToken(freshToken)]
+	_, oldKept := store.revoked[hashToken(oldToken)]
+	store.mu.Unlock()
+	if !freshKept {
+		t.Fatal("fresh revoked marker was pruned by the sweep")
+	}
+	if oldKept {
+		t.Fatal("old revoked marker survived the sweep (retention pruning broken)")
+	}
+
+	// The pruned token still fails closed: its row is gone, so Lookup is
+	// false and OnRevoke simply registers a watcher (no future fire) -
+	// the documented, accepted edge.
+	if _, ok := store.Lookup(ctx, oldToken); ok {
+		t.Fatal("pruned-marker token still resolves")
+	}
+}
+
+// Revoke/RevokeDeviceSessions RETURN the DELETE error (PR #65 review): with
+// an unreachable database the store must not panic and must surface the
+// failure - the caller (logout / device-revoke handler) answers 500 and
+// retries. On error the in-memory revoked state is NOT touched.
+func TestStoreRevokeReturnsError(t *testing.T) {
+	accountID := newTestAccount(t)
+	// Issue on the REAL pool first: the dead-pool store must fail at the
+	// DELETE, not at the seed.
+	token, err := NewStore(testPool).Issue(context.Background(), accountID, "err-check")
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	deadPool, err := pgxpool.New(context.Background(), "postgres://nopw@127.0.0.1:1/nopw")
+	if err != nil {
+		t.Fatalf("build dead pool: %v", err)
+	}
+	defer deadPool.Close()
+	store := NewStore(deadPool)
+
+	if err := store.Revoke(context.Background(), token); err == nil {
+		t.Fatal("Revoke on an unreachable database returned nil, want error")
+	}
+	if err := store.RevokeDeviceSessions(context.Background(), "err-check"); err == nil {
+		t.Fatal("RevokeDeviceSessions on an unreachable database returned nil, want error")
 	}
 }

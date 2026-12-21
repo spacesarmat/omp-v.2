@@ -34,6 +34,16 @@ const (
 	// timestamp only when it is older than this, so a busy session writes at
 	// most one renewal per hour instead of one per request.
 	sessionTouchInterval = time.Hour
+
+	// revokedMarkerRetention is how long a revoked-set marker survives before
+	// the janitor sweep prunes it. A marked token is dead for good - its row
+	// is deleted (Revoke) or expired (lazy delete / sweep) and never comes
+	// back, because Issue mints a fresh random token - so the window only
+	// bounds the map's growth. SessionTTL is generous against any future
+	// OnRevoke call site that skips the Lookup-first invariant. (PR #65
+	// review replaced the old wholesale-clear, which let a token revoked
+	// before a sweep register a watcher that never fires afterwards.)
+	revokedMarkerRetention = SessionTTL
 )
 
 // revokeWatcher wraps one revocation callback (a live WS socket) so the
@@ -51,7 +61,7 @@ type Store struct {
 	pool     *pgxpool.Pool
 	mu       sync.Mutex
 	watchers map[string][]*revokeWatcher
-	revoked  map[string]bool
+	revoked  map[string]time.Time // hash -> marked-revoked time (retention pruning)
 }
 
 // NewStore builds a session store over the given pool.
@@ -59,7 +69,7 @@ func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{
 		pool:     pool,
 		watchers: make(map[string][]*revokeWatcher),
-		revoked:  make(map[string]bool),
+		revoked:  make(map[string]time.Time),
 	}
 }
 
@@ -91,10 +101,11 @@ func (s *Store) Issue(ctx context.Context, accountID uuid.UUID, deviceID string)
 // Lookup resolves a bearer token to its account. The expiry check runs in
 // the database (last_seen_at + SessionTTL >= now(), DB clock decides).
 //
-// A row that exists but is expired is deleted lazily HERE and its hash
-// recorded in the revoked set, so a later OnRevoke for that token fires
-// immediately instead of registering a watcher that would never fire (the
-// row is gone; no future Revoke will come for it).
+// A row that exists but is expired is deleted lazily HERE (with an expiry
+// predicate: a concurrently renewed row is never killed), its hash recorded
+// in the revoked set and its watchers fired - a live socket ends immediately
+// instead of surviving until its next failed Lookup (PR #65 review, CWE-613).
+// A later OnRevoke for that token likewise fires immediately.
 //
 // No error channel (task 6 interface): a database error fails CLOSED —
 // (uuid.Nil, false) — because an auth check that cannot reach the database
@@ -126,31 +137,37 @@ func (s *Store) Lookup(ctx context.Context, token string) (uuid.UUID, bool) {
 		return uuid.Nil, false
 	}
 	if exists {
-		// Best-effort lazy delete: the token is expired either way, so the
-		// revoked mark happens regardless; a failed delete is retried by
-		// the next Lookup or the janitor sweep.
-		_, _ = s.pool.Exec(ctx, `DELETE FROM sessions WHERE token_hash = $1`, hash)
-		s.mu.Lock()
-		s.revoked[hash] = true
-		s.mu.Unlock()
+		// Lazy delete WITH the expiry predicate (PR #65 review): a lookup
+		// that renewed this row concurrently between the two statements is
+		// NOT killed - RowsAffected 0 means the token is alive again, so no
+		// revoked mark and no watcher fire.
+		tag, err := s.pool.Exec(ctx,
+			`DELETE FROM sessions WHERE token_hash = $1 AND last_seen_at + $2::interval < now()`,
+			hash, SessionTTL)
+		if err != nil {
+			// Cleanup UNCONFIRMED: a failed DELETE proves nothing - the row
+			// may have just been renewed by a concurrent lookup (PR #65
+			// review, CodeRabbit store.go:152). Fail closed WITHOUT marking
+			// or firing expiry watchers; the next Lookup or the janitor
+			// sweep retries the cleanup.
+			return uuid.Nil, false
+		}
+		if tag.RowsAffected() == 0 {
+			return uuid.Nil, false // concurrently renewed: still alive
+		}
+		s.markRevoked(hash) // CONFIRMED dead: mark + fire watchers outside the lock
 	}
 	return uuid.Nil, false
 }
 
-// Revoke drops a session (logout / token rotation) and fires its revocation
-// watchers OUTSIDE the lock (mirrors userdata.SessionStore.Revoke: fn
-// cancels a socket context and must not run under the store mutex). The
-// hash is recorded in the revoked set whether or not a row existed, so a
-// later OnRevoke fires immediately instead of registering a watcher that
-// would never fire. No error channel (task 6 interface): the DELETE is
-// best-effort — a failed delete leaves the row until the janitor sweep,
-// while the in-memory revocation still fires watchers and blocks future
-// OnRevoke registrations in this process.
-func (s *Store) Revoke(ctx context.Context, token string) {
-	hash := hashToken(token)
-	_, _ = s.pool.Exec(ctx, `DELETE FROM sessions WHERE token_hash = $1`, hash)
+// markRevoked records the hash in the revoked set (timestamped for the
+// sweep's retention pruning) and fires its watchers OUTSIDE the lock. Every
+// path that has proven a token dead (Revoke, lazy expiry, device revoke,
+// janitor sweep) funnels through here, so watchers fire exactly once and a
+// later OnRevoke short-circuits to fn immediately.
+func (s *Store) markRevoked(hash string) {
 	s.mu.Lock()
-	s.revoked[hash] = true
+	s.revoked[hash] = time.Now()
 	ws := s.watchers[hash]
 	delete(s.watchers, hash)
 	s.mu.Unlock()
@@ -159,39 +176,71 @@ func (s *Store) Revoke(ctx context.Context, token string) {
 	}
 }
 
+// Revoke drops a session (logout / token rotation) and fires its revocation
+// watchers (markRevoked). The DELETE's error is RETURNED (PR #65 review): a
+// failed delete leaves the row ALIVE, so the caller must surface the failure
+// (the auth logout handler answers 500 and the client retries) instead of
+// reporting a revocation that did not happen. On error the in-memory state
+// is NOT touched - the token is still valid, so marking it revoked or killing
+// its live sockets would be wrong; a retry re-runs the whole revoke.
+func (s *Store) Revoke(ctx context.Context, token string) error {
+	hash := hashToken(token)
+	if _, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE token_hash = $1`, hash); err != nil {
+		return err
+	}
+	s.markRevoked(hash)
+	return nil
+}
+
 // RevokeDeviceSessions revokes every session bound to a device and fires
-// their watchers outside the lock (mirrors userdata.SessionStore).
+// their watchers via markRevoked (mirrors userdata.SessionStore). The
+// DELETE's error is RETURNED and the in-memory state is untouched on failure
+// (PR #65 review): the device-revoke handler answers 500 instead of
+// reporting a revocation that did not happen.
+//
+// The DELETE runs inside a transaction and the watchers fire only AFTER
+// Commit (PR #65 review, CodeRabbit store.go:212): with an autocommit
+// DELETE ... RETURNING, a failure while reading the returned hashes would
+// leave the rows committed but un-notified - a retry then deletes zero rows
+// and the device's live sockets would never end. With the transaction a read
+// failure rolls the delete back, so a retry revokes again. (The residual
+// window - a failed Commit acknowledgment after the rows were applied -
+// would need a durable revocation marker to close fully; the single-node
+// MVP relies on the handler's 500 + client retry.)
 // deviceID "" matches nothing: user sessions carry device_id NULL and
 // NULL = "" is not true in SQL — a NULL-safe no-op (intended).
-func (s *Store) RevokeDeviceSessions(ctx context.Context, deviceID string) {
-	rows, err := s.pool.Query(ctx,
+func (s *Store) RevokeDeviceSessions(ctx context.Context, deviceID string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	rows, err := tx.Query(ctx,
 		`DELETE FROM sessions WHERE device_id = $1 RETURNING token_hash`, deviceID)
 	if err != nil {
-		return // no error channel (task 6 interface): best-effort
+		return err
 	}
-	defer rows.Close()
 	var hashes []string
 	for rows.Next() {
 		var h string
 		if err := rows.Scan(&h); err != nil {
-			continue
+			rows.Close()
+			return err // rollback restores the rows: a retry revokes again
 		}
 		hashes = append(hashes, h)
 	}
 	if err := rows.Err(); err != nil {
-		return
+		rows.Close()
+		return err
 	}
-	s.mu.Lock()
-	var ws []*revokeWatcher
+	rows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
 	for _, h := range hashes {
-		s.revoked[h] = true
-		ws = append(ws, s.watchers[h]...)
-		delete(s.watchers, h)
+		s.markRevoked(h) // marks + fires watchers outside the lock, AFTER commit
 	}
-	s.mu.Unlock()
-	for _, w := range ws {
-		w.fn() // outside the lock: fn cancels a socket context
-	}
+	return nil
 }
 
 // OnRevoke registers fn to run when the token is revoked. If the token was
@@ -213,14 +262,19 @@ func (s *Store) RevokeDeviceSessions(ctx context.Context, deviceID string) {
 //     in this process only (single-node MVP). A revoke executed on another
 //     node does not fire this node's watchers.
 //
-//  3. Lazy DB expiry does not fire live watchers: when Lookup deletes an
-//     expired row it records the hash in the revoked set (so a LATER
-//     OnRevoke fires immediately), but watchers registered BEFORE the expiry
-//     keep waiting — such a socket ends on its next failed Lookup instead.
+//  3. Lazy DB expiry DOES fire live watchers (PR #65 review fix): when
+//     Lookup or SweepExpired deletes an expired row it funnels the hash
+//     through markRevoked — recorded in the revoked set AND watchers
+//     registered BEFORE the expiry fire then. The closure is
+//     CLEANUP-TRIGGERED, not deadline-triggered: no expiry timer exists,
+//     so a responsive socket stays open until the next Lookup on that
+//     token or a janitor sweep processes the expiry (automatic sweeping is
+//     deferred - plan F7). (The old MVP edge documented here — watchers
+//     keep waiting after lazy expiry — is gone.)
 func (s *Store) OnRevoke(token string, fn func()) func() {
 	hash := hashToken(token)
 	s.mu.Lock()
-	if s.revoked[hash] {
+	if _, marked := s.revoked[hash]; marked {
 		s.mu.Unlock()
 		fn()
 		return func() {}
@@ -245,24 +299,71 @@ func (s *Store) OnRevoke(token string, fn func()) func() {
 }
 
 // SweepExpired deletes every expired session row (last_seen_at + SessionTTL
-// < now(), DB clock) and returns the number of deleted rows. It then clears
-// the revoked set WHOLESALE.
-//
-// MVP edge (documented, accepted): clearing the set wholesale means a token
-// that was revoked before the sweep, then unwatched, then passed to
-// OnRevoke AFTER the sweep registers a watcher that never fires (the row is
-// gone; no future Revoke will come for it). Otherwise the revoked entries
-// would live at most TTL anyway (a revoked token is either deleted by Revoke
-// or expires lazily within SessionTTL), so the set stays bounded and the
-// janitor sweep is its natural GC point.
+// < now(), DB clock) and returns the number of deleted rows. Every deleted
+// hash is funneled through markRevoked (recorded in the revoked set + its
+// watchers fired): a live socket whose row just expired ends when the sweep
+// processes it, not only on its next failed Lookup (PR #65 review,
+// CWE-613). The DELETE runs inside a transaction and the watchers fire only
+// AFTER Commit (PR #65 review, CodeRabbit store.go:212 sibling): with an
+// autocommit DELETE ... RETURNING, a failure while reading the returned
+// hashes would leave the rows committed but un-notified - a retry then
+// deletes zero rows and the live sockets would never end. With the
+// transaction a read failure rolls the delete back, so the next sweep
+// retries. The revoked set is NOT cleared wholesale - markers are pruned
+// by age (revokedMarkerRetention) in pruneRevokedMarkers, so a token
+// revoked before the sweep still short-circuits OnRevoke correctly after
+// it (the wholesale clear registered watchers that never fired).
 func (s *Store) SweepExpired(ctx context.Context) (int, error) {
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM sessions WHERE last_seen_at + $1::interval < now()`, SessionTTL)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	rows, err := tx.Query(ctx,
+		`DELETE FROM sessions WHERE last_seen_at + $1::interval < now() RETURNING token_hash`,
+		SessionTTL)
+	if err != nil {
+		return 0, err
+	}
+	var hashes []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return 0, err // rollback restores the rows: the next sweep retries
+		}
+		hashes = append(hashes, h)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	for _, h := range hashes {
+		s.markRevoked(h) // marks + fires watchers outside the lock, AFTER commit
+	}
+	s.pruneRevokedMarkers()
+	return len(hashes), nil
+}
+
+// pruneRevokedMarkers drops revoked-set markers older than
+// revokedMarkerRetention (PR #65 review: bounded map growth without the
+// wholesale-clear hole). A marked token stays dead for good either way -
+// its row is deleted or expired and never comes back (Issue mints a fresh
+// random token) - so the retention window only bounds memory; a later
+// OnRevoke for an un-marked hash simply registers a watcher that no future
+// event will fire, which the janitor sweep re-covers (the row is gone by
+// then, and every expiry path fires watchers via markRevoked).
+func (s *Store) pruneRevokedMarkers() {
+	cutoff := time.Now().Add(-revokedMarkerRetention)
 	s.mu.Lock()
-	s.revoked = make(map[string]bool)
+	for h, marked := range s.revoked {
+		if marked.Before(cutoff) {
+			delete(s.revoked, h)
+		}
+	}
 	s.mu.Unlock()
-	return int(tag.RowsAffected()), nil
 }

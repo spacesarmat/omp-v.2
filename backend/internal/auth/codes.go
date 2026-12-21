@@ -88,14 +88,45 @@ func hashLoginCode(code string) string {
 // (delivery to the email provider is a later task). It enforces the
 // one-active-code invariant: every previously active row for the email is
 // deactivated (consumed_at = now()) before the new row is inserted.
+//
+// Deactivate + insert run in ONE transaction under a per-email advisory xact
+// lock (PR #65 review): as two separate statements, concurrent requests for
+// the same email could interleave UPDATE/UPDATE/INSERT/INSERT and leave TWO
+// active codes - both delivered plaintexts would then verify. The advisory
+// lock also covers the no-rows-yet case, which a plain transaction does not
+// (both transactions would observe an empty set). The partial unique index
+// email_login_codes_one_active (0010_auth.sql) is the database backstop.
+//
+// The INSERT's expires_at is computed from statement_timestamp(), NOT
+// now(): inside a transaction now() is frozen at transaction START, so a
+// long advisory-lock wait would eat into the new code's lifetime and a wait
+// over CodeTTL could deliver an already-expired code with a 202 (PR #65
+// review, CodeRabbit codes.go:105). statement_timestamp() refreshes per
+// statement, so the expiry starts when the row is actually inserted.
+// Caveat (PR #65 review, CodeRabbit follow-up): it is wall-clock based -
+// a system clock adjustment CAN move it backwards - but that is still
+// strictly better than now() here, whose freeze-at-start is deterministic
+// and unbounded by the lock wait.
 func requestCode(ctx context.Context, pool *pgxpool.Pool, email string) (string, error) {
 	plain, err := generateCode()
 	if err != nil {
 		return "", err
 	}
 
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	// Serialize code replacement per email (hashtext is stable across the
+	// cluster; the lock is transaction-scoped, so it releases on Commit).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, email); err != nil {
+		return "", err
+	}
+
 	// Deactivate previous active codes (migration 0010 invariant).
-	if _, err := pool.Exec(ctx,
+	if _, err := tx.Exec(ctx,
 		`UPDATE email_login_codes
 		 SET consumed_at = now()
 		 WHERE email = $1 AND consumed_at IS NULL`,
@@ -103,10 +134,17 @@ func requestCode(ctx context.Context, pool *pgxpool.Pool, email string) (string,
 		return "", err
 	}
 
-	if _, err := pool.Exec(ctx,
+	// statement_timestamp() (NOT now()): the expiry must start when the row
+	// is actually inserted, not at transaction start - the advisory-lock
+	// wait above must not eat into the code's lifetime (PR #65 review,
+	// CodeRabbit codes.go:105).
+	if _, err := tx.Exec(ctx,
 		`INSERT INTO email_login_codes (id, email, code_hash, expires_at)
-		 VALUES ($1, $2, $3, now() + ($4 * interval '1 second'))`,
+		 VALUES ($1, $2, $3, statement_timestamp() + ($4 * interval '1 second'))`,
 		uuid.New(), email, hashLoginCode(plain), CodeTTL.Seconds()); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return "", err
 	}
 	return plain, nil
@@ -133,10 +171,16 @@ func verifyCode(ctx context.Context, pool *pgxpool.Pool, email, code string) (Co
 	var consumedAt *time.Time
 	var expiresAt time.Time
 	var attempts int
+	// ORDER BY consumed_at NULLS FIRST, created_at DESC (PR #65 review): a
+	// re-request can re-issue the SAME plaintext (the 6-digit space is
+	// small), so several rows may share (email, code_hash). The ACTIVE row
+	// must win - otherwise the planner could pick the consumed historical
+	// row and reject the freshly delivered code as CodeExpired/CodeExhausted.
 	err := pool.QueryRow(ctx,
 		`SELECT id, consumed_at, expires_at, attempts
 		 FROM email_login_codes
-		 WHERE email = $1 AND code_hash = $2`,
+		 WHERE email = $1 AND code_hash = $2
+		 ORDER BY consumed_at NULLS FIRST, created_at DESC`,
 		email, hashLoginCode(code)).Scan(&id, &consumedAt, &expiresAt, &attempts)
 	if err == nil {
 		// Consumed rows first: they report how they died.
@@ -146,21 +190,29 @@ func verifyCode(ctx context.Context, pool *pgxpool.Pool, email, code string) (Co
 			}
 			return CodeExpired, nil
 		}
-		if expiresAt.Before(time.Now()) {
+		// Application-level expiry check (fast uniform CodeExpired). The
+		// DB-clock guard in the UPDATE below is the authoritative one: a
+		// code that expires between the SELECT and the UPDATE (or an app
+		// clock behind the DB clock) can never be consumed (PR #65 review,
+		// CWE-367 TOCTOU).
+		if expiresAt.Before(time.Now().UTC()) {
 			return CodeExpired, nil
 		}
 		// Valid: single use. The conditional UPDATE makes a concurrent
-		// verify lose the race instead of double-consuming.
+		// verify lose the race instead of double-consuming; the
+		// expires_at > now() guard makes the DB clock authoritative for
+		// expiry - a row that expired in between matches zero rows and
+		// reports CodeExpired instead of CodeOK.
 		tag, err := pool.Exec(ctx,
 			`UPDATE email_login_codes
 			 SET consumed_at = now()
-			 WHERE id = $1 AND consumed_at IS NULL`,
+			 WHERE id = $1 AND consumed_at IS NULL AND expires_at > now()`,
 			id)
 		if err != nil {
 			return 0, err
 		}
 		if tag.RowsAffected() == 0 {
-			return CodeExpired, nil // consumed concurrently between SELECT and UPDATE
+			return CodeExpired, nil // consumed or expired between SELECT and UPDATE
 		}
 		return CodeOK, nil
 	}
@@ -198,4 +250,34 @@ func verifyCode(ctx context.Context, pool *pgxpool.Pool, email, code string) (Co
 		return CodeExhausted, nil // the increment spent the budget (row now deactivated)
 	}
 	return CodeInvalid, nil
+}
+
+// codeSweepRetention is how long a SPENT code row (consumed, or expired
+// without being consumed) stays queryable after it died. Replays within the
+// window still report the pinned R3 states (consumed/expired -> CodeExpired,
+// exhausted -> CodeExhausted); after the window every wire answer for the
+// row is the same uniform 401, so deleting it changes nothing observable.
+// CodeTTL (10 min) is the natural bound: a code is spent at the latest
+// CodeTTL after it was issued, and no legitimate replay arrives later.
+const codeSweepRetention = CodeTTL
+
+// SweepExpiredCodes deletes spent code rows - consumed at least
+// codeSweepRetention ago, or expired-and-never-consumed at least that long
+// ago (DB clock) - and returns the deleted count. It bounds
+// email_login_codes growth: without it the table keeps every historical code
+// row forever, and an unauthenticated caller can grow it without bound (PR
+// #65 review: the per-email rate limit budgets per DISTINCT email, so
+// rotating emails has no ceiling). Wiring: the same janitor that calls
+// Store.SweepExpired; the MVP has no janitor process yet, so this is the
+// mechanism that janitor task will call.
+func SweepExpiredCodes(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+	tag, err := pool.Exec(ctx,
+		`DELETE FROM email_login_codes
+		 WHERE (consumed_at IS NOT NULL AND consumed_at < now() - ($1 * interval '1 second'))
+		    OR (consumed_at IS NULL AND expires_at < now() - ($1 * interval '1 second'))`,
+		codeSweepRetention.Seconds())
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }

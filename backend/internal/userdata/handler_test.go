@@ -708,7 +708,9 @@ func TestWSEventsSocketClosesOnSessionRevoke(t *testing.T) {
 	}
 	defer conn.CloseNow()
 
-	ts.sessions.Revoke(dialCtx, token)
+	if err := ts.sessions.Revoke(dialCtx, token); err != nil {
+		t.Fatalf("sessions.Revoke: %v", err)
+	}
 
 	// Wait for the server to tear the socket down (watcher -> cancel ->
 	// handler return -> defer unsub): the account must lose its hub slot.

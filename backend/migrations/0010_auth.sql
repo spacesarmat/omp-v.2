@@ -34,6 +34,15 @@ CREATE INDEX email_login_codes_email ON email_login_codes (email);
 -- one (consumed_at = now()), mirroring the pairing quarantine rule (0002,
 -- device_pairings_code comment). The code service enforces the invariant;
 -- the index serves the per-email lookup of the active code.
+-- DATABASE BACKSTOP (PR #65 review): a PARTIAL unique index makes the
+-- invariant schema-enforced - at most ONE unconsumed row per email. The code
+-- service serializes replacement per email (advisory xact lock inside the
+-- requestCode transaction), so the constraint never fires in normal
+-- operation; it turns a future logic bug into a loud 23505 instead of two
+-- simultaneously usable codes. Expired-but-unconsumed rows are deactivated
+-- by the same UPDATE before the new INSERT, so they cannot block it.
+CREATE UNIQUE INDEX email_login_codes_one_active
+    ON email_login_codes (email) WHERE consumed_at IS NULL;
 
 CREATE TABLE sessions (
     token_hash   text        PRIMARY KEY,    -- SHA-256 hex of 32 CSPRNG bytes
