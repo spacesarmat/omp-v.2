@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -57,7 +58,23 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) error {
 		return fmt.Errorf("db: acquire migration lock: %w", err)
 	}
 	defer func() {
-		_, _ = lockConn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, migrateLockKey)
+		// Cleanup must survive the caller's cancellation (SIGTERM during
+		// startup), but a dead database must not block it forever either:
+		// a short independent timeout bounds the unlock. If the unlock
+		// fails the connection is DISCARDED, never returned to the pool
+		// with a live session lock. pgxpool.Conn (v5.13.0) has no public
+		// Destroy; Hijack takes ownership (the deferred Release above is
+		// then a no-op - verified: pgxpool conn.go returns early when the
+		// resource is gone) and the bounded Close ALWAYS closes the
+		// underlying net.Conn (verified: pgconn.Close), which makes
+		// PostgreSQL drop the backend and release the session lock.
+		unlockCtx, cancelUnlock := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelUnlock()
+		if _, err := lockConn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, migrateLockKey); err != nil {
+			closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancelClose()
+			_ = lockConn.Hijack().Close(closeCtx)
+		}
 	}()
 
 	// ALL statements below run through lockConn, never through the pool:

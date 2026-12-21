@@ -54,4 +54,11 @@ Write/Read-таймауты совместимы с долгими WebSocket-с�
 сессии и device-токены передаются bearer-заголовками. Нативный TLS-листенер —
 follow-up.
 
+**Ограничение pairing за прокси:** `POST /v1/pairing/start` строит поле `api=`
+в QR из схемы запроса и заголовка `Host`; за TLS-прокси схема будет `http://`,
+и клиент отклонит сопряжение fail-closed (сверка origin). Сервер НЕ доверяет
+`X-Forwarded-Proto`/`X-Forwarded-Host` (решение владельца 2026-12-18), поэтому
+pairing за прокси не работает до появления публичного origin-параметра
+конфигурации (follow-up).
+
 **Сборка:** `go build ./cmd/omp-server` (из каталога `backend/`).

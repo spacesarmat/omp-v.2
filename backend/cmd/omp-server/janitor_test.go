@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,17 +62,22 @@ func TestJanitorLoopStopsOnCtx(t *testing.T) {
 	}
 }
 
-// TestJanitorLoopSurvivesFailedTicks: with an always-failing sweeper and a
-// short interval the loop must survive failing sweeps (log and continue) and
-// keep ticking until the context is cancelled. The tick counter is what
-// catches a loop that returned after the first failed sweep - the previous
-// dead-pool shape could not observe liveness (the select would accept the
-// already-closed done channel either way).
+// TestJanitorLoopSurvivesFailedTicks: with an always-failing sweeper the
+// loop must survive failing sweeps (log and continue) and keep ticking until
+// the context is cancelled. Synchronisation is via sweep NOTIFICATIONS, not a
+// fixed sleep: a fixed sleep rejects correct code when the worker starts
+// after the sleep on a slow CI runner (CodeRabbit PR #66). Waiting for the
+// second notification catches a loop that returned after its first failed
+// sweep, and the non-blocking done check before cancel catches a loop that
+// exited without ever being cancelled.
 func TestJanitorLoopSurvivesFailedTicks(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	var ticks atomic.Int64
+	swept := make(chan struct{}, 64)
 	sweep := func(context.Context) (int, int, error) {
-		ticks.Add(1)
+		select {
+		case swept <- struct{}{}:
+		default: // never block the loop if the test stops reading
+		}
 		return 0, 0, errors.New("sweep boom")
 	}
 
@@ -83,16 +87,29 @@ func TestJanitorLoopSurvivesFailedTicks(t *testing.T) {
 		close(done)
 	}()
 
-	// Let several failing ticks happen, then cancel.
-	time.Sleep(80 * time.Millisecond)
+	// Wait for two failing sweeps (bounded): a loop that returned after the
+	// first failed sweep never sends the second signal.
+	for range 2 {
+		select {
+		case <-swept:
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("janitorTick did not run a second sweep within 5s; the loop must keep ticking after a failed sweep")
+		}
+	}
+	// The loop must still be alive at cancel time: a loop that exited after
+	// the second failed sweep would have closed done by now (CodeRabbit).
+	select {
+	case <-done:
+		cancel()
+		t.Fatal("janitorTick exited after the second failed sweep; it must keep ticking until the context is cancelled")
+	default:
+	}
 	cancel()
 
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("janitorTick did not return after cancel")
-	}
-	if n := ticks.Load(); n < 2 {
-		t.Errorf("sweep ran %d time(s) in ~80ms at a 10ms interval; the loop must keep ticking after a failed sweep", n)
 	}
 }
