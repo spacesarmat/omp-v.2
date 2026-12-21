@@ -1,15 +1,78 @@
 ---
 type: domain
-status: proposed
+status: detailing
 tags: [backend, auth, billing]
 ---
 
 # Accounts, Billing and Entitlements
 
-Планируются Email и Telegram login с возможностью связать способы входа с одной учётной записью.
+Планируются Email и Telegram login с возможностью связать способы входа с одной учётной записью. Email-MVP реализован (2026-12-21, ветка `feat/adr005-auth-mvp`); Telegram — следующий ТЗ (схема forward-compatible).
 
 Backend — источник истины для entitlement. Клиентские флаги не предоставляют доступ.
 
 Рассматриваются YooMoney и криптовалютные платежи. До реализации обязательны юридическая проверка, анализ требований, возвратов, KYC/AML applicability и защита payment callbacks.
 
 Платёжные провайдеры подключаются через adapters, не встраиваются в доменную логику подписок.
+
+## Email-логин: реализовано (ADR-005 MVP, 2026-12-21)
+
+Backend-реализация: пакет `backend/internal/auth` (миграция
+`backend/migrations/0010_auth.sql`); дизайн —
+`docs/superpowers/specs/2026-12-21-adr005-auth-mvp-design.md` (утверждён
+владельцем 2026-12-21).
+
+### Схема (миграция `0010_auth.sql`)
+
+- `accounts` — `id uuid PK`, `email text UNIQUE` (нормализованный; NULL
+  разрешён и повторяется — telegram-only аккаунт появится позже без смены
+  схемы), `created_at`;
+- `email_login_codes` — `code_hash` (SHA-256 hex), `attempts`,
+  `expires_at`, `consumed_at`; один активный код на email (новый запрос
+  деактивирует предыдущий; backstop — частичный уникальный индекс
+  `email_login_codes_one_active ... WHERE consumed_at IS NULL`,
+  замена кодов сериализована per-email advisory xact lock внутри
+  транзакции); spent-строки удаляет `SweepExpiredCodes` (janitor);
+- `sessions` — `token_hash` (SHA-256 hex от 32 байт CSPRNG) PK,
+  `account_id` FK, `device_id` (NULL = user-сессия), `last_seen_at`;
+  скользящий TTL 30 дней (`SessionTTL`, вычисляется по часам БД при
+  Lookup), продление `last_seen_at` коалесцируется (раз в час);
+- `auth_audit` — append-only аудит чувствительных операций; email только
+  хэшем (приватность, прецедент `0003`).
+
+### Endpoints (`/v1/auth/*`, handler.go)
+
+- `POST /v1/auth/email/code` — `{"email"}` → **202** всегда (нет оракула
+  существования аккаунта);
+- `POST /v1/auth/email/verify` — `{"email","code"}` → **200**
+  `{"token","accountId"}`; аккаунт создаётся при первом успешном входе
+  (`uuid.New()`, v4 — серверный прецедент); неверный/исчерпанный код →
+  401 `invalid_code`, истёкший → 401 `code_expired`;
+- `POST /v1/auth/logout` — Bearer-сессия (session-only; device-токены
+  отзываются через `/v1/devices/{id}`) → **204**.
+
+Ошибки — `{"error":"<code>"}`: `invalid_body` (400, в т.ч. «хвостовой
+мусор» после JSON — тело проверяется до обработки, strict decode до
+EOF), `body_too_large` (413, cap 4 KB), `invalid_email` (400),
+`rate_limited` (429 + `Retry-After`, целые секунды), `unauthorized`
+(401), `internal` (500). `Cache-Control: no-store` ставится в
+`ServeHTTP` ДО dispatch — покрывает и mux-default 404/405. Сбой
+persisted-revoke (logout / device-revoke) → 500, а не ложный успех.
+
+### Лимиты и коды
+
+- Код: 6 цифр (`CodeLength`), `crypto/rand`, TTL 10 минут (`CodeTTL`),
+  5 попыток (`CodeMaxAttempts`);
+- Rate limits: 3 запроса / 15 мин на email + 5 / мин на IP на code и
+  verify (раздельные `IPLimiter`); X-Forwarded-For НЕ доверяется
+  (решение владельца 2026-12-18);
+- Audit-события: `code_requested`, `code_verified`, `login`, `logout`,
+  `rate_limited`, `code_rejected`; сбой аудита логируется
+  (`auth_audit_failed`), но не валит запрос.
+
+### EmailProvider
+
+Порт `EmailProvider` + `DevEmailProvider` (логирует событие доставки,
+email — только хэш; plaintext-код в логах только при явном
+`exposeCodes`, по умолчанию false). Production-провайдер (SMTP /
+транзакционный сервис) — отдельный адаптер следующим ТЗ; интерфейс уже
+готов.

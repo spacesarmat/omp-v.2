@@ -88,7 +88,7 @@ func newTestServerLimits(t *testing.T, pushLimit, bootstrapLimit, wipeLimit int)
 
 func (ts *testServer) token(t *testing.T, account uuid.UUID) string {
 	t.Helper()
-	tok, err := ts.sessions.Issue(account, "dev-test")
+	tok, err := ts.sessions.Issue(context.Background(), account, "dev-test")
 	if err != nil {
 		t.Fatalf("issue session: %v", err)
 	}
@@ -708,7 +708,9 @@ func TestWSEventsSocketClosesOnSessionRevoke(t *testing.T) {
 	}
 	defer conn.CloseNow()
 
-	ts.sessions.Revoke(token)
+	if err := ts.sessions.Revoke(dialCtx, token); err != nil {
+		t.Fatalf("sessions.Revoke: %v", err)
+	}
 
 	// Wait for the server to tear the socket down (watcher -> cancel ->
 	// handler return -> defer unsub): the account must lose its hub slot.

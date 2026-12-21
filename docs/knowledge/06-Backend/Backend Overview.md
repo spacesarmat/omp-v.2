@@ -6,7 +6,8 @@ tags: [backend]
 
 # Backend Overview
 
-Домены: Account/Auth, Billing, Subscriptions/Entitlements, Gateway, Provisioning, Service Adapters, DHT coordination, Administration/Audit.
+Домены: Account/Auth (email-MVP реализован 2026-12-21 —
+[[06-Backend/Accounts Billing and Entitlements|Accounts, Billing and Entitlements]], ADR-005), Billing, Subscriptions/Entitlements, Gateway, Provisioning, Service Adapters, DHT coordination, Administration/Audit.
 
 Технологии-ориентиры: Go, REST + WebSocket, PostgreSQL, Redis, Docker.
 

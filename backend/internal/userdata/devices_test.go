@@ -264,7 +264,7 @@ func TestDeviceRevokeKillsSessionsAndWS(t *testing.T) {
 	deviceID, plain := seedDeviceWithToken(t, account, "TV One", "tizen", nil)
 
 	// The TV's own session, issued FOR the device (Issue takes the deviceID).
-	devSession, err := ts.sessions.Issue(account, deviceID.String())
+	devSession, err := ts.sessions.Issue(ctx, account, deviceID.String())
 	if err != nil {
 		t.Fatalf("issue device session: %v", err)
 	}
@@ -281,7 +281,7 @@ func TestDeviceRevokeKillsSessionsAndWS(t *testing.T) {
 	}
 
 	// The device's session is dead and its WS watcher fired.
-	if _, ok := ts.sessions.Lookup(devSession); ok {
+	if _, ok := ts.sessions.Lookup(ctx, devSession); ok {
 		t.Fatal("device session survived the revoke")
 	}
 	if !wsFired.Load() {

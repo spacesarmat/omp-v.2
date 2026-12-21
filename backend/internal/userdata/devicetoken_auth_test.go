@@ -666,7 +666,7 @@ func TestSelfRevokeByDeviceToken(t *testing.T) {
 	d3, _ := seedDeviceWithToken(t, foreign, "Foreign TV", "tizen", nil)
 
 	// A session issued FOR d1 (the TV's own login) dies with the self-revoke.
-	devSession, err := ts.sessions.Issue(account, d1.String())
+	devSession, err := ts.sessions.Issue(context.Background(), account, d1.String())
 	if err != nil {
 		t.Fatalf("issue device session: %v", err)
 	}
@@ -705,7 +705,7 @@ func TestSelfRevokeByDeviceToken(t *testing.T) {
 		t.Fatalf("self active tokens after revoke = %d, want 0", n)
 	}
 	// The device's session is dead (logout).
-	if _, ok := ts.sessions.Lookup(devSession); ok {
+	if _, ok := ts.sessions.Lookup(context.Background(), devSession); ok {
 		t.Fatal("device session survived its own token's revocation")
 	}
 

@@ -42,6 +42,17 @@ type Event struct {
 
 // ---- sessions (Bearer token -> account) ----
 
+// Sessions resolves user-session bearers for the authenticated surface.
+// Production implementation: auth.Store (persistent, ADR-005 MVP);
+// the in-memory SessionStore below serves as the test double.
+type Sessions interface {
+	Issue(ctx context.Context, accountID uuid.UUID, deviceID string) (string, error)
+	Lookup(ctx context.Context, token string) (uuid.UUID, bool)
+	Revoke(ctx context.Context, token string) error
+	RevokeDeviceSessions(ctx context.Context, deviceID string) error
+	OnRevoke(token string, fn func()) func()
+}
+
 type sessionEntry struct {
 	accountID uuid.UUID
 	deviceID  string
@@ -51,6 +62,10 @@ type sessionEntry struct {
 // SessionStore maps opaque bearer tokens to accounts. Tokens are 32 CSPRNG
 // bytes (hex). In-memory for task 4.3; production issuance lives behind
 // device_tokens / login (follow-up).
+//
+// It implements Sessions. The ctx parameters exist for interface
+// compatibility (auth.Store needs them for Postgres) and are IGNORED here:
+// the in-memory store has no I/O.
 type SessionStore struct {
 	mu       sync.Mutex
 	sessions map[string]sessionEntry
@@ -72,7 +87,8 @@ func NewSessionStore() *SessionStore {
 }
 
 // Issue creates a session for the account and returns the bearer token.
-func (s *SessionStore) Issue(accountID uuid.UUID, deviceID string) (string, error) {
+// ctx is ignored (Sessions interface; see SessionStore).
+func (s *SessionStore) Issue(_ context.Context, accountID uuid.UUID, deviceID string) (string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
@@ -85,7 +101,8 @@ func (s *SessionStore) Issue(accountID uuid.UUID, deviceID string) (string, erro
 }
 
 // Lookup resolves a bearer token to its account. Unknown tokens are false.
-func (s *SessionStore) Lookup(token string) (uuid.UUID, bool) {
+// ctx is ignored (Sessions interface; see SessionStore).
+func (s *SessionStore) Lookup(_ context.Context, token string) (uuid.UUID, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.sessions[token]
@@ -97,8 +114,11 @@ func (s *SessionStore) Lookup(token string) (uuid.UUID, bool) {
 
 // Revoke drops a session (logout / token rotation) and fires its revocation
 // watchers, so live sockets (WS /v1/events) end their session instead of
-// keeping a revoked account's notifications (Greptile PR #43 P1).
-func (s *SessionStore) Revoke(token string) {
+// keeping a revoked account's notifications (Greptile PR #43 P1). The
+// in-memory double has no I/O and always returns nil (error channel exists
+// for interface compatibility with auth.Store, PR #65 review).
+// ctx is ignored (Sessions interface; see SessionStore).
+func (s *SessionStore) Revoke(_ context.Context, token string) error {
 	s.mu.Lock()
 	delete(s.sessions, token)
 	ws := s.watchers[token]
@@ -107,6 +127,7 @@ func (s *SessionStore) Revoke(token string) {
 	for _, w := range ws {
 		w.fn() // outside the lock: fn cancels a socket context
 	}
+	return nil
 }
 
 // OnRevoke registers fn to run when the token is revoked. If the token is
@@ -144,8 +165,10 @@ func (s *SessionStore) OnRevoke(token string, fn func()) func() {
 // revoke (task 6) must not leave the device's own sessions alive. The
 // sessions map is in-memory and bounded by its issuers' lifetime, so the
 // full scan under the mutex is acceptable (plan task 6); watchers fire
-// outside the lock, exactly like Revoke.
-func (s *SessionStore) RevokeDeviceSessions(deviceID string) {
+// outside the lock, exactly like Revoke. The in-memory double always
+// returns nil (error channel for interface compatibility with auth.Store).
+// ctx is ignored (Sessions interface; see SessionStore).
+func (s *SessionStore) RevokeDeviceSessions(_ context.Context, deviceID string) error {
 	s.mu.Lock()
 	var ws []*revokeWatcher
 	for token, e := range s.sessions {
@@ -159,6 +182,7 @@ func (s *SessionStore) RevokeDeviceSessions(deviceID string) {
 	for _, w := range ws {
 		w.fn() // outside the lock: fn cancels a socket context
 	}
+	return nil
 }
 
 // ---- push rate limit ----
@@ -404,7 +428,7 @@ func (h *Hub) LiveConnections(accountID uuid.UUID) int {
 // such field, so smuggling is structurally impossible).
 type Handler struct {
 	svc              *Service
-	sessions         *SessionStore
+	sessions         Sessions
 	pushLimiter      *PushLimiter
 	bootstrapLimiter *PushLimiter
 	wipeLimiter      *PushLimiter
@@ -442,7 +466,7 @@ type Handler struct {
 }
 
 // NewHandler wires the sync HTTP surface.
-func NewHandler(svc *Service, sessions *SessionStore, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, registerLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter, pollLimiter *IPLimiter, cancelLimiter *IPLimiter, devices *DeviceRegistry) *Handler {
+func NewHandler(svc *Service, sessions Sessions, pushLimiter *PushLimiter, bootstrapLimiter *PushLimiter, wipeLimiter *PushLimiter, registerLimiter *PushLimiter, hub *Hub, pairing *PairingService, startLimiter *IPLimiter, previewLimiter *IPLimiter, approveLimiter *IPLimiter, pollLimiter *IPLimiter, cancelLimiter *IPLimiter, devices *DeviceRegistry) *Handler {
 	h := &Handler{
 		svc:                 svc,
 		sessions:            sessions,
@@ -513,7 +537,7 @@ func (h *Handler) auth(r *http.Request) (account uuid.UUID, token string, ok boo
 	if token == "" {
 		return uuid.UUID{}, "", false
 	}
-	account, ok = h.sessions.Lookup(token)
+	account, ok = h.sessions.Lookup(r.Context(), token)
 	return account, token, ok
 }
 
@@ -558,7 +582,7 @@ func (h *Handler) authSync(r *http.Request) (authPrincipal, string, error) {
 	if token == "" {
 		return authPrincipal{}, "", errAuthUnauthorized
 	}
-	if accountID, ok := h.sessions.Lookup(token); ok {
+	if accountID, ok := h.sessions.Lookup(r.Context(), token); ok {
 		return authPrincipal{Kind: authKindSession, AccountID: accountID}, token, nil
 	}
 	info, err := h.devices.VerifyToken(r.Context(), token)
@@ -933,7 +957,15 @@ func (h *Handler) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	h.sessions.RevokeDeviceSessions(deviceID.String())
+	// Session revocation is NOT best-effort (PR #65 review): a failed
+	// DELETE leaves the device's sessions ALIVE, so the handler answers
+	// 500 and the client retries (the whole revoke is idempotent -
+	// DeviceRegistry.Revoke and the sessions DELETE are both no-ops on
+	// re-run). Report success only after both commits landed.
+	if err := h.sessions.RevokeDeviceSessions(r.Context(), deviceID.String()); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
 }
 
