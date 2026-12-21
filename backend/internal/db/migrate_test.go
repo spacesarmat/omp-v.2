@@ -300,14 +300,22 @@ func newTestDBSingleConn(t *testing.T) *pgxpool.Pool {
 // only resource, so every migration statement has to run through it.
 func TestMigrateSingleConnectionPool(t *testing.T) {
 	pool := newTestDBSingleConn(t)
+	// Cancellable context handed to Migrate: if the guarded deadlock ever
+	// returns, the blocked Migrate call aborts via ctx, so the deferred
+	// pool.Close() in cleanup cannot hang on the connection the goroutine
+	// still holds (Greptile PR #66 P2: otherwise the test stalls until
+	// the outer timeout).
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- Migrate(context.Background(), pool, migrations.FS) }()
+	go func() { done <- Migrate(ctx, pool, migrations.FS) }()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("Migrate with pool_max_conns=1: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-ctx.Done():
+		cancel() // unblock the goroutine before cleanup closes the pool
 		t.Fatal("Migrate did not finish within 10s on a single-connection pool (lock connection held, second borrow blocked)")
 	}
 	if n := migrationCount(t, pool); n != 9 {
