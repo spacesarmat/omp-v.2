@@ -2,7 +2,7 @@
 //
 // The domain layer (codes.go) mints the PLAINTEXT login code and hands it
 // to the delivery layer; EmailProvider is that port, so production
-// providers (a later ТЗ) plug in behind the same interface. DevEmailProvider
+// providers (a later task) plug in behind the same interface. DevEmailProvider
 // is the development driver: it LOGS the delivery event instead of sending
 // real email.
 //

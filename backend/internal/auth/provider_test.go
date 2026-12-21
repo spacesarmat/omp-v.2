@@ -74,15 +74,15 @@ func (c *captureHandler) WithGroup(name string) slog.Handler {
 // output (message + all attr values); only the event attr and the
 // SHA-256 email locator may.
 func TestDevEmailProviderHidesCodeByDefault(t *testing.T) {
-	cap := newCaptureHandler()
-	p := NewDevEmailProvider(slog.New(cap), false)
+	capH := newCaptureHandler()
+	p := NewDevEmailProvider(slog.New(capH), false)
 
 	msg := EmailMessage{To: "user@example.com", Code: "123456"}
 	if err := p.Send(context.Background(), msg); err != nil {
 		t.Fatalf("dev delivery error = %v, want nil (no-op delivery)", err)
 	}
 
-	lines := *cap.lines
+	lines := *capH.lines
 	if len(lines) != 1 {
 		t.Fatalf("captured %d log records, want exactly 1", len(lines))
 	}
@@ -102,15 +102,15 @@ func TestDevEmailProviderHidesCodeByDefault(t *testing.T) {
 // plaintext code IS logged (explicit local-dev debugging opt-in), alongside
 // the email locator.
 func TestDevEmailProviderExposesCodeWhenFlagged(t *testing.T) {
-	cap := newCaptureHandler()
-	p := NewDevEmailProvider(slog.New(cap), true)
+	capH := newCaptureHandler()
+	p := NewDevEmailProvider(slog.New(capH), true)
 
 	msg := EmailMessage{To: "user@example.com", Code: "123456"}
 	if err := p.Send(context.Background(), msg); err != nil {
 		t.Fatalf("dev delivery error = %v, want nil (no-op delivery)", err)
 	}
 
-	lines := *cap.lines
+	lines := *capH.lines
 	if len(lines) != 1 {
 		t.Fatalf("captured %d log records, want exactly 1", len(lines))
 	}
