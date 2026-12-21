@@ -105,9 +105,10 @@ semver-хелпер (без внешних зависимостей). Findings-�
 клиентский контракт уровня модуля — DeviceApi/RegisterDeviceRequest +
 прокидывание clientVersion через push-транспорт, тесты пинят wire-форму;
 HTTP-транспорт выполнен 2026-12-21 — PR #64, см. статус ниже;
-следующий шаг — слой сессий (ADR-005) и app-wiring, после чего transport
+следующий шаг — app-wiring, после чего transport
 шлёт босой `major.minor.patch` БЕЗ 'v'-префикса APP_VERSION);
-production-issuance сессий (SessionStore). Спека
+production-issuance сессий (SessionStore) — выполнено 2026-12-21
+(ADR-005 MVP, ветка `feat/adr005-auth-mvp`, см. статус ниже). Спека
 06-Backend обновлена тем же коммитом. Integration: смерджено в main
 2026-12-19 (fast-forward `f8a66f5`→`2845d07`; решение владельца
 «Смерджить в main локально» — без PR/CodeRabbit-гейта, внутренние
@@ -130,7 +131,10 @@ timeout-default оставлен по утверждённому дизайну 
 2026-12-20, Greptile отозвал finding; 2 комментария плана — no-code
 ответы с обоснованием). Смерджено в main 2026-12-21 merge-коммитом
 `fdb04b7` (решение владельца «Слить»); CI все checks зелёные; ветка
-оставлена на remote (конвенция). Follow-up'ы: слой сессий (ADR-005),
+оставлена на remote (конвенция). Follow-up'ы: слой сессий (ADR-005) —
+выполнено 2026-12-21 (email-MVP: ветка `feat/adr005-auth-mvp`,
+`backend/internal/auth`, сессии персистентные в Postgres, sliding TTL
+30 дней; см. `06-Backend/Accounts Billing and Entitlements.md`),
 app-wiring (в т.ч. явный `timeoutMs`), отдельное ТЗ проверок на
 реальных устройствах, `SetDeviceVerifyMinVersion` после деплоя клиента,
 бюджет register-лимита.
@@ -290,7 +294,7 @@ Finding E — конкретный failure-mode не реализованног�
 
 | Уровень | Генератор | Формат | Хранение | Примечания |
 |---|---|---|---|---|
-| **Account UUID** | сервер (домен Account/Auth, будущий) | uuid (колонка уже `uuid`) | сервер | сейчас — opaque uuid из сессии (test `SessionStore.Issue`); цель: серверный `Account` создаёт account_id при создании аккаунта; клиент никогда не генерирует; `account_id` только из проверенной сессии (ADR-005) |
+| **Account UUID** | сервер (домен Account/Auth — реализован 2026-12-21, `backend/internal/auth`) | uuid (колонка уже `uuid`) | сервер | выполнено: серверный `Account` создаётся при первом email-входе (`accounts.go`, `uuid.New()` v4 — серверный прецедент); `account_id` только из проверенной сессии (ADR-005 MVP, ветка `feat/adr005-auth-mvp`) |
 | **Device UUID** | клиент при установке | UUIDv7 | device-store (mobile — secure storage, ADR-023 §4; TV/desktop — store за интерфейсом ADR-016/023) + серверная таблица `devices` | сервер регистрирует (0002:193-200), но НЕ генерирует; не credential (auth = session/deviceToken, ADR-021); не производен от аппаратных идентификаторов |
 | **Entity UUID** | клиент | UUIDv7 | device-store + таблицы сервера | сервер НЕ генерирует entity UUID (замена service.go:59); состав: profiles, lists, history eventId и др. (см. D2, классификация сущностей) |
 | **Протокольные/flow-идентификаторы** | сервер | uuid/integer | сервер | `seq`, `wipe_generation`, `pairingId`, `deviceToken`, `consentToken`, `applied_seq` — НЕ Entity UUID user-data (отдельная категория; `pairingId` — серверный uuid по spec:726 — интерпретация требует подтверждения владельца, Q8) |

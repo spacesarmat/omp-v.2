@@ -12,6 +12,8 @@ tags: [adr, backend, auth]
 ## Status
 Approved. Файл создан как восстановленная запись решения (первоначальный файл утрачен при пересоздании проекта); формулировка — из `11-ADR/Decision Log.md` и `06-Backend/Accounts Billing and Entitlements.md`.
 
+Заметка реализации (2026-12-21): email-MVP выполнен на backend — ветка `feat/adr005-auth-mvp` (миграция `0010_auth.sql`, пакет `backend/internal/auth`: accounts, email-коды, EmailProvider + dev-драйвер, персистентные сессии, `/v1/auth/*`). Дизайн — `docs/superpowers/specs/2026-12-21-adr005-auth-mvp-design.md` (утверждён владельцем 2026-12-21). Telegram-login — следующий ТЗ (схема forward-compatible: `accounts.email` nullable). Факты: `06-Backend/Accounts Billing and Entitlements.md`.
+
 ## Decision
 Email и Telegram планируются как связанные способы входа: один пользователь может привязать оба способа к одной учётной записи. Аутентификация и сессии — на Backend; user_id берётся из проверенной сессии, клиентским данным доверия нет.
 
