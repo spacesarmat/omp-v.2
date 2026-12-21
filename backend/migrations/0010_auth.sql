@@ -1,9 +1,10 @@
 -- 0010_auth.sql — accounts + passwordless email login schema (ADR-005 MVP).
 -- Sources: design docs/superpowers/specs/2026-12-21-adr005-auth-mvp-design.md
 -- §2 (owner-approved 2026-12-21).
--- Numbering note: the design doc names this migration 0004_auth.sql, but
--- 0004-0009 landed on main BEFORE the ADR-005 branch was cut (verified
--- 2026-12-21), so the next free number is 0010.
+-- Numbering note: the design doc originally named this migration
+-- 0004_auth.sql, but 0004-0009 landed on main BEFORE the ADR-005 branch
+-- was cut (verified 2026-12-21), so the next free number is 0010; the
+-- design doc and plan were corrected accordingly.
 -- Conventions: secrets are stored as SHA-256 hex only (token_hash /
 -- poll_secret_hash pattern, 0002); audit rows carry the email HASH, never
 -- plaintext (privacy rule, 0003 deletion_audit); email is normalized

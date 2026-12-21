@@ -49,8 +49,8 @@ func TestMain(m *testing.M) {
 		_ = container.Terminate(ctx)
 		panic("pool: " + err.Error())
 	}
-	// Apply every migration in order (userdata schema 0002 through the auth
-	// schema 0010, future ones included): sorted filenames, *.sql only
+	// Apply every migration in order (userdata schema 0002 onward, auth
+	// schema and future ones included): sorted filenames, *.sql only
 	// (README excluded).
 	migDir := filepath.Join("..", "..", "migrations")
 	entries, err := os.ReadDir(migDir)
