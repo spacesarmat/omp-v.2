@@ -247,7 +247,7 @@ func TestVerifyCodeHashLookupKeepsStaleCodeState(t *testing.T) {
 	cleanupCodes(t, email)
 
 	old := mustRequestCode(t, email)
-	mustRequestCode(t, email) // supersedes the old code
+	second := mustRequestCode(t, email) // supersedes the old code
 
 	// Old plaintext -> its own (deactivated) row -> CodeExpired.
 	if res := mustVerifyCode(t, email, old); res != CodeExpired {
@@ -255,9 +255,15 @@ func TestVerifyCodeHashLookupKeepsStaleCodeState(t *testing.T) {
 	}
 
 	// Deactivate everything, then a wrong guess must be a plain CodeInvalid
-	// with no row to charge (no counter is created or incremented).
+	// with no row to charge (no counter is created or incremented). The
+	// guess is derived to differ from BOTH random plaintexts so the probe
+	// can never accidentally hit a real code (~1e-6 flake otherwise).
 	mustExec(t, `UPDATE email_login_codes SET consumed_at = now() WHERE email = $1`, email)
-	if res := mustVerifyCode(t, email, "000000"); res != CodeInvalid {
+	guess := "000000"
+	if guess == old || guess == second {
+		guess = "000001"
+	}
+	if res := mustVerifyCode(t, email, guess); res != CodeInvalid {
 		t.Fatalf("wrong guess without active code: result = %v, want CodeInvalid", res)
 	}
 	var rows int
@@ -274,7 +280,7 @@ func TestVerifyCodeHashLookupKeepsStaleCodeState(t *testing.T) {
 	var probe string
 	err := testPool.QueryRow(context.Background(),
 		`SELECT code_hash FROM email_login_codes WHERE email = $1 AND code_hash = $2`,
-		email, sha256Hex("000000")).Scan(&probe)
+		email, sha256Hex(guess)).Scan(&probe)
 	if err != pgx.ErrNoRows {
 		t.Fatalf("hash probe err = %v, want pgx.ErrNoRows", err)
 	}

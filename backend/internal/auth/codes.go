@@ -48,7 +48,9 @@ const codeSpace = 1000000
 // x -> x % codeSpace stays uniform (no modulo bias).
 const rejectionLimit = 16000000
 
-// CodeResult is the outcome of verifyCode. The zero value is CodeOK.
+// CodeResult is the outcome of verifyCode. The zero value is CodeOK; on a
+// non-nil error the returned CodeResult is UNDEFINED - always check err
+// before interpreting the result.
 type CodeResult int
 
 const (
