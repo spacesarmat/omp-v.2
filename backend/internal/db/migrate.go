@@ -60,7 +60,13 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) error {
 		_, _ = lockConn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, migrateLockKey)
 	}()
 
-	if _, err := pool.Exec(ctx, bookkeepingDDL); err != nil {
+	// ALL statements below run through lockConn, never through the pool:
+	// with pool_max_conns=1 the lock connection IS the pool's only
+	// connection, and a second borrow would block until Migrate returns
+	// (Greptile PR #66 P1). Running everything on one connection also
+	// keeps lock, bookkeeping and file DDL on the same backend, which is
+	// exactly what the advisory lock is meant to serialize.
+	if _, err := lockConn.Exec(ctx, bookkeepingDDL); err != nil {
 		return fmt.Errorf("db: create schema_migrations: %w", err)
 	}
 	entries, err := fs.ReadDir(fsys, ".")
@@ -73,7 +79,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) error {
 		}
 		name := entry.Name()
 		var recorded int
-		if err := pool.QueryRow(ctx,
+		if err := lockConn.QueryRow(ctx,
 			`SELECT count(*) FROM schema_migrations WHERE name = $1`, name).Scan(&recorded); err != nil {
 			return fmt.Errorf("db: check %s: %w", name, err)
 		}
@@ -86,7 +92,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) error {
 		}
 		// One transaction per file: bookkeeping row + file content commit
 		// together (see the atomicity note above).
-		tx, err := pool.Begin(ctx)
+		tx, err := lockConn.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("db: begin %s: %w", name, err)
 		}

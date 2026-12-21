@@ -253,6 +253,68 @@ func TestMigrateConcurrentRunners(t *testing.T) {
 	}
 }
 
+// newTestDBSingleConn creates a fresh empty database and returns a pool
+// capped at ONE connection (pool_max_conns=1, the pgx DSN knob). It
+// reproduces the single-connection-pool shape: code that holds the lock
+// connection and then borrows ANOTHER connection from the same pool
+// deadlocks forever (Greptile PR #66 P1).
+func newTestDBSingleConn(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	name := "dbtest_single_" + strings.NewReplacer("/", "_", " ", "_").Replace(strings.ToLower(t.Name()))
+	ctx := context.Background()
+	if _, err := adminPool.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatalf("create database %s: %v", name, err)
+	}
+	u, err := url.Parse(adminConnStr)
+	if err != nil {
+		t.Fatalf("parse admin connection string: %v", err)
+	}
+	u.Path = "/" + name
+	q := u.Query()
+	q.Set("pool_max_conns", "1")
+	u.RawQuery = q.Encode()
+	cfg, err := pgxpool.ParseConfig(u.String())
+	if err != nil {
+		t.Fatalf("parse single-conn config: %v", err)
+	}
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pool for %s: %v", name, err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		t.Fatalf("ping %s: %v", name, err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		if _, err := adminPool.Exec(context.Background(), "DROP DATABASE "+name+" WITH (FORCE)"); err != nil {
+			t.Errorf("drop database %s: %v", name, err)
+		}
+	})
+	return pool
+}
+
+// TestMigrateSingleConnectionPool: Migrate must not deadlock when the pool
+// allows only ONE connection - the advisory-lock connection is the pool's
+// only resource, so every migration statement has to run through it.
+func TestMigrateSingleConnectionPool(t *testing.T) {
+	pool := newTestDBSingleConn(t)
+	done := make(chan error, 1)
+	go func() { done <- Migrate(context.Background(), pool, migrations.FS) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Migrate with pool_max_conns=1: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Migrate did not finish within 10s on a single-connection pool (lock connection held, second borrow blocked)")
+	}
+	if n := migrationCount(t, pool); n != 9 {
+		t.Errorf("schema_migrations rows = %d, want 9 (0002-0010)", n)
+	}
+}
+
 // TestMigrateRealMigrations: the embedded production set (0002-0010) applies
 // cleanly to an empty DB, records all 9 files, and reruns without error.
 func TestMigrateRealMigrations(t *testing.T) {
