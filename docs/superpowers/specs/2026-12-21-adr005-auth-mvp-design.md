@@ -41,6 +41,9 @@ email (telegram — следующий ТЗ); сессии — скользящ�
   merge аккаунтов, entitlement/billing;
 - server binary / production wiring (`cmd/` пуст — verified; отдельный
   follow-up ADR-030).
+  (заметка 2026-12-21: follow-up закрыт — серверный бинарь
+  `backend/cmd/omp-server` реализован, ветка `feat/server-binary`;
+  production email-провайдер и app-wiring остаются отдельными ТЗ.)
 
 ## 2. Схема (миграция `0010_auth.sql`)
 
