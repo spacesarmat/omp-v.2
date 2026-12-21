@@ -17,7 +17,7 @@ email (telegram — следующий ТЗ); сессии — скользящ�
 (sync/pull/bootstrap/pairing-approve/devices — всё session-only).
 
 **В границах:**
-- миграция `0004_auth.sql`: `accounts`, `email_login_codes`, `sessions`,
+- миграция `0010_auth.sql`: `accounts`, `email_login_codes`, `sessions`,
   `auth_audit`;
 - пакет `backend/internal/auth`: репозиторий аккаунтов, сервис кодов,
   EmailProvider-порт + dev-драйвер, персистентный SessionStore,
@@ -42,7 +42,7 @@ email (telegram — следующий ТЗ); сессии — скользящ�
 - server binary / production wiring (`cmd/` пуст — verified; отдельный
   follow-up ADR-030).
 
-## 2. Схема (миграция `0004_auth.sql`)
+## 2. Схема (миграция `0010_auth.sql`)
 
 ```sql
 CREATE TABLE accounts (
