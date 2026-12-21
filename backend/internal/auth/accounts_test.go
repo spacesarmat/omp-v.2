@@ -77,12 +77,13 @@ func TestGetOrCreateAccountByEmailConcurrent(t *testing.T) {
 	const goroutines = 8
 	var wg sync.WaitGroup
 	ids := make([]uuid.UUID, goroutines)
+	created := make([]bool, goroutines)
 	errs := make([]error, goroutines)
 	for i := 0; i < goroutines; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			ids[i], _, errs[i] = getOrCreateAccountByEmail(context.Background(), testPool, email)
+			ids[i], created[i], errs[i] = getOrCreateAccountByEmail(context.Background(), testPool, email)
 		}(i)
 	}
 	wg.Wait()
@@ -96,6 +97,19 @@ func TestGetOrCreateAccountByEmailConcurrent(t *testing.T) {
 		if id != ids[0] {
 			t.Fatalf("goroutine %d returned id %s, want %s (single account)", i, id, ids[0])
 		}
+	}
+	if ids[0] == uuid.Nil {
+		t.Fatal("concurrent upsert returned the nil UUID")
+	}
+	// Exactly one goroutine won the insert; the rest saw the conflict.
+	wins := 0
+	for _, c := range created {
+		if c {
+			wins++
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("created=true count = %d, want exactly 1", wins)
 	}
 
 	var count int
@@ -119,6 +133,28 @@ func TestGetAccountByEmailMissing(t *testing.T) {
 	}
 	if id != uuid.Nil {
 		t.Fatalf("id = %s, want nil UUID when not found", id)
+	}
+}
+
+// An existing email is found with the very id the upsert returned
+// (task-2 review F1: the found path was untested).
+func TestGetAccountByEmailFound(t *testing.T) {
+	email := "accounts-found@example.com"
+	t.Cleanup(func() { mustExec(t, `DELETE FROM accounts WHERE email = $1`, email) })
+
+	created, _, err := getOrCreateAccountByEmail(context.Background(), testPool, email)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	id, found, err := getAccountByEmail(context.Background(), testPool, email)
+	if err != nil {
+		t.Fatalf("getAccountByEmail: %v", err)
+	}
+	if !found {
+		t.Fatal("found = false for an existing email")
+	}
+	if id != created {
+		t.Fatalf("id = %s, want the upsert id %s", id, created)
 	}
 }
 
