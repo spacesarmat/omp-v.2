@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,17 +63,23 @@ func TestJanitorLoopStopsOnCtx(t *testing.T) {
 	}
 }
 
-// TestJanitorLoopSurvivesFailedTicks: with a dead pool and a short interval
-// the loop must survive failing sweeps (log and continue, never kill the
-// process) and return when the context is cancelled.
+// TestJanitorLoopSurvivesFailedTicks: with an always-failing sweeper and a
+// short interval the loop must survive failing sweeps (log and continue) and
+// keep ticking until the context is cancelled. The tick counter is what
+// catches a loop that returned after the first failed sweep - the previous
+// dead-pool shape could not observe liveness (the select would accept the
+// already-closed done channel either way).
 func TestJanitorLoopSurvivesFailedTicks(t *testing.T) {
-	pool := deadPool(t)
-	store := auth.NewStore(pool)
 	ctx, cancel := context.WithCancel(context.Background())
+	var ticks atomic.Int64
+	sweep := func(context.Context) (int, int, error) {
+		ticks.Add(1)
+		return 0, 0, errors.New("sweep boom")
+	}
 
 	done := make(chan struct{})
 	go func() {
-		janitorLoop(ctx, store, pool, 10*time.Millisecond)
+		janitorTick(ctx, sweep, 10*time.Millisecond)
 		close(done)
 	}()
 
@@ -82,6 +90,9 @@ func TestJanitorLoopSurvivesFailedTicks(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("janitorLoop did not return after cancel")
+		t.Fatal("janitorTick did not return after cancel")
+	}
+	if n := ticks.Load(); n < 2 {
+		t.Errorf("sweep ran %d time(s) in ~80ms at a 10ms interval; the loop must keep ticking after a failed sweep", n)
 	}
 }

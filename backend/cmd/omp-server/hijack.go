@@ -27,6 +27,12 @@ type hijackCleaner struct {
 
 var errNoHijack = errors.New("hijack: underlying ResponseWriter does not implement http.Hijacker")
 
+// Unwrap exposes the wrapped ResponseWriter so callers that probe for
+// optional interfaces (http.Flusher, io.ReaderFrom, ...) through an
+// Unwrap chain still reach the concrete server writer (repo convention:
+// userdata/responsecontroller.go).
+func (c hijackCleaner) Unwrap() http.ResponseWriter { return c.ResponseWriter }
+
 // Hijack delegates to the inner writer, then clears the connection's read and
 // write deadlines so the hijacked (WebSocket) connection is not bound by the
 // http.Server timeouts.

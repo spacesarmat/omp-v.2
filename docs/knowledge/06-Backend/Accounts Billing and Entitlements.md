@@ -31,7 +31,9 @@ Backend-реализация: пакет `backend/internal/auth` (миграци
   деактивирует предыдущий; backstop — частичный уникальный индекс
   `email_login_codes_one_active ... WHERE consumed_at IS NULL`,
   замена кодов сериализована per-email advisory xact lock внутри
-  транзакции); spent-строки удаляет `SweepExpiredCodes` (janitor);
+  транзакции); spent-строки - и consumed, и expired-never-consumed старше
+  `codeSweepRetention` (= `CodeTTL`, 10 мин) - удаляет `SweepExpiredCodes`
+  (janitor, 5 мин);
 - `sessions` — `token_hash` (SHA-256 hex от 32 байт CSPRNG) PK,
   `account_id` FK, `device_id` (NULL = user-сессия), `last_seen_at`;
   скользящий TTL 30 дней (`SessionTTL`, вычисляется по часам БД при

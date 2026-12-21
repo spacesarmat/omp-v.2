@@ -9,6 +9,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// migrateLockKey is the session advisory-lock key serializing migration
+// runners across processes on the same database. Any fixed int64 is fine;
+// it only has to be unique among this project's lock users.
+const migrateLockKey int64 = 72657833
+
 // bookkeepingDDL is the runner-owned schema_migrations table. It is
 // deliberately NOT a migration file: it belongs to the runner, not to the
 // domain schema, and it must exist before the first migration applies.
@@ -20,16 +25,41 @@ const bookkeepingDDL = `CREATE TABLE IF NOT EXISTS schema_migrations (
 // Migrate applies every *.sql file in fsys, in filename order (fs.ReadDir
 // sorts), that is not yet recorded in schema_migrations.
 //
-// Each file runs as one multi-statement simple query: PostgreSQL wraps such
-// a query in a single implicit transaction, so every file is atomic. There
-// is deliberately NO wrapper transaction across files - migration
-// 0006_canonical_infohash.sql carries its own BEGIN/COMMIT, which would
-// break (or prematurely commit) any outer transaction. A failing file
-// aborts the run with an error naming it; earlier files stay applied and
-// recorded, the failed file is NOT recorded, and the next run resumes at
-// the first unapplied file (fix-forward). Re-running against a fully
-// migrated database is a no-op.
+// Concurrency: a session advisory lock (migrateLockKey, held on a dedicated
+// connection for the whole run) serializes concurrent runners on the same
+// database, so two processes cannot both observe a file as unapplied and
+// execute it twice. A crashed runner's lock is released automatically when
+// its backend connection dies.
+//
+// Atomicity: each file's bookkeeping INSERT and the file itself commit in
+// ONE transaction, so a crash between them can never leave an applied
+// migration without its record (which would make the next startup re-run a
+// non-idempotent file and fail). Files WITHOUT their own transaction control
+// rely on the runner's explicit Commit. File 0006 carries its own
+// BEGIN/COMMIT: inside the runner transaction its BEGIN is a harmless
+// no-op ("there is already a transaction in progress") and its COMMIT
+// commits the bookkeeping row together with the file - the same atomic
+// result. There is deliberately NO wrapper transaction ACROSS files: a
+// failing file aborts only its own transaction (rolled back, NOT recorded),
+// earlier files stay applied and recorded, and the next run resumes at the
+// first unapplied file (fix-forward). Re-running against a fully migrated
+// database is a no-op.
 func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) error {
+	// Dedicated connection holding the advisory lock for the whole run;
+	// session-level locks survive individual transactions and are released
+	// when the connection is released/closed or the process dies.
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("db: acquire lock connection: %w", err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrateLockKey); err != nil {
+		return fmt.Errorf("db: acquire migration lock: %w", err)
+	}
+	defer func() {
+		_, _ = lockConn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, migrateLockKey)
+	}()
+
 	if _, err := pool.Exec(ctx, bookkeepingDDL); err != nil {
 		return fmt.Errorf("db: create schema_migrations: %w", err)
 	}
@@ -54,12 +84,27 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) error {
 		if err != nil {
 			return fmt.Errorf("db: read %s: %w", name, err)
 		}
-		if _, err := pool.Exec(ctx, string(sqlBytes)); err != nil {
+		// One transaction per file: bookkeeping row + file content commit
+		// together (see the atomicity note above).
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("db: begin %s: %w", name, err)
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO schema_migrations (name) VALUES ($1)`, name); err != nil {
+			_ = tx.Rollback(ctx)
+			return fmt.Errorf("db: record %s: %w", name, err)
+		}
+		if _, err := tx.Exec(ctx, string(sqlBytes)); err != nil {
+			_ = tx.Rollback(ctx)
 			return fmt.Errorf("db: apply %s: %w", name, err)
 		}
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO schema_migrations (name) VALUES ($1)`, name); err != nil {
-			return fmt.Errorf("db: record %s: %w", name, err)
+		// For files carrying their own COMMIT this is a harmless no-op
+		// (PostgreSQL answers "there is no transaction in progress"); the
+		// file's own COMMIT already committed the row above atomically.
+		if err := tx.Commit(ctx); err != nil {
+			_ = tx.Rollback(ctx)
+			return fmt.Errorf("db: commit %s: %w", name, err)
 		}
 	}
 	return nil

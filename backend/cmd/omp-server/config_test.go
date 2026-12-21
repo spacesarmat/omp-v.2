@@ -46,6 +46,36 @@ func TestLoadConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "DEV_EMAIL_EXPOSE_CODES enables code logging flag",
+			env: map[string]string{
+				"DATABASE_URL":           "postgres://omp:dummy@localhost:5432/omp",
+				"PAIRING_TOKEN_KEY":      validKey,
+				"DEV_EMAIL_PROVIDER":     "1",
+				"DEV_EMAIL_EXPOSE_CODES": "true",
+			},
+			check: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if !cfg.DevEmailProvider || !cfg.DevEmailExposeCodes {
+					t.Errorf("DevEmailProvider/DevEmailExposeCodes = %v/%v, want true/true",
+						cfg.DevEmailProvider, cfg.DevEmailExposeCodes)
+				}
+			},
+		},
+		{
+			name: "DEV_EMAIL_EXPOSE_CODES unset stays false",
+			env: map[string]string{
+				"DATABASE_URL":       "postgres://omp:dummy@localhost:5432/omp",
+				"PAIRING_TOKEN_KEY":  validKey,
+				"DEV_EMAIL_PROVIDER": "1",
+			},
+			check: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if cfg.DevEmailExposeCodes {
+					t.Error("DevEmailExposeCodes = true, want false by default")
+				}
+			},
+		},
+		{
 			name:    "missing DATABASE_URL",
 			env:     map[string]string{"PAIRING_TOKEN_KEY": validKey},
 			wantErr: "DATABASE_URL",

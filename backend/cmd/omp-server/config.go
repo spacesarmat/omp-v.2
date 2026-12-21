@@ -17,6 +17,10 @@ type Config struct {
 	// DevEmailProvider enables the log-only email provider. It must stay
 	// false in production until a real provider is wired (ADR-005 follow-up).
 	DevEmailProvider bool
+	// DevEmailExposeCodes additionally logs the plaintext login code through
+	// DevEmailProvider (local debugging only). It has no effect unless
+	// DevEmailProvider is true, and must never be enabled in production.
+	DevEmailExposeCodes bool
 	// PairingTokenKey is the 32-byte symmetric key for pairing-token HMAC.
 	PairingTokenKey []byte
 }
@@ -26,12 +30,15 @@ type Config struct {
 //
 // Env contract:
 //
-//	DATABASE_URL        (required) non-empty PostgreSQL connection URL
-//	ADDR                (optional, default ":8080")
-//	DEV_EMAIL_PROVIDER  (optional; "1"/"true" case-insensitively enable the
-//	                     log-only dev email provider; anything else, incl.
-//	                     unset, leaves it disabled)
-//	PAIRING_TOKEN_KEY   (required) exactly 64 hex chars = 32 raw bytes
+//	DATABASE_URL          (required) non-empty PostgreSQL connection URL
+//	ADDR                  (optional, default ":8080")
+//	DEV_EMAIL_PROVIDER    (optional; "1"/"true" case-insensitively enable the
+//	                      log-only dev email provider; anything else, incl.
+//	                      unset, leaves it disabled)
+//	DEV_EMAIL_EXPOSE_CODES (optional; "1"/"true" additionally log the
+//	                      plaintext login code via the dev provider; local
+//	                      debugging only, no effect without DEV_EMAIL_PROVIDER)
+//	PAIRING_TOKEN_KEY     (required) exactly 64 hex chars = 32 raw bytes
 //
 // Secret hygiene: no error ever contains a value read from the environment.
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -52,6 +59,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	switch strings.ToLower(strings.TrimSpace(getenv("DEV_EMAIL_PROVIDER"))) {
 	case "1", "true":
 		cfg.DevEmailProvider = true
+	}
+
+	switch strings.ToLower(strings.TrimSpace(getenv("DEV_EMAIL_EXPOSE_CODES"))) {
+	case "1", "true":
+		cfg.DevEmailExposeCodes = true
 	}
 
 	keyHex := strings.TrimSpace(getenv("PAIRING_TOKEN_KEY"))

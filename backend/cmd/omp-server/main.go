@@ -38,20 +38,25 @@ func run() error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	// ParseConfig errors can embed the (best-effort-redacted) DSN, so the
 	// error text is deliberately NOT included here.
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
 		return errors.New("DATABASE_URL is not a valid PostgreSQL connection URL")
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
 	if err != nil {
 		return fmt.Errorf("create connection pool: %w", err)
 	}
 	defer pool.Close()
+
+	// The signal context is declared AFTER the pool defer so LIFO unwinding
+	// runs stop() before pool.Close(): the janitor goroutine observes the
+	// cancelled ctx (its in-flight sweep aborts via ctx) before pool.Close
+	// waits for borrowed connections.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if err := pool.Ping(ctx); err != nil {
 		return fmt.Errorf("ping database: %w", err)
 	}
@@ -67,10 +72,15 @@ func run() error {
 
 	var provider auth.EmailProvider
 	if cfg.DevEmailProvider {
-		// Log-only provider: login codes go to the server log, never to a
-		// mail system. Must never run in production (ADR-005 follow-up).
-		provider = auth.NewDevEmailProvider(slog.Default(), false)
-		slog.Warn("DEV_EMAIL_PROVIDER is enabled: login codes are logged, not emailed; never use in production")
+		// Log-only provider: no email is sent. Login codes are neither
+		// emailed nor logged unless DEV_EMAIL_EXPOSE_CODES explicitly opts
+		// in (local debugging only). Must never run in production
+		// (ADR-005 follow-up).
+		provider = auth.NewDevEmailProvider(slog.Default(), cfg.DevEmailExposeCodes)
+		slog.Warn("DEV_EMAIL_PROVIDER is enabled: login codes are neither emailed nor logged; never use in production")
+		if cfg.DevEmailExposeCodes {
+			slog.Warn("DEV_EMAIL_EXPOSE_CODES is enabled: plaintext login codes WILL appear in the server log; local debugging only, never production")
+		}
 	} else {
 		return errors.New("production email provider is not wired yet (follow-up: ADR-005)")
 	}
@@ -131,6 +141,8 @@ func run() error {
 	go janitorLoop(ctx, authStore, pool, 5*time.Minute)
 
 	srvErr := make(chan error, 1)
+	// Plaintext HTTP by design: this MVP binary has no TLS listener; production
+	// deployments must terminate TLS at a reverse proxy (see cmd/README.md).
 	go func() { srvErr <- srv.ListenAndServe() }()
 	slog.Info("server starting", "addr", cfg.Addr, "dev_email_provider", cfg.DevEmailProvider)
 
@@ -151,6 +163,12 @@ func run() error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
+			// Grace period expired: force-close the active connections so
+			// in-flight handlers' request contexts cancel and the deferred
+			// pool.Close() cannot hang on connections borrowed by stuck
+			// requests (e.g. a query waiting on a database lock).
+			slog.Warn("graceful shutdown timed out, forcing connection close", "err", err)
+			_ = srv.Close()
 			return fmt.Errorf("graceful shutdown: %w", err)
 		}
 		slog.Info("server stopped")

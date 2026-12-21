@@ -31,6 +31,15 @@ func sweepOnce(ctx context.Context, store *auth.Store, pool *pgxpool.Pool) (code
 // process (the HTTP server keeps serving; the next tick retries). The loop
 // returns when ctx is cancelled.
 func janitorLoop(ctx context.Context, store *auth.Store, pool *pgxpool.Pool, interval time.Duration) {
+	janitorTick(ctx, func(ctx context.Context) (int, int, error) {
+		return sweepOnce(ctx, store, pool)
+	}, interval)
+}
+
+// janitorTick is the loop proper. The sweep function is injectable so tests
+// can count ticks: a loop that returned after the first failed sweep is
+// observable via the counter (the dead-pool shape alone cannot see liveness).
+func janitorTick(ctx context.Context, sweep func(context.Context) (int, int, error), interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -38,7 +47,7 @@ func janitorLoop(ctx context.Context, store *auth.Store, pool *pgxpool.Pool, int
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			codes, sessions, err := sweepOnce(ctx, store, pool)
+			codes, sessions, err := sweep(ctx)
 			if err != nil {
 				slog.Error("janitor: sweep failed", "err", err)
 				continue

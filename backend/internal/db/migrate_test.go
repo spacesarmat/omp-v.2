@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -197,6 +198,58 @@ func TestMigrateFailureIsFixForward(t *testing.T) {
 	}
 	if n := migrationCount(t, pool); n != 3 {
 		t.Errorf("schema_migrations rows = %d, want 3", n)
+	}
+}
+
+// TestMigrateSelfCommitFileIsAtomicWithBookkeeping: a migration file that
+// carries its own BEGIN/COMMIT (like 0006_canonical_infohash.sql) must have
+// its bookkeeping row committed in the SAME transaction: a later failing
+// file must leave the self-committing file applied AND recorded, with no
+// crash window between "file applied" and "record written".
+func TestMigrateSelfCommitFileIsAtomicWithBookkeeping(t *testing.T) {
+	pool := newTestDB(t)
+	fsys := fstest.MapFS{
+		"01_self.sql": sqlFile("BEGIN;\nCREATE TABLE t_self (id integer primary key);\nCOMMIT;"),
+		"02_bad.sql":  sqlFile("THIS IS NOT SQL;"),
+	}
+	err := Migrate(context.Background(), pool, fsys)
+	if err == nil {
+		t.Fatal("Migrate with invalid 02_bad.sql: expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "02_bad.sql") {
+		t.Errorf("error %q does not name the failing file 02_bad.sql", err)
+	}
+	if !tableExists(t, pool, "t_self") {
+		t.Error("t_self missing: the self-committing file must stay applied")
+	}
+	if n := migrationCount(t, pool); n != 1 {
+		t.Errorf("schema_migrations rows = %d, want 1 (self-commit file recorded atomically with its DDL)", n)
+	}
+}
+
+// TestMigrateConcurrentRunners: two runners against the same database must
+// be serialized by the advisory lock: both succeed and every file is applied
+// exactly once. Without the lock, both can observe a file as unapplied and
+// one fails on the other's unconditional CREATE TABLE.
+func TestMigrateConcurrentRunners(t *testing.T) {
+	pool := newTestDB(t)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = Migrate(context.Background(), pool, migrations.FS)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("concurrent runner %d: %v", i, err)
+		}
+	}
+	if n := migrationCount(t, pool); n != 9 {
+		t.Errorf("schema_migrations rows = %d, want 9 (0002-0010, each applied exactly once)", n)
 	}
 }
 
