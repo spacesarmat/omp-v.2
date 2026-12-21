@@ -104,8 +104,9 @@ semver-хелпер (без внешних зависимостей). Findings-�
 заведён только тестами); app-wiring (частично выполнено 2026-12-20:
 клиентский контракт уровня модуля — DeviceApi/RegisterDeviceRequest +
 прокидывание clientVersion через push-транспорт, тесты пинят wire-форму;
-следующий шаг — HTTP-транспорт/слой сессий, после чего transport шлёт
-босой `major.minor.patch` БЕЗ 'v'-префикса APP_VERSION);
+HTTP-транспорт выполнен 2026-12-21 — PR #64, см. статус ниже;
+следующий шаг — слой сессий (ADR-005) и app-wiring, после чего transport
+шлёт босой `major.minor.patch` БЕЗ 'v'-префикса APP_VERSION);
 production-issuance сессий (SessionStore). Спека
 06-Backend обновлена тем же коммитом. Integration: смерджено в main
 2026-12-19 (fast-forward `f8a66f5`→`2845d07`; решение владельца
@@ -114,6 +115,25 @@ production-issuance сессий (SessionStore). Спека
 main»): origin/main = `2845d07`, CI architecture-checks — все 6 jobs
 зелёные; feature-ветка удалена после merge (восстановима:
 `git branch feat/adr030-phase3-device-registration 2845d07`).
+
+Статус реализации (2026-12-21): фаза 3 — клиентский HTTP-транспорт
+(пакет `modules/userdata-transport`; дизайн
+`docs/superpowers/specs/2026-12-20-userdata-http-transport-design.md`) —
+выполнен: клиент `createUserDataTransport` (push/pull/bootstrap/register,
+Bearer, NO_TOKEN fail-fast, X-Client-Version bare-semver, `baseUrl`) +
+XHR-адаптер `createXhrPort` (Chromium 53 baseline); 56 тестов; страница
+модуля + каталог. Доставка — ветка + PR #64 (конвенция репо): все 10
+тредов findings (CodeRabbit 6 + Greptile 4) закрыты — фиксы в коммите
+`66b7e55` (baseUrl по дизайну §3, валидация `generation` present→number
+защита от ложного wipe, sync-throw getToken через Promise, lint;
+timeout-default оставлен по утверждённому дизайну — решение владельца
+2026-12-20, Greptile отозвал finding; 2 комментария плана — no-code
+ответы с обоснованием). Смерджено в main 2026-12-21 merge-коммитом
+`fdb04b7` (решение владельца «Слить»); CI все checks зелёные; ветка
+оставлена на remote (конвенция). Follow-up'ы: слой сессий (ADR-005),
+app-wiring (в т.ч. явный `timeoutMs`), отдельное ТЗ проверок на
+реальных устройствах, `SetDeviceVerifyMinVersion` после деплоя клиента,
+бюджет register-лимита.
 
 Amendment 1 (2026-12-16, утверждено владельцем): уточнения по 4 findings
 CodeRabbit re-review коммита `30848d9` (PR #51; dbId 4947296465,
