@@ -18,6 +18,13 @@ export default defineConfig({
   define: {
     __OMP_APP_VERSION__: JSON.stringify(pkg.version),
   },
+  // Dev: same-origin /v1 -> local omp-server (spec §3). Production builds
+  // are served behind the same host or via the runtime backend-URL config.
+  server: {
+    proxy: {
+      '/v1': { target: 'http://localhost:8080', changeOrigin: false },
+    },
+  },
   build: {
     // Chromium 53 (LG webOS 4.0) is the shared baseline for all shipped code
     // (splash TZ section 2.2; plan TV-compatibility block). The target governs

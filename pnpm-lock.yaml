@@ -212,6 +212,12 @@ importers:
 
   apps/client:
     dependencies:
+      '@omp/userdata':
+        specifier: workspace:*
+        version: link:../../modules/userdata
+      '@omp/userdata-transport':
+        specifier: workspace:*
+        version: link:../../modules/userdata-transport
       preact:
         specifier: ^11.3.0
         version: 11.3.0
