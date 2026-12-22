@@ -4,12 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "dev": "pnpm --filter \"@omp/client...\" --filter \"!@omp/client\" build && vite",
+    "build": "pnpm --filter \"@omp/client...\" --filter \"!@omp/client\" build && vite build",
+    "test": "pnpm --filter \"@omp/client...\" --filter \"!@omp/client\" build && vitest run",
+    "typecheck": "pnpm --filter \"@omp/client...\" --filter \"!@omp/client\" build && tsc --noEmit"
   },
   "dependencies": {
+    "@omp/userdata": "workspace:*",
+    "@omp/userdata-transport": "workspace:*",
     "preact": "^11.3.0"
   },
   "devDependencies": {

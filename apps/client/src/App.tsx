@@ -5,7 +5,7 @@
 // placeholder). Splash and splash/phase.ts are untouched: the
 // init: () => Promise<void> contract is preserved.
 
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Splash } from './components/Splash';
 import { Shell } from './components/Shell';
 import { createRouter, ROUTE_IDS } from './navigation/router';
@@ -16,6 +16,7 @@ import {
   scrollContentButtonIntoView,
   scrollNavIntoView,
 } from './navigation/content-focus';
+import { createFormFocusModel } from './navigation/form-focus';
 import type { Platform } from './platform/platform';
 import { getAdapter } from './platform/platform';
 import type { Language, SettingsStore } from './settings/settings';
@@ -25,6 +26,9 @@ import {
 } from './settings/settings';
 import { createTranslator } from './i18n/i18n';
 import { APP_VERSION } from './version';
+import { createBackendServices } from './services/backend';
+import { createBrowserStorage } from './session/sessionStore';
+import { LoginScreen } from './components/LoginScreen';
 
 export interface AppProps {
   // Parsed once by main.tsx (single source of truth, shared with the
@@ -77,7 +81,40 @@ export function App(props: AppProps) {
       scrollNavIntoView,
     ),
   );
+  const [formFocus] = useState(() =>
+    createFormFocusModel(() => []),
+  );
   const [init] = useState(createAppInit);
+  const [services] = useState(() =>
+    createBackendServices({
+      platform: props.platform,
+      storage: createBrowserStorage() ?? undefined,
+    }),
+  );
+  const [loggedIn, setLoggedIn] = useState(
+    () => services.session.get() !== null,
+  );
+  // True only for the first mount: distinguishes a returning session (already
+  // logged in when the component mounts) from a fresh login (loggedIn flips
+  // to true after login(), which already started registration). Prevents
+  // double device registration (Greptile P2, PR #67).
+  const isInitialMount = useRef(true);
+
+  // Startup retry: register the device for a returning session. Runs only on
+  // initial mount so a fresh login - which already started registration via
+  // login() - does not trigger a second registration. Never blocks the
+  // splash and never fails the login (spec §2).
+  useEffect(() => {
+    if (isInitialMount.current) {
+      isInitialMount.current = false;
+      if (loggedIn) {
+        services.ensureDeviceRegistered().catch(() => {
+          // best-effort; a registration failure never blocks the app
+        });
+      }
+      return;
+    }
+  }, [services, loggedIn]);
 
   // Language changes re-create the translator below, so every label
   // updates immediately (acceptance criterion 4).
@@ -98,15 +135,27 @@ export function App(props: AppProps) {
   return (
     <>
       <Splash version={APP_VERSION} init={init} />
-      <Shell
-        platform={props.platform}
-        adapter={adapter}
-        router={router}
-        focus={focus}
-        contentFocus={contentFocus}
-        settings={settings}
-        translate={translate}
-      />
+      {loggedIn ? (
+        <Shell
+          platform={props.platform}
+          adapter={adapter}
+          router={router}
+          focus={focus}
+          contentFocus={contentFocus}
+          settings={settings}
+          translate={translate}
+          services={services}
+          formFocus={formFocus}
+          onLoggedOut={() => setLoggedIn(false)}
+        />
+      ) : (
+        <LoginScreen
+          services={services}
+          translate={translate}
+          onLoggedIn={() => setLoggedIn(true)}
+          adapter={adapter}
+        />
+      )}
     </>
   );
 }

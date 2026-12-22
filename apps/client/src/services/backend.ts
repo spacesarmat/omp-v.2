@@ -1,0 +1,182 @@
+// Backend services composition root (app-wiring spec Task 6).
+// Single place where the auth client, the user-data transport and the
+// persisted session/device/config stores are wired together.
+// Chromium 53 baseline: no optional chaining, no nullish coalescing, no
+// object spread, no async/await; Promise .then chains.
+
+import { createBackendConfig, type BackendConfig, createPrefixedPort } from '../config/backendConfig';
+import { createDeviceIdStore, type DeviceIdStore } from '../session/deviceId';
+import { createSessionStore, type SessionStore } from '../session/sessionStore';
+import type { Platform } from '../platform/platform';
+import type { StorageLike } from '../settings/settings';
+import { APP_VERSION } from '../version';
+import { createAuthClient, type AuthClient } from '../auth/authClient';
+import {
+  createXhrPort,
+  createUserDataTransport,
+  type HttpPort,
+  type UserDataTransport,
+} from '@omp/userdata-transport';
+
+export const BACKEND_TIMEOUT_MS = 15000;
+
+export interface BackendServices {
+  session: SessionStore;
+  config: BackendConfig;
+  deviceId: DeviceIdStore;
+  auth: AuthClient;
+  transport: UserDataTransport;
+  login(email: string, code: string): Promise<void>;
+  waitForLoginRegistration(): Promise<void>;
+  ensureDeviceRegistered(): Promise<void>;
+  getRegistrationError(): Error | null;
+  registrationPending(): boolean;
+  getLogoutError(): Error | null;
+  logout(): Promise<void>;
+  subscribeRegistration(listener: (error: Error | null) => void): () => void;
+}
+
+export interface CreateBackendServicesOptions {
+  storage?: StorageLike;
+  platform: Platform;
+  port?: HttpPort;
+  uuid?: () => string;
+}
+
+export function createBackendServices(
+  opts: CreateBackendServicesOptions,
+): BackendServices {
+  const storage = opts.storage;
+  const platform = opts.platform;
+  const port = opts.port ?? createXhrPort({ timeoutMs: BACKEND_TIMEOUT_MS });
+  const config = createBackendConfig({ storage });
+  const baseUrl = config.get().baseUrl;
+  // One prefixed port for ALL backend calls (transport AND auth) so that
+  // login/logout/code requests also reach the configured backend, not only
+  // the page origin (Greptile P1).
+  const apiPort = createPrefixedPort(baseUrl, port);
+  const session = createSessionStore({ storage });
+  const deviceId = createDeviceIdStore({ storage, uuid: opts.uuid });
+
+  const getToken = (): string | null | undefined => {
+    const current = session.get();
+    return current === null ? null : current.token;
+  };
+
+  const transport = createUserDataTransport({
+    port: apiPort,
+    getToken,
+    clientVersion: APP_VERSION,
+    // apiPort already prefixes baseUrl; keep transport's own prefix empty
+    // to avoid doubling it.
+    baseUrl: '',
+  });
+
+  const auth = createAuthClient({ port: apiPort, getToken });
+
+  let loginRegistration: Promise<void> | undefined;
+  let registrationError: Error | null = null;
+  let registrationPendingFlag = false;
+  let logoutError: Error | null = null;
+  const registrationListeners: Array<(error: Error | null) => void> = [];
+
+  function notifyRegistration(): void {
+    for (let i = 0; i < registrationListeners.length; i += 1) {
+      const cb = registrationListeners[i];
+      if (cb !== undefined) {
+        cb(registrationError);
+      }
+    }
+  }
+
+  function performRegistration(): Promise<void> {
+    registrationPendingFlag = true;
+    return transport
+      .registerDevice({
+        deviceId: deviceId.get(),
+        name: 'OMP ' + platform,
+        platform: platform,
+      })
+      .then(() => {
+        registrationError = null;
+        registrationPendingFlag = false;
+        notifyRegistration();
+      })
+      .catch((error) => {
+        registrationError = error;
+        registrationPendingFlag = false;
+        notifyRegistration();
+      });
+  }
+
+  return {
+    session: session,
+    config: config,
+    deviceId: deviceId,
+    auth: auth,
+    transport: transport,
+    login(email: string, code: string): Promise<void> {
+      return auth
+        .verifyEmailCode(email, code)
+        .then((sessionResult) => {
+          session.set(sessionResult);
+        })
+        .then(() => {
+          // Registration is started but NOT awaited: login resolves once the
+          // session is saved. Use waitForLoginRegistration() to observe it.
+          loginRegistration = performRegistration();
+        });
+    },
+    waitForLoginRegistration(): Promise<void> {
+      return loginRegistration === undefined
+        ? Promise.resolve()
+        : loginRegistration;
+    },
+    ensureDeviceRegistered: performRegistration,
+    getRegistrationError(): Error | null {
+      return registrationError;
+    },
+    registrationPending(): boolean {
+      return registrationPendingFlag;
+    },
+    logout(): Promise<void> {
+      // Revoke server-side first (a persisted-but-revoked token is useless),
+      // then clear local storage. If the storage clear did not stick, record
+      // the failure instead of swallowing it (shared-TV logout hazard).
+      return auth
+        .logout()
+        .then(() => {
+          const cleared = session.clear();
+          if (!cleared) {
+            logoutError = new Error(
+              'logout: session could not be erased from storage',
+            );
+          }
+        })
+        .catch(() => {
+          const cleared = session.clear();
+          if (!cleared) {
+            logoutError = new Error(
+              'logout: session could not be erased from storage',
+            );
+          }
+        });
+    },
+    getLogoutError(): Error | null {
+      return logoutError;
+    },
+    subscribeRegistration(
+      listener: (error: Error | null) => void,
+    ): () => void {
+      registrationListeners.push(listener);
+      // Deliver current state immediately so the subscriber renders correctly.
+      listener(registrationError);
+      return () => {
+        const at = registrationListeners.indexOf(listener);
+        if (at !== -1) {
+          registrationListeners.splice(at, 1);
+        }
+      };
+    },
+  };
+}

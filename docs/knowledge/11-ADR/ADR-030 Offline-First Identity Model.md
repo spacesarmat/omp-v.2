@@ -150,7 +150,12 @@ production-wiring фазы 3 выполнен — серверный бинар�
 `schema_migrations`, fix-forward); security-таймауты + `hijackCleaner` для
 живучести WS `/v1/events`; graceful shutdown по SIGINT/SIGTERM. Остаются
 follow-up'ы: production email-провайдер (ADR-005), `SetDeviceVerifyMinVersion`
-(после деплоя клиента), app-wiring (клиент). Факты —
+(после деплоя клиента).
+App-wiring (клиент): срез 1 выполнен 2026-12-22 — email-логин, сессионный слой
+в localStorage, userdata-транспорт с `timeoutMs=15000` и `X-Client-Version` из
+`APP_VERSION`, регистрация устройства, экран входа и auth-gate в `apps/client`.
+Ветка `feat/app-wiring`, PR — по готовности владельцу. Pairing, SyncEngine+
+IndexedDB на клиенте и apps/mobile — отдельные ТЗ. Факты —
 `06-Backend/Accounts Billing and Entitlements.md`, запуск и лимиты —
 `backend/cmd/README.md`.
 

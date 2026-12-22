@@ -23,11 +23,13 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { FocusModel } from '../navigation/focus';
 import type { ContentFocusModel } from '../navigation/content-focus';
+import type { FormFocusModel } from '../navigation/form-focus';
 import type { RouteId, Router } from '../navigation/router';
 import { ROUTE_IDS } from '../navigation/router';
 import type { Platform, PlatformAdapter } from '../platform/platform';
 import type { Language, SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
+import type { BackendServices } from '../services/backend';
 import { NavBar } from './NavBar';
 import { StubScreen } from './StubScreen';
 import { CatalogScreen } from './CatalogScreen';
@@ -49,8 +51,13 @@ export interface ShellProps {
   // movement/activation inside the catalog screen, engaged on top of the
   // nav ring. Created once in App (stable identity, like the stores).
   contentFocus: ContentFocusModel;
+  // Form focus scope (Greptile P1, PR #67): d-pad access to the login form
+  // and the Settings account/backend sections on TV. Created once in App.
+  formFocus: FormFocusModel;
   settings: SettingsStore;
   translate: Translate;
+  services: BackendServices;
+  onLoggedOut: () => void;
 }
 
 function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
@@ -77,6 +84,14 @@ function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
       props.router.current() === 'catalog' &&
       props.contentFocus.handleKey(event.key)
     ) {
+      event.preventDefault();
+      return;
+    }
+    // Form focus scope (Greptile P1, PR #67): the login form and the
+    // Settings account/backend sections own the d-pad while engaged - Down
+    // engages, arrows move between controls, Enter activates, Up from the
+    // first element returns to the nav ring.
+    if (props.formFocus.handleKey(event.key)) {
       event.preventDefault();
       return;
     }
@@ -135,15 +150,22 @@ export function Shell(props: ShellProps) {
   // ring must not show an identical ring on a button Enter no longer
   // activates (CodeRabbit finding, PR #18 second-round).
   const [contentEngaged, setContentEngaged] = useState(false);
+  // True while the form focus scope owns the d-pad: the nav ring must not
+  // show an identical ring on a control Enter no longer activates.
+  const [formFocusEngaged, setFormFocusEngaged] = useState(false);
 
   useEffect(() => {
     const unsubscribeRoute = props.router.subscribe(setRoute);
     const unsubscribeFocus = props.focus.subscribe(setFocusIndex);
+    const unsubscribeFormFocus = props.formFocus.onEngagementChange(
+      setFormFocusEngaged,
+    );
     return () => {
       unsubscribeRoute();
       unsubscribeFocus();
+      unsubscribeFormFocus();
     };
-  }, [props.router, props.focus]);
+  }, [props.router, props.focus, props.formFocus]);
 
   // Leaving the catalog drops any content-scope engagement: the scope's
   // element list belongs to the catalog screen (CodeRabbit finding,
@@ -153,6 +175,14 @@ export function Shell(props: ShellProps) {
       props.contentFocus.reset();
     }
   }, [route, props.contentFocus]);
+
+  // Leaving settings drops form-scope engagement: the controls are owned
+  // by the screen that unmounts with the route.
+  useEffect(() => {
+    if (route !== 'settings') {
+      props.formFocus.reset();
+    }
+  }, [route, props.formFocus]);
 
   // Track engagement so the nav ring hides while the content scope owns
   // the d-pad and returns when it disengages or resets (CodeRabbit
@@ -183,7 +213,8 @@ export function Shell(props: ShellProps) {
   // the catalog content scope is engaged, Enter activates the content
   // button, so an identical ring on the nav would lie (CodeRabbit
   // finding, PR #18 second-round).
-  const showFocus = props.adapter.input === 'd-pad' && !contentEngaged;
+  const showFocus =
+    props.adapter.input === 'd-pad' && !contentEngaged && !formFocusEngaged;
   const language: Language = props.settings.get().language;
 
   return (
@@ -223,6 +254,9 @@ export function Shell(props: ShellProps) {
             settings={props.settings}
             language={language}
             translate={props.translate}
+            services={props.services}
+            onLoggedOut={props.onLoggedOut}
+            formFocus={props.formFocus}
           />
         ) : (
           <StubScreen
