@@ -91,6 +91,14 @@ export function SettingsScreen(props: SettingsScreenProps) {
 
   function handleLogout(): void {
     props.services.logout().then(() => {
+      // spec §2: a logout failure (server-revoke network error, or a storage
+      // clear that did not stick) is logged instead of swallowed. The user is
+      // navigated to login either way; console is the sink because the client
+      // has no logger and wiring in @omp/diagnostics would add a dependency.
+      const logoutError = props.services.getLogoutError();
+      if (logoutError !== null) {
+        console.error('[omp] logout incomplete:', logoutError);
+      }
       props.onLoggedOut();
     });
   }

@@ -48,7 +48,7 @@ export function createBackendServices(
 ): BackendServices {
   const storage = opts.storage;
   const platform = opts.platform;
-  const port = opts.port ?? createXhrPort({ timeoutMs: BACKEND_TIMEOUT_MS });
+  const port = opts.port || createXhrPort({ timeoutMs: BACKEND_TIMEOUT_MS });
   const config = createBackendConfig({ storage });
   const baseUrl = config.get().baseUrl;
   // One prefixed port for ALL backend calls (transport AND auth) so that
@@ -109,6 +109,19 @@ export function createBackendServices(
       });
   }
 
+  // Clear the local session after a logout attempt and record a failed clear.
+  // A failed clear is the most severe logout outcome (the token would remain
+  // on disk — shared-TV hazard), so it takes precedence over an already
+  // recorded server-revoke failure.
+  function clearSessionAndRecord(): void {
+    const cleared = session.clear();
+    if (!cleared) {
+      logoutError = new Error(
+        'logout: session could not be erased from storage',
+      );
+    }
+  }
+
   return {
     session: session,
     config: config,
@@ -141,26 +154,29 @@ export function createBackendServices(
     },
     logout(): Promise<void> {
       // Revoke server-side first (a persisted-but-revoked token is useless),
-      // then clear local storage. If the storage clear did not stick, record
-      // the failure instead of swallowing it (shared-TV logout hazard).
+      // then clear local storage (spec §2). Failures are recorded for the
+      // caller to surface via getLogoutError() instead of being swallowed:
+      // a network/HTTP revoke failure still clears locally (fail-safe) and is
+      // recorded; a failed storage clear is recorded too (shared-TV hazard —
+      // the token would otherwise remain on disk).
+      logoutError = null;
       return auth
         .logout()
-        .then(() => {
-          const cleared = session.clear();
-          if (!cleared) {
-            logoutError = new Error(
-              'logout: session could not be erased from storage',
-            );
-          }
-        })
-        .catch(() => {
-          const cleared = session.clear();
-          if (!cleared) {
-            logoutError = new Error(
-              'logout: session could not be erased from storage',
-            );
-          }
-        });
+        .then(
+          () => {
+            clearSessionAndRecord();
+          },
+          (error) => {
+            // auth.logout() always rejects with an AuthError (an Error); the
+            // defensive conversion keeps the recorded value type-safe for any
+            // rejection cause.
+            logoutError =
+              error instanceof Error
+                ? error
+                : new Error('logout: server revoke failed');
+            clearSessionAndRecord();
+          },
+        );
     },
     getLogoutError(): Error | null {
       return logoutError;

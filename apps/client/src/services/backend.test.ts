@@ -300,4 +300,42 @@ describe('createBackendServices', () => {
     await expect(services.logout()).resolves.toBeUndefined();
     expect(port.calls).toHaveLength(0);
   });
+
+  it('logout records the server-revoke failure for the caller to log', async () => {
+    const port = makePort();
+    const storage = makeStorage();
+    const services = createBackendServices({
+      storage,
+      platform: 'desktop',
+      port,
+      uuid: () => 'dev-id-12',
+    });
+    services.session.set({ token: 't5', accountId: 'acc-5' });
+    port.setReject(new Error('xhr: network error'));
+    await services.logout();
+    // spec §2: the fail-safe local clear happened, and the revoke failure is
+    // recorded so the UI can log it (getLogoutError is no longer dead code).
+    expect(services.session.get()).toBeNull();
+    expect(services.getLogoutError()).not.toBeNull();
+  });
+
+  it('logout resets the recorded error on a subsequent successful logout', async () => {
+    const port = makePort();
+    const storage = makeStorage();
+    const services = createBackendServices({
+      storage,
+      platform: 'desktop',
+      port,
+      uuid: () => 'dev-id-13',
+    });
+    services.session.set({ token: 't6', accountId: 'acc-6' });
+    port.setReject(new Error('xhr: network error'));
+    await services.logout();
+    expect(services.getLogoutError()).not.toBeNull();
+    // A fresh session + a healthy backend: the next logout resets the record.
+    services.session.set({ token: 't7', accountId: 'acc-7' });
+    port.setResponse({ status: 204, bodyText: '', headers: {} });
+    await services.logout();
+    expect(services.getLogoutError()).toBeNull();
+  });
 });
