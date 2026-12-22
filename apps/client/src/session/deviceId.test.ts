@@ -47,6 +47,18 @@ describe('createDeviceIdStore', () => {
     expect(storage.data.get(DEVICE_ID_STORAGE_KEY)).toBe('test-id-1');
   });
 
+  it('default generator saves and reloads the same UUIDv4 across stores', () => {
+    const storage = makeStorage();
+    const firstId = createDeviceIdStore({ storage }).get();
+    // valid UUIDv4 shape
+    expect(firstId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    // second store on the same storage reloads the same id
+    const secondId = createDeviceIdStore({ storage }).get();
+    expect(secondId).toBe(firstId);
+    // persisted value matches
+    expect(storage.data.get(DEVICE_ID_STORAGE_KEY)).toBe(firstId);
+  });
+
   it('damaged persisted value is regenerated and rewritten', () => {
     const storage = makeStorage();
     storage.data.set(DEVICE_ID_STORAGE_KEY, '{');

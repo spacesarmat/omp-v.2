@@ -60,7 +60,7 @@ function createRandomUuid(): string {
     '-4' +
     h.slice(13, 16) +
     '-' +
-    h.slice(17, 20) +
+    h.slice(16, 20) +
     '-' +
     h.slice(20)
   );

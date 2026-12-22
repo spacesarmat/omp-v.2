@@ -5,27 +5,29 @@ import { createSessionStore, SESSION_STORAGE_KEY } from './sessionStore';
 
 class FakeStorage implements StorageLike {
   data: Map<string, string>;
-  throws: boolean;
-  constructor(throws = false) {
+  throwsGet: boolean;
+  throwsSet: boolean;
+  constructor(throwsGet = false, throwsSet = throwsGet) {
     this.data = new Map<string, string>();
-    this.throws = throws;
+    this.throwsGet = throwsGet;
+    this.throwsSet = throwsSet;
   }
   getItem(key: string): string | null {
-    if (this.throws) {
-      throw new Error('storage boom');
+    if (this.throwsGet) {
+      throw new Error('storage read boom');
     }
     return this.data.get(key) ?? null;
   }
   setItem(key: string, value: string): void {
-    if (this.throws) {
-      throw new Error('storage boom');
+    if (this.throwsSet) {
+      throw new Error('storage write boom');
     }
     this.data.set(key, value);
   }
 }
 
-function makeStorage(throws = false): FakeStorage {
-  return new FakeStorage(throws);
+function makeStorage(throwsGet = false, throwsSet = throwsGet): FakeStorage {
+  return new FakeStorage(throwsGet, throwsSet);
 }
 
 describe('createSessionStore', () => {
@@ -53,13 +55,22 @@ describe('createSessionStore', () => {
   });
 
   it('clear with throwing setItem returns false, session gone in memory only', () => {
-    const storage = makeStorage(true);
+    const storage = makeStorage(false, true);
     const store = createSessionStore({ storage });
     store.set({ token: 't1', accountId: 'a1' });
     expect(store.clear()).toBe(false);
     expect(store.get()).toBeNull();
     // setItem threw, so nothing was persisted (data map untouched).
     expect(storage.data.get(SESSION_STORAGE_KEY)).toBeUndefined();
+  });
+
+  it('clear with throwing getItem returns false (read-back failure)', () => {
+    const storage = makeStorage(true, false);
+    const store = createSessionStore({ storage });
+    store.set({ token: 't1', accountId: 'a1' });
+    // write succeeds, read throws -> clear returns false instead of throwing
+    expect(store.clear()).toBe(false);
+    expect(store.get()).toBeNull();
   });
 
   it('persists across stores on the same storage', () => {

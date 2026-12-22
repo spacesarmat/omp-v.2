@@ -123,7 +123,14 @@ export function createSessionStore(
         emit();
         return false;
       }
-      const remaining = storage.getItem(key);
+      let remaining: string | null;
+      try {
+        remaining = storage.getItem(key);
+      } catch (error) {
+        void error;
+        emit();
+        return false;
+      }
       const cleared = remaining === null || remaining === '';
       emit();
       return cleared;
