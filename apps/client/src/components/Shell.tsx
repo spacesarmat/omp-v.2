@@ -28,6 +28,7 @@ import { ROUTE_IDS } from '../navigation/router';
 import type { Platform, PlatformAdapter } from '../platform/platform';
 import type { Language, SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
+import type { BackendServices } from '../services/backend';
 import { NavBar } from './NavBar';
 import { StubScreen } from './StubScreen';
 import { CatalogScreen } from './CatalogScreen';
@@ -51,6 +52,7 @@ export interface ShellProps {
   contentFocus: ContentFocusModel;
   settings: SettingsStore;
   translate: Translate;
+  services: BackendServices;
 }
 
 function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {

@@ -25,6 +25,10 @@ import {
 } from './settings/settings';
 import { createTranslator } from './i18n/i18n';
 import { APP_VERSION } from './version';
+import { createBackendServices } from './services/backend';
+import { createBrowserStorage } from './session/sessionStore';
+import { LoginScreen } from './components/LoginScreen';
+import type { BackendServices } from './services/backend';
 
 export interface AppProps {
   // Parsed once by main.tsx (single source of truth, shared with the
@@ -78,6 +82,25 @@ export function App(props: AppProps) {
     ),
   );
   const [init] = useState(createAppInit);
+  const [services] = useState(() =>
+    createBackendServices({
+      platform: props.platform,
+      storage: createBrowserStorage() ?? undefined,
+    }),
+  );
+  const [loggedIn, setLoggedIn] = useState(
+    () => services.session.get() !== null,
+  );
+
+  // Startup retry: register the device for a returning session. Registration
+  // never blocks the splash and never fails the login (spec §2).
+  useEffect(() => {
+    if (loggedIn) {
+      services.ensureDeviceRegistered().catch(() => {
+        // best-effort; a registration failure never blocks the app
+      });
+    }
+  }, [services, loggedIn]);
 
   // Language changes re-create the translator below, so every label
   // updates immediately (acceptance criterion 4).
@@ -98,15 +121,24 @@ export function App(props: AppProps) {
   return (
     <>
       <Splash version={APP_VERSION} init={init} />
-      <Shell
-        platform={props.platform}
-        adapter={adapter}
-        router={router}
-        focus={focus}
-        contentFocus={contentFocus}
-        settings={settings}
-        translate={translate}
-      />
+      {loggedIn ? (
+        <Shell
+          platform={props.platform}
+          adapter={adapter}
+          router={router}
+          focus={focus}
+          contentFocus={contentFocus}
+          settings={settings}
+          translate={translate}
+          services={services}
+        />
+      ) : (
+        <LoginScreen
+          services={services}
+          translate={translate}
+          onLoggedIn={() => setLoggedIn(true)}
+        />
+      )}
     </>
   );
 }
