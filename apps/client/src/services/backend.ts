@@ -4,7 +4,7 @@
 // Chromium 53 baseline: no optional chaining, no nullish coalescing, no
 // object spread, no async/await; Promise .then chains.
 
-import { createBackendConfig, type BackendConfig } from '../config/backendConfig';
+import { createBackendConfig, type BackendConfig, createPrefixedPort } from '../config/backendConfig';
 import { createDeviceIdStore, type DeviceIdStore } from '../session/deviceId';
 import { createSessionStore, type SessionStore } from '../session/sessionStore';
 import type { Platform } from '../platform/platform';
@@ -30,7 +30,10 @@ export interface BackendServices {
   waitForLoginRegistration(): Promise<void>;
   ensureDeviceRegistered(): Promise<void>;
   getRegistrationError(): Error | null;
+  registrationPending(): boolean;
+  getLogoutError(): Error | null;
   logout(): Promise<void>;
+  subscribeRegistration(listener: (error: Error | null) => void): () => void;
 }
 
 export interface CreateBackendServicesOptions {
@@ -47,6 +50,11 @@ export function createBackendServices(
   const platform = opts.platform;
   const port = opts.port ?? createXhrPort({ timeoutMs: BACKEND_TIMEOUT_MS });
   const config = createBackendConfig({ storage });
+  const baseUrl = config.get().baseUrl;
+  // One prefixed port for ALL backend calls (transport AND auth) so that
+  // login/logout/code requests also reach the configured backend, not only
+  // the page origin (Greptile P1).
+  const apiPort = createPrefixedPort(baseUrl, port);
   const session = createSessionStore({ storage });
   const deviceId = createDeviceIdStore({ storage, uuid: opts.uuid });
 
@@ -56,18 +64,33 @@ export function createBackendServices(
   };
 
   const transport = createUserDataTransport({
-    port,
+    port: apiPort,
     getToken,
     clientVersion: APP_VERSION,
-    baseUrl: config.get().baseUrl,
+    // apiPort already prefixes baseUrl; keep transport's own prefix empty
+    // to avoid doubling it.
+    baseUrl: '',
   });
 
-  const auth = createAuthClient({ port, getToken });
+  const auth = createAuthClient({ port: apiPort, getToken });
 
   let loginRegistration: Promise<void> | undefined;
   let registrationError: Error | null = null;
+  let registrationPendingFlag = false;
+  let logoutError: Error | null = null;
+  const registrationListeners: Array<(error: Error | null) => void> = [];
+
+  function notifyRegistration(): void {
+    for (let i = 0; i < registrationListeners.length; i += 1) {
+      const cb = registrationListeners[i];
+      if (cb !== undefined) {
+        cb(registrationError);
+      }
+    }
+  }
 
   function performRegistration(): Promise<void> {
+    registrationPendingFlag = true;
     return transport
       .registerDevice({
         deviceId: deviceId.get(),
@@ -76,9 +99,13 @@ export function createBackendServices(
       })
       .then(() => {
         registrationError = null;
+        registrationPendingFlag = false;
+        notifyRegistration();
       })
       .catch((error) => {
         registrationError = error;
+        registrationPendingFlag = false;
+        notifyRegistration();
       });
   }
 
@@ -109,15 +136,47 @@ export function createBackendServices(
     getRegistrationError(): Error | null {
       return registrationError;
     },
+    registrationPending(): boolean {
+      return registrationPendingFlag;
+    },
     logout(): Promise<void> {
+      // Revoke server-side first (a persisted-but-revoked token is useless),
+      // then clear local storage. If the storage clear did not stick, record
+      // the failure instead of swallowing it (shared-TV logout hazard).
       return auth
         .logout()
         .then(() => {
-          session.clear();
+          const cleared = session.clear();
+          if (!cleared) {
+            logoutError = new Error(
+              'logout: session could not be erased from storage',
+            );
+          }
         })
         .catch(() => {
-          session.clear();
+          const cleared = session.clear();
+          if (!cleared) {
+            logoutError = new Error(
+              'logout: session could not be erased from storage',
+            );
+          }
         });
+    },
+    getLogoutError(): Error | null {
+      return logoutError;
+    },
+    subscribeRegistration(
+      listener: (error: Error | null) => void,
+    ): () => void {
+      registrationListeners.push(listener);
+      // Deliver current state immediately so the subscriber renders correctly.
+      listener(registrationError);
+      return () => {
+        const at = registrationListeners.indexOf(listener);
+        if (at !== -1) {
+          registrationListeners.splice(at, 1);
+        }
+      };
     },
   };
 }

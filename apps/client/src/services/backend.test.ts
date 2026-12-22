@@ -1,19 +1,10 @@
 // Backend services tests (app-wiring spec Task 6).
 import { describe, expect, it } from 'vitest';
 import type { HttpPortRequest, HttpPortResponse } from '@omp/userdata-transport';
-import {
-  createXhrPort,
-  createUserDataTransport,
-  type UserDataTransport,
-} from '@omp/userdata-transport';
-import type { Platform } from '../platform/platform';
-import type { StorageLike } from '../settings/settings';
 import { APP_VERSION } from '../version';
-import { AuthError } from '../auth/authClient';
 import {
   BACKEND_TIMEOUT_MS,
   createBackendServices,
-  type BackendServices,
 } from './backend';
 
 function makeStorage(): {

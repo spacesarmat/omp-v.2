@@ -1,12 +1,7 @@
 // Auth client tests (app-wiring spec Task 5).
 import { describe, expect, it } from 'vitest';
 import type { HttpPortRequest, HttpPortResponse } from '@omp/userdata-transport';
-import {
-  AuthError,
-  createAuthClient,
-} from './authClient';
-
-type AuthCode = 'invalid_email' | 'invalid_code' | 'code_expired' | 'rate_limited';
+import { createAuthClient } from './authClient';
 
 interface ControllablePort {
   request: (req: HttpPortRequest) => Promise<HttpPortResponse>;

@@ -16,6 +16,7 @@ import {
   scrollContentButtonIntoView,
   scrollNavIntoView,
 } from './navigation/content-focus';
+import { createFormFocusModel } from './navigation/form-focus';
 import type { Platform } from './platform/platform';
 import { getAdapter } from './platform/platform';
 import type { Language, SettingsStore } from './settings/settings';
@@ -28,7 +29,6 @@ import { APP_VERSION } from './version';
 import { createBackendServices } from './services/backend';
 import { createBrowserStorage } from './session/sessionStore';
 import { LoginScreen } from './components/LoginScreen';
-import type { BackendServices } from './services/backend';
 
 export interface AppProps {
   // Parsed once by main.tsx (single source of truth, shared with the
@@ -81,6 +81,9 @@ export function App(props: AppProps) {
       scrollNavIntoView,
     ),
   );
+  const [formFocus] = useState(() =>
+    createFormFocusModel(() => []),
+  );
   const [init] = useState(createAppInit);
   const [services] = useState(() =>
     createBackendServices({
@@ -131,6 +134,7 @@ export function App(props: AppProps) {
           settings={settings}
           translate={translate}
           services={services}
+          formFocus={formFocus}
           onLoggedOut={() => setLoggedIn(false)}
         />
       ) : (
@@ -138,6 +142,7 @@ export function App(props: AppProps) {
           services={services}
           translate={translate}
           onLoggedIn={() => setLoggedIn(true)}
+          adapter={adapter}
         />
       )}
     </>

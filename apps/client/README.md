@@ -28,8 +28,8 @@ email-логин (passwordless код по email), сессионный слой
 
 ### Локальная проверка логина
 
-1. Запустить бэкенд: `cd backend && DEV_EMAIL_EXPOSE_CODES=1 go run ./cmd/omp-server`
-   (требуется Postgres с миграциями `0001`–`0010`, см. `backend/internal/db`).
+1. Запустить бэкенд: `cd backend && DEV_EMAIL_PROVIDER=1 DEV_EMAIL_EXPOSE_CODES=1 go run ./cmd/omp-server`
+   (требуется Postgres с миграциями `0001`–`0010`, см. `backend/internal/db` и `backend/cmd/README.md` для `DATABASE_URL` / `PAIRING_TOKEN_KEY`).
 2. `pnpm --filter @omp/client dev` — клиент на `http://localhost:5173`, `/v1`
    проксируется на бэкенд.
 3. На экране входа ввести email → получить код (в серверном логе бэкенда) →

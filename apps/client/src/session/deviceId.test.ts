@@ -1,6 +1,5 @@
 // Device ID store tests (app-wiring spec Task 3).
 import { describe, expect, it } from 'vitest';
-import type { StorageLike } from '../settings/settings';
 import {
   createDeviceIdStore,
   DEVICE_ID_STORAGE_KEY,

@@ -1,23 +1,27 @@
 // Backend config tests (app-wiring spec Task 4).
 import { describe, expect, it } from 'vitest';
-import type { StorageLike } from '../settings/settings';
 import {
   createBackendConfig,
   BACKEND_CONFIG_STORAGE_KEY,
 } from './backendConfig';
 
-function makeStorage(): {
+function makeStorage(throws = false): {
   data: Map<string, string>;
+  throws: boolean;
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
 } {
   const data = new Map<string, string>();
   return {
     data,
+    throws,
     getItem(key: string): string | null {
       return data.get(key) ?? null;
     },
     setItem(key: string, value: string): void {
+      if (throws) {
+        throw new Error('storage boom');
+      }
       data.set(key, value);
     },
   };
@@ -56,11 +60,11 @@ describe('createBackendConfig', () => {
 
   it('trims one trailing slash', () => {
     const config = createBackendConfig();
-    expect(config.setBaseUrl('http://h/')).toBe(true);
-    expect(config.get().baseUrl).toBe('http://h');
+    expect(config.setBaseUrl('http://localhost/')).toBe(true);
+    expect(config.get().baseUrl).toBe('http://localhost');
     // not doubled on repeated save
-    expect(config.setBaseUrl('http://h/')).toBe(true);
-    expect(config.get().baseUrl).toBe('http://h');
+    expect(config.setBaseUrl('http://localhost/')).toBe(true);
+    expect(config.get().baseUrl).toBe('http://localhost');
   });
 
   it('rejects invalid URLs without changing state', () => {
@@ -90,5 +94,30 @@ describe('createBackendConfig', () => {
     const storage = makeStorage();
     storage.data.set(BACKEND_CONFIG_STORAGE_KEY, '{');
     expect(createBackendConfig({ storage }).get().baseUrl).toBe('');
+  });
+
+  it('rejects plain http on non-loopback hosts', () => {
+    const config = createBackendConfig();
+    expect(config.setBaseUrl('http://example.com')).toBe(false);
+    expect(config.get().baseUrl).toBe('');
+    expect(config.setBaseUrl('http://192.168.1.1')).toBe(false);
+    expect(config.get().baseUrl).toBe('');
+  });
+
+  it('accepts plain http on loopback hosts', () => {
+    const config = createBackendConfig();
+    expect(config.setBaseUrl('http://localhost:8080')).toBe(true);
+    expect(config.get().baseUrl).toBe('http://localhost:8080');
+    expect(config.setBaseUrl('http://127.0.0.1:8080')).toBe(true);
+    expect(config.get().baseUrl).toBe('http://127.0.0.1:8080');
+    expect(config.setBaseUrl('http://[::1]:8080')).toBe(true);
+    expect(config.get().baseUrl).toBe('http://[::1]:8080');
+  });
+
+  it('setBaseUrl returns false when storage write throws', () => {
+    const storage = makeStorage(true);
+    const config = createBackendConfig({ storage });
+    expect(config.setBaseUrl('http://localhost:8080')).toBe(false);
+    expect(config.get().baseUrl).toBe('');
   });
 });

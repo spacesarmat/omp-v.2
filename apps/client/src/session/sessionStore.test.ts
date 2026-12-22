@@ -40,9 +40,26 @@ describe('createSessionStore', () => {
     const storage = makeStorage();
     const store = createSessionStore({ storage });
     store.set({ token: 't1', accountId: 'a1' });
-    store.clear();
+    expect(store.clear()).toBe(true);
     expect(store.get()).toBeNull();
     expect(storage.data.get(SESSION_STORAGE_KEY)).toBe('');
+  });
+
+  it('clear without storage returns true (in-memory only)', () => {
+    const store = createSessionStore();
+    store.set({ token: 't1', accountId: 'a1' });
+    expect(store.clear()).toBe(true);
+    expect(store.get()).toBeNull();
+  });
+
+  it('clear with throwing setItem returns false, session gone in memory only', () => {
+    const storage = makeStorage(true);
+    const store = createSessionStore({ storage });
+    store.set({ token: 't1', accountId: 'a1' });
+    expect(store.clear()).toBe(false);
+    expect(store.get()).toBeNull();
+    // setItem threw, so nothing was persisted (data map untouched).
+    expect(storage.data.get(SESSION_STORAGE_KEY)).toBeUndefined();
   });
 
   it('persists across stores on the same storage', () => {

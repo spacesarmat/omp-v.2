@@ -18,7 +18,11 @@ export const SESSION_STORAGE_KEY = 'omp.session.v1';
 export interface SessionStore {
   get(): Session | null;
   set(session: Session): void;
-  clear(): void;
+  // Returns true when the session is cleared in storage (or no storage:
+  // in-memory only). Returns false when the persisted write did not stick
+  // (throwing setItem / quota-exceeded) — the caller should surface it
+  // instead of silently showing "logged out" while the token remains.
+  clear(): boolean;
   subscribe(listener: (state: Session | null) => void): () => void;
 }
 
@@ -100,18 +104,29 @@ export function createSessionStore(
       }
       emit();
     },
-    clear() {
+    clear(): boolean {
       state = null;
-      if (storage) {
-        // StorageLike has no removeItem in the shared type (settings.ts);
-        // an empty value is treated as "no session" by readPersistedSession.
-        try {
-          storage.setItem(key, '');
-        } catch (error) {
-          void error;
-        }
+      if (!storage) {
+        // No persistent storage: in-memory clear is sufficient for this
+        // session; nothing can leak to disk.
+        emit();
+        return true;
       }
+      // StorageLike has no removeItem in the shared type (settings.ts);
+      // an empty value is treated as "no session" by readPersistedSession.
+      // Verify the write stuck: a throwing setItem or a read-back that still
+      // contains data means the logout did not persist (shared-TV hazard).
+      try {
+        storage.setItem(key, '');
+      } catch (error) {
+        void error;
+        emit();
+        return false;
+      }
+      const remaining = storage.getItem(key);
+      const cleared = remaining === null || remaining === '';
       emit();
+      return cleared;
     },
     subscribe(listener: (state: Session | null) => void): () => void {
       listeners.push(listener);

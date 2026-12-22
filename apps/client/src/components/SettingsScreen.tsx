@@ -7,11 +7,12 @@
 // (settings.ts); corrupt/unavailable storage degrades to memory-only
 // without breaking the UI (settings.test.ts).
 
-import { useState } from 'preact/hooks';
+import { useState, useEffect, useRef } from 'preact/hooks';
 import type { Language, SettingsStore } from '../settings/settings';
 import { SETTINGS_MODULES } from '../settings/modules';
 import type { Translate } from '../i18n/i18n';
 import type { BackendServices } from '../services/backend';
+import type { FormFocusModel } from '../navigation/form-focus';
 import { TmdbSettingsSection } from './TmdbSettings';
 
 // Language options (ru/en). Exported: Shell's d-pad key handling cycles
@@ -25,6 +26,7 @@ export interface SettingsScreenProps {
   translate: Translate;
   services: BackendServices;
   onLoggedOut: () => void;
+  formFocus: FormFocusModel;
 }
 
 export function SettingsScreen(props: SettingsScreenProps) {
@@ -32,6 +34,52 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const [backendUrl, setBackendUrl] = useState(backendConfig.get().baseUrl);
   const [saveStatus, setSaveStatus] = useState<'ok' | 'invalid' | null>(null);
   const [saveBusy, setSaveBusy] = useState(false);
+  const [regStatus, setRegStatus] = useState<'idle' | 'pending' | 'ok' | 'error'>('idle');
+  // DOM refs for the form focus scope (data-tv-focus ring on TV).
+  const logoutRef = useRef<HTMLButtonElement | null>(null);
+  const serverUrlRef = useRef<HTMLInputElement | null>(null);
+  const saveRef = useRef<HTMLButtonElement | null>(null);
+
+  function formControls(): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    const push = (el: HTMLElement | null) => {
+      if (el !== null && el !== undefined) {
+        out.push(el);
+      }
+    };
+    push(logoutRef.current);
+    push(serverUrlRef.current);
+    push(saveRef.current);
+    return out;
+  }
+
+  useEffect(() => {
+    // Register this screen's controls with the shared form focus model so
+    // Shell's d-pad handler can route to them (Greptile P1).
+    props.formFocus.setQuery(formControls);
+  }, [props.formFocus]);
+
+  useEffect(() => {
+    // Reflect registration state so pending/failure is visible (Greptile P2).
+    const unsubscribe = props.services.subscribeRegistration((error) => {
+      if (props.services.registrationPending()) {
+        setRegStatus('pending');
+      } else if (error !== null) {
+        setRegStatus('error');
+      } else {
+        setRegStatus('ok');
+      }
+    });
+    // Initialize from current state.
+    if (props.services.registrationPending()) {
+      setRegStatus('pending');
+    } else if (props.services.getRegistrationError() !== null) {
+      setRegStatus('error');
+    } else {
+      setRegStatus('ok');
+    }
+    return unsubscribe;
+  }, [props.services]);
 
   function saveBackendUrl(): void {
     setSaveBusy(true);
@@ -61,16 +109,25 @@ export function SettingsScreen(props: SettingsScreenProps) {
           <div class="omp-settings__row">
             <span
               class={
-                props.services.getRegistrationError() !== null
+                regStatus === 'error'
                   ? 'omp-settings__text omp-settings__text--error'
-                  : 'omp-settings__text'
+                  : regStatus === 'pending'
+                    ? 'omp-settings__text omp-settings__text--pending'
+                    : 'omp-settings__text'
               }
             >
-              {props.services.getRegistrationError() !== null
-                ? props.translate('settings.account.deviceError')
-                : props.translate('settings.account.deviceOk')}
+              {regStatus === 'pending'
+                ? props.translate('settings.account.devicePending')
+                : regStatus === 'error'
+                  ? props.translate('settings.account.deviceError')
+                  : props.translate('settings.account.deviceOk')}
             </span>
-            <button type="button" class="omp-settings__button" onClick={handleLogout}>
+            <button
+              ref={logoutRef}
+              type="button"
+              class="omp-settings__button"
+              onClick={handleLogout}
+            >
               {props.translate('settings.account.logout')}
             </button>
           </div>
@@ -114,6 +171,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
           <div class="omp-field">
             <label>{props.translate('settings.server.url')}</label>
             <input
+              ref={serverUrlRef}
               type="text"
               value={backendUrl}
               onInput={(e) => {
@@ -123,6 +181,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
             <p class="omp-hint">{props.translate('settings.server.hint')}</p>
           </div>
           <button
+            ref={saveRef}
             type="button"
             disabled={saveBusy}
             onClick={saveBackendUrl}
