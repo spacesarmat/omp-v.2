@@ -53,6 +53,7 @@ export interface ShellProps {
   settings: SettingsStore;
   translate: Translate;
   services: BackendServices;
+  onLoggedOut: () => void;
 }
 
 function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
@@ -225,6 +226,8 @@ export function Shell(props: ShellProps) {
             settings={props.settings}
             language={language}
             translate={props.translate}
+            services={props.services}
+            onLoggedOut={props.onLoggedOut}
           />
         ) : (
           <StubScreen

@@ -131,6 +131,7 @@ export function App(props: AppProps) {
           settings={settings}
           translate={translate}
           services={services}
+          onLoggedOut={() => setLoggedIn(false)}
         />
       ) : (
         <LoginScreen
