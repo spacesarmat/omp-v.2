@@ -2,8 +2,9 @@
 // focus text-like controls — a synthetic click() does not move DOM focus, so
 // without an explicit focus() the remote could never fill a field — while
 // buttons keep click() activation. Also pins the setQuery ring bookkeeping
-// (the scope disengages and clears the previous ring on a step/screen change,
-// so a still-mounted control cannot keep a stale ring). The element query is
+// (the scope disengages and clears both the previous and the incoming rings
+// on a step/screen change, so a still-mounted or reused control cannot keep
+// a stale ring). The element query is
 // injected, so no DOM libraries are involved (owner decision); fake elements
 // record attribute, focus and click calls.
 
@@ -137,6 +138,32 @@ describe('form-focus setQuery', () => {
     expect(model.engaged()).toBe(false);
     expect(model.index()).toBe(0);
     expect(ringed(elements)).toEqual([]);
+  });
+
+  it('clears the incoming query too when a step change reuses a control node', () => {
+    // LoginScreen email -> code: the unkeyed Send Code button is reused as
+    // Verify, so the old query no longer lists it (its ref moved to the other
+    // closure) while the new query does. Clearing only the old query would
+    // leave a stale data-tv-focus ring on the reused node (CodeRabbit
+    // finding, PR #68): the TV ring rule would then draw a second outline
+    // while the nav ring owns the d-pad.
+    const serverUrl = fakeControl('INPUT', 'text') as unknown as HTMLElement;
+    const save = fakeControl('BUTTON') as unknown as HTMLElement;
+    const reused = fakeControl('BUTTON') as unknown as HTMLElement;
+    const all = [serverUrl, save, reused];
+    let includeReused = true;
+    const model = createFormFocusModel(() =>
+      includeReused ? all : [serverUrl, save],
+    );
+    model.handleKey('ArrowDown'); // ring 0
+    model.handleKey('ArrowDown'); // ring 1
+    model.handleKey('ArrowDown'); // ring 2 = reused node
+    expect(ringed(all)).toEqual([2]);
+    includeReused = false; // old closure now excludes the reused node
+    model.setQuery(() => all);
+    expect(model.engaged()).toBe(false);
+    expect(model.index()).toBe(0);
+    expect(ringed(all)).toEqual([]);
   });
 
   it('starts disengaged (the nav ring owns the d-pad)', () => {

@@ -204,11 +204,16 @@ export function createFormFocusModel(
     },
     handleKey,
     setQuery(query: () => HTMLElement[]): void {
-      // Disengage and clear the previous ring before swapping the query: the
-      // scope disengages on a step/screen change, and a lingering
-      // data-tv-focus ring on a still-mounted control would misreport the
-      // selection once the ring is visible (LoginScreen step changes).
-      disengage(currentQuery());
+      // Disengage and clear BOTH the previous and the incoming rings before
+      // swapping the query. A step change can reuse a control's DOM node at
+      // the same position (LoginScreen Send Code -> Verify), so the node is
+      // in the new query but no longer in the old one; clearing only the old
+      // query would leave a stale data-tv-focus ring on it while the scope is
+      // disengaged (CodeRabbit finding, PR #68).
+      const previous = currentQuery();
+      const incoming = query();
+      disengage(previous);
+      clearRing(incoming);
       currentQuery = query;
     },
     reset(): void {
