@@ -154,6 +154,8 @@ follow-up'ы: production email-провайдер (ADR-005), `SetDeviceVerifyMin
 App-wiring (клиент): срез 1 выполнен 2026-12-22 — email-логин, сессионный слой
 в localStorage, userdata-транспорт с `timeoutMs=15000` и `X-Client-Version` из
 `APP_VERSION`, регистрация устройства, экран входа и auth-gate в `apps/client`.
+Logout при сетевом сбое очищает сессию fail-safe и логирует ошибку; сбой
+очистки storage приоритетнее ошибки revoke (детали — в спеке среза §2).
 Ветка `feat/app-wiring`, PR — по готовности владельцу. Pairing, SyncEngine+
 IndexedDB на клиенте и apps/mobile — отдельные ТЗ. Факты —
 `06-Backend/Accounts Billing and Entitlements.md`, запуск и лимиты —

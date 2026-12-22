@@ -138,6 +138,19 @@
 }
 
 /*
+ * Form-scope focus ring (CodeRabbit finding, PR #68): the form focus scope
+ * (navigation/form-focus.ts) marks LoginScreen/SettingsScreen controls with
+ * data-tv-focus, but the catalog rule above only reaches .omp-catalog - the
+ * login/settings forms had no visible ring, so remote users could not see
+ * which control Enter activates. Same 3px active outline, scoped to the
+ * focus-scope marker; DOM :focus stays unstyled on TV.
+ */
+[data-omp-platform="tv"] .omp-tv-focus-scope [data-tv-focus="true"] {
+  outline: 3px solid var(--omp-color-active);
+  outline-offset: 2px;
+}
+
+/*
  * Catalog fixed-menu clearance on TV (CodeRabbit finding, PR #18
  * fifth-round): the catalog header/tab strip are position:fixed bands
  * (z-index 25, opaque) anchored to the viewport top, while the TV nav

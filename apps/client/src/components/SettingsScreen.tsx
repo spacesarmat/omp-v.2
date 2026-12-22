@@ -104,7 +104,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   }
 
   return (
-    <section class="omp-screen">
+    <section class="omp-screen omp-tv-focus-scope">
       <h1 class="omp-screen__title">
         {props.translate('nav.settings')}
       </h1>

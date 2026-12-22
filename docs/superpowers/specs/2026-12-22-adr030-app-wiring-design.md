@@ -92,7 +92,11 @@ LoginScreen / SettingsScreen
   идентичности; решение владельца — отдельный кейс).
 - **Logout**: `POST /v1/auth/logout` (session-only, 204) → очистка
   session-store → навигация на login. При сетевой ошибке — сессия всё равно
-  очищается локально (fail-safe), ошибка логируется.
+  очищается локально (fail-safe), ошибка логируется (`console.error` через
+  `getLogoutError()` в SettingsScreen — собственный logger не вводим, чтобы не
+  добавлять зависимость). Сбой очистки storage приоритетнее ошибки revoke
+  (токен иначе остаётся на диске — shared-TV hazard); запись об ошибке
+  сбрасывается на каждую попытку logout.
 - **Splash/init не блокируется сетью**: `createAppInit()` остаётся
   synchronous-читанием localStorage (10 s splash-таймаут не затрагивается).
 - **Конфигурация baseUrl применяется при следующем запуске** (композиция
