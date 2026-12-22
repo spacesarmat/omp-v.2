@@ -5,7 +5,7 @@
 // placeholder). Splash and splash/phase.ts are untouched: the
 // init: () => Promise<void> contract is preserved.
 
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Splash } from './components/Splash';
 import { Shell } from './components/Shell';
 import { createRouter, ROUTE_IDS } from './navigation/router';
@@ -94,14 +94,25 @@ export function App(props: AppProps) {
   const [loggedIn, setLoggedIn] = useState(
     () => services.session.get() !== null,
   );
+  // True only for the first mount: distinguishes a returning session (already
+  // logged in when the component mounts) from a fresh login (loggedIn flips
+  // to true after login(), which already started registration). Prevents
+  // double device registration (Greptile P2, PR #67).
+  const isInitialMount = useRef(true);
 
-  // Startup retry: register the device for a returning session. Registration
-  // never blocks the splash and never fails the login (spec §2).
+  // Startup retry: register the device for a returning session. Runs only on
+  // initial mount so a fresh login - which already started registration via
+  // login() - does not trigger a second registration. Never blocks the
+  // splash and never fails the login (spec §2).
   useEffect(() => {
-    if (loggedIn) {
-      services.ensureDeviceRegistered().catch(() => {
-        // best-effort; a registration failure never blocks the app
-      });
+    if (isInitialMount.current) {
+      isInitialMount.current = false;
+      if (loggedIn) {
+        services.ensureDeviceRegistered().catch(() => {
+          // best-effort; a registration failure never blocks the app
+        });
+      }
+      return;
     }
   }, [services, loggedIn]);
 
