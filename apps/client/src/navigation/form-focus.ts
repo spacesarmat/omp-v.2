@@ -7,6 +7,32 @@
 // Same design spirit as content-focus.ts: pure index model, injected query,
 // no stored element references, Chromium 53 baseline.
 
+// Text-like controls that Enter activation must focus. A synthetic click()
+// does not move DOM focus (focus-on-click is user agent behaviour for trusted
+// interactions only), so activating such a control with the remote has to call
+// focus() explicitly — otherwise the on-screen keyboard never appears and the
+// field cannot be filled (CodeRabbit Major, PR #68). Button-like controls keep
+// click() activation. Chromium 53 baseline: array + indexOf, no Set.
+const TEXT_CONTROL_TYPES = [
+  'text',
+  'email',
+  'password',
+  'search',
+  'tel',
+  'url',
+];
+
+function isTextControl(el: HTMLElement): boolean {
+  if (el.tagName === 'TEXTAREA') {
+    return true;
+  }
+  if (el.tagName !== 'INPUT') {
+    return false;
+  }
+  const type = (el as HTMLInputElement).type;
+  return TEXT_CONTROL_TYPES.indexOf(type) !== -1;
+}
+
 export interface FormFocusModel {
   // True while the form scope owns the d-pad; false = Shell's nav ring is
   // in charge.
@@ -156,7 +182,14 @@ export function createFormFocusModel(
         disengage(null);
         return true;
       }
-      target.click();
+      // Focus text-like controls explicitly: a synthetic click() would not
+      // move DOM focus, so the remote could never fill the field (see
+      // isTextControl). Buttons keep click() activation.
+      if (isTextControl(target)) {
+        target.focus();
+      } else {
+        target.click();
+      }
       return true;
     }
     return false;
@@ -171,9 +204,17 @@ export function createFormFocusModel(
     },
     handleKey,
     setQuery(query: () => HTMLElement[]): void {
+      // Disengage and clear BOTH the previous and the incoming rings before
+      // swapping the query. A step change can reuse a control's DOM node at
+      // the same position (LoginScreen Send Code -> Verify), so the node is
+      // in the new query but no longer in the old one; clearing only the old
+      // query would leave a stale data-tv-focus ring on it while the scope is
+      // disengaged (CodeRabbit finding, PR #68).
+      const previous = currentQuery();
+      const incoming = query();
+      disengage(previous);
+      clearRing(incoming);
       currentQuery = query;
-      setEngaged(false);
-      index = 0;
     },
     reset(): void {
       setEngaged(false);

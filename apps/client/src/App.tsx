@@ -88,7 +88,7 @@ export function App(props: AppProps) {
   const [services] = useState(() =>
     createBackendServices({
       platform: props.platform,
-      storage: createBrowserStorage() ?? undefined,
+      storage: createBrowserStorage() || undefined,
     }),
   );
   const [loggedIn, setLoggedIn] = useState(

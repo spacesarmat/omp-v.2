@@ -50,9 +50,10 @@ export function LoginScreen(props: LoginScreenProps) {
   const codeRef = useRef<HTMLInputElement | null>(null);
   const verifyRef = useRef<HTMLButtonElement | null>(null);
   const backRef = useRef<HTMLButtonElement | null>(null);
-  const [formFocus] = useState(() =>
-    createFormFocusModel(formControls),
-  );
+  // The control query is registered via setQuery() below (it depends on the
+  // per-render `step`), so the model starts with an empty query — the same
+  // pattern App.tsx uses for the shared Shell form-focus model.
+  const [formFocus] = useState(() => createFormFocusModel(() => []));
 
   function formControls(): HTMLElement[] {
     // The focusable controls in DOM order, conditioned on the login step.
@@ -81,6 +82,13 @@ export function LoginScreen(props: LoginScreenProps) {
     if (formFocus.engaged() && formControls().length === 0) {
       formFocus.reset();
     }
+    // Keep the focus query fresh across login steps: formControls closes over
+    // `step`, so it must be re-registered whenever the step changes. Without
+    // this the d-pad scope keeps the first render's email-step controls —
+    // their refs are null once the code step mounts — so the code, verify and
+    // back buttons become unreachable with a TV remote (stale-closure fix;
+    // mirrors SettingsScreen, which registers its controls via setQuery too).
+    formFocus.setQuery(formControls);
   }, [step, formFocus]);
 
   // TV d-pad handling on the login screen (Shell is not mounted while

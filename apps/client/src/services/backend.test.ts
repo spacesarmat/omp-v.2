@@ -24,6 +24,21 @@ function makeStorage(): {
   };
 }
 
+// Storage whose writes always throw (quota-exceeded / restricted WebView):
+// the session still lives in memory, but a persisted clear cannot stick —
+// the shared-TV logout hazard (spec section 2). Parameters are omitted: a
+// function with fewer params is assignable to StorageLike.
+function makeThrowingStorage() {
+  return {
+    getItem(): string | null {
+      return null;
+    },
+    setItem(): void {
+      throw new Error('storage: quota exceeded');
+    },
+  };
+}
+
 interface ControllablePort {
   request: (req: HttpPortRequest) => Promise<HttpPortResponse>;
   calls: HttpPortRequest[];
@@ -299,5 +314,64 @@ describe('createBackendServices', () => {
     });
     await expect(services.logout()).resolves.toBeUndefined();
     expect(port.calls).toHaveLength(0);
+  });
+
+  it('logout records the server-revoke failure for the caller to log', async () => {
+    const port = makePort();
+    const storage = makeStorage();
+    const services = createBackendServices({
+      storage,
+      platform: 'desktop',
+      port,
+      uuid: () => 'dev-id-12',
+    });
+    services.session.set({ token: 't5', accountId: 'acc-5' });
+    port.setReject(new Error('xhr: network error'));
+    await services.logout();
+    // spec §2: the fail-safe local clear happened, and the revoke failure is
+    // recorded so the UI can log it (getLogoutError is no longer dead code).
+    expect(services.session.get()).toBeNull();
+    expect(services.getLogoutError()).not.toBeNull();
+  });
+
+  it('logout resets the recorded error on a subsequent successful logout', async () => {
+    const port = makePort();
+    const storage = makeStorage();
+    const services = createBackendServices({
+      storage,
+      platform: 'desktop',
+      port,
+      uuid: () => 'dev-id-13',
+    });
+    services.session.set({ token: 't6', accountId: 'acc-6' });
+    port.setReject(new Error('xhr: network error'));
+    await services.logout();
+    expect(services.getLogoutError()).not.toBeNull();
+    // A fresh session + a healthy backend: the next logout resets the record.
+    services.session.set({ token: 't7', accountId: 'acc-7' });
+    port.setResponse({ status: 204, bodyText: '', headers: {} });
+    await services.logout();
+    expect(services.getLogoutError()).toBeNull();
+  });
+
+  it('logout records the storage-clear failure over the server error and still clears the in-memory session', async () => {
+    const port = makePort();
+    const services = createBackendServices({
+      storage: makeThrowingStorage(),
+      platform: 'desktop',
+      port,
+      uuid: () => 'dev-id-14',
+    });
+    services.session.set({ token: 't8', accountId: 'acc-8' });
+    port.setReject(new Error('xhr: network error'));
+    await services.logout();
+    // The in-memory session is cleared even though the persisted clear failed
+    // (sessionStore.clear() nulls the state before attempting the storage
+    // write), and the more severe storage failure replaces the recorded
+    // server error — the token would otherwise remain on disk (shared-TV).
+    expect(services.session.get()).toBeNull();
+    const err = services.getLogoutError();
+    expect(err).not.toBeNull();
+    expect((err as Error).message).toContain('could not be erased');
   });
 });
