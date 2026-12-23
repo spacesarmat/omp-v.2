@@ -30,6 +30,7 @@ import type { Platform, PlatformAdapter } from '../platform/platform';
 import type { Language, SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
 import type { BackendServices } from '../services/backend';
+import type { UserDataSyncServices } from '../services/userDataSync';
 import { NavBar } from './NavBar';
 import { StubScreen } from './StubScreen';
 import { CatalogScreen } from './CatalogScreen';
@@ -57,6 +58,10 @@ export interface ShellProps {
   settings: SettingsStore;
   translate: Translate;
   services: BackendServices;
+  // User-data sync service (ADR-030 app-wiring slice 2, design §6.4):
+  // threaded through to SettingsScreen (export path, Task 13). Created once
+  // in App; stable identity like the stores.
+  sync: UserDataSyncServices;
   onLoggedOut: () => void;
 }
 
@@ -255,6 +260,8 @@ export function Shell(props: ShellProps) {
             language={language}
             translate={props.translate}
             services={props.services}
+            sync={props.sync}
+            platform={props.platform}
             onLoggedOut={props.onLoggedOut}
             formFocus={props.formFocus}
           />

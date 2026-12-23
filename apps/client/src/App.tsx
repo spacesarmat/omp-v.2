@@ -27,6 +27,10 @@ import {
 import { createTranslator } from './i18n/i18n';
 import { APP_VERSION } from './version';
 import { createBackendServices } from './services/backend';
+import {
+  createUserDataSync,
+  type UserDataSyncServices,
+} from './services/userDataSync';
 import { createBrowserStorage } from './session/sessionStore';
 import { LoginScreen } from './components/LoginScreen';
 
@@ -91,6 +95,13 @@ export function App(props: AppProps) {
       storage: createBrowserStorage() || undefined,
     }),
   );
+  // User-data sync (ADR-030 app-wiring slice 2, design §6.4): created once
+  // per mount next to the backend services. createUserDataSync touches no
+  // IndexedDB at creation (closure only); the default IDBFactory lookup
+  // happens lazily at the first start() (userDataSync.ts).
+  const [sync] = useState<UserDataSyncServices>(() =>
+    createUserDataSync({ services }),
+  );
   const [loggedIn, setLoggedIn] = useState(
     () => services.session.get() !== null,
   );
@@ -100,21 +111,44 @@ export function App(props: AppProps) {
   // double device registration (Greptile P2, PR #67).
   const isInitialMount = useRef(true);
 
-  // Startup retry: register the device for a returning session. Runs only on
-  // initial mount so a fresh login - which already started registration via
-  // login() - does not trigger a second registration. Never blocks the
-  // splash and never fails the login (spec §2).
+  // Startup retry: register the device for a returning session, then start
+  // user-data sync. Runs only on initial mount so a fresh login - which
+  // already started registration via login() - does not trigger a second
+  // registration. Never blocks the splash and never fails the login
+  // (spec §2).
   useEffect(() => {
     if (isInitialMount.current) {
       isInitialMount.current = false;
       if (loggedIn) {
-        services.ensureDeviceRegistered().catch(() => {
-          // best-effort; a registration failure never blocks the app
-        });
+        services
+          .ensureDeviceRegistered()
+          .then(() => {
+            sync.start('app-start');
+          })
+          .catch(() => {
+            // best-effort (slice-1 behaviour): a registration failure is
+            // logged by the backend (getRegistrationError) and surfaced in
+            // Settings; sync does not start - retry at the next start/login.
+            console.error('[omp] device registration failed at startup');
+          });
       }
       return;
     }
-  }, [services, loggedIn]);
+  }, [services, sync, loggedIn]);
+
+  // Fresh login (loggedIn flips false -> true after the initial mount): start
+  // user-data sync; login() already started the registration and the service
+  // waits for the registration gate itself. The mount path is handled by the
+  // initial-mount effect above; a double start is additionally prevented by
+  // the service's per-accountId idempotence (userDataSync.ts start()).
+  useEffect(() => {
+    if (isInitialMount.current) {
+      return;
+    }
+    if (loggedIn) {
+      sync.start('account-login');
+    }
+  }, [sync, loggedIn]);
 
   // Language changes re-create the translator below, so every label
   // updates immediately (acceptance criterion 4).
@@ -146,6 +180,7 @@ export function App(props: AppProps) {
           translate={translate}
           services={services}
           formFocus={formFocus}
+          sync={sync}
           onLoggedOut={() => setLoggedIn(false)}
         />
       ) : (

@@ -12,6 +12,8 @@ import type { Language, SettingsStore } from '../settings/settings';
 import { SETTINGS_MODULES } from '../settings/modules';
 import type { Translate } from '../i18n/i18n';
 import type { BackendServices } from '../services/backend';
+import type { UserDataSyncServices } from '../services/userDataSync';
+import type { Platform } from '../platform/platform';
 import type { FormFocusModel } from '../navigation/form-focus';
 import { TmdbSettingsSection } from './TmdbSettings';
 
@@ -25,6 +27,12 @@ export interface SettingsScreenProps {
   language: Language;
   translate: Translate;
   services: BackendServices;
+  // User-data sync service (ADR-030 slice 2): threaded now so the wiring
+  // commits stay atomic; the export UI lands in Task 13.
+  sync: UserDataSyncServices;
+  // Host platform (desktop vs tv/mobile export path): threaded now, used
+  // by Task 13.
+  platform: Platform;
   onLoggedOut: () => void;
   formFocus: FormFocusModel;
 }
