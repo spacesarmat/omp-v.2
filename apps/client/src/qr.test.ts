@@ -81,10 +81,11 @@ describe('createQrMatrix', () => {
       expect(rsGenerator(n)[0]).toBe(1);
     }
     // Round-trip: appending the EC to the data must divide to an all-zero
-    // remainder.
+    // remainder, and the EC length must equal gen.length - 1.
     const data = [0x40, 0xd2, 0x75, 0x10, 0x88, 0x99];
     const gen10 = rsGenerator(10);
     const rem = rsDivide(data, gen10);
+    expect(rem.length).toBe(10);
     const codeword = data.concat(rem);
     const check = rsDivide(codeword, gen10);
     expect(check.every((v) => v === 0)).toBe(true);

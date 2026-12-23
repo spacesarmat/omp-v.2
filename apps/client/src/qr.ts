@@ -88,12 +88,20 @@ export function rsGenerator(n: number): number[] {
 }
 
 /** Synthetic division: remainder of `chunk` (MSB-first codewords) divided
- *  by `gen`. Appending the remainder to the chunk makes the polynomial
- *  divisible by gen — the property the round-trip fixture pins. */
-/** Exported for the divisibility fixture. */
+ *  by `gen`. `chunk` is extended with gen.length-1 zero positions, and the
+ *  remainder (the last gen.length-1 positions) is returned — appending it
+ *  to the chunk makes the polynomial divisible by gen (the round-trip
+ *  fixture pins this). The noUncheckedIndexedAccess guards CANNOT skip the
+ *  EC region: it is pre-allocated with zeros, and the loop bound covers
+ *  only the data positions (the zero-padded tail was missing in the first
+ *  rewrite — every QR shipped without EC bytes; Greptile PR #75). */
 export function rsDivide(chunk: number[], gen: number[]): number[] {
   const rem = chunk.slice();
-  for (let i = 0; i < rem.length; i += 1) {
+  for (let i = 0; i < gen.length - 1; i += 1) {
+    rem.push(0);
+  }
+  const dataLen = chunk.length;
+  for (let i = 0; i < dataLen; i += 1) {
     const factor = rem[i];
     if (factor === undefined || factor === 0) {
       continue;
@@ -107,7 +115,7 @@ export function rsDivide(chunk: number[], gen: number[]): number[] {
       rem[i + j] = cur ^ gfMul(gj, factor);
     }
   }
-  return rem.slice(chunk.length);
+  return rem.slice(dataLen);
 }
 
 function versionEntry(version: number): {
