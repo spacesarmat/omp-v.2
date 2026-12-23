@@ -156,7 +156,7 @@ class BitBuffer {
   length(): number {
     return this.bits.length;
   }
-  at(i: number): boolean {
+  bitAt(i: number): boolean {
     const b = this.bits[i];
     return b === undefined ? false : b;
   }
@@ -235,14 +235,14 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
     }
     const block: number[] = [];
     for (let j = 0; j < b; j += 1) {
-      block.push(stream.at(offset * 8 + j) ? 1 : 0);
+      block.push(stream.bitAt(offset * 8 + j) ? 1 : 0);
     }
     // Pack 8 bits per codeword.
     const packed: number[] = [];
     for (let j = 0; j < b; j += 1) {
       let cw = 0;
       for (let k = 0; k < 8; k += 1) {
-        cw = (cw << 1) | (stream.at(offset * 8 + j) ? 1 : 0);
+        cw = (cw << 1) | (stream.bitAt(offset * 8 + j) ? 1 : 0);
         // Recompute per bit below; the loop above is a placeholder.
         void cw;
       }
@@ -253,7 +253,7 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
     for (let j = 0; j < b; j += 1) {
       let cw = 0;
       for (let k = 0; k < 8; k += 1) {
-        cw = (cw << 1) | (stream.at(offset * 8 + j * 8 + k) ? 1 : 0);
+        cw = (cw << 1) | (stream.bitAt(offset * 8 + j * 8 + k) ? 1 : 0);
       }
       packed.push(cw);
     }

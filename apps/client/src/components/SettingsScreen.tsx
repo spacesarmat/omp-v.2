@@ -17,6 +17,7 @@ import type { LogoutOutcome, UserDataSyncServices } from '../services/userDataSy
 import { shouldShowSummary, summarizeBackup } from '../services/backupDelivery';
 import { createQrMatrix } from '../qr';
 import { APP_VERSION } from '../version';
+import { listActiveProfiles } from '../services/profilesList';
 import type { Platform } from '../platform/platform';
 import type { FormFocusModel } from '../navigation/form-focus';
 import { TmdbSettingsSection } from './TmdbSettings';
@@ -92,6 +93,100 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const pairingStartRef = useRef<HTMLButtonElement | null>(null);
   const pairingCancelRef = useRef<HTMLButtonElement | null>(null);
   const pairingRefreshRef = useRef<HTMLButtonElement | null>(null);
+  // Companion approval (desktop/mobile, approving side): userCode -> preview
+  // -> profile pick -> approve/cancel. State is mount-local; the session
+  // account's store provides the profiles via profilesList.
+  const [companionState, setCompanionState] = useState<
+    'idle' | 'checking' | 'ready' | 'approving' | 'approved' | 'rejected' | 'error'
+  >('idle');
+  const [companionUserCode, setCompanionUserCode] = useState('');
+  const [companionPreview, setCompanionPreview] = useState<{
+    pairingId: string;
+    deviceName: string;
+    platform: string;
+    expiresAt: string;
+  } | null>(null);
+  const [companionProfiles, setCompanionProfiles] = useState<
+    Array<{ profileId: string; name: string }>
+  >([]);
+  const [companionProfileId, setCompanionProfileId] = useState('');
+  const [companionError, setCompanionError] = useState<string | null>(null);
+  const companionCodeRef = useRef<HTMLInputElement | null>(null);
+  const companionCheckRef = useRef<HTMLButtonElement | null>(null);
+  const companionProfileRef = useRef<HTMLSelectElement | null>(null);
+  const companionApproveRef = useRef<HTMLButtonElement | null>(null);
+  const companionRejectRef = useRef<HTMLButtonElement | null>(null);
+
+  function handleCompanionCheck(): void {
+    const code = companionUserCode.replace(/\D/g, '');
+    if (code.length === 0) {
+      setCompanionError('pairing_code_invalid');
+      return;
+    }
+    setCompanionState('checking');
+    setCompanionError(null);
+    props.services.pairing
+      .preview(code)
+      .then(function (res): void {
+        if ('status' in res) {
+          const rejected = res as {
+            status: string;
+            code: string;
+          };
+          setCompanionError(rejected.code);
+          setCompanionState('rejected');
+          return;
+        }
+        setCompanionPreview({
+          pairingId: res.pairingId,
+          deviceName: res.deviceName,
+          platform: res.platform,
+          expiresAt: res.expiresAt,
+        });
+        const session = props.services.session.get();
+        const accountId = session === null ? '' : session.accountId;
+        listActiveProfiles(accountId).then(function (profiles): void {
+          setCompanionProfiles(profiles);
+          setCompanionProfileId(profiles.length > 0 ? profiles[0]!.profileId : '');
+          setCompanionState('ready');
+        });
+      })
+      .catch(function (error: unknown): void {
+        setCompanionError(String(error).slice(0, 120));
+        setCompanionState('error');
+      });
+  }
+
+  function handleCompanionApprove(): void {
+    const preview = companionPreview;
+    if (preview === null || companionProfileId === '') {
+      return;
+    }
+    setCompanionState('approving');
+    props.services.pairing
+      .approve(preview.pairingId, companionProfileId)
+      .then(function (): void {
+        setCompanionState('approved');
+      })
+      .catch(function (error: unknown): void {
+        setCompanionError(String(error).slice(0, 120));
+        setCompanionState('error');
+      });
+  }
+
+  function handleCompanionReject(): void {
+    const preview = companionPreview;
+    if (preview === null) {
+      return;
+    }
+    props.services.pairing
+      .cancel(preview.pairingId, '')
+      .catch(function (): void {
+        void 0;
+      });
+    setCompanionState('idle');
+    setCompanionPreview(null);
+  }
 
   function formControls(): HTMLElement[] {
     // Overlay open: restrict the d-pad scope to the overlay's Close button
@@ -123,6 +218,11 @@ export function SettingsScreen(props: SettingsScreenProps) {
     push(pairingStartRef.current);
     push(pairingCancelRef.current);
     push(pairingRefreshRef.current);
+    push(companionCodeRef.current);
+    push(companionCheckRef.current);
+    push(companionProfileRef.current);
+    push(companionApproveRef.current);
+    push(companionRejectRef.current);
     return out;
   }
 
@@ -576,6 +676,117 @@ export function SettingsScreen(props: SettingsScreenProps) {
                   failure recorded fail-safe by the service. */}
               <span class="omp-settings__text omp-settings__text--error">
                 {props.translate('settings.account.syncError')}
+              </span>
+            </div>
+          ) : null}
+        </div>
+        {/* Companion approval (ADR-021 approving side): desktop/mobile with a
+            session enter the code from the pairing device, preview shows the
+            device fields, approve binds the selected profile (backend 422
+            without a profile). Reject cancels without the secret path. */}
+        <div class="omp-settings__section">
+          <h2 class="omp-settings__label">
+            {props.translate('settings.pairing.companion.title')}
+          </h2>
+          {companionState === 'idle' ? (
+            <div class="omp-settings__row">
+              <input
+                ref={companionCodeRef}
+                type="text"
+                inputMode="numeric"
+                class="omp-settings__input"
+                placeholder={props.translate('settings.pairing.companion.codeLabel')}
+                value={companionUserCode}
+                onInput={(e) => {
+                  setCompanionUserCode(
+                    (e.target as HTMLInputElement).value,
+                  );
+                }}
+              />
+              <button
+                ref={companionCheckRef}
+                type="button"
+                class="omp-settings__button"
+                onClick={handleCompanionCheck}
+              >
+                {props.translate('settings.pairing.companion.check')}
+              </button>
+            </div>
+          ) : null}
+          {companionState === 'checking' ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--pending">
+                {props.translate('settings.pairing.waiting')}
+              </span>
+            </div>
+          ) : null}
+          {companionState === 'ready' && companionPreview !== null ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text">
+                {companionPreview.deviceName} ({companionPreview.platform})
+              </span>
+              <label class="omp-settings__label">
+                {props.translate('settings.pairing.companion.profileLabel')}
+              </label>
+              <select
+                ref={companionProfileRef}
+                class="omp-settings__input"
+                value={companionProfileId}
+                onChange={(e) => {
+                  setCompanionProfileId(
+                    (e.target as HTMLSelectElement).value,
+                  );
+                }}
+              >
+                {companionProfiles.map(function (p) {
+                  return (
+                    <option key={p.profileId} value={p.profileId}>
+                      {p.name}
+                    </option>
+                  );
+                })}
+              </select>
+              <button
+                ref={companionApproveRef}
+                type="button"
+                class="omp-settings__button"
+                disabled={companionProfileId === ''}
+                onClick={handleCompanionApprove}
+              >
+                {props.translate('settings.pairing.companion.approve')}
+              </button>
+              <button
+                ref={companionRejectRef}
+                type="button"
+                class="omp-settings__button"
+                onClick={handleCompanionReject}
+              >
+                {props.translate('settings.pairing.companion.reject')}
+              </button>
+            </div>
+          ) : null}
+          {companionState === 'approving' ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--pending">
+                {props.translate('settings.pairing.waiting')}
+              </span>
+            </div>
+          ) : null}
+          {companionState === 'approved' ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--ok">
+                {props.translate('settings.pairing.companion.approved')}
+              </span>
+            </div>
+          ) : null}
+          {companionState === 'rejected' || companionError !== null ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--error">
+                {companionError !== null
+                  ? props.translate('settings.pairing.companion.rejected') +
+                    ' ' +
+                    companionError
+                  : props.translate('settings.pairing.companion.rejected')}
               </span>
             </div>
           ) : null}
