@@ -3,12 +3,16 @@
 // omp://pair URL, ~100-120 bytes) as a scannable matrix on the TV screen.
 // Chromium 53 baseline: no async/await, no spread, no optional chaining.
 // Reference: ISO/IEC 18004 (the encoding pipeline is documented inline at
-// each step). The spike gate (spec §4.1) caps this at ~250 lines; if it
-// outgrows that, the fallback is code-only display (decision recorded).
+// each step). Round-2 review fixes (Greptile PR #75): correct RS generator
+// (leading coefficient must be 1), correct v10-L block structure
+// [68,68,69,69], explicit two-copy format info placement, finder separator
+// kept light, dead placeholder packing removed.
 const EC_L = 0x01; // format-info ECC bits for level L
 
 // Versions 1-10, ECC L: [totalCodewords, ecPerBlock, [dataPerBlock...]]
-// (ISO/IEC 18004 table 14-15, level L). Byte capacity = sum(data) - headers.
+// (ISO/IEC 18004 table: level L). Byte capacity = sum(data) - headers.
+// v10-L is 2x68 + 2x69 data (271 bytes), NOT 2x68 + 2x90 — the wrong
+// lengths truncated long payloads (Greptile PR #75).
 const VERSION_TABLE: Array<{ total: number; ec: number; blocks: number[] }> = [
   { total: 26, ec: 7, blocks: [19] },
   { total: 44, ec: 10, blocks: [34] },
@@ -19,7 +23,7 @@ const VERSION_TABLE: Array<{ total: number; ec: number; blocks: number[] }> = [
   { total: 196, ec: 20, blocks: [78, 78] },
   { total: 242, ec: 24, blocks: [97, 97] },
   { total: 282, ec: 30, blocks: [116, 116] },
-  { total: 318, ec: 18, blocks: [68, 68, 90, 90] },
+  { total: 346, ec: 18, blocks: [68, 68, 69, 69] },
 ];
 
 // GF(256) arithmetic with the QR primitive polynomial 0x11d.
@@ -57,38 +61,39 @@ function gfMul(a: number, b: number): number {
   return exp === undefined ? 0 : exp;
 }
 
-/** Generator polynomial of degree n over GF(256): product (x - a^i). */
-function rsGenerator(n: number): number[] {
-  let poly = [1];
+/** Generator polynomial of degree n over GF(256): the product (x + a^i),
+ *  built by multiplying the current poly by (x + a^i) each step. The
+ *  leading coefficient MUST stay 1 — the previous push-based build left a
+ *  zero leading coefficient and corrupted every EC codeword (Greptile
+ *  PR #75). */
+/** Exported for the divisibility fixture (mirrors findBigIntViolations). */
+export function rsGenerator(n: number): number[] {
+  let poly: number[] = [1];
   for (let i = 0; i < n; i += 1) {
-    const next: number[] = [0];
-    const ai = GF_EXP[i];
-    for (let j = 0; j < poly.length; j += 1) {
-      const pj = poly[j];
-      if (pj === undefined || ai === undefined) {
+    const ai = GF_EXP[i] === undefined ? 0 : (GF_EXP[i] as number);
+    const next: number[] = [];
+    for (let j = 0; j <= poly.length; j += 1) {
+      // next[j] = poly[j] (x term) + a^i * poly[j-1] (constant shift).
+      const xTerm = j < poly.length ? poly[j] : 0;
+      const shifted = j > 0 ? poly[j - 1] : 0;
+      const prev = shifted === undefined ? 0 : shifted;
+      if (xTerm === undefined) {
         continue;
       }
-      next.push(pj);
-      next[next.length - 1] = gfMul(pj, ai);
-      if (j > 0) {
-        const left = next[j];
-        if (left !== undefined) {
-          next[j] = left ^ pj;
-        }
-      }
+      next.push(xTerm ^ gfMul(prev, ai));
     }
     poly = next;
   }
   return poly;
 }
 
-function rsEncode(data: number[], ecCount: number): number[] {
-  const gen = rsGenerator(ecCount);
-  const rem = data.slice();
-  for (let i = 0; i < ecCount; i += 1) {
-    rem.push(0);
-  }
-  for (let i = 0; i < data.length; i += 1) {
+/** Synthetic division: remainder of `chunk` (MSB-first codewords) divided
+ *  by `gen`. Appending the remainder to the chunk makes the polynomial
+ *  divisible by gen — the property the round-trip fixture pins. */
+/** Exported for the divisibility fixture. */
+export function rsDivide(chunk: number[], gen: number[]): number[] {
+  const rem = chunk.slice();
+  for (let i = 0; i < rem.length; i += 1) {
     const factor = rem[i];
     if (factor === undefined || factor === 0) {
       continue;
@@ -102,11 +107,14 @@ function rsEncode(data: number[], ecCount: number): number[] {
       rem[i + j] = cur ^ gfMul(gj, factor);
     }
   }
-  // Remainder after dividing by the shifted generator.
-  return rem.slice(data.length);
+  return rem.slice(chunk.length);
 }
 
-function versionEntry(version: number): { total: number; ec: number; blocks: number[] } {
+function versionEntry(version: number): {
+  total: number;
+  ec: number;
+  blocks: number[];
+} {
   const v = VERSION_TABLE[version - 1];
   if (v === undefined) {
     throw new Error('qr: unsupported version ' + version);
@@ -225,7 +233,7 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
     padIndex += 1;
   }
 
-  // --- 2. ECC per block + interleave (ISO 18004 §8.5).
+  // --- 2. Pack codewords, ECC per block + interleave (ISO 18004 §8.5).
   const dataBlocks: number[][] = [];
   let offset = 0;
   for (let i = 0; i < v.blocks.length; i += 1) {
@@ -233,23 +241,7 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
     if (b === undefined) {
       continue;
     }
-    const block: number[] = [];
-    for (let j = 0; j < b; j += 1) {
-      block.push(stream.bitAt(offset * 8 + j) ? 1 : 0);
-    }
-    // Pack 8 bits per codeword.
     const packed: number[] = [];
-    for (let j = 0; j < b; j += 1) {
-      let cw = 0;
-      for (let k = 0; k < 8; k += 1) {
-        cw = (cw << 1) | (stream.bitAt(offset * 8 + j) ? 1 : 0);
-        // Recompute per bit below; the loop above is a placeholder.
-        void cw;
-      }
-      packed.push(0);
-    }
-    // Re-pack correctly: byte j = bits [offset*8 + j*8 .. +8).
-    packed.length = 0;
     for (let j = 0; j < b; j += 1) {
       let cw = 0;
       for (let k = 0; k < 8; k += 1) {
@@ -257,15 +249,15 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
       }
       packed.push(cw);
     }
-    void block;
     dataBlocks.push(packed);
     offset += b;
   }
   const ecBlocks: number[][] = [];
+  const gen = rsGenerator(v.ec);
   for (let i = 0; i < dataBlocks.length; i += 1) {
     const block = dataBlocks[i];
     if (block !== undefined) {
-      ecBlocks.push(rsEncode(block, v.ec));
+      ecBlocks.push(rsDivide(block, gen));
     }
   }
   const final: number[] = [];
@@ -282,8 +274,7 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
       }
     }
   }
-  const maxEc = v.ec;
-  for (let i = 0; i < maxEc; i += 1) {
+  for (let i = 0; i < v.ec; i += 1) {
     for (let b = 0; b < ecBlocks.length; b += 1) {
       const block = ecBlocks[b];
       const cw = block === undefined ? undefined : block[i];
@@ -321,6 +312,20 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
     }
   }
   function placeFinder(r0: number, c0: number): void {
+    // Dark ring + core strictly INSIDE the 7x7 finder; the surrounding
+    // one-module separator is reserved LIGHT (painting it dark breaks
+    // detection — Greptile PR #75).
+    for (let r = 0; r < 7; r += 1) {
+      for (let c = 0; c < 7; c += 1) {
+        const rr = r0 + r;
+        const cc = c0 + c;
+        const inRing = r === 0 || r === 6 || c === 0 || c === 6;
+        const inCore = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+        markReserved(rr, cc);
+        setModule(rr, cc, inRing || inCore);
+      }
+    }
+    // Separator: one light module around the finder.
     for (let r = -1; r <= 7; r += 1) {
       for (let c = -1; c <= 7; c += 1) {
         const rr = r0 + r;
@@ -328,10 +333,10 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
         if (rr < 0 || rr >= size || cc < 0 || cc >= size) {
           continue;
         }
-        const inRing = r === 0 || r === 6 || c === 0 || c === 6;
-        const inCore = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-        markReserved(rr, cc);
-        setModule(rr, cc, inRing || inCore);
+        if (r === -1 || r === 7 || c === -1 || c === 7) {
+          markReserved(rr, cc);
+          setModule(rr, cc, false);
+        }
       }
     }
   }
@@ -342,7 +347,8 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
       for (let c = 0; c < 5; c += 1) {
         const rr = r0 + r;
         const cc = c0 + c;
-        const dark = r === 0 || r === 4 || c === 0 || c === 4 || (r === 2 && c === 2);
+        const dark =
+          r === 0 || r === 4 || c === 0 || c === 4 || (r === 2 && c === 2);
         markReserved(rr, cc);
         setModule(rr, cc, dark);
       }
@@ -441,26 +447,36 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
     upward = !upward;
   }
 
-  // --- 5. Format info (ECC L + mask 0): BCH(15,5) then XOR 0x5412.
+  // --- 5. Format info (ECC L + mask 0 = the known constant 0x77C4):
+  // TWO complete 15-bit copies at EXPLICIT coordinates (ISO 18004 §7.9).
+  // The previous bit-indexed loop left both copies incomplete (Greptile
+  // PR #75). formatBits[i] = bit i of the 15-bit format word (bit 0 first).
   const formatBits = bchFormatInfo(EC_L, 0);
+  // Copy 1 (around the top-left finder):
   for (let i = 0; i <= 5; i += 1) {
     const bit = ((formatBits >> i) & 1) === 1;
-    setModule(8, i, bit);
-    setModule(size - 1 - i, 8, bit);
+    setModule(8, i, bit); // bits 0-5: row 8, cols 0-5
+    setModule(i, 8, bit); // mirrored: bits 0-5: col 8, rows 0-5
   }
-  for (let i = 6; i <= 7; i += 1) {
+  setModule(8, 7, ((formatBits >> 6) & 1) === 1); // bit 6: (8,7)
+  setModule(8, 8, ((formatBits >> 7) & 1) === 1); // bit 7: (8,8)
+  setModule(7, 8, ((formatBits >> 8) & 1) === 1); // bit 8: (7,8)
+  for (let i = 9; i <= 14; i += 1) {
     const bit = ((formatBits >> i) & 1) === 1;
-    setModule(8, i - 1, bit);
-    setModule(8 - (size - 1 - (14 - i)) + (size - 15), 8, bit);
+    setModule(14 - i, 8, bit); // bits 9-14: col 8, rows 5-0
   }
-  // The second format copy straddles the timing line (ISO 18004 §7.9).
-  for (let i = 8; i < 15; i += 1) {
+  // Copy 2 (top-right column + bottom-left row):
+  for (let i = 0; i <= 7; i += 1) {
     const bit = ((formatBits >> i) & 1) === 1;
-    setModule(size - 15 + (i - 8), 8, bit);
+    setModule(size - 1 - i, 8, bit); // bits 0-7: col 8, rows size-1..size-8
   }
-  setModule(7, 8, ((formatBits >> 6) & 1) === 1);
-  setModule(8, 7, ((formatBits >> 7) & 1) === 1);
-  setModule(8, size - 8, ((formatBits >> 8) & 1) === 1);
+  for (let i = 8; i <= 14; i += 1) {
+    const bit = ((formatBits >> i) & 1) === 1;
+    setModule(8, size - 15 + i, bit); // bits 8-14: row 8, cols size-7..size-1
+  }
+  // The dark module (size-8, 8) sits between the two copy-2 halves and was
+  // already set — re-assert it so the format loop cannot overwrite it.
+  setModule(size - 8, 8, true);
 
   return {
     size: size,

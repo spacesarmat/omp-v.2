@@ -4,7 +4,7 @@
 // timing, quiet zone, size/version floor) and the known-vector from the
 // spec's spike gate. Chromium 53 baseline: no async/await, no spread.
 import { describe, expect, it } from 'vitest';
-import { createQrMatrix } from './qr';
+import { createQrMatrix, rsGenerator, rsDivide } from './qr';
 
 describe('createQrMatrix', () => {
   it('HELLO WORLD: size 21, finder patterns in three corners', () => {
@@ -18,6 +18,11 @@ describe('createQrMatrix', () => {
     expect(qr.get(6, 0)).toBe(true);
     expect(qr.get(1, 1)).toBe(false);
     expect(qr.get(3, 3)).toBe(true);
+    // Separator: one LIGHT module around the finder (dark there breaks
+    // detection — Greptile PR #75).
+    expect(qr.get(7, 0)).toBe(false);
+    expect(qr.get(0, 7)).toBe(false);
+    expect(qr.get(7, 7)).toBe(false);
     // Top-right and bottom-left finders.
     expect(qr.get(0, 20)).toBe(true);
     expect(qr.get(20, 0)).toBe(true);
@@ -65,6 +70,32 @@ describe('createQrMatrix', () => {
   it('encodes digits and URLs (the pairing qrPayload shape)', () => {
     const qr = createQrMatrix('omp://pair?v=1&id=0123456789abcdef&code=123456&api=http://192.168.1.121:8080');
     expect(qr.size).toBeGreaterThan(21);
+    expect(qr.get(0, 0)).toBe(true);
+  });
+
+  it('RS: generator leads with 1 and the codeword divides to zero', () => {
+    // Greptile PR #75: the previous generator built [0,1,...] (zero leading
+    // coefficient), corrupting every EC codeword. Pin the generators and
+    // the divisibility property.
+    for (let n = 1; n <= 7; n += 1) {
+      expect(rsGenerator(n)[0]).toBe(1);
+    }
+    // Round-trip: appending the EC to the data must divide to an all-zero
+    // remainder.
+    const data = [0x40, 0xd2, 0x75, 0x10, 0x88, 0x99];
+    const gen10 = rsGenerator(10);
+    const rem = rsDivide(data, gen10);
+    const codeword = data.concat(rem);
+    const check = rsDivide(codeword, gen10);
+    expect(check.every((v) => v === 0)).toBe(true);
+  });
+
+  it('v10-L uses the correct block structure (271 payload bytes fit)', () => {
+    // Greptile PR #75: [68,68,90,90] was wrong (316 data codewords vs the
+    // real 274) — a 271-byte payload (the v10-L byte capacity) truncated.
+    const payload = 'A'.repeat(271);
+    const qr = createQrMatrix(payload);
+    expect(qr.size).toBe(21 + 4 * 9); // version 10 -> 57
     expect(qr.get(0, 0)).toBe(true);
   });
 });
