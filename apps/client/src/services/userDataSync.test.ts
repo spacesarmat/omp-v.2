@@ -55,6 +55,9 @@ interface StoreSeamOptions {
   /** Deferred release: the fake returns this promise; the test resolves it
    *  to verify startup WAITS for the sweep before creating the engine. */
   releaseDeviceHoldsDeferred?: { promise: Promise<number>; resolve: (v: number) => void };
+  /** Queue of deferred releases: each call shifts the next one, for tests
+   *  that interleave two startups (account A and B). */
+  releaseDeviceHoldsQueue?: Array<{ promise: Promise<number>; resolve: (v: number) => void }>;
 }
 
 function makeStoreSeam(events: EventLog, options?: StoreSeamOptions): {
@@ -117,6 +120,16 @@ function makeStoreSeam(events: EventLog, options?: StoreSeamOptions): {
       ) {
         return options.releaseDeviceHoldsDeferred.promise;
       }
+      if (
+        options !== undefined &&
+        options.releaseDeviceHoldsQueue !== undefined &&
+        options.releaseDeviceHoldsQueue.length > 0
+      ) {
+        const entry = options.releaseDeviceHoldsQueue.shift();
+        return entry !== undefined
+          ? entry.promise
+          : Promise.resolve(0);
+      }
       return Promise.resolve(0);
     },
   };
@@ -166,6 +179,9 @@ function makeEngineSeam(events: EventLog): {
 interface ServicesOptions {
   accountId?: string;
   registrationError?: Error;
+  /** Mutable registration-error holder: getRegistrationError reads this, so
+   *  a test can fail the registration only for the SECOND account. */
+  registrationErrorHolder?: { err: Error | null };
   /** DEFERRED registration gate: waitForLoginRegistration() returns this
    *  promise; resolve it to release the gate (race regression tests). */
   registration?: Promise<void>;
@@ -185,8 +201,15 @@ function makeServices(options?: ServicesOptions): BackendServices {
       : { accountId: accountId };
   const registration =
     options !== undefined ? options.registration : undefined;
-  const registrationError =
-    options !== undefined ? options.registrationError : undefined;
+  const registrationErrorHolder =
+    options !== undefined && options.registrationErrorHolder !== undefined
+      ? options.registrationErrorHolder
+      : {
+          err:
+            options !== undefined && options.registrationError !== undefined
+              ? options.registrationError
+              : null,
+        };
   const services = {
     session: {
       get(): { token: string; accountId: string } | null {
@@ -203,7 +226,7 @@ function makeServices(options?: ServicesOptions): BackendServices {
       return registration !== undefined ? registration : Promise.resolve();
     },
     getRegistrationError(): Error | null {
-      return registrationError !== undefined ? registrationError : null;
+      return registrationErrorHolder.err;
     },
   };
   return services as unknown as BackendServices;
@@ -218,6 +241,10 @@ interface SeamsOptions {
   /** DEFERRED gate parked INSIDE openStore (after init, before the seam is
    *  handed over): resolve to let the open complete (race regression). */
   openStoreGate?: Promise<void>;
+  /** openStore returns a DISTINCT wrapper seam per call (real UserDataStore
+   *  instances are per-open): needed by tests whose ownership guard compares
+   *  pendingStore identity across two interleaved startups. */
+  distinctStores?: boolean;
 }
 
 function makeSeams(events: EventLog, options: SeamsOptions): {
@@ -238,7 +265,31 @@ function makeSeams(events: EventLog, options: SeamsOptions): {
       // Mirrors the production default: openStore owns store.init().
       const opened = options.store.seam
         .init(accountId)
-        .then(() => options.store.seam);
+        .then((): StoreSeam => {
+          if (options.distinctStores !== true) {
+            return options.store.seam;
+          }
+          // Distinct wrapper per open: identity distinguishes interleaved
+          // startups; every method delegates to the shared fake.
+          const shared = options.store.seam;
+          return {
+            init(): Promise<void> {
+              return Promise.resolve();
+            },
+            close(): void {
+              shared.close();
+            },
+            countOutbox(): Promise<number> {
+              return shared.countOutbox();
+            },
+            exportAll(): Promise<ExportBundle> {
+              return shared.exportAll();
+            },
+            releaseDeviceHolds(): Promise<number> {
+              return shared.releaseDeviceHolds();
+            },
+          };
+        });
       if (options.openStoreGate !== undefined) {
         return options.openStoreGate.then(() => opened);
       }
@@ -430,6 +481,178 @@ describe('createUserDataSync', () => {
       // behavior, outside this batch's scope.)
       expect(store.calls.releaseDeviceHoldsCount).toBe(2);
       expect(sync.getSyncError()).toBe(null);
+    });
+  });
+
+  it('a failed registration for account B still clears the stale syncError', () => {
+    // CodeRabbit PR #73 round 2: the stale-error clear must happen BEFORE
+    // the registration-error early return — account B with a 409 must not
+    // see account A's release failure.
+    const events: string[] = [];
+    const engine = makeEngineSeam(events);
+    const holder = { accountId: 'acc-1' };
+    const regHolder = { err: null as Error | null };
+    const store = makeStoreSeam(events, {
+      releaseDeviceHoldsError: new Error('release failed'),
+    });
+    const seams = makeSeams(events, { store: store, engine: engine });
+    const sync = createUserDataSync({
+      services: makeServices({
+        accountHolder: holder,
+        registrationErrorHolder: regHolder,
+      }),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start');
+    return tick().then(() => {
+      expect(sync.getSyncError()).not.toBe(null);
+      // Account B signs in and its registration FAILS: the stale error was
+      // already cleared at the session checkpoint (before the early return),
+      // and the registration error itself is backend-owned.
+      holder.accountId = 'acc-2';
+      regHolder.err = new Error('device_account_conflict');
+      sync.start('account-login');
+      return tick();
+    }).then(() => {
+      expect(sync.getSyncError()).toBe(null);
+      // B's sync is deferred until re-pairing: no NEW engine was created
+      // (the one running engine is account A's fail-safe startup, which
+      // continued past the release failure by design).
+      expect(seams.createEngineCalls).toHaveLength(1);
+      expect(engine.calls.startCount).toBe(1);
+    });
+  });
+
+  it('startup ownership handoff clears the pending markers (no false unpushed)', () => {
+    // Greptile PR #73: after a successful publish the pendingStore marker
+    // must be cleared — otherwise a LATER logout (after a 'cleared' logout
+    // deleted the DB and a registration-failed re-login) would see the
+    // stale closed store and report a false 'unpushed'.
+    const events: string[] = [];
+    const engine = makeEngineSeam(events);
+    const holder = { accountId: 'acc-1' };
+    const gate: { promise: Promise<number>; resolve: (v: number) => void } = (() => {
+      let resolveHandle: (v: number) => void = () => undefined;
+      const promise = new Promise<number>((resolve) => {
+        resolveHandle = resolve;
+      });
+      return { promise: promise, resolve: (v: number) => resolveHandle(v) };
+    })();
+    const store = makeStoreSeam(events, {
+      releaseDeviceHoldsDeferred: {
+        promise: gate.promise,
+        resolve: gate.resolve,
+      },
+    });
+    const seams = makeSeams(events, { store: store, engine: engine });
+    const sync = createUserDataSync({
+      services: makeServices({ accountHolder: holder }),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start');
+    return tick().then(() => {
+      gate.resolve(1);
+      return tick();
+    }).then(() => {
+      // Published: engine started for acc-1.
+      expect(engine.calls.startCount).toBe(1);
+      // Clean logout: empty outbox -> drained -> DB deleted -> 'cleared'.
+      return sync.handleLogout().then((outcome) => {
+        expect(outcome).toEqual({ state: 'cleared' });
+        return null;
+      });
+    }).then(() => {
+      // Registration for the next sign-in FAILS (pending re-pairing): the
+      // start never opens a store, and the logout must be 'cleared' (no
+      // stale pending marker).
+      holder.accountId = 'acc-2';
+      const regHolder = { err: new Error('device_account_conflict') as Error | null };
+      const sync2 = createUserDataSync({
+        services: makeServices({
+          accountHolder: holder,
+          registrationErrorHolder: regHolder,
+        }),
+        factory,
+        seams: makeSeams(events, {
+          store: makeStoreSeam(events),
+          engine: makeEngineSeam(events),
+        }).seams,
+      });
+      sync2.start('account-login');
+      return tick().then(() => {
+        return sync2.handleLogout().then((outcome) => {
+          expect(outcome).toEqual({ state: 'cleared' });
+        });
+      });
+    });
+  });
+
+  it('a stale sweep does not hide a newer startup pending store', () => {
+    // Greptile PR #73: A's superseded continuation must clear the shared
+    // pendingStore ONLY if it still points at A's store — otherwise it
+    // would hide B's pending store and B's logout would report 'cleared'
+    // while B's sweep is still in flight.
+    const events: string[] = [];
+    const engine = makeEngineSeam(events);
+    const holder = { accountId: 'acc-1' };
+    const gateA: { promise: Promise<number>; resolve: (v: number) => void } = (() => {
+      let resolveHandle: (v: number) => void = () => undefined;
+      const promise = new Promise<number>((resolve) => {
+        resolveHandle = resolve;
+      });
+      return { promise: promise, resolve: (v: number) => resolveHandle(v) };
+    })();
+    const gateB: { promise: Promise<number>; resolve: (v: number) => void } = (() => {
+      let resolveHandle: (v: number) => void = () => undefined;
+      const promise = new Promise<number>((resolve) => {
+        resolveHandle = resolve;
+      });
+      return { promise: promise, resolve: (v: number) => resolveHandle(v) };
+    })();
+    const store = makeStoreSeam(events, {
+      releaseDeviceHoldsQueue: [gateA, gateB],
+    });
+    const seams = makeSeams(events, {
+      store: store,
+      engine: engine,
+      distinctStores: true,
+    });
+    const sync = createUserDataSync({
+      services: makeServices({ accountHolder: holder }),
+      factory,
+      seams: seams.seams,
+    });
+    // A starts; its sweep parks at gateA.
+    sync.start('app-start');
+    return tick().then(() => {
+      // Logout during A's sweep: unpushed (pending store), generation bumps.
+      return sync.handleLogout().then((outcome) => {
+        expect(outcome).toEqual({ state: 'unpushed', exportAvailable: false });
+        // B signs in and starts: its sweep parks at gateB and now owns the
+        // shared pendingStore.
+        holder.accountId = 'acc-2';
+        sync.start('account-login');
+        return tick();
+      }).then(() => {
+        expect(store.calls.releaseDeviceHoldsCount).toBe(2);
+        // A's stale sweep resolves: its continuation must drop A's store
+        // WITHOUT clearing B's pendingStore.
+        gateA.resolve(1);
+        return tick();
+      }).then(() => {
+        // Logout during B's sweep: still 'unpushed' (B's data pending).
+        console.log('DEBUG events:', JSON.stringify(events));
+        console.log('DEBUG relCount:', store.calls.releaseDeviceHoldsCount);
+        return sync.handleLogout().then((outcome) => {
+          console.log('DEBUG outcome:', JSON.stringify(outcome));
+          expect(outcome).toEqual({ state: 'unpushed', exportAvailable: false });
+          // Clean up: resolve B's sweep.
+          gateB.resolve(1);
+          return tick();
+        });
+      });
     });
   });
 

@@ -240,19 +240,21 @@ export function createUserDataSync(
           pendingAccountId = null;
           return;
         }
+        // A fresh start for THIS account supersedes any recorded error from
+        // a previous account/session (CodeRabbit PR #73): clear it BEFORE
+        // any early return — including the registration-error one, so
+        // account B with a failed registration does not see account A's
+        // failure — and before this chain runs, so its own failures
+        // re-record it for the current account only.
+        if (generation === startGeneration) {
+          syncError = null;
+        }
         if (services.getRegistrationError() !== null) {
           // Registration error (incl. 409) is owned by backend services;
           // no sync, retry on the next start/login. Not a service error.
           startInFlight = false;
           pendingAccountId = null;
           return;
-        }
-        // A successful gate + fresh start supersedes any recorded error from
-        // a previous account/session (CodeRabbit PR #73): clear it BEFORE
-        // this chain runs so its own failures re-record it for the current
-        // account only.
-        if (generation === startGeneration) {
-          syncError = null;
         }
         // Leftover store from an unpushed logout: break the old connections
         // before opening again (design §6.1 step 4).
@@ -307,10 +309,15 @@ export function createUserDataSync(
               })
               .then((): void => {
                 // Checkpoint: superseded during the sweep — drop the opened
-                // store, do NOT publish anything.
+                // store, do NOT publish anything. Ownership-guarded: a NEWER
+                // startup may already own the shared pendingStore reference
+                // (Greptile PR #73) — clear it only if it still points at
+                // THIS startup's store.
                 if (generation !== startGeneration) {
                   opened.close();
-                  pendingStore = undefined;
+                  if (pendingStore === opened) {
+                    pendingStore = undefined;
+                  }
                   return;
                 }
                 let engine: EngineSeam;
@@ -327,6 +334,12 @@ export function createUserDataSync(
                 pendingEngine = engine;
                 storeRef = opened;
                 engineRef = engine;
+                // Ownership handoff: the store is published; the pending
+                // markers must not outlive it (a later logout with an empty
+                // outbox would otherwise see the closed store and report a
+                // false 'unpushed' — Greptile PR #73).
+                pendingStore = undefined;
+                pendingEngine = undefined;
                 startedAccountId = accountId;
                 startInFlight = false;
                 engine.start();
