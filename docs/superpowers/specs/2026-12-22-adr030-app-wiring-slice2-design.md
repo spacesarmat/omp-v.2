@@ -448,8 +448,12 @@ push требует авторизации):
   операции < 2^53, побайтовое извлечение без склейки); реализация только
   после одобрения дизайна;
 - **deleteUserDataDatabase blocked**: app закрывает соединение до удаления;
-  blocked → typed error → fail-safe (logout продолжается, БД остаётся —
-  conservative);
+  blocked → typed error → fail-safe (logout продолжается). Queued delete НЕ
+  отменяется: он стирает БД, когда блокирующие соединения закроются (spec
+  §5.3), а same-name open ждёт в connection queue за ним (spec §2.8.2) —
+  retention НЕ гарантируется; стор не переоткрывается, исход
+  `{ state: 'unpushed', exportAvailable: false }` (экспорт не предлагается);
+  кросс-табная координация writers/deletion — follow-up;
 - **Финальный push на logout может быть долгим** (большой outbox): busy-
   статус в UI; каждый запрос ограничен XHR-таймаутом 15 s; ограничение
   общего времени/объёма — follow-up;

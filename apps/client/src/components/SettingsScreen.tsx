@@ -118,6 +118,11 @@ export function SettingsScreen(props: SettingsScreenProps) {
     }
     props.formFocus.setLocked(true);
     props.formFocus.engage(0);
+    // DOM focus follows the d-pad ring (CodeRabbit PR #69 round 6): the
+    // overlay is a modal dialog, so keyboard focus must start inside it.
+    if (exportCloseRef.current !== null) {
+      exportCloseRef.current.focus();
+    }
     return () => {
       props.formFocus.setLocked(false);
       props.formFocus.reset();
@@ -192,6 +197,16 @@ export function SettingsScreen(props: SettingsScreenProps) {
       if (event.key === 'Escape') {
         event.preventDefault();
         closeExportOverlay();
+        return;
+      }
+      if (event.key === 'Tab') {
+        // Native focus containment (CodeRabbit PR #69 round 6): the
+        // overlay's only focusable control is Close — keep Tab focus inside
+        // the dialog instead of reaching covered Settings controls.
+        event.preventDefault();
+        if (exportCloseRef.current !== null) {
+          exportCloseRef.current.focus();
+        }
         return;
       }
       if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
@@ -412,9 +427,19 @@ export function SettingsScreen(props: SettingsScreenProps) {
               </span>
             </div>
           ) : null}
-          {/* tv/mobile overlay: read-only backup view; close proceeds logout. */}
+          {/* tv/mobile overlay: read-only backup view; close proceeds logout.
+              Dialog semantics + DOM focus (CodeRabbit PR #69 round 6): named
+              modal dialog; DOM focus moves to Close on open (engage() only
+              sets the d-pad ring) and native Tab focus is contained while it
+              is open — the d-pad lock and explicit remote scrolling stay. */}
           {exportState !== null ? (
-            <div class="omp-settings__overlay" ref={overlayRef}>
+            <div
+              class="omp-settings__overlay"
+              ref={overlayRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label={props.translate('settings.account.exportDialog')}
+            >
               <span class="omp-settings__text">
                 {exportState.summary !== null
                   ? props.translate('settings.account.exportSummary')
