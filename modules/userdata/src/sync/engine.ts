@@ -189,6 +189,17 @@ export class SyncEngine {
     }
   }
 
+  /**
+   * Resolves when no sync round is in flight. Call AFTER stop() so no new
+   * round can start (logout drain contract, design v2 section 6.2). Rounds
+   * never reject (the engine's failure rule), so this never rejects either;
+   * the in-flight promise is captured at call time.
+   */
+  awaitIdle(): Promise<void> {
+    const f = this.#inFlight;
+    return f === undefined ? Promise.resolve() : f.then(() => undefined);
+  }
+
   async #run(reason: SyncTriggerReason): Promise<SyncResult> {
     const startedAt = this.#now();
     let push: PushOutcome | null = null;

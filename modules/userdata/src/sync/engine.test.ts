@@ -320,4 +320,79 @@ describe('SyncEngine (task 3.4: triggers)', () => {
       expect(seen).toBeUndefined();
     });
   });
+
+  // Task 6 (ADR-030 slice 2): the logout-drain primitive. Contract: resolves
+  // when no sync round is in flight; call AFTER stop() (stop guarantees no
+  // new round starts); never rejects (rounds never reject).
+  describe('SyncEngine.awaitIdle (task 6: logout drain)', () => {
+    it('resolves immediately when no round was ever started', async () => {
+      await fresh();
+      const engine = createEngine();
+
+      await engine.awaitIdle(); // nothing in flight: immediate resolve
+
+      expect(server.pullCalls).toBe(0);
+    });
+
+    it('waits for an in-flight round; resolves once it settles', async () => {
+      await fresh();
+      await store.enqueue({
+        entity: 'watchlist',
+        entityKey: watchlistKey('p1', 1),
+        fields: watchlistRow('p1', 1, 10),
+      });
+      // Manual deferred gate parks the round inside the push transport, so
+      // the non-resolution check is deterministic (no real sleeps).
+      let releasePush: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        releasePush = resolve;
+      });
+      let pushCalls = 0;
+      const gatingApi: SyncApi = {
+        async push(req) {
+          pushCalls += 1;
+          await gate; // parked until the test releases it
+          return server.push(req);
+        },
+        pull: (cursor, limit, generation) => server.pull(cursor, limit, generation),
+        bootstrap: () => server.bootstrap(),
+      };
+      const engine = createEngine(gatingApi);
+
+      const round = engine.syncOnce('manual');
+      const idle = engine.awaitIdle();
+      let idleResolved = false;
+      void idle.then(() => {
+        idleResolved = true;
+      });
+
+      // The round is parked at the gated push: awaitIdle must NOT resolve yet.
+      await vi.waitFor(() => {
+        expect(pushCalls).toBe(1);
+      });
+      expect(idleResolved).toBe(false);
+
+      releasePush();
+      const result = await round;
+      expect(result.ok).toBe(true);
+      await idle; // resolves once the in-flight round settles
+      expect(idleResolved).toBe(true);
+    });
+
+    it('after stop(): waits for the in-flight round, then resolves; no new rounds start', async () => {
+      await fresh();
+      const engine = createEngine(undefined, { intervalMs: 1_000_000 });
+      engine.start();
+
+      const round = engine.syncOnce('manual');
+      engine.stop(); // logout flow: stop first, then drain
+      const idle = engine.awaitIdle(); // in flight: must wait for the round
+
+      await round;
+      await idle; // resolves once the in-flight round settles
+
+      // stop() guarantees no new round starts: the counter stays put.
+      expect(server.pullCalls).toBe(1);
+    });
+  });
 });
