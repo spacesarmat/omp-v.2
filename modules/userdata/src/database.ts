@@ -151,11 +151,13 @@ export async function openUserDataDatabase(
  * computes it via `userDataDatabaseName(accountId)`). The deletion runs
  * through the platform's global IDBFactory (`globalThis.indexedDB`, the
  * same instance apps pass to `openUserDataDatabase`). Call AFTER all
- * connections to the database are closed (store.close()): a blocked
- * delete means another connection is still open, and the promise rejects
- * with OPEN_FAILED — the database stays in place and the caller surfaces
- * the error (design v2 section 10). Deleting a database that does not
- * exist succeeds (idempotent).
+ * connections to the database are closed (store.close()). Per the
+ * IndexedDB spec, a blocked delete is NOT cancelled: the request stays
+ * QUEUED and completes once the blocking connections close, while the
+ * promise rejects with OPEN_FAILED. Callers MUST treat blocked
+ * conservatively (keep the data / offer a backup export) — never assume
+ * "the database stays in place" nor success (design v2 section 10).
+ * Deleting a database that does not exist succeeds (idempotent).
  */
 export function deleteUserDataDatabase(name: string): Promise<void> {
   return new Promise<void>((resolve, reject) => {

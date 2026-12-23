@@ -22,6 +22,16 @@ function tick(): Promise<void> {
   });
 }
 
+// A deferred promise with an exported resolve handle: parks a seam call
+// until the test releases it (race regression tests).
+function deferred(): { promise: Promise<void>; resolve(): void } {
+  let resolveHandle: () => void = () => undefined;
+  const promise = new Promise<void>((resolve) => {
+    resolveHandle = resolve;
+  });
+  return { promise: promise, resolve: () => resolveHandle() };
+}
+
 // A stand-in IDBFactory: the fake openStore seam never touches it, it is
 // only recorded/passed through.
 const factory = {} as IDBFactory;
@@ -129,6 +139,12 @@ function makeEngineSeam(events: EventLog): {
 interface ServicesOptions {
   accountId?: string;
   registrationError?: Error;
+  /** DEFERRED registration gate: waitForLoginRegistration() returns this
+   *  promise; resolve it to release the gate (race regression tests). */
+  registration?: Promise<void>;
+  /** Account-id holder: the session getter reads this, so a test can switch
+   *  accounts mid-flight (mutate holder.accountId). */
+  accountHolder?: { accountId: string };
 }
 
 function makeServices(options?: ServicesOptions): BackendServices {
@@ -136,12 +152,18 @@ function makeServices(options?: ServicesOptions): BackendServices {
     options !== undefined && options.accountId !== undefined
       ? options.accountId
       : 'acc-1';
+  const accountHolder =
+    options !== undefined && options.accountHolder !== undefined
+      ? options.accountHolder
+      : { accountId: accountId };
+  const registration =
+    options !== undefined ? options.registration : undefined;
   const registrationError =
     options !== undefined ? options.registrationError : undefined;
   const services = {
     session: {
       get(): { token: string; accountId: string } | null {
-        return { token: 't', accountId: accountId };
+        return { token: 't', accountId: accountHolder.accountId };
       },
     },
     transport: {},
@@ -151,7 +173,7 @@ function makeServices(options?: ServicesOptions): BackendServices {
       },
     },
     waitForLoginRegistration(): Promise<void> {
-      return Promise.resolve();
+      return registration !== undefined ? registration : Promise.resolve();
     },
     getRegistrationError(): Error | null {
       return registrationError !== undefined ? registrationError : null;
@@ -166,6 +188,9 @@ interface SeamsOptions {
   openStoreError?: Error;
   createEngineError?: Error;
   deleteError?: Error;
+  /** DEFERRED gate parked INSIDE openStore (after init, before the seam is
+   *  handed over): resolve to let the open complete (race regression). */
+  openStoreGate?: Promise<void>;
 }
 
 function makeSeams(events: EventLog, options: SeamsOptions): {
@@ -184,7 +209,13 @@ function makeSeams(events: EventLog, options: SeamsOptions): {
         return Promise.reject(options.openStoreError);
       }
       // Mirrors the production default: openStore owns store.init().
-      return options.store.seam.init(accountId).then(() => options.store.seam);
+      const opened = options.store.seam
+        .init(accountId)
+        .then(() => options.store.seam);
+      if (options.openStoreGate !== undefined) {
+        return options.openStoreGate.then(() => opened);
+      }
+      return opened;
     },
     createEngine(
       store: StoreSeam,
@@ -365,13 +396,14 @@ describe('createUserDataSync', () => {
     });
   });
 
-  it('countOutbox failure yields conservative unpushed without a count', () => {
+  it('countOutbox failure yields conservative unpushed without a count, and re-login restores sync', () => {
     const events: string[] = [];
+    const engine = makeEngineSeam(events);
     const seams = makeSeams(events, {
       store: makeStoreSeam(events, {
         countOutboxError: new Error('idb read failed'),
       }),
-      engine: makeEngineSeam(events),
+      engine: engine,
     });
     const sync = createUserDataSync({
       services: makeServices(),
@@ -385,13 +417,24 @@ describe('createUserDataSync', () => {
         expect(outcome.state).toBe('unpushed');
         expect('count' in outcome).toBe(false);
         expect(sync.getSyncError()).not.toBe(null);
+        // Greptile PR #69 (Fix B): the drain failure must not strand the
+        // engine — a same-account re-login restarts sync (the engine state
+        // is reset, so the already-started check no longer early-returns).
+        sync.start('account-login');
+        return tick();
+      })
+      .then(() => {
+        expect(seams.openStoreCalls).toHaveLength(2);
+        expect(engine.calls.startCount).toBeGreaterThanOrEqual(1);
+        expect(engine.calls.syncReasons).toContain('account-login');
       });
   });
 
-  it('a blocked delete still clears the logout and records the error', () => {
+  it('a blocked delete yields conservative unpushed and reopens the store for backup', () => {
     const events: string[] = [];
+    const store = makeStoreSeam(events);
     const seams = makeSeams(events, {
-      store: makeStoreSeam(events),
+      store: store,
       engine: makeEngineSeam(events),
       deleteError: new Error('delete blocked'),
     });
@@ -404,8 +447,112 @@ describe('createUserDataSync', () => {
     return tick()
       .then(() => sync.handleLogout())
       .then((outcome) => {
-        expect(outcome).toEqual({ state: 'cleared' });
+        // Greptile PR #69 (Fix C): a blocked delete is QUEUED per the
+        // IndexedDB spec (not cancelled) — the outcome must be conservative:
+        // keep data ('unpushed'), record the error, and reopen a store so
+        // the backup can be saved before any queued delete wipes the DB.
+        expect(outcome).toEqual({ state: 'unpushed' });
         expect(sync.getSyncError()).not.toBe(null);
+        expect(seams.deleteCalls).toEqual(['omp-userdata-acc-1']);
+        expect(seams.openStoreCalls).toHaveLength(2);
+        // Reopen happened: exportBackup works afterwards.
+        return sync.exportBackup();
+      })
+      .then((json) => {
+        expect(typeof json).toBe('string');
+        expect(store.calls.exportAllCount).toBe(1);
+      });
+  });
+
+  it('logout during the registration-gate wait invalidates the pending start', () => {
+    const events: string[] = [];
+    const gate = deferred();
+    const engine = makeEngineSeam(events);
+    const seams = makeSeams(events, {
+      store: makeStoreSeam(events),
+      engine: engine,
+    });
+    const sync = createUserDataSync({
+      services: makeServices({ registration: gate.promise }),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start'); // chain parks at the gate
+    // Logout lands while the chain waits: fast path (no engine yet) ->
+    // cleared; then the gate resolves and the stale chain must abort at
+    // its generation checkpoint (Greptile PR #69 finding).
+    return sync.handleLogout().then((outcome) => {
+      expect(outcome).toEqual({ state: 'cleared' });
+      gate.resolve();
+      return tick();
+    }).then(() => {
+      expect(seams.openStoreCalls).toHaveLength(0);
+      expect(engine.calls.startCount).toBe(0);
+      expect(sync.getSyncError()).toBe(null);
+    });
+  });
+
+  it('account switch during the gate wait is not dropped and pairs with the new account', () => {
+    const events: string[] = [];
+    const gate = deferred();
+    const holder = { accountId: 'A' };
+    const engine = makeEngineSeam(events);
+    const seams = makeSeams(events, {
+      store: makeStoreSeam(events),
+      engine: engine,
+    });
+    const sync = createUserDataSync({
+      services: makeServices({
+        registration: gate.promise,
+        accountHolder: holder,
+      }),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start'); // chain A in flight at the gate
+    holder.accountId = 'B';
+    sync.start('account-login'); // switch: NOT dropped (generation bump)
+    gate.resolve();
+    return tick().then(() => {
+      // Only B's store opens; no engine for A; the sync carries the new
+      // login reason (Greptile PR #69 finding).
+      expect(seams.openStoreCalls.map((call) => call.accountId)).toEqual(['B']);
+      expect(engine.calls.startCount).toBe(1);
+      expect(engine.calls.syncReasons).toContain('account-login');
+      expect(sync.getSyncError()).toBe(null);
+    });
+  });
+
+  it('logout during openStore drops the opened store without assigning it', () => {
+    const events: string[] = [];
+    const openGate = deferred();
+    const store = makeStoreSeam(events);
+    const engine = makeEngineSeam(events);
+    const seams = makeSeams(events, {
+      store: store,
+      engine: engine,
+      openStoreGate: openGate.promise,
+    });
+    const sync = createUserDataSync({
+      services: makeServices(),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start');
+    return tick() // chain reaches openStore and parks at the gate
+      .then(() => sync.handleLogout())
+      .then((outcome) => {
+        expect(outcome).toEqual({ state: 'cleared' }); // fast path: no engine yet
+        openGate.resolve();
+        return tick();
+      })
+      .then(() => {
+        // Superseded mid-open: the opened store is closed, NOT assigned;
+        // no engine is created/started (Greptile PR #69 finding).
+        expect(store.calls.closeCount).toBeGreaterThanOrEqual(1);
+        expect(engine.calls.startCount).toBe(0);
+        expect(events.indexOf('engine:create')).toBe(-1);
+        expect(sync.getSyncError()).toBe(null);
       });
   });
 

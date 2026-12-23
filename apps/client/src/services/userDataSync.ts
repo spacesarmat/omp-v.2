@@ -4,7 +4,10 @@
 // the logout drain: stop -> await idle -> best-effort final push -> count
 // outbox -> clear the database (empty) or keep it for backup export
 // (unpushed). Fail-safe: start/logout errors are recorded in getSyncError()
-// and never block login/logout.
+// and never block login/logout. start()/handleLogout() use a generation
+// counter: logout (or an account switch) invalidates any pending start
+// chain at its checkpoints, so it can never reopen a just-cleared DB or
+// pair stores with the wrong account (Greptile PR #69).
 // Chromium 53 baseline: no async/await, no optional chaining, no nullish
 // coalescing, no object spread — explicit .then/.catch chains only
 // (repo rule + backend.ts precedent).
@@ -163,20 +166,27 @@ export function createUserDataSync(
   let engineRef: EngineSeam | undefined;
   let startedAccountId: string | null = null;
   let startInFlight = false;
+  let pendingAccountId: string | null = null;
+  let startGeneration = 0;
   let syncError: Error | null = null;
 
   function resetEngineState(): void {
     startedAccountId = null;
     engineRef = undefined;
     startInFlight = false;
+    pendingAccountId = null;
   }
 
   function start(reason: SyncTriggerReason): void {
-    // R3: the in-flight guard is set SYNCHRONOUSLY here, before any
-    // await/then; a concurrent start() coalesces onto this one (no-op).
-    if (startInFlight) {
-      return;
-    }
+    // R3 + generation (Greptile PR #69): everything up to the first await
+    // is synchronous. The session is re-read FIRST: a start() after logout
+    // finds no session and no-ops. An in-flight chain for the SAME account
+    // coalesces (no-op). An account switch while a chain is in flight bumps
+    // startGeneration: the stale chain aborts at its checkpoints WITHOUT
+    // touching the shared flags, and the new call takes ownership. Logout
+    // bumps startGeneration too, so a chain parked at the gate can never
+    // reopen a just-cleared DB or pair a stale store with another
+    // account's token (the transport reads the token per-request).
     const session = services.session.get();
     if (session === null) {
       return; // logged out: nothing to start
@@ -185,19 +195,42 @@ export function createUserDataSync(
     if (startedAccountId === accountId && engineRef !== undefined) {
       return; // already started for this account (dual start paths)
     }
-    startInFlight = true;
+    if (startInFlight && pendingAccountId === accountId) {
+      return; // coalesced onto the in-flight chain (same account)
+    }
+    if (startInFlight) {
+      startGeneration += 1; // invalidate the stale in-flight chain
+    } else {
+      startInFlight = true;
+    }
+    pendingAccountId = accountId;
+    const generation = startGeneration;
     let pendingStore: StoreSeam | undefined;
     let pendingEngine: EngineSeam | undefined;
     // The gate wait is invoked INSIDE the .then chain: a synchronous throw
     // becomes a rejection handled by the .catch below, so start() never
-    // throws and startInFlight is always reset (R3 invariant).
+    // throws and the in-flight flag is always released (R3 invariant).
     Promise.resolve()
       .then(() => services.waitForLoginRegistration())
       .then(() => {
+        // Checkpoint: superseded (logout or account-switch bump) — the new
+        // owner controls the flags; do NOT touch them.
+        if (generation !== startGeneration) {
+          return;
+        }
+        // Session recheck: a logout/account switch during the gate wait
+        // must not reopen the old account's DB with the live token.
+        const current = services.session.get();
+        if (current === null || current.accountId !== accountId) {
+          startInFlight = false;
+          pendingAccountId = null;
+          return;
+        }
         if (services.getRegistrationError() !== null) {
           // Registration error (incl. 409) is owned by backend services;
           // no sync, retry on the next start/login. Not a service error.
           startInFlight = false;
+          pendingAccountId = null;
           return;
         }
         // Leftover store from an unpushed logout: break the old connections
@@ -211,11 +244,25 @@ export function createUserDataSync(
             'userDataSync: IndexedDB is unavailable; user-data sync is disabled',
           );
           startInFlight = false;
+          pendingAccountId = null;
           return;
         }
         return seams
           .openStore(accountId, factory)
           .then((opened) => {
+            // Checkpoint: superseded mid-open — drop the opened store, do
+            // NOT assign storeRef/engineRef/pendingStore.
+            if (generation !== startGeneration) {
+              opened.close();
+              return;
+            }
+            const current = services.session.get();
+            if (current === null || current.accountId !== accountId) {
+              opened.close();
+              startInFlight = false;
+              pendingAccountId = null;
+              return;
+            }
             pendingStore = opened;
             let engine: EngineSeam;
             try {
@@ -240,6 +287,11 @@ export function createUserDataSync(
       .catch((error: unknown) => {
         // Any failure (gate wait, openStore/init, createEngine, engine.start):
         // record, drop partial state, allow retry; login is NEVER blocked.
+        // Checkpoint: a superseded chain must not clobber the new owner's
+        // flags/state.
+        if (generation !== startGeneration) {
+          return;
+        }
         syncError = toError(error, 'userDataSync: sync start failed');
         if (pendingStore !== undefined) {
           pendingStore.close();
@@ -257,6 +309,11 @@ export function createUserDataSync(
     // Called BEFORE services.logout() while the token is still alive.
     // Never throws: every failure is recorded and yields a conservative
     // outcome (fail-safe slice 1).
+    // Invalidate any pending start chain FIRST (Greptile PR #69): a logout
+    // during the gate wait must not let the chain reopen the just-cleared
+    // DB or start an engine with the live token.
+    startGeneration += 1;
+    const generation = startGeneration;
     const engine = engineRef;
     const store = storeRef;
     const accountId = startedAccountId;
@@ -296,11 +353,38 @@ export function createUserDataSync(
             .deleteDatabase(userDataDatabaseName(accountId))
             .then(
               (): LogoutOutcome => ({ state: 'cleared' }),
-              (error: unknown) => {
-                // blocked / delete failure: the database stays (conservative,
-                // design §10); logout proceeds regardless.
-                syncError = toError(error, 'userDataSync: database delete failed');
-                return { state: 'cleared' };
+              (error: unknown): Promise<LogoutOutcome> => {
+                // Blocked/failed delete (Greptile PR #69): per the IndexedDB
+                // spec, a blocked delete is QUEUED — NOT cancelled — and
+                // completes once blocking connections close. Conservative
+                // outcome: record the error, reopen a store so the user can
+                // save a backup BEFORE any queued delete wipes the DB; the
+                // reopened connection also blocks the queued delete until it
+                // closes (coordination — do NOT close it during the flow).
+                // No count: the count was 0 at check time; another tab may
+                // have added rows since — unknown. resetEngineState() above
+                // already cleared startedAccountId, so the next start()
+                // closes this leftover store (design §6.1 step 4).
+                syncError = toError(
+                  error,
+                  'userDataSync: database delete failed',
+                );
+                if (factory !== undefined) {
+                  return seams.openStore(accountId, factory).then(
+                    (reopened: StoreSeam): LogoutOutcome => {
+                      storeRef = reopened;
+                      return { state: 'unpushed' } as LogoutOutcome;
+                    },
+                    (reopenError: unknown): LogoutOutcome => {
+                      syncError = toError(
+                        reopenError,
+                        'userDataSync: backup store reopen failed',
+                      );
+                      return { state: 'unpushed' } as LogoutOutcome;
+                    },
+                  );
+                }
+                return Promise.resolve({ state: 'unpushed' } as LogoutOutcome);
               },
             );
         }
@@ -312,8 +396,17 @@ export function createUserDataSync(
       .catch((error: unknown) => {
         // Any step failure (stop/awaitIdle/syncOnce/countOutbox, incl.
         // synchronous throws): record; conservative outcome without a count
-        // (UI renders the counter only when present).
+        // (UI renders the counter only when present). Also reset the engine
+        // state (Greptile PR #69): otherwise engineRef/startedAccountId keep
+        // pointing at a STOPPED engine and a same-account re-login early-
+        // returns at the already-started check, leaving sync dead.
+        // resetEngineState() does NOT touch storeRef, so the unpushed
+        // backup export keeps working. Generation guard: nothing bumps
+        // during the drain, but be defensive.
         syncError = toError(error, 'userDataSync: logout drain failed');
+        if (generation === startGeneration) {
+          resetEngineState();
+        }
         return { state: 'unpushed' };
       });
   }

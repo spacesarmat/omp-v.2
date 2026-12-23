@@ -163,7 +163,8 @@ registration gate, идемпотентный start по accountId, logout drain
 ADR-016 §6: stop → awaitIdle → финальный push → countOutbox; при count===0 —
 полное удаление per-account БД `omp-userdata-<accountId>`, при остатке —
 предупреждение + backup-экспорт (desktop: download, tv/mobile: overlay-
-fallback); blocked/error при удалении — БД остаётся, fail-safe). Engine:
+fallback); blocked/error при удалении — консервативно: БД сохраняется +
+backup-экспорт (blocked НЕ отменяет удаление — запрос в очереди), fail-safe). Engine:
 start app-start/account-login, interval 5 мин + событие online. Device id —
 app-level UUIDv7 (`omp.device.v1`, per-install, переживает смену аккаунта);
 D4.1 НЕ изменялся: тот же инъектированный CSPRNG, тот же layout, fail-closed;

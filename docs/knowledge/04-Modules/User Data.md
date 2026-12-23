@@ -68,7 +68,11 @@ countOutbox(): Promise<number>; // число ops в outbox (решение logo
 userDataDatabaseName(accountId: string): string; // `omp-userdata-<accountId>`
 deleteUserDataDatabase(name: string): Promise<void>; // name ОБЯЗАТЕЛЕН (дефолта
 // нет); вызывается ПОСЛЕ close() всех соединений; blocked/failed -> reject
-// (OPEN_FAILED), БД остаётся; несуществующая БД -> success (идемпотентно)
+// (OPEN_FAILED); blocked НЕ отменяет удаление — запрос остаётся в очереди и
+// завершится при закрытии блокирующих соединений, поэтому вызывающая
+// сторона обязана трактовать blocked консервативно (сохранить данные /
+// backup-экспорт), а не как «БД остаётся» и не как success;
+// несуществующая БД -> success (идемпотентно)
 
 // uuid.ts
 createUuid7(options: CreateUuid7Options): () => string; // randomSource инжектируется
@@ -128,8 +132,10 @@ IndexedDB на устройстве (storage). Сети нет (транспор
 - Секреты не хранятся (ADR-016 п.4); сообщения ошибок не содержат
   пользовательских данных (правило модуля).
 - UUIDv7 — только CSPRNG, fail-closed (D4.1/F3); `Math.random` не используется.
-- `deleteUserDataDatabase`: blocked (открытое соединение) -> reject;
-  БД остаётся, ошибку поднимает вызывающая сторона (fail-safe).
+- `deleteUserDataDatabase`: blocked (открытое соединение) -> reject; по
+  спецификации IndexedDB blocked НЕ отменяет удаление — запрос в очереди,
+  завершится при закрытии блокирующих соединений; консервативно: БД
+  сохраняется + backup-экспорт, ошибку поднимает вызывающая сторона.
 
 ## Testing
 

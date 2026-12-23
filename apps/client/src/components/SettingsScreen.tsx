@@ -32,6 +32,11 @@ export interface SettingsScreenProps {
   // User-data sync service (ADR-030 slice 2): threaded now so the wiring
   // commits stay atomic; the export UI lands in Task 13.
   sync: UserDataSyncServices;
+  // Logout-flow navigation gate (Greptile PR #69): Shell holds ALL route
+  // changes while the drain/warning flow is active — leaving Settings
+  // mid-flow would unmount the flow state and lose the 'unpushed' warning
+  // while the session stays signed in. Active flag reported to Shell.
+  onLogoutFlowChange: (active: boolean) => void;
   // Host platform (desktop vs tv/mobile export path): threaded now, used
   // by Task 13.
   platform: Platform;
@@ -113,6 +118,14 @@ export function SettingsScreen(props: SettingsScreenProps) {
     return unsubscribe;
   }, [props.services]);
 
+  useEffect(() => {
+    // Defensive release of the navigation gate (Greptile PR #69): if the
+    // screen unmounts mid-flow, Shell must not stay gated forever.
+    return () => {
+      props.onLogoutFlowChange(false);
+    };
+  }, [props.onLogoutFlowChange]);
+
   function saveBackendUrl(): void {
     setSaveBusy(true);
     setSaveStatus(null);
@@ -126,6 +139,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   // logout; 'unpushed' -> inline warning block; the user decides: export the
   // backup or sign out without it. .then chains only (Chromium 53 baseline).
   function finishLogout(): void {
+    props.onLogoutFlowChange(false);
     props.services.logout().then(() => {
       // spec §2: a logout failure (server-revoke network error, or a storage
       // clear that did not stick) is logged instead of swallowed. The user is
@@ -140,6 +154,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   }
 
   function handleLogout(): void {
+    props.onLogoutFlowChange(true);
     setLogoutBusy(true);
     setLogoutOutcome(null);
     setExportState(null);
