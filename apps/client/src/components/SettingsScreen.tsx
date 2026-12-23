@@ -15,6 +15,8 @@ import type { Translate } from '../i18n/i18n';
 import type { BackendServices } from '../services/backend';
 import type { LogoutOutcome, UserDataSyncServices } from '../services/userDataSync';
 import { shouldShowSummary, summarizeBackup } from '../services/backupDelivery';
+import { createQrMatrix } from '../qr';
+import { APP_VERSION } from '../version';
 import type { Platform } from '../platform/platform';
 import type { FormFocusModel } from '../navigation/form-focus';
 import { TmdbSettingsSection } from './TmdbSettings';
@@ -76,6 +78,20 @@ export function SettingsScreen(props: SettingsScreenProps) {
   // syncError surfaced in Settings (follow-up key): read once on mount — the
   // service records start/logout failures fail-safe; null = nothing to show.
   const [syncErrorShown, setSyncErrorShown] = useState(false);
+  // Re-pairing (ADR-021): started from the conflict card; the run state
+  // (pairingId/pollSecret) lives in a ref so the poll loop's cancellation
+  // flag and the cancel button read current values without re-render races.
+  const [pairingState, setPairingState] = useState<
+    'idle' | 'starting' | 'waiting' | 'expired' | 'done' | 'error' | 'cancelled'
+  >('idle');
+  const [pairingError, setPairingError] = useState<string | null>(null);
+  const [pairingQrPayload, setPairingQrPayload] = useState('');
+  const [pairingUserCode, setPairingUserCode] = useState('');
+  const pairingRunRef = useRef<{ pairingId: string; pollSecret: string } | null>(null);
+  const pairingCancelFlagRef = useRef(false);
+  const pairingStartRef = useRef<HTMLButtonElement | null>(null);
+  const pairingCancelRef = useRef<HTMLButtonElement | null>(null);
+  const pairingRefreshRef = useRef<HTMLButtonElement | null>(null);
 
   function formControls(): HTMLElement[] {
     // Overlay open: restrict the d-pad scope to the overlay's Close button
@@ -102,6 +118,11 @@ export function SettingsScreen(props: SettingsScreenProps) {
     push(exportRef.current);
     push(withoutExportRef.current);
     push(exportCloseRef.current);
+    // Re-pairing controls (conflict card / pairing screen): registered the
+    // same null-safe way — the refs are null while not rendered.
+    push(pairingStartRef.current);
+    push(pairingCancelRef.current);
+    push(pairingRefreshRef.current);
     return out;
   }
 
@@ -118,6 +139,77 @@ export function SettingsScreen(props: SettingsScreenProps) {
       setSyncErrorShown(true);
     }
   }, [props.sync]);
+
+  function handleRebindStart(): void {
+    setPairingError(null);
+    setPairingState('starting');
+    props.services.pairing
+      .start({
+        deviceName: 'OMP ' + props.platform,
+        platform: props.platform,
+        appVersion: APP_VERSION,
+      })
+      .then((res) => {
+        pairingRunRef.current = { pairingId: res.pairingId, pollSecret: res.pollSecret };
+        pairingCancelFlagRef.current = false;
+        setPairingQrPayload(res.qrPayload);
+        setPairingUserCode(res.userCode);
+        setPairingState('waiting');
+        return props.services.pairing
+          .pollLoop(res.pairingId, res.pollSecret, {
+            intervalMs: 1500,
+            timeoutMs: 300000,
+            isCancelled: function (): boolean {
+              return pairingCancelFlagRef.current;
+            },
+          })
+          .then(function (loop: {
+            outcome: string;
+            token?: string;
+          }): void {
+            if (loop.outcome === 'approved') {
+              setPairingState('done');
+              // Re-paired: device now bound to the approving profile —
+              // register under the current session; sync starts through the
+              // existing gate (registration failure resurfaces as the
+              // conflict card through subscribeRegistration).
+              props.services.ensureDeviceRegistered();
+              return;
+            }
+            if (loop.outcome === 'expired') {
+              setPairingState('expired');
+              return;
+            }
+            if (loop.outcome === 'cancelledByUser') {
+              setPairingState('cancelled');
+              return;
+            }
+            setPairingState('error');
+            setPairingError('timeout');
+          });
+      })
+      .catch(function (error: unknown): void {
+        setPairingError(String(error).slice(0, 120));
+        setPairingState('error');
+      });
+  }
+
+  function handleRebindCancel(): void {
+    pairingCancelFlagRef.current = true;
+    const run = pairingRunRef.current;
+    if (run !== null) {
+      props.services.pairing.cancel(run.pairingId, run.pollSecret).catch(
+        function (): void {
+          void 0;
+        },
+      );
+    }
+    setPairingState('cancelled');
+  }
+
+  function handleRebindRefresh(): void {
+    handleRebindStart();
+  }
 
   useEffect(() => {
     // Overlay input scope (CodeRabbit PR #69 round 4): opening the backup
@@ -385,6 +477,99 @@ export function SettingsScreen(props: SettingsScreenProps) {
               {props.translate('settings.account.logout')}
             </button>
           </div>
+          {/* Re-pairing (ADR-021, re-pairing slice): the conflict card offers
+              the pairing flow; the QR/code screen renders while waiting. */}
+          {regStatus === 'conflict' && pairingState === 'idle' ? (
+            <div class="omp-settings__row">
+              <button
+                ref={pairingStartRef}
+                type="button"
+                class="omp-login__button"
+                onClick={handleRebindStart}
+              >
+                {props.translate('settings.pairing.rebind')}
+              </button>
+            </div>
+          ) : null}
+          {pairingState === 'starting' ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--pending">
+                {props.translate('settings.pairing.starting')}
+              </span>
+            </div>
+          ) : null}
+          {pairingState === 'waiting' ? (
+            <div class="omp-settings__row omp-pairing">
+              <span class="omp-settings__text">
+                {props.translate('settings.pairing.hint')}
+              </span>
+              <table class="omp-pairing__qr">
+                {(() => {
+                  const qr = createQrMatrix(pairingQrPayload);
+                  const rows = [];
+                  for (let r = 0; r < qr.size; r += 1) {
+                    const cells = [];
+                    for (let c = 0; c < qr.size; c += 1) {
+                      cells.push(
+                        <td class={qr.get(r, c) ? 'omp-pairing__qr-dark' : 'omp-pairing__qr-light'} />,
+                      );
+                    }
+                    rows.push(<tr>{cells}</tr>);
+                  }
+                  return rows;
+                })()}
+              </table>
+              <span class="omp-pairing__code">{pairingUserCode}</span>
+              <span class="omp-settings__text omp-settings__text--pending">
+                {props.translate('settings.pairing.waiting')}
+              </span>
+              <button
+                ref={pairingCancelRef}
+                type="button"
+                class="omp-settings__button"
+                onClick={handleRebindCancel}
+              >
+                {props.translate('settings.pairing.cancel')}
+              </button>
+            </div>
+          ) : null}
+          {pairingState === 'expired' ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--error">
+                {props.translate('settings.pairing.expired')}
+              </span>
+              <button
+                ref={pairingRefreshRef}
+                type="button"
+                class="omp-settings__button"
+                onClick={handleRebindRefresh}
+              >
+                {props.translate('settings.pairing.refresh')}
+              </button>
+            </div>
+          ) : null}
+          {pairingState === 'done' ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--ok">
+                {props.translate('settings.pairing.done')}
+              </span>
+            </div>
+          ) : null}
+          {pairingState === 'cancelled' ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--error">
+                {props.translate('settings.pairing.cancelled')}
+              </span>
+            </div>
+          ) : null}
+          {pairingState === 'error' ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--error">
+                {props.translate('settings.pairing.error')}
+                {pairingError !== null ? ' ' + pairingError : ''}
+              </span>
+            </div>
+          ) : null}
           {syncErrorShown ? (
             <div class="omp-settings__row">
               {/* syncError surfaced (follow-up key): the last start/logout

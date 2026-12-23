@@ -11,6 +11,7 @@ import type { Platform } from '../platform/platform';
 import type { StorageLike } from '../settings/settings';
 import { APP_VERSION } from '../version';
 import { createAuthClient, type AuthClient } from '../auth/authClient';
+import { createPairingClient, type PairingClient } from './pairingClient';
 import {
   createXhrPort,
   createUserDataTransport,
@@ -26,6 +27,9 @@ export interface BackendServices {
   deviceId: DeviceIdStore;
   auth: AuthClient;
   transport: UserDataTransport;
+  /** ADR-021 pairing transport (re-pairing slice): same prefixed port +
+   *  session token as auth/transport. */
+  pairing: PairingClient;
   login(email: string, code: string): Promise<void>;
   waitForLoginRegistration(): Promise<void>;
   ensureDeviceRegistered(): Promise<void>;
@@ -73,6 +77,19 @@ export function createBackendServices(
   });
 
   const auth = createAuthClient({ port: apiPort, getToken });
+
+  // ADR-021 pairing transport (re-pairing slice): the SAME prefixed port +
+  // session token as auth/transport (backend.ts:54-57 precedent).
+  const pairing = createPairingClient({
+    port: apiPort,
+    getToken: () => {
+      const t = getToken();
+      return t === undefined ? null : t;
+    },
+    now: function (): number {
+      return Date.now();
+    },
+  });
 
   let loginRegistration: Promise<void> | undefined;
   let registrationError: Error | null = null;
@@ -128,6 +145,7 @@ export function createBackendServices(
     deviceId: deviceId,
     auth: auth,
     transport: transport,
+    pairing: pairing,
     login(email: string, code: string): Promise<void> {
       return auth
         .verifyEmailCode(email, code)

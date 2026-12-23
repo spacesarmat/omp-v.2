@@ -135,7 +135,7 @@ function request(
     });
 }
 
-export function createPairingClient(deps: PairingClientDeps): {
+export interface PairingClient {
   start: (input: {
     deviceName: string;
     platform: string;
@@ -155,7 +155,9 @@ export function createPairingClient(deps: PairingClientDeps): {
     pollSecret: string,
     opts: PairingLoopOptions,
   ) => Promise<PairingLoopOutcome>;
-} {
+}
+
+export function createPairingClient(deps: PairingClientDeps): PairingClient {
   const schedule =
     deps.scheduleTimeout !== undefined
       ? deps.scheduleTimeout
