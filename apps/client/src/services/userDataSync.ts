@@ -174,6 +174,12 @@ export function createUserDataSync(
 
   let storeRef: StoreSeam | undefined;
   let engineRef: EngineSeam | undefined;
+  // Pending (opening/starting) chain state lives at SERVICE scope so
+  // handleLogout can see a store that is still opening (CodeRabbit PR #73:
+  // a logout during the device-hold sweep must not report 'cleared' while
+  // the database exists with potentially unpushed ops).
+  let pendingStore: StoreSeam | undefined;
+  let pendingEngine: EngineSeam | undefined;
   let startedAccountId: string | null = null;
   let startInFlight = false;
   let pendingAccountId: string | null = null;
@@ -215,8 +221,6 @@ export function createUserDataSync(
     }
     pendingAccountId = accountId;
     const generation = startGeneration;
-    let pendingStore: StoreSeam | undefined;
-    let pendingEngine: EngineSeam | undefined;
     // The gate wait is invoked INSIDE the .then chain: a synchronous throw
     // becomes a rejection handled by the .catch below, so start() never
     // throws and the in-flight flag is always released (R3 invariant).
@@ -242,6 +246,13 @@ export function createUserDataSync(
           startInFlight = false;
           pendingAccountId = null;
           return;
+        }
+        // A successful gate + fresh start supersedes any recorded error from
+        // a previous account/session (CodeRabbit PR #73): clear it BEFORE
+        // this chain runs so its own failures re-record it for the current
+        // account only.
+        if (generation === startGeneration) {
+          syncError = null;
         }
         // Leftover store from an unpushed logout: break the old connections
         // before opening again (design §6.1 step 4).
@@ -338,6 +349,8 @@ export function createUserDataSync(
         if (pendingEngine !== undefined) {
           pendingEngine.stop();
         }
+        pendingStore = undefined;
+        pendingEngine = undefined;
         storeRef = undefined;
         engineRef = undefined;
         resetEngineState();
@@ -364,8 +377,19 @@ export function createUserDataSync(
       // next start() closes the leftover (design §6.1 step 4). Fail-safe:
       // reset engine state; there is nothing to close.
       resetEngineState();
-      if (storeRef !== undefined) {
-        return Promise.resolve({ state: 'unpushed' } as LogoutOutcome);
+      if (storeRef !== undefined || pendingStore !== undefined) {
+        // CodeRabbit PR #73: a store still OPENING (the device-hold sweep is
+        // in flight) owns the database via pendingStore while storeRef/
+        // engineRef are still undefined — logout must not report cleared
+        // without inspecting it. A retained store keeps the backup export
+        // working; a pending one publishes nothing yet, so export is
+        // unavailable (round-5 semantics). The superseded startup
+        // continuation closes the pending store WITHOUT deleting: the data
+        // stays on disk for the same account's next sign-in.
+        return Promise.resolve({
+          state: 'unpushed',
+          exportAvailable: storeRef !== undefined,
+        } as LogoutOutcome);
       }
       return Promise.resolve({ state: 'cleared' } as LogoutOutcome);
     }

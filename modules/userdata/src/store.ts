@@ -914,23 +914,44 @@ export class UserDataStore {
     let released = 0;
     const request = store.openCursor();
     await new Promise<void>((resolve, reject) => {
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (cursor === null) {
-          resolve();
+      // The transaction can abort AFTER a successful cursor callback (e.g. a
+      // quota failure on cursor.update): that request already succeeded and
+      // gets no error event, so without abort handling the promise would
+      // never settle and startup would hang (CodeRabbit PR #73).
+      let settled = false;
+      const settle = (err: unknown): void => {
+        if (settled) {
           return;
         }
-        const op = cursor.value as OutboxOp;
-        if (op.hold === 'deviceUnknown') {
-          // Same clear semantics as updateOutboxOp: delete the key.
-          const target = op as unknown as Record<string, unknown>;
-          delete target.hold;
-          cursor.update(op);
-          released += 1;
+        settled = true;
+        if (err === undefined) {
+          resolve();
+        } else {
+          reject(err instanceof Error ? err : new Error('outbox sweep failed'));
         }
-        cursor.continue();
       };
-      request.onerror = () => reject(request.error);
+      tx.onabort = () => settle(tx.error ?? new Error('outbox sweep aborted'));
+      request.onsuccess = () => {
+        try {
+          const cursor = request.result;
+          if (cursor === null) {
+            settle(undefined);
+            return;
+          }
+          const op = cursor.value as OutboxOp;
+          if (op.hold === 'deviceUnknown') {
+            // Same clear semantics as updateOutboxOp: delete the key.
+            const target = op as unknown as Record<string, unknown>;
+            delete target.hold;
+            cursor.update(op);
+            released += 1;
+          }
+          cursor.continue();
+        } catch (err) {
+          settle(err);
+        }
+      };
+      request.onerror = () => settle(request.error);
     });
     await done(tx);
     return released;

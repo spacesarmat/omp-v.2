@@ -52,6 +52,9 @@ interface StoreSeamOptions {
   countOutboxResult?: number;
   countOutboxError?: Error;
   releaseDeviceHoldsError?: Error;
+  /** Deferred release: the fake returns this promise; the test resolves it
+   *  to verify startup WAITS for the sweep before creating the engine. */
+  releaseDeviceHoldsDeferred?: { promise: Promise<number>; resolve: (v: number) => void };
 }
 
 function makeStoreSeam(events: EventLog, options?: StoreSeamOptions): {
@@ -102,7 +105,17 @@ function makeStoreSeam(events: EventLog, options?: StoreSeamOptions): {
         options !== undefined &&
         options.releaseDeviceHoldsError !== undefined
       ) {
-        return Promise.reject(options.releaseDeviceHoldsError);
+        const err = options.releaseDeviceHoldsError;
+        // One-shot: consumed, so a later start can succeed (stale-error test).
+        delete (options as { releaseDeviceHoldsError?: Error })
+          .releaseDeviceHoldsError;
+        return Promise.reject(err);
+      }
+      if (
+        options !== undefined &&
+        options.releaseDeviceHoldsDeferred !== undefined
+      ) {
+        return options.releaseDeviceHoldsDeferred.promise;
       }
       return Promise.resolve(0);
     },
@@ -299,6 +312,124 @@ describe('createUserDataSync', () => {
       expect(engine.calls.startCount).toBe(1);
       expect(sync.getSyncError()).not.toBe(null);
       expect(String(sync.getSyncError())).toContain('release failed');
+    });
+  });
+
+  it('startup waits for the hold sweep to settle before creating the engine', () => {
+    // CodeRabbit PR #73: the tests above pass even fire-and-forget (they
+    // check invocation order, not settlement). A deferred release pins the
+    // real contract: engine creation waits until the sweep SETTLES.
+    const events: string[] = [];
+    const engine = makeEngineSeam(events);
+    const gate: { promise: Promise<number>; resolve: (v: number) => void } = (() => {
+      let resolveHandle: (v: number) => void = () => undefined;
+      const promise = new Promise<number>((resolve) => {
+        resolveHandle = resolve;
+      });
+      return { promise: promise, resolve: (v: number) => resolveHandle(v) };
+    })();
+    const store = makeStoreSeam(events, {
+      releaseDeviceHoldsDeferred: {
+        promise: gate.promise,
+        resolve: gate.resolve,
+      },
+    });
+    const seams = makeSeams(events, { store: store, engine: engine });
+    const sync = createUserDataSync({
+      services: makeServices(),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start');
+    return tick().then(() => {
+      // Sweep invoked but still pending: NO engine yet.
+      expect(store.calls.releaseDeviceHoldsCount).toBe(1);
+      expect(seams.createEngineCalls).toHaveLength(0);
+      expect(events.indexOf('engine:create')).toBe(-1);
+      gate.resolve(1);
+      return tick();
+    }).then(() => {
+      // Settled: startup proceeds — engine created and started.
+      expect(seams.createEngineCalls).toHaveLength(1);
+      expect(engine.calls.startCount).toBe(1);
+      expect(sync.getSyncError()).toBe(null);
+    });
+  });
+
+  it('logout during the hold sweep reports unpushed without export availability', () => {
+    const events: string[] = [];
+    const engine = makeEngineSeam(events);
+    const gate: { promise: Promise<number>; resolve: (v: number) => void } = (() => {
+      let resolveHandle: (v: number) => void = () => undefined;
+      const promise = new Promise<number>((resolve) => {
+        resolveHandle = resolve;
+      });
+      return { promise: promise, resolve: (v: number) => resolveHandle(v) };
+    })();
+    const store = makeStoreSeam(events, {
+      releaseDeviceHoldsDeferred: {
+        promise: gate.promise,
+        resolve: gate.resolve,
+      },
+    });
+    const seams = makeSeams(events, { store: store, engine: engine });
+    const sync = createUserDataSync({
+      services: makeServices(),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start');
+    return tick().then(() => {
+      // Sweep pending: pendingStore owns the DB, storeRef/engineRef unset.
+      expect(store.calls.releaseDeviceHoldsCount).toBe(1);
+      expect(store.calls.closeCount).toBe(0);
+      return sync.handleLogout().then((outcome) => {
+        // NOT 'cleared': the opening store may hold unpushed data.
+        expect(outcome).toEqual({
+          state: 'unpushed',
+          exportAvailable: false,
+        });
+        expect(sync.getSyncError()).toBe(null);
+        // Superseded continuation drops the pending store WITHOUT deleting.
+        gate.resolve(1);
+        return tick();
+      }).then(() => {
+        expect(store.calls.closeCount).toBe(1);
+        expect(seams.createEngineCalls).toHaveLength(0);
+      });
+    });
+  });
+
+  it('a successful start for a new account clears a stale syncError', () => {
+    // CodeRabbit PR #73: the syncError survives account changes; account B
+    // must not see account A's failure. The fake's release error is
+    // one-shot, so A's start fails and B's start succeeds cleanly.
+    const events: string[] = [];
+    const engine = makeEngineSeam(events);
+    const holder = { accountId: 'acc-1' };
+    const store = makeStoreSeam(events, {
+      releaseDeviceHoldsError: new Error('release failed'),
+    });
+    const seams = makeSeams(events, { store: store, engine: engine });
+    const sync = createUserDataSync({
+      services: makeServices({ accountHolder: holder }),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start');
+    return tick().then(() => {
+      expect(sync.getSyncError()).not.toBe(null);
+      // Account B signs in: the fresh start supersedes the stale error.
+      holder.accountId = 'acc-2';
+      sync.start('account-login');
+      return tick();
+    }).then(() => {
+      // B's start ran its own sweep (the fake's error was one-shot) and the
+      // fresh start cleared the stale error for the new account. (Engine
+      // lifecycle across an account switch without logout is pre-existing
+      // behavior, outside this batch's scope.)
+      expect(store.calls.releaseDeviceHoldsCount).toBe(2);
+      expect(sync.getSyncError()).toBe(null);
     });
   });
 
