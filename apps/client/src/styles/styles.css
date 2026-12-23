@@ -562,6 +562,9 @@ body {
 .omp-settings__row {
   display: flex;
   align-items: center;
+  /* Wrap: the unpushed block (warning + count + two buttons) exceeds the
+     360px mobile design width; without wrapping the last button clips. */
+  flex-wrap: wrap;
   margin-top: var(--omp-spacing-3);
 }
 
@@ -614,7 +617,9 @@ body {
   align-items: flex-start;
   padding: var(--omp-spacing-5);
   background: var(--omp-color-bg);
-  overflow: hidden;
+  /* auto (not hidden): on a very short viewport the overlay scrolls to the
+     close button instead of clipping it (cheap insurance). */
+  overflow: auto;
 }
 
 .omp-settings__overlay > * + * {

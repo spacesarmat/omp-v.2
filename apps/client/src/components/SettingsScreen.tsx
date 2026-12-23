@@ -49,6 +49,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
   // unpushed-remainder warning and the backup export overlay.
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutOutcome, setLogoutOutcome] = useState<LogoutOutcome | null>(null);
+  // Export double-fire guard (review finding): one export in flight at a
+  // time; both unpushed-block buttons disable while it runs.
+  const [exportBusy, setExportBusy] = useState(false);
   // Overlay content for tv/mobile: exactly one of text (full JSON) / summary.
   const [exportState, setExportState] = useState<{ text: string | null; summary: string | null } | null>(null);
   const [exportedShown, setExportedShown] = useState(false);
@@ -153,8 +156,8 @@ export function SettingsScreen(props: SettingsScreenProps) {
         setLogoutBusy(false);
       },
       (error: unknown) => {
-        // Defensive: the service never rejects (fail-safe invariant), but a
-        // rejection must not strand the busy state - log and proceed.
+        // Defensive: the service never rejects (fail-safe invariant); if it
+        // rejects, log and proceed to finishLogout - the screen unmounts.
         console.error('[omp] logout drain failed:', error);
         finishLogout();
       },
@@ -199,6 +202,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   }
 
   function exportAndFinish(): void {
+    setExportBusy(true);
     props.sync.exportBackup().then(
       (text: string) => {
         deliverBackup(text);
@@ -207,6 +211,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
         // Export failed: keep the unpushed block (retry or sign out without
         // export stay available); logout is never blocked.
         console.error('[omp] backup export failed:', error);
+        setExportBusy(false);
       },
     );
   }
@@ -278,6 +283,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                 ref={exportRef}
                 type="button"
                 class="omp-settings__button"
+                disabled={exportBusy}
                 onClick={exportAndFinish}
               >
                 {props.translate('settings.account.exportBackup')}
@@ -286,6 +292,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                 ref={withoutExportRef}
                 type="button"
                 class="omp-settings__button"
+                disabled={exportBusy}
                 onClick={finishLogout}
               >
                 {props.translate('settings.account.logoutWithoutExport')}
