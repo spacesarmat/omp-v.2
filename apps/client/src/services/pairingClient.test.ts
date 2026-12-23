@@ -3,7 +3,7 @@
 // prefixed port for ALL backend calls). Chromium 53 baseline: promise .then
 // chains, no async/await, no optional chaining, no nullish coalescing.
 // Secrets hygiene: pollSecret/deviceToken never appear in error messages.
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { createPairingClient } from './pairingClient';
 import type { HttpPort, HttpPortResponse } from '@omp/userdata-transport';
 

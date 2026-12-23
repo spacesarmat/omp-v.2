@@ -474,7 +474,7 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
 
 /** Format info: 5 data bits (ECC + mask) -> BCH(15,5) -> XOR 0x5412. */
 function bchFormatInfo(ecc: number, mask: number): number {
-  let data = (ecc << 3) | mask;
+  const data = (ecc << 3) | mask;
   let result = data << 10;
   const gen = 0x537;
   for (let i = 14; i >= 10; i -= 1) {
