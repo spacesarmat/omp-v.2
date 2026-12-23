@@ -8,11 +8,13 @@
 // without breaking the UI (settings.test.ts).
 
 import { useState, useEffect, useRef } from 'preact/hooks';
+import { DeviceRegistrationError, type ExportBundle } from '@omp/userdata';
 import type { Language, SettingsStore } from '../settings/settings';
 import { SETTINGS_MODULES } from '../settings/modules';
 import type { Translate } from '../i18n/i18n';
 import type { BackendServices } from '../services/backend';
-import type { UserDataSyncServices } from '../services/userDataSync';
+import type { LogoutOutcome, UserDataSyncServices } from '../services/userDataSync';
+import { shouldShowSummary, summarizeBackup } from '../services/backupDelivery';
 import type { Platform } from '../platform/platform';
 import type { FormFocusModel } from '../navigation/form-focus';
 import { TmdbSettingsSection } from './TmdbSettings';
@@ -42,11 +44,21 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const [backendUrl, setBackendUrl] = useState(backendConfig.get().baseUrl);
   const [saveStatus, setSaveStatus] = useState<'ok' | 'invalid' | null>(null);
   const [saveBusy, setSaveBusy] = useState(false);
-  const [regStatus, setRegStatus] = useState<'idle' | 'pending' | 'ok' | 'error'>('idle');
+  const [regStatus, setRegStatus] = useState<'idle' | 'pending' | 'ok' | 'error' | 'conflict'>('idle');
+  // Logout sync flow (ADR-030 slice 2, design §6.3): drain status, the
+  // unpushed-remainder warning and the backup export overlay.
+  const [logoutBusy, setLogoutBusy] = useState(false);
+  const [logoutOutcome, setLogoutOutcome] = useState<LogoutOutcome | null>(null);
+  // Overlay content for tv/mobile: exactly one of text (full JSON) / summary.
+  const [exportState, setExportState] = useState<{ text: string | null; summary: string | null } | null>(null);
+  const [exportedShown, setExportedShown] = useState(false);
   // DOM refs for the form focus scope (data-tv-focus ring on TV).
   const logoutRef = useRef<HTMLButtonElement | null>(null);
   const serverUrlRef = useRef<HTMLInputElement | null>(null);
   const saveRef = useRef<HTMLButtonElement | null>(null);
+  const exportRef = useRef<HTMLButtonElement | null>(null);
+  const withoutExportRef = useRef<HTMLButtonElement | null>(null);
+  const exportCloseRef = useRef<HTMLButtonElement | null>(null);
 
   function formControls(): HTMLElement[] {
     const out: HTMLElement[] = [];
@@ -58,6 +70,11 @@ export function SettingsScreen(props: SettingsScreenProps) {
     push(logoutRef.current);
     push(serverUrlRef.current);
     push(saveRef.current);
+    // Conditional controls (unpushed block / overlay): registered the same
+    // null-safe way; the refs are null while the controls are not rendered.
+    push(exportRef.current);
+    push(withoutExportRef.current);
+    push(exportCloseRef.current);
     return out;
   }
 
@@ -69,23 +86,27 @@ export function SettingsScreen(props: SettingsScreenProps) {
 
   useEffect(() => {
     // Reflect registration state so pending/failure is visible (Greptile P2).
-    const unsubscribe = props.services.subscribeRegistration((error) => {
+    // device_account_conflict (HTTP 409) gets its own status: the device is
+    // bound to another account, re-pairing required (design §6.3). The
+    // transport maps 409 to DeviceRegistrationTransportError, which extends
+    // DeviceRegistrationError (@omp/userdata), so the instanceof check holds.
+    const classify = (error: Error | null): 'pending' | 'ok' | 'error' | 'conflict' => {
       if (props.services.registrationPending()) {
-        setRegStatus('pending');
-      } else if (error !== null) {
-        setRegStatus('error');
-      } else {
-        setRegStatus('ok');
+        return 'pending';
       }
+      if (error !== null) {
+        return error instanceof DeviceRegistrationError &&
+          error.code === 'device_account_conflict'
+          ? 'conflict'
+          : 'error';
+      }
+      return 'ok';
+    };
+    const unsubscribe = props.services.subscribeRegistration((error) => {
+      setRegStatus(classify(error));
     });
     // Initialize from current state.
-    if (props.services.registrationPending()) {
-      setRegStatus('pending');
-    } else if (props.services.getRegistrationError() !== null) {
-      setRegStatus('error');
-    } else {
-      setRegStatus('ok');
-    }
+    setRegStatus(classify(props.services.getRegistrationError()));
     return unsubscribe;
   }, [props.services]);
 
@@ -97,7 +118,11 @@ export function SettingsScreen(props: SettingsScreenProps) {
     setSaveStatus(ok ? 'ok' : 'invalid');
   }
 
-  function handleLogout(): void {
+  // Logout flow (design §6.3): drain via sync.handleLogout() FIRST while the
+  // token is still alive, then clear the session. 'cleared' -> straight to
+  // logout; 'unpushed' -> inline warning block; the user decides: export the
+  // backup or sign out without it. .then chains only (Chromium 53 baseline).
+  function finishLogout(): void {
     props.services.logout().then(() => {
       // spec §2: a logout failure (server-revoke network error, or a storage
       // clear that did not stick) is logged instead of swallowed. The user is
@@ -109,6 +134,88 @@ export function SettingsScreen(props: SettingsScreenProps) {
       }
       props.onLoggedOut();
     });
+  }
+
+  function handleLogout(): void {
+    setLogoutBusy(true);
+    setLogoutOutcome(null);
+    setExportState(null);
+    setExportedShown(false);
+    props.sync.handleLogout().then(
+      (outcome: LogoutOutcome) => {
+        if (outcome.state === 'cleared') {
+          finishLogout();
+          return;
+        }
+        // Unpushed remainder: keep the block open; logout waits for the
+        // user's export / logout-without-export decision.
+        setLogoutOutcome(outcome);
+        setLogoutBusy(false);
+      },
+      (error: unknown) => {
+        // Defensive: the service never rejects (fail-safe invariant), but a
+        // rejection must not strand the busy state - log and proceed.
+        console.error('[omp] logout drain failed:', error);
+        finishLogout();
+      },
+    );
+  }
+
+  // Desktop delivery: blob URL + <a download> (available in Chromium 53
+  // desktop; design §1.3 - adapter primitives have no download/share).
+  function downloadBackup(text: string): void {
+    const session = props.services.session.get();
+    const accountId = session !== null ? session.accountId : 'device';
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'omp-backup-' + accountId + '.json';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
+  }
+
+  // tv/mobile WebView has no file-save UI: read-only overlay. The summary
+  // replaces the full JSON only over the ~200 KB threshold; an unparsable
+  // text falls back to showing the raw text (never blocks logout).
+  function deliverBackup(text: string): void {
+    if (props.platform === 'desktop') {
+      downloadBackup(text);
+      setExportedShown(true);
+      finishLogout();
+      return;
+    }
+    let summary: string | null = null;
+    if (shouldShowSummary(text)) {
+      try {
+        summary = summarizeBackup(JSON.parse(text) as ExportBundle);
+      } catch (parseError: unknown) {
+        console.error('[omp] backup summary failed:', parseError);
+      }
+    }
+    setExportState({ text: summary === null ? text : null, summary: summary });
+  }
+
+  function exportAndFinish(): void {
+    props.sync.exportBackup().then(
+      (text: string) => {
+        deliverBackup(text);
+      },
+      (error: unknown) => {
+        // Export failed: keep the unpushed block (retry or sign out without
+        // export stay available); logout is never blocked.
+        console.error('[omp] backup export failed:', error);
+      },
+    );
+  }
+
+  // Overlay close: the backup was read; the logout proceeds now (tv/mobile -
+  // finishing earlier would unmount the overlay before it is read).
+  function closeExportOverlay(): void {
+    setExportState(null);
+    finishLogout();
   }
 
   return (
@@ -125,7 +232,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
           <div class="omp-settings__row">
             <span
               class={
-                regStatus === 'error'
+                regStatus === 'error' || regStatus === 'conflict'
                   ? 'omp-settings__text omp-settings__text--error'
                   : regStatus === 'pending'
                     ? 'omp-settings__text omp-settings__text--pending'
@@ -134,19 +241,85 @@ export function SettingsScreen(props: SettingsScreenProps) {
             >
               {regStatus === 'pending'
                 ? props.translate('settings.account.devicePending')
-                : regStatus === 'error'
-                  ? props.translate('settings.account.deviceError')
-                  : props.translate('settings.account.deviceOk')}
+                : regStatus === 'conflict'
+                  ? props.translate('settings.account.deviceConflict')
+                  : regStatus === 'error'
+                    ? props.translate('settings.account.deviceError')
+                    : props.translate('settings.account.deviceOk')}
             </span>
             <button
               ref={logoutRef}
               type="button"
               class="omp-settings__button"
+              disabled={logoutBusy || logoutOutcome !== null}
               onClick={handleLogout}
             >
               {props.translate('settings.account.logout')}
             </button>
           </div>
+          {logoutBusy ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text omp-settings__text--pending">
+                {props.translate('settings.account.syncing')}
+              </span>
+            </div>
+          ) : null}
+          {/* Unpushed remainder (inline, no modal - TV d-pad friendly): the
+              number is a separate element, translate() has no interpolation. */}
+          {logoutOutcome !== null && logoutOutcome.state === 'unpushed' ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text">
+                {props.translate('settings.account.unpushedWarning')}
+              </span>
+              {logoutOutcome.count !== undefined ? (
+                <span class="omp-settings__text">{String(logoutOutcome.count)}</span>
+              ) : null}
+              <button
+                ref={exportRef}
+                type="button"
+                class="omp-settings__button"
+                onClick={exportAndFinish}
+              >
+                {props.translate('settings.account.exportBackup')}
+              </button>
+              <button
+                ref={withoutExportRef}
+                type="button"
+                class="omp-settings__button"
+                onClick={finishLogout}
+              >
+                {props.translate('settings.account.logoutWithoutExport')}
+              </button>
+            </div>
+          ) : null}
+          {exportedShown ? (
+            <div class="omp-settings__row">
+              <span class="omp-settings__text">
+                {props.translate('settings.account.exported')}
+              </span>
+            </div>
+          ) : null}
+          {/* tv/mobile overlay: read-only backup view; close proceeds logout. */}
+          {exportState !== null ? (
+            <div class="omp-settings__overlay">
+              <span class="omp-settings__text">
+                {props.translate('settings.account.exported')}
+              </span>
+              {exportState.summary !== null ? (
+                <p class="omp-settings__text">{exportState.summary}</p>
+              ) : (
+                <pre>{exportState.text}</pre>
+              )}
+              <button
+                ref={exportCloseRef}
+                type="button"
+                class="omp-settings__button"
+                onClick={closeExportOverlay}
+              >
+                {props.translate('settings.account.exportClose')}
+              </button>
+            </div>
+          ) : null}
         </div>
         <div class="omp-settings__section">
           <h2 class="omp-settings__label">
