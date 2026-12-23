@@ -792,6 +792,24 @@ export class UserDataStore {
   }
 
   /**
+   * Number of ops currently queued in the outbox, INCLUDING durable holds
+   * (a held op is undelivered): the logout backup decision must see
+   * "remaining work" instead of an empty queue while holds are unresolved.
+   * Same outbox access as listOpIds, allocation-free count.
+   */
+  async countOutbox(): Promise<number> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readonly');
+    const request = tx.objectStore('outbox').count();
+    const count = await new Promise<number>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    return count;
+  }
+
+  /**
    * Deletes exactly the acknowledged ops. The sync engine calls this only
    * after the server accepted them; anything else stays for retry.
    */

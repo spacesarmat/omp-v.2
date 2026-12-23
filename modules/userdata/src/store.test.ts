@@ -137,6 +137,35 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
     expect(remaining.map((o) => o.entityKey)).toEqual(['b']);
   });
 
+  // countOutbox (ADR-030 app-wiring slice 2): the logout backup decision
+  // asks "is anything left undelivered?" - held ops count as remaining.
+  it('countOutbox is zero on a fresh store', async () => {
+    expect(await store.countOutbox()).toBe(0);
+  });
+
+  it('countOutbox counts enqueued ops', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'a', fields: {} });
+    await store.enqueue({ entity: 'progress', entityKey: 'b', fields: {} });
+    expect(await store.countOutbox()).toBe(2);
+  });
+
+  it('countOutbox includes held ops', async () => {
+    await store.enqueue({ entity: 'watchlist', entityKey: 'k1', fields: {} });
+    const ops = await store.pendingOps(10);
+    expect(ops).toHaveLength(1);
+    await store.updateOutboxOp(ops[0]!.opId, { hold: 'consent' });
+    expect(await store.countOutbox()).toBe(1);
+  });
+
+  it('countOutbox drops acked ops', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'a', fields: {} });
+    await store.enqueue({ entity: 'progress', entityKey: 'b', fields: {} });
+    const all = await store.pendingOps(10);
+    expect(all).toHaveLength(2);
+    await store.ackOps(all.map((o) => o.opId));
+    expect(await store.countOutbox()).toBe(0);
+  });
+
   it('cursor round-trips through meta and defaults to 0', async () => {
     expect(await store.getCursor()).toBe(0);
     await store.setCursor(42);
