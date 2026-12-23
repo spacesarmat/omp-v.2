@@ -90,6 +90,10 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const [pairingUserCode, setPairingUserCode] = useState('');
   const pairingRunRef = useRef<{ pairingId: string; pollSecret: string } | null>(null);
   const pairingCancelFlagRef = useRef(false);
+  // Run-token invalidation: unmount/logout/newer run cancel the loop and
+  // block its approved outcome from touching shared registration state
+  // (Greptile PR #75).
+  const pairingRunTokenRef = useRef<{ cancelled: boolean } | null>(null);
   const pairingStartRef = useRef<HTMLButtonElement | null>(null);
   const pairingCancelRef = useRef<HTMLButtonElement | null>(null);
   const pairingRefreshRef = useRef<HTMLButtonElement | null>(null);
@@ -127,7 +131,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
     setCompanionError(null);
     props.services.pairing
       .preview(code)
-      .then(function (res): void {
+      .then(function (res): void | Promise<void> {
         if ('status' in res) {
           const rejected = res as {
             status: string;
@@ -145,7 +149,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
         });
         const session = props.services.session.get();
         const accountId = session === null ? '' : session.accountId;
-        listActiveProfiles(accountId).then(function (profiles): void {
+        // RETURN the profile promise into this chain: a detached rejection
+        // left companionState stuck at 'checking' forever (Greptile PR #75).
+        return listActiveProfiles(accountId).then(function (profiles): void {
           setCompanionProfiles(profiles);
           setCompanionProfileId(profiles.length > 0 ? profiles[0]!.profileId : '');
           setCompanionState('ready');
@@ -179,13 +185,20 @@ export function SettingsScreen(props: SettingsScreenProps) {
     if (preview === null) {
       return;
     }
+    // Wait for the cancel to succeed before leaving 'ready': a network
+    // failure or server refusal must be VISIBLE (the request stays active —
+    // silently clearing the preview told the user the pairing was dead
+    // while it was not, Greptile PR #75).
+    setCompanionState('approving');
     props.services.pairing
       .cancel(preview.pairingId, '')
-      .catch(function (): void {
-        void 0;
+      .then(function (): void {
+        handleCompanionReset();
+      })
+      .catch(function (error: unknown): void {
+        setCompanionError(String(error).slice(0, 120));
+        setCompanionState('error');
       });
-    setCompanionState('idle');
-    setCompanionPreview(null);
   }
 
   function formControls(): HTMLElement[] {
@@ -233,6 +246,18 @@ export function SettingsScreen(props: SettingsScreenProps) {
   }, [props.formFocus]);
 
   useEffect(() => {
+    // Invalidate a pending re-pairing run when the screen unmounts: without
+    // this the loop would act on registration state after the screen is
+    // gone (Greptile PR #75).
+    return function (): void {
+      if (pairingRunTokenRef.current !== null) {
+        pairingRunTokenRef.current.cancelled = true;
+      }
+      pairingCancelFlagRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
     // Surface the service's last sync failure (start/logout) once when the
     // screen mounts: fail-safe errors were invisible until now.
     if (props.sync.getSyncError() !== null) {
@@ -243,6 +268,11 @@ export function SettingsScreen(props: SettingsScreenProps) {
   function handleRebindStart(): void {
     setPairingError(null);
     setPairingState('starting');
+    // Run token: invalidates THIS run on unmount/logout/cancel — a stale
+    // loop's approved outcome must not act on shared registration state
+    // (Greptile PR #75).
+    const runToken: { cancelled: boolean } = { cancelled: false };
+    pairingRunTokenRef.current = runToken;
     props.services.pairing
       .start({
         deviceName: 'OMP ' + props.platform,
@@ -250,6 +280,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
         appVersion: APP_VERSION,
       })
       .then((res) => {
+        if (runToken.cancelled) {
+          return;
+        }
         pairingRunRef.current = { pairingId: res.pairingId, pollSecret: res.pollSecret };
         pairingCancelFlagRef.current = false;
         setPairingQrPayload(res.qrPayload);
@@ -260,21 +293,43 @@ export function SettingsScreen(props: SettingsScreenProps) {
             intervalMs: 1500,
             timeoutMs: 300000,
             isCancelled: function (): boolean {
-              return pairingCancelFlagRef.current;
+              return (
+                pairingCancelFlagRef.current ||
+                pairingRunTokenRef.current !== runToken
+              );
             },
           })
           .then(function (loop: {
             outcome: string;
             token?: string;
-          }): void {
-            if (loop.outcome === 'approved') {
-              setPairingState('done');
-              // Re-paired: device now bound to the approving profile —
-              // register under the current session; sync starts through the
-              // existing gate (registration failure resurfaces as the
-              // conflict card through subscribeRegistration).
-              props.services.ensureDeviceRegistered();
+          }): void | Promise<void> {
+            if (runToken.cancelled || pairingRunTokenRef.current !== runToken) {
+              // Superseded (unmount/logout/newer run): do not act on shared
+              // registration state.
               return;
+            }
+            if (loop.outcome === 'approved') {
+              // Re-paired: the backend issued a NEW device identity — the
+              // per-install registration under the old id may STILL be
+              // bound to the other account (Greptile PR #75). Register and
+              // let the recorded error decide the visible state: success ->
+              // done + sync restart; 409 again -> the conflict card
+              // resurfaces honestly (the lifecycle-identity decision is
+              // deferred to the owner).
+              return props.services
+                .ensureDeviceRegistered()
+                .then(function (): void {
+                  if (runToken.cancelled || props.services.getRegistrationError() !== null) {
+                    setPairingState('idle');
+                    return;
+                  }
+                  // Registration OK: restart sync — ensureDeviceRegistered
+                  // only records the result, the listener only updates the
+                  // screen; without an explicit start sync stays stopped
+                  // until the 5-minute timer (Greptile PR #75).
+                  props.sync.start('account-login');
+                  setPairingState('done');
+                });
             }
             if (loop.outcome === 'expired') {
               setPairingState('expired');
@@ -289,6 +344,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
           });
       })
       .catch(function (error: unknown): void {
+        if (runToken.cancelled) {
+          return;
+        }
         setPairingError(String(error).slice(0, 120));
         setPairingState('error');
       });
@@ -309,6 +367,13 @@ export function SettingsScreen(props: SettingsScreenProps) {
 
   function handleRebindRefresh(): void {
     handleRebindStart();
+  }
+
+  function handleCompanionReset(): void {
+    setCompanionState('idle');
+    setCompanionError(null);
+    setCompanionPreview(null);
+    setCompanionUserCode('');
   }
 
   useEffect(() => {
@@ -591,6 +656,22 @@ export function SettingsScreen(props: SettingsScreenProps) {
               </button>
             </div>
           ) : null}
+          {regStatus === 'conflict' &&
+          (pairingState === 'cancelled' || pairingState === 'error') ? (
+            <div class="omp-settings__row">
+              {/* Retry keeps the recovery path reachable without leaving
+                  Settings (Greptile PR #75: rejected/error states previously
+                  hid every control). */}
+              <button
+                ref={pairingStartRef}
+                type="button"
+                class="omp-login__button"
+                onClick={handleRebindRefresh}
+              >
+                {props.translate('settings.pairing.retry')}
+              </button>
+            </div>
+          ) : null}
           {pairingState === 'starting' ? (
             <div class="omp-settings__row">
               <span class="omp-settings__text omp-settings__text--pending">
@@ -688,7 +769,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
           <h2 class="omp-settings__label">
             {props.translate('settings.pairing.companion.title')}
           </h2>
-          {companionState === 'idle' ? (
+          {companionState === 'idle' ||
+          companionState === 'rejected' ||
+          companionState === 'error' ? (
             <div class="omp-settings__row">
               <input
                 ref={companionCodeRef}

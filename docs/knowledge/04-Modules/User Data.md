@@ -176,4 +176,13 @@ IndexedDB на устройстве (storage). Сети нет (транспор
 
 - ~~TV-client-phase: legacy-bundling/полифиллы для built-in gaps~~ —
   решено PR #72 (classic IIFE bundle + polyfills.ts, см. Known Risks).
+- ~~Ре-пейринг при device_account_conflict~~ — решено PR #75
+  (re-pairing slice): конфликтная карточка запускает ADR-021 pairing
+  (QR + userCode + pollLoop с 429-backoff), companion-UI одобрения на
+  desktop/mobile (userCode -> preview -> выбор профиля -> approve).
+  Известные ограничения: (1) approve для СВЕЖЕГО аккаунта даёт
+  422 pairing_profile_invalid — профиль создаётся клиентски, а sync
+  заблокирован конфликтом (циклическая зависимость; нужен backend
+  approve-изменение или sync-before-pairing — lifecycle-identity
+  design decision); (2) привязка A не отзывается (ADR-031 D3.2).
 - Платформенная доставка backup (download/share) — зона клиента.

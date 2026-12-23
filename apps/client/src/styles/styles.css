@@ -658,8 +658,11 @@ body {
    text styles. */
 .omp-pairing__qr {
   border-collapse: collapse;
-  border: 4px solid var(--omp-color-surface);
-  background: var(--omp-color-surface);
+  /* Scanners expect a LIGHT quiet zone at least 4 modules wide around the
+     symbol — a dark 1-module border broke detection against the dark
+     Settings surface (Greptile PR #75). */
+  border: 16px solid var(--omp-color-text);
+  background: var(--omp-color-text);
 }
 
 .omp-pairing__qr td {
