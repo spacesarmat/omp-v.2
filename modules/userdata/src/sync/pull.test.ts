@@ -1622,7 +1622,7 @@ describe('pull round-8 fixes', () => {
     expect(await store.getPendingTombstoneCleanup()).toBeUndefined();
   });
 
-  it('huge wipe epochs (above 2^53) compare numerically with BigInt', async () => {
+  it('huge wipe epochs (above 2^53) compare numerically as decimal strings', async () => {
     // CodeRabbit Minor, PR #41 round 9: Number loses precision above 2^53 -
     // two consecutive epochs round to the SAME Number value, which could skip
     // a newer wipe or keep a stale row.

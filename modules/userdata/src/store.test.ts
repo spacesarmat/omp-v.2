@@ -805,23 +805,24 @@ describe('UserDataStore (kept-activity epoch comparison, ADR-030 slice 2)', () =
     await txDone(tx);
   }
 
-  it('keep preserves a row whose NEWER epoch is a long decimal string (above 2^53)', async () => {
+  it('keep preserves a row whose NEWER epoch is a long decimal string above 2^53 (2^53+1)', async () => {
     // ADR-030 slice 2: epochs are compared as decimal STRINGS (production
-    // code forbids big-integer types). A 16-digit epoch above 2^53 must
-    // still order NUMERICALLY: the newer server version is never
-    // overwritten by the kept offline value (skip condition row >= epoch).
+    // code forbids big-integer types). Row epoch 2^53+1 vs approved epoch
+    // 2^53: 2^53+1 is above 2^53 and NOT representable as a double, yet the
+    // comparison must still order NUMERICALLY: the newer server version is
+    // never overwritten by the kept offline value (skip condition row >= epoch).
     await putProfileRow({
       profileId: 'p1',
       kind: 'adult',
       name: 'P1',
       familyVisible: true,
       createdAt: 1,
-      dataEpoch: '1234567890123456', // 16 digits > 2^53: the approved epoch
+      dataEpoch: '9007199254740992', // 2^53: the approved epoch
     });
     await store.putProgress({
       ...PROGRESS,
       positionMs: 99,
-      dataEpoch: '1234567890123457', // newer long epoch: the server version
+      dataEpoch: '9007199254740993', // 2^53+1, not representable as a double: the server version
     });
 
     await store.resolveHeldOp('op-1', 'keep');
@@ -829,8 +830,8 @@ describe('UserDataStore (kept-activity epoch comparison, ADR-030 slice 2)', () =
     const rows = await readAll<Progress>(store.database, 'progress');
     expect(rows).toHaveLength(1);
     expect(rows[0]!.positionMs).toBe(99); // untouched: never overwritten
-    expect(rows[0]!.dataEpoch).toBe('1234567890123457'); // newer epoch kept
+    expect(rows[0]!.dataEpoch).toBe('9007199254740993'); // newer epoch kept
     const ops = await readAll<OutboxOp>(store.database, 'outbox');
-    expect(ops[0]?.userSavedEpoch).toBe('1234567890123456'); // approval binds E
+    expect(ops[0]?.userSavedEpoch).toBe('9007199254740992'); // approval binds E
   });
 });
