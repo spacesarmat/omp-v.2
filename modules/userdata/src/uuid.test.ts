@@ -163,6 +163,40 @@ describe('createUuid7', () => {
     expect(calls).toBe(2);
     expect(decodedTsMs(id)).toBe(FIXED_MS);
   });
+
+  // Counter overflow branch: a 0xff-filled source seeds the 74-bit counter
+  // with 2^74 - 1 (seedLimbs discards the top 6 bits of dest[0]; 0xff & 0x03
+  // = 0x03 keeps bits 72..73 set), so the very next same-ms call finds both
+  // limbs at their maximum. It must NOT throw: the millisecond advances by 1
+  // and the counter reseeds from freshly drawn bytes.
+  it('advances the millisecond and reseeds when the 74-bit counter overflows', () => {
+    let draws = 0;
+    // First draw 0xff (all-ones counter); later draws 0x5a so the reseeded
+    // counter is distinguishable and no longer at its maximum.
+    const source: UuidRandomSource = (dest) => {
+      draws += 1;
+      dest.fill(draws === 1 ? 0xff : 0x5a);
+    };
+    const gen = createUuid7({ randomSource: source, now: () => FIXED_MS });
+
+    const first = gen(); // seeds the counter with all 74 bits set
+    expect(first).toMatch(UUID7_RE);
+    expect(decodedTsMs(first)).toBe(FIXED_MS);
+
+    const overflowed = gen(); // both limbs at max -> overflow branch (no throw)
+    expect(overflowed).toMatch(UUID7_RE);
+    expect(overflowed[14]).toBe('7'); // version nibble preserved
+    expect(decodedTsMs(overflowed)).toBe(FIXED_MS + 1);
+    expect(overflowed > first).toBe(true);
+
+    // Reseeded counter is below the maximum: the next same-ms call takes the
+    // normal increment path (no reseed, no throw, still monotonic).
+    const after = gen();
+    expect(after).toMatch(UUID7_RE);
+    expect(decodedTsMs(after)).toBe(FIXED_MS + 1);
+    expect(after > overflowed).toBe(true);
+    expect(draws).toBe(2); // only the overflow call reseeded
+  });
 });
 
 describe('resolveCsprngSource / defaultUuid7 fail-closed (ADR-030 D4.1/F3)', () => {
