@@ -649,6 +649,42 @@ body {
   color: var(--omp-color-muted);
 }
 
+.omp-settings__text--ok {
+  color: var(--omp-color-active);
+}
+
+/* Re-pairing screen (ADR-021, re-pairing slice): QR rendered as a table
+   (cells 4px, dark/light), userCode large, statuses reuse the Settings
+   text styles. */
+.omp-pairing__qr {
+  border-collapse: collapse;
+  /* Scanners expect a LIGHT quiet zone at least 4 modules wide around the
+     symbol — a dark 1-module border broke detection against the dark
+     Settings surface (Greptile PR #75). */
+  border: 16px solid var(--omp-color-text);
+  background: var(--omp-color-text);
+}
+
+.omp-pairing__qr td {
+  width: 4px;
+  height: 4px;
+  padding: 0;
+}
+
+.omp-pairing__qr-dark {
+  background: var(--omp-color-bg);
+}
+
+.omp-pairing__qr-light {
+  background: var(--omp-color-text);
+}
+
+.omp-pairing__code {
+  font-size: var(--omp-font-2xl);
+  letter-spacing: 2px;
+  color: var(--omp-color-text);
+}
+
 /* Derived: 40px minimum touch target (mobile TZ 6), same recipe as
    .omp-settings__option. */
 .omp-settings__button {
