@@ -47,16 +47,34 @@ describe('createDeviceIdStore', () => {
     expect(storage.data.get(DEVICE_ID_STORAGE_KEY)).toBe('test-id-1');
   });
 
-  it('default generator saves and reloads the same UUIDv4 across stores', () => {
+  it('default generator saves and reloads the same UUIDv7 across stores', () => {
     const storage = makeStorage();
     const firstId = createDeviceIdStore({ storage }).get();
-    // valid UUIDv4 shape
-    expect(firstId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    // valid UUIDv7 shape
+    expect(firstId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     // second store on the same storage reloads the same id
     const secondId = createDeviceIdStore({ storage }).get();
     expect(secondId).toBe(firstId);
     // persisted value matches
     expect(storage.data.get(DEVICE_ID_STORAGE_KEY)).toBe(firstId);
+  });
+
+  it('accepts a persisted UUIDv4 id (backward compat)', () => {
+    const storage = makeStorage();
+    const v4 = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
+    storage.data.set(DEVICE_ID_STORAGE_KEY, v4);
+    const store = createDeviceIdStore({ storage });
+    expect(store.get()).toBe(v4);
+    expect(storage.data.get(DEVICE_ID_STORAGE_KEY)).toBe(v4);
+  });
+
+  it('accepts a persisted UUIDv7 id', () => {
+    const storage = makeStorage();
+    const v7 = '018f4b32-1c9e-7c5a-8b2f-3d4e5f607182';
+    storage.data.set(DEVICE_ID_STORAGE_KEY, v7);
+    const store = createDeviceIdStore({ storage });
+    expect(store.get()).toBe(v7);
+    expect(storage.data.get(DEVICE_ID_STORAGE_KEY)).toBe(v7);
   });
 
   it('damaged persisted value is regenerated and rewritten', () => {

@@ -137,6 +137,35 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
     expect(remaining.map((o) => o.entityKey)).toEqual(['b']);
   });
 
+  // countOutbox (ADR-030 app-wiring slice 2): the logout backup decision
+  // asks "is anything left undelivered?" - held ops count as remaining.
+  it('countOutbox is zero on a fresh store', async () => {
+    expect(await store.countOutbox()).toBe(0);
+  });
+
+  it('countOutbox counts enqueued ops', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'a', fields: {} });
+    await store.enqueue({ entity: 'progress', entityKey: 'b', fields: {} });
+    expect(await store.countOutbox()).toBe(2);
+  });
+
+  it('countOutbox includes held ops', async () => {
+    await store.enqueue({ entity: 'watchlist', entityKey: 'k1', fields: {} });
+    const ops = await store.pendingOps(10);
+    expect(ops).toHaveLength(1);
+    await store.updateOutboxOp(ops[0]!.opId, { hold: 'consent' });
+    expect(await store.countOutbox()).toBe(1);
+  });
+
+  it('countOutbox drops acked ops', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'a', fields: {} });
+    await store.enqueue({ entity: 'progress', entityKey: 'b', fields: {} });
+    const all = await store.pendingOps(10);
+    expect(all).toHaveLength(2);
+    await store.ackOps(all.map((o) => o.opId));
+    expect(await store.countOutbox()).toBe(0);
+  });
+
   it('cursor round-trips through meta and defaults to 0', async () => {
     expect(await store.getCursor()).toBe(0);
     await store.setCursor(42);
@@ -781,5 +810,57 @@ describe('device UUID (ADR-030 D3.1, phase 1 Task 3)', () => {
     const bundle = await store.exportAll();
     expect(Object.keys(bundle.stores)).not.toContain('meta');
     expect(JSON.stringify(bundle)).not.toContain(deviceId);
+  });
+});
+
+describe('UserDataStore (kept-activity epoch comparison, ADR-030 slice 2)', () => {
+  let store: UserDataStore;
+
+  beforeEach(async () => {
+    store = new UserDataStore({
+      factory: new IDBFactory(),
+      now: () => 1,
+      randomId: (() => {
+        let n = 0;
+        return () => `op-${(n += 1)}`;
+      })(),
+    });
+    await store.init('acc1');
+  });
+
+  async function putProfileRow(row: Record<string, unknown>): Promise<void> {
+    const tx = store.database.db.transaction('profiles', 'readwrite');
+    tx.objectStore('profiles').put(row);
+    await txDone(tx);
+  }
+
+  it('keep preserves a row whose NEWER epoch is a long decimal string above 2^53 (2^53+1)', async () => {
+    // ADR-030 slice 2: epochs are compared as decimal STRINGS (production
+    // code forbids big-integer types). Row epoch 2^53+1 vs approved epoch
+    // 2^53: 2^53+1 is above 2^53 and NOT representable as a double, yet the
+    // comparison must still order NUMERICALLY: the newer server version is
+    // never overwritten by the kept offline value (skip condition row >= epoch).
+    await putProfileRow({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: '9007199254740992', // 2^53: the approved epoch
+    });
+    await store.putProgress({
+      ...PROGRESS,
+      positionMs: 99,
+      dataEpoch: '9007199254740993', // 2^53+1, not representable as a double: the server version
+    });
+
+    await store.resolveHeldOp('op-1', 'keep');
+
+    const rows = await readAll<Progress>(store.database, 'progress');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.positionMs).toBe(99); // untouched: never overwritten
+    expect(rows[0]!.dataEpoch).toBe('9007199254740993'); // newer epoch kept
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops[0]?.userSavedEpoch).toBe('9007199254740992'); // approval binds E
   });
 });

@@ -70,6 +70,18 @@ mobile и TV-рантаймах (WebView без нативных БД-мосто
 6. **Logout/смена аккаунта**: device-копия синхронизируемых данных очищается
    после успешного push outbox (сервер - источник истины); при незапушенных
    op'ах пользователь предупреждается и предложение backup-экспорта.
+   Реализовано (ADR-030 app-wiring, client-срез 2, 2026-12-23): drain до
+   очистки сессии (stop → awaitIdle → финальный push); при countOutbox===0 —
+   полное удаление per-account БД `omp-userdata-<accountId>`, при остатке —
+   предупреждение + backup-экспорт (БД сохраняется, данные досинхронизируются
+   при следующем входе в тот же аккаунт); blocked/error при удалении —
+   консервативно: syncError + исход `{ state: 'unpushed',
+   exportAvailable: false }` (blocked НЕ отменяет удаление — запрос остаётся
+   в очереди IndexedDB и стирает БД, когда блокирующие соединения закроются,
+   spec §5.3; same-name open ждёт за ним в connection queue, spec §2.8.2 —
+   стор не переоткрывается, retention НЕ гарантируется, экспорт не
+   предлагается; кросс-табная координация writers/deletion — follow-up),
+   fail-safe: logout не блокируется.
 
 ## Consequences
 
@@ -100,6 +112,12 @@ mobile и TV-рантаймах (WebView без нативных БД-мосто
 
 - Реализация - `modules/userdata` (План 2): тонкая обёртка над IndexedDB без
   тяжёлых ORM; тесты через `fake-indexeddb` (vitest).
+- Очистка logout по п.6 - в `apps/client` (ADR-030 app-wiring, срез 2,
+  2026-12-23): сервис `userDataSync` drains движок до logout и удаляет
+  per-account БД `omp-userdata-<accountId>` при пустом outbox; при остатке —
+  backup-экспорт, БД остаётся; при blocked/error удалении — syncError +
+  `{state:'unpushed', exportAvailable:false}` без экспорта (см. README
+  клиента и `04-Modules/User Data.md`).
 - Legacy-данные мигрируют в первый личный профиль (ADR-020), не в семейный экран.
 
 ## Related Documents

@@ -1,0 +1,167 @@
+---
+type: module
+id: userdata
+status: active
+version: 0.1.0
+owner:
+platforms: [tizen, webos, android, ios, desktop]
+tags: [module, userdata, indexeddb, sync]
+---
+
+# User Data
+
+## Purpose
+
+Device-хранилище пользовательских данных (ADR-016): IndexedDB-профили,
+прогресс, история, watchlist, библиотека торрентов, outbox и sync-state;
+движок синхронизации push/pull/reconcile (ADR-017) и генерация device
+UUIDv7. Пакет: `modules/userdata` (`@omp/userdata`). Клиентский wiring —
+ADR-030 app-wiring срез 2 (`apps/client/src/services/userDataSync.ts`).
+
+## Scope
+
+- Per-account IndexedDB-база `omp-userdata-<accountId>`
+  (`userDataDatabaseName(accountId)`); IDBFactory инжектируется
+  (`openUserDataDatabase({factory, accountId})`; в тестах — fake-indexeddb).
+- Store'ы v1 (ADR-016 п.3): `meta`, `profiles`, `progress`, `history`,
+  `watchlist`, `favorites`, `ratings`, `lists`, `listItems`, `prefs`,
+  `torrents`, `torrentMediaLinks`, `outbox`, `syncState`, `torrserverSources`,
+  `torrentSources`, `imageCache`.
+- SyncEngine: push outbox + pull/reconcile; причины — `SyncTriggerReason`
+  ('app-start', 'account-login', 'playback-pause', 'playback-end',
+  'watchlist-change', 'server-changed', 'online', 'interval', 'retry',
+  'manual'); дефолтный интервал 5 мин (`DEFAULT_SYNC_INTERVAL_MS`),
+  engine-level retry 30 с; подписка на событие `online` (инжектируемый
+  `eventTarget`, дефолт `window`).
+- Device UUIDv7 (RFC 9562): `createUuid7({randomSource})` — инжектированный
+  CSPRNG, fail-closed (никогда `Math.random`); layout: ms + 74-битный
+  монотонный счётчик (ADR-030 D4.1/F3); overflow → ms+1 + reseed.
+- Backup: `exportAll()`/`importAll()` (формат `omp-userdata-export`).
+- Logout-очистка (ADR-016 п.6, срез 2): `deleteUserDataDatabase(name)`.
+
+## Non-Goals
+
+- HTTP-транспорт — пакет `@omp/userdata-transport` (см. его страницу).
+- Секреты в БД (ADR-016 п.4): не хранятся; `torrserverSources` — только
+  `secretRef`.
+- SQLite-кэш — будущее (ADR-016 п.2); mobile — ADR-023 (тот же интерфейс
+  `UserDataStore`).
+- Проверки на реальных устройствах НЕ выполнены (только unit-тесты).
+
+## Public Contracts
+
+Новые поверхности среза 2 (ADR-030 app-wiring); всё реэкспортируется из
+`index.ts`:
+
+```ts
+// sync/engine.ts — SyncEngine
+awaitIdle(): Promise<void>; // дождаться завершения текущей синхронизации
+                            // (logout drain); syncOnce(reason?): Promise<SyncResult>
+start(): void;              // interval (дефолт 5 мин) + событие 'online'
+stop(): void;
+
+// store.ts — UserDataStore
+countOutbox(): Promise<number>; // число ops в outbox (решение logout:
+                                // очистить БД или backup-экспорт)
+
+// database.ts
+userDataDatabaseName(accountId: string): string; // `omp-userdata-<accountId>`
+deleteUserDataDatabase(name: string): Promise<void>; // name ОБЯЗАТЕЛЕН (дефолта
+// нет); вызывается ПОСЛЕ close() всех соединений; blocked/failed -> reject
+// (OPEN_FAILED); blocked НЕ отменяет удаление — запрос остаётся в очереди и
+// завершится при закрытии блокирующих соединений; same-name open ждёт за ним
+// в connection queue (spec §2.8.2) и увидит пустую БД, поэтому вызывающая
+// сторона обязана трактовать blocked консервативно (syncError + исход без
+// экспорта), а не как «БД остаётся» и не как success; retention НЕ
+// гарантируется; несуществующая БД -> success (идемпотентно)
+
+// uuid.ts
+createUuid7(options: CreateUuid7Options): () => string; // randomSource инжектируется
+defaultUuid7(): () => string; // lazy-memoized дефолт; читает globalThis.crypto —
+                              // НЕ для Chromium 53 app-путей (инжектировать createUuid7)
+resolveCsprngSource(): UuidRandomSource; // inject-only; без getRandomValues —
+                                         // UserDataError('INVALID_INPUT'), fail-closed
+```
+
+Internal, НЕ public API: `compareDecimalStrings` (`decimal.ts` — сравнение
+decimal-строк epoch'ов outbox без BigInt; из `index.ts` не реэкспортируется).
+
+## BigInt-Free Baseline (WP1, срез 2)
+
+- `BigInt`/`123n` в коде модуля нет: epoch outbox сравнивается decimal-
+  строками (`compareDecimalStrings`; тесты сверяют с нативным сравнением).
+- Два независимых барьера: guard-тест `sync/bigint-guard.test.ts` (скан
+  исходников) + dist-скан при build-верификации клиента (дизайн §3.4/§9).
+
+## Dependencies
+
+- Ноль runtime-зависимостей (policy пакета); dev: `fake-indexeddb` (тесты).
+- Потребитель: `apps/client` (импортирует из `dist`).
+
+## Events
+
+SyncEngine событий не эмитит; результат раунда — через `SyncResult`/Promise.
+Подписывается на событие `online` (инжектируемый `eventTarget`).
+
+## Permissions / Capabilities
+
+IndexedDB на устройстве (storage). Сети нет (транспорт — зона
+`@omp/userdata-transport`); секреты не хранятся (ADR-016 п.4).
+
+## Platform Support
+
+- Chromium 53 baseline (Tizen 4+/webOS 4+): production-код НЕ трогает
+  `globalThis` (единственное исключение — `resolveCsprngSource`, читает
+  `globalThis.crypto`; inject-only path). `deleteUserDataDatabase` использует
+  bare `indexedDB` (window-свойство, Chromium 53-safe). Клиент инжектирует
+  `factory` (bare `indexedDB` с typeof-guard), `randomId`/`uuidProvider`
+  (`createUuid7` с app CSPRNG).
+- Известный риск (TV-client-phase): built-ins не транспилируются Vite-target —
+  `Object.entries` (Chrome 54+; store.ts), `padStart` (Chrome 57+; dedupe.ts),
+  ESM (Chrome 61+); legacy-bundling + полифиллы — отдельная задача.
+- Проверки на реальных устройствах не выполнены (fake-indexeddb).
+
+## Data and Migrations
+
+- Версионирование `onupgradeneeded`, шаги additive (ADR-016 п.5); downgrade
+  отклоняется (`SCHEMA_DOWNGRADE`); неизвестная версия — `SCHEMA_VERSION_UNKNOWN`.
+- Per-account изоляция: `omp-userdata-<accountId>`; logout удаляет БД при
+  пустом outbox (ADR-016 п.6, срез 2).
+
+## Security
+
+- Секреты не хранятся (ADR-016 п.4); сообщения ошибок не содержат
+  пользовательских данных (правило модуля).
+- UUIDv7 — только CSPRNG, fail-closed (D4.1/F3); `Math.random` не используется.
+- `deleteUserDataDatabase`: blocked (открытое соединение) -> reject; по
+  спецификации IndexedDB blocked НЕ отменяет удаление — запрос в очереди,
+  завершится при закрытии блокирующих соединений и стёрт БД; same-name open
+  ждёт за ним (spec §2.8.2); консервативно: retention НЕ гарантируется,
+  экспорт не предлагается, ошибку поднимает вызывающая сторона
+  (`{state:'unpushed', exportAvailable:false}`).
+
+## Testing
+
+- vitest 4.1.12; запуск: `pnpm --filter @omp/userdata test`.
+- 318 тестов / 20 файлов (на голове среза 2, 2026-12-23).
+- Новое в срезе 2: `sync/bigint-guard.test.ts`, `database.test.ts`
+  (deleteUserDataDatabase), `decimal.test.ts` (compareDecimalStrings),
+  uuid-тесты (createUuid7/defaultUuid7/overflow), `store.test.ts`
+  (countOutbox).
+
+## Compatibility and Versioning
+
+- Пакет private, version 0.1.0; exports из `dist` (`tsc` build).
+- Chromium 53 — минимальная целевая платформа (см. Platform Support).
+
+## Related ADRs
+
+- ADR-016 — device user data store (п.6 logout-очистка реализована в срезе 2).
+- ADR-030 — offline-first identity (app-wiring срез 2: SyncEngine+IndexedDB
+  на клиенте, UUIDv7 device id, 409 device_account_conflict).
+- ADR-017 — sync protocol; ADR-020 — профили; ADR-023 — mobile.
+
+## Open Questions
+
+- TV-client-phase: legacy-bundling/полифиллы для built-in gaps.
+- Платформенная доставка backup (download/share) — зона клиента.

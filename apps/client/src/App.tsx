@@ -27,6 +27,10 @@ import {
 import { createTranslator } from './i18n/i18n';
 import { APP_VERSION } from './version';
 import { createBackendServices } from './services/backend';
+import {
+  createUserDataSync,
+  type UserDataSyncServices,
+} from './services/userDataSync';
 import { createBrowserStorage } from './session/sessionStore';
 import { LoginScreen } from './components/LoginScreen';
 
@@ -91,6 +95,13 @@ export function App(props: AppProps) {
       storage: createBrowserStorage() || undefined,
     }),
   );
+  // User-data sync (ADR-030 app-wiring slice 2, design §6.4): created once
+  // per mount next to the backend services. createUserDataSync touches no
+  // IndexedDB at creation (closure only); the default IDBFactory lookup
+  // happens lazily at the first start() (userDataSync.ts).
+  const [sync] = useState<UserDataSyncServices>(() =>
+    createUserDataSync({ services }),
+  );
   const [loggedIn, setLoggedIn] = useState(
     () => services.session.get() !== null,
   );
@@ -99,22 +110,52 @@ export function App(props: AppProps) {
   // to true after login(), which already started registration). Prevents
   // double device registration (Greptile P2, PR #67).
   const isInitialMount = useRef(true);
+  // loggedIn as of the last run of the fresh-login effect below (CodeRabbit
+  // PR #69): initialized to the mount-time value, so a returning session
+  // (already logged in at mount) shows NO false->true transition.
+  const wasLoggedIn = useRef(loggedIn);
 
-  // Startup retry: register the device for a returning session. Runs only on
-  // initial mount so a fresh login - which already started registration via
-  // login() - does not trigger a second registration. Never blocks the
-  // splash and never fails the login (spec §2).
+  // Startup retry: register the device for a returning session, then start
+  // user-data sync. Runs only on initial mount so a fresh login - which
+  // already started registration via login() - does not trigger a second
+  // registration. Never blocks the splash and never fails the login
+  // (spec §2).
   useEffect(() => {
     if (isInitialMount.current) {
       isInitialMount.current = false;
       if (loggedIn) {
-        services.ensureDeviceRegistered().catch(() => {
-          // best-effort; a registration failure never blocks the app
-        });
+        services
+          .ensureDeviceRegistered()
+          .then(() => {
+            sync.start('app-start');
+          })
+          .catch(() => {
+            // best-effort (slice-1 behaviour): a registration failure is
+            // logged by the backend (getRegistrationError) and surfaced in
+            // Settings; sync does not start - retry at the next start/login.
+            console.error('[omp] device registration failed at startup');
+          });
       }
       return;
     }
-  }, [services, loggedIn]);
+  }, [services, sync, loggedIn]);
+
+  // Fresh login ONLY (loggedIn flips false -> true AFTER mount): start
+  // user-data sync; login() already started registration and the service
+  // waits for the gate itself. A RETURNING session must NOT start here: its
+  // start is owned by the startup effect above, BEHIND
+  // ensureDeviceRegistered() — after a reload loginRegistration is
+  // undefined, so the service gate does not protect this path, and a
+  // premature push would earn a durable DEVICE_UNKNOWN hold that nothing
+  // releases (CodeRabbit PR #69). On mount wasLoggedIn.current === loggedIn,
+  // so no fresh start fires for a returning session.
+  useEffect(() => {
+    const freshLogin = loggedIn && !wasLoggedIn.current;
+    wasLoggedIn.current = loggedIn;
+    if (freshLogin) {
+      sync.start('account-login');
+    }
+  }, [sync, loggedIn]);
 
   // Language changes re-create the translator below, so every label
   // updates immediately (acceptance criterion 4).
@@ -146,6 +187,7 @@ export function App(props: AppProps) {
           translate={translate}
           services={services}
           formFocus={formFocus}
+          sync={sync}
           onLoggedOut={() => setLoggedIn(false)}
         />
       ) : (

@@ -44,6 +44,13 @@ export interface FormFocusModel {
   // (the caller must preventDefault); false = fall through to Shell's
   // nav-ring handler.
   handleKey(key: string): boolean;
+  // Explicitly engage the scope at a clamped control index and ring it
+  // (the backup overlay selects its Close button as soon as it opens).
+  engage(at?: number): void;
+  // While locked, ArrowUp at the first control is consumed instead of
+  // disengaging to Shell navigation (the modal backup overlay owns the
+  // d-pad and scrolls its content with Up/Down).
+  setLocked(locked: boolean): void;
   // Drop engagement and index (route left the screen).
   reset(): void;
   // Replace the control query (the active screen registers its controls
@@ -65,6 +72,7 @@ export function createFormFocusModel(
 ): FormFocusModel {
   let currentQuery = initialQuery;
   let engaged = false;
+  let locked = false;
   let index = 0;
   const listeners: Array<(engaged: boolean) => void> = [];
 
@@ -144,7 +152,14 @@ export function createFormFocusModel(
         index = items.length - 1;
       }
       if (index === 0) {
-        disengage(items);
+        if (locked) {
+          // Modal scope (backup overlay): Up at the first control scrolls
+          // the overlay content instead of disengaging to Shell navigation;
+          // consume the key and keep the ring on the first control.
+          applyRing(items, 0);
+        } else {
+          disengage(items);
+        }
         return true;
       }
       index -= 1;
@@ -203,6 +218,28 @@ export function createFormFocusModel(
       return index;
     },
     handleKey,
+    engage(at?: number): void {
+      const items = currentQuery();
+      if (items.length === 0) {
+        disengage(null);
+        return;
+      }
+      let target = at === undefined ? index : at;
+      if (target < 0) {
+        target = 0;
+      }
+      if (target > items.length - 1) {
+        target = items.length - 1;
+      }
+      index = target;
+      if (!engaged) {
+        setEngaged(true);
+      }
+      applyRing(items, index);
+    },
+    setLocked(next: boolean): void {
+      locked = next;
+    },
     setQuery(query: () => HTMLElement[]): void {
       // Disengage and clear BOTH the previous and the incoming rings before
       // swapping the query. A step change can reuse a control's DOM node at

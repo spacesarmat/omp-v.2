@@ -20,7 +20,7 @@
 // No unit tests (owner decision: no DOM test libraries); verification is
 // typecheck + build + the Task 8 manual matrix.
 
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useState, useRef, useCallback } from 'preact/hooks';
 import type { FocusModel } from '../navigation/focus';
 import type { ContentFocusModel } from '../navigation/content-focus';
 import type { FormFocusModel } from '../navigation/form-focus';
@@ -30,6 +30,7 @@ import type { Platform, PlatformAdapter } from '../platform/platform';
 import type { Language, SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
 import type { BackendServices } from '../services/backend';
+import type { UserDataSyncServices } from '../services/userDataSync';
 import { NavBar } from './NavBar';
 import { StubScreen } from './StubScreen';
 import { CatalogScreen } from './CatalogScreen';
@@ -57,10 +58,18 @@ export interface ShellProps {
   settings: SettingsStore;
   translate: Translate;
   services: BackendServices;
+  // User-data sync service (ADR-030 app-wiring slice 2, design §6.4):
+  // threaded through to SettingsScreen (export path, Task 13). Created once
+  // in App; stable identity like the stores.
+  sync: UserDataSyncServices;
   onLoggedOut: () => void;
 }
 
-function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
+function handleKeyDown(
+  props: ShellProps,
+  event: KeyLikeEvent,
+  logoutFlowActiveRef?: { current: boolean },
+): void {
   // The splash overlay owns ALL input while it is mounted (initializing,
   // error, leaving). In the error state the retry button is focused, and
   // preventDefault() below would cancel the native click that calls
@@ -110,7 +119,15 @@ function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
       // under the attach-once window listener (no stale closure). A full
       // nav/content focus-scope model is a larger design decision and is
       // left to the TV device-verification slice.
-      if (props.router.current() === 'settings') {
+      // Language-cycle gate (Greptile PR #69 round 2): while the logout
+      // flow (drain -> warning -> backup overlay) is active, Up/Down
+      // belongs to the overlay — it scrolls the backup <pre> — so the
+      // saved language must not change behind it. Same ref-based gate as
+      // Enter/Escape below (the window listener attaches once).
+      if (
+        props.router.current() === 'settings' &&
+        (logoutFlowActiveRef === undefined || !logoutFlowActiveRef.current)
+      ) {
         event.preventDefault();
         const current = props.settings.get().language;
         const delta = event.key === 'ArrowDown' ? 1 : -1;
@@ -127,17 +144,29 @@ function handleKeyDown(props: ShellProps, event: KeyLikeEvent): void {
       // fighting the focus-ring target. The shell owns navigation here.
       event.preventDefault();
       const target = ROUTE_IDS[props.focus.current()];
-      if (target) {
+      // Navigation gate (Greptile PR #69 finding): while the logout sync
+      // flow is active, Enter must not leave Settings — the unpushed
+      // warning would be lost on unmount. Read via the ref: the window
+      // listener attaches once (deps are the stable stores only).
+      if (
+        target &&
+        (logoutFlowActiveRef === undefined || !logoutFlowActiveRef.current)
+      ) {
         props.router.go(target);
       }
     } else if (event.key === 'Escape') {
-      props.router.back();
+      if (logoutFlowActiveRef === undefined || !logoutFlowActiveRef.current) {
+        props.router.back();
+      }
     }
   } else if (props.adapter.input === 'pointer-keyboard') {
     // Tab/Shift+Tab focus movement and Enter/Space activation are native
     // button behavior; the shell only adds Escape = back.
     if (event.key === 'Escape') {
-      props.router.back();
+      // Navigation gate (Greptile PR #69 finding): same hold as above.
+      if (logoutFlowActiveRef === undefined || !logoutFlowActiveRef.current) {
+        props.router.back();
+      }
     }
   }
   // touch (mobile): no keyboard handling in v1.
@@ -153,6 +182,22 @@ export function Shell(props: ShellProps) {
   // True while the form focus scope owns the d-pad: the nav ring must not
   // show an identical ring on a control Enter no longer activates.
   const [formFocusEngaged, setFormFocusEngaged] = useState(false);
+  // Logout-flow navigation gate (Greptile PR #69 finding): while
+  // SettingsScreen runs the logout drain/unpushed-warning flow, ALL route
+  // changes are held — leaving Settings mid-flow would unmount the flow
+  // state and lose the 'unpushed' warning while the session stays signed
+  // in. The ref mirrors the state for the attach-once window listener
+  // (deps stay the stable stores only — do NOT add state to the deps).
+  const [logoutFlowActive, setLogoutFlowActive] = useState(false);
+  const logoutFlowActiveRef = useRef(false);
+  // Stable header for Settings (CodeRabbit PR #69 round 4): SettingsScreen's
+  // gate-release cleanup depends on this callback, so an inline arrow would
+  // re-run that cleanup on every Shell re-render and drop the gate mid-flow.
+  // The ref and state setter are stable for the shell lifetime.
+  const onLogoutFlowChange = useCallback((active: boolean) => {
+    logoutFlowActiveRef.current = active;
+    setLogoutFlowActive(active);
+  }, []);
 
   useEffect(() => {
     const unsubscribeRoute = props.router.subscribe(setRoute);
@@ -201,7 +246,7 @@ export function Shell(props: ShellProps) {
   // closure reads only these stable references. (review finding)
   useEffect(() => {
     function onWindowKeyDown(event: KeyboardEvent) {
-      handleKeyDown(props, event);
+      handleKeyDown(props, event, logoutFlowActiveRef);
     }
     window.addEventListener('keydown', onWindowKeyDown);
     return () => {
@@ -225,7 +270,11 @@ export function Shell(props: ShellProps) {
         showFocus={showFocus}
         translate={props.translate}
         onSelect={(id: RouteId) => {
-          props.router.go(id);
+          // Navigation gate (Greptile PR #69 finding): hold route changes
+          // while the logout sync flow is active.
+          if (!logoutFlowActive) {
+            props.router.go(id);
+          }
         }}
       />
       {props.platform === 'mobile' && route !== 'catalog' && (
@@ -233,7 +282,11 @@ export function Shell(props: ShellProps) {
           type="button"
           class="omp-fab"
           onClick={() => {
-            props.router.go('mine');
+            // Navigation gate (Greptile PR #69 finding): hold while the
+            // logout sync flow is active.
+            if (!logoutFlowActive) {
+              props.router.go('mine');
+            }
           }}
         >
           {props.translate('fab.mine')}
@@ -255,7 +308,10 @@ export function Shell(props: ShellProps) {
             language={language}
             translate={props.translate}
             services={props.services}
+            sync={props.sync}
+            platform={props.platform}
             onLoggedOut={props.onLoggedOut}
+            onLogoutFlowChange={onLogoutFlowChange}
             formFocus={props.formFocus}
           />
         ) : (

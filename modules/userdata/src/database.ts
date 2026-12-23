@@ -142,3 +142,43 @@ export async function openUserDataDatabase(
     close: () => db.close(),
   };
 }
+
+/**
+ * Deletes the entire user-data database (all stores, including the
+ * device-local ones) — the logout clearing step of ADR-016.
+ *
+ * The caller passes the per-account database name (the service layer
+ * computes it via `userDataDatabaseName(accountId)`). The deletion runs
+ * through the platform's global IDBFactory (`globalThis.indexedDB`, the
+ * same instance apps pass to `openUserDataDatabase`). Call AFTER all
+ * connections to the database are closed (store.close()). Per the
+ * IndexedDB spec, a blocked delete is NOT cancelled: the request stays
+ * QUEUED and completes once the blocking connections close, while the
+ * promise rejects with OPEN_FAILED. A same-name open issued while the
+ * delete is queued waits behind it in the connection queue (spec §2.8.2),
+ * so callers cannot rely on reopening to keep the data or export a
+ * backup: treat blocked conservatively without assuming either success
+ * or retention (design v2 section 10).
+ * Deleting a database that does not exist succeeds (idempotent).
+ */
+export function deleteUserDataDatabase(name: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(name);
+    request.onerror = () => {
+      reject(
+        new UserDataError('OPEN_FAILED', `deleting database "${name}" failed`, {
+          cause: request.error ?? undefined,
+        }),
+      );
+    };
+    request.onblocked = () => {
+      reject(
+        new UserDataError(
+          'OPEN_FAILED',
+          `deleting database "${name}" is blocked by another open connection`,
+        ),
+      );
+    };
+    request.onsuccess = () => resolve();
+  });
+}

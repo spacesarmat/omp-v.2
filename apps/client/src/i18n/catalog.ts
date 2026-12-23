@@ -72,6 +72,21 @@ export const catalogs: Record<Language, Catalog> = {
     'settings.account.deviceError': 'Устройство не зарегистрировано — повторим при следующем запуске',
     'settings.account.devicePending': 'Регистрируем устройство…',
     'settings.account.logout': 'Выйти',
+    'settings.account.unpushedWarning':
+      'Есть данные, не синхронизированные с сервером. Они останутся на устройстве и синхронизируются при следующем входе в этот аккаунт. Рекомендуем экспортировать backup.',
+    'settings.account.exportBackup': 'Экспортировать backup',
+    'settings.account.logoutWithoutExport': 'Выйти без экспорта',
+    'settings.account.syncing': 'Синхронизируем…',
+    'settings.account.exported': 'Backup экспортирован',
+    'settings.account.exportSummary': 'Показана сводка — файл backup не сохранён',
+    'settings.account.exportUnavailable':
+      'Экспорт недоступен: очистка базы не завершилась штатно. Выберите «Выйти без экспорта».',
+    'settings.account.unpushedWarningNoExport':
+      'Есть данные, не синхронизированные с сервером. Очистка локальной базы не завершилась штатно — сохранение данных на устройстве не гарантировано.',
+    'settings.account.exportDialog': 'Экспорт backup',
+    'settings.account.deviceConflict':
+      'Устройство привязано к другому аккаунту — требуется перепривязка',
+    'settings.account.exportClose': 'Закрыть',
     'settings.server': 'Backend',
     'settings.server.url': 'Адрес сервера',
     'settings.server.hint': 'Пусто — тот же хост. Применяется после перезапуска.',
@@ -146,6 +161,20 @@ export const catalogs: Record<Language, Catalog> = {
     'settings.account.deviceError': 'Device not registered — retrying on next launch',
     'settings.account.devicePending': 'Registering device…',
     'settings.account.logout': 'Sign out',
+    'settings.account.unpushedWarning':
+      'Some data is not synced with the server. It stays on this device and syncs the next time you sign in to this account. We recommend exporting a backup.',
+    'settings.account.exportBackup': 'Export backup',
+    'settings.account.logoutWithoutExport': 'Sign out without export',
+    'settings.account.syncing': 'Syncing…',
+    'settings.account.exported': 'Backup exported',
+    'settings.account.exportSummary': 'Summary only — no backup file was saved',
+    'settings.account.exportUnavailable':
+      'Backup export is unavailable: the database cleanup did not complete. Choose "Sign out without export".',
+    'settings.account.unpushedWarningNoExport':
+      'Some data is not synced with the server. The local database cleanup did not complete — keeping the data on this device is not guaranteed.',
+    'settings.account.exportDialog': 'Backup export',
+    'settings.account.deviceConflict': 'Device is bound to another account — re-pairing required',
+    'settings.account.exportClose': 'Close',
     'settings.server': 'Backend',
     'settings.server.url': 'Server URL',
     'settings.server.hint': 'Empty means same host. Applies after restart.',

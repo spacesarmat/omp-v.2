@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { UserDataError } from './errors.js';
 import {
+  createUuid4,
   createUuid7,
   defaultUuid7,
   resolveCsprngSource,
@@ -9,6 +10,7 @@ import {
 import type { UuidRandomSource } from './uuid.js';
 
 const UUID7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UUID4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 const FIXED_MS = 1700000000000;
 
@@ -162,6 +164,78 @@ describe('createUuid7', () => {
     expect(id).toMatch(UUID7_RE);
     expect(calls).toBe(2);
     expect(decodedTsMs(id)).toBe(FIXED_MS);
+  });
+
+  // Counter overflow branch: a 0xff-filled source seeds the 74-bit counter
+  // with 2^74 - 1 (seedLimbs discards the top 6 bits of dest[0]; 0xff & 0x03
+  // = 0x03 keeps bits 72..73 set), so the very next same-ms call finds both
+  // limbs at their maximum. It must NOT throw: the millisecond advances by 1
+  // and the counter reseeds from freshly drawn bytes.
+  it('advances the millisecond and reseeds when the 74-bit counter overflows', () => {
+    let draws = 0;
+    // First draw 0xff (all-ones counter); later draws 0x5a so the reseeded
+    // counter is distinguishable and no longer at its maximum.
+    const source: UuidRandomSource = (dest) => {
+      draws += 1;
+      dest.fill(draws === 1 ? 0xff : 0x5a);
+    };
+    const gen = createUuid7({ randomSource: source, now: () => FIXED_MS });
+
+    const first = gen(); // seeds the counter with all 74 bits set
+    expect(first).toMatch(UUID7_RE);
+    expect(decodedTsMs(first)).toBe(FIXED_MS);
+
+    const overflowed = gen(); // both limbs at max -> overflow branch (no throw)
+    expect(overflowed).toMatch(UUID7_RE);
+    expect(overflowed[14]).toBe('7'); // version nibble preserved
+    expect(decodedTsMs(overflowed)).toBe(FIXED_MS + 1);
+    expect(overflowed > first).toBe(true);
+
+    // Reseeded counter is below the maximum: the next same-ms call takes the
+    // normal increment path (no reseed, no throw, still monotonic).
+    const after = gen();
+    expect(after).toMatch(UUID7_RE);
+    expect(decodedTsMs(after)).toBe(FIXED_MS + 1);
+    expect(after > overflowed).toBe(true);
+    expect(draws).toBe(2); // only the overflow call reseeded
+  });
+});
+
+// UUIDv4 generator (ADR-030 Q4): outbox operation ids stay v4; fully random
+// bytes with version nibble 4 and variant 10xx. CSPRNG-injected, BigInt-free.
+describe('createUuid4', () => {
+  it('emits RFC 4122 UUIDv4 shape (version 4, variant 10xx)', () => {
+    const gen = createUuid4({ randomSource: seededSource(7) });
+    for (let i = 0; i < 100; i += 1) {
+      expect(gen()).toMatch(UUID4_RE);
+    }
+  });
+
+  it('sets the version nibble to 4 and the variant nibble to 10xx', () => {
+    const gen = createUuid4({ randomSource: seededSource(9) });
+    for (let i = 0; i < 50; i += 1) {
+      const id = gen();
+      expect(id.charAt(14)).toBe('4'); // version nibble (dashed string)
+      const variant = parseInt(id.charAt(19), 16); // variant nibble: 8..b
+      expect(variant >= 8 && variant <= 11).toBe(true);
+    }
+  });
+
+  it('produces 1000 unique ids from the real CSPRNG source', () => {
+    const gen = createUuid4({ randomSource: resolveCsprngSource() });
+    const seen = new Set<string>();
+    for (let i = 0; i < 1000; i += 1) {
+      seen.add(gen());
+    }
+    expect(seen.size).toBe(1000);
+  });
+
+  it('a throwing randomSource propagates (fail-closed, stateless)', () => {
+    const failing: UuidRandomSource = () => {
+      throw new Error('csprng unavailable');
+    };
+    const gen = createUuid4({ randomSource: failing });
+    expect(() => gen()).toThrow('csprng unavailable');
   });
 });
 

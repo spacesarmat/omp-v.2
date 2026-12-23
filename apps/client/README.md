@@ -36,12 +36,42 @@ email-логин (passwordless код по email), сессионный слой
    ввести код → сессия создается, появляется экран Настройки с разделом
    «Аккаунт».
 
-### Вне этого среза
+## Sync (ADR-030 app-wiring, срез 2)
+
+Синхронизация user data на клиенте: `@omp/userdata` (store + SyncEngine)
+подключена сервисом `userDataSync` (`apps/client/src/services/userDataSync.ts`).
+
+- **Хранилище**: per-account IndexedDB `omp-userdata-<accountId>`; device id —
+  `omp.device.v1` (UUIDv7, один раз на установку, переживает смену аккаунта).
+- **Жизненный цикл engine**: `start('app-start')` при старте приложения для
+  возвращающейся сессии (после регистрации устройства) и
+  `start('account-login')` при свежем логине; внутри сервиса — ожидание
+  registration gate и идемпотентность по accountId. Интервал — 5 минут +
+  событие `online`. `stop()` на logout.
+- **Logout flow**: drain до очистки сессии — `stop()` → `awaitIdle()` →
+  финальный push → `countOutbox()`. Outbox пуст (`cleared`) — БД аккаунта
+  удаляется полностью; есть остаток (`unpushed`) — предупреждение в
+  Настройках («Есть данные, не синхронизированные с сервером…») + backup-
+  экспорт (desktop: download; tv/mobile: read-only overlay). Данные
+  досинхронизируются при следующем входе в тот же аккаунт. Ошибка
+  drain/удаления — fail-safe: logout не блокируется; blocked-удаление НЕ
+  отменяется (запрос остаётся в очереди IndexedDB и завершится при
+  закрытии блокирующих соединений) — консервативно: исход
+  `{ state: 'unpushed', exportAvailable: false }`, стор не удерживается
+  (same-name open ждёт за удалением в connection queue и увидит пустую БД),
+  экспорт не предлагается; кросс-табная координация — follow-up.
+- **409 `device_account_conflict`**: устройство привязано к другому аккаунту —
+  собственный статус в Настройках («Устройство привязано к другому аккаунту —
+  требуется перепривязка»), sync откладывается до перепривязки (follow-up,
+  отдельное ТЗ).
+- **Chromium 53**: модуль не трогает `globalThis` в production-путях (кроме
+  inject-only `resolveCsprngSource`); app инъектит `randomId`/`uuidProvider`
+  и IDBFactory; BigInt-free baseline (guard-тест + dist-скан).
+
+## Вне этого среза
 
 - Pairing (обе стороны: QR, poll-secret, камера) — отдельное ТЗ, QR-библиотека
   как новая зависимость не одобрена владельцем.
-- SyncEngine + локальное IndexedDB-хранилище на клиенте (транспорт уже
-  доступен как сервис).
 - apps/mobile (React Native, ADR-022) — отдельное ТЗ.
 - production email-провайдер, `SetDeviceVerifyMinVersion`, WS `/v1/events`,
   refresh-токены.

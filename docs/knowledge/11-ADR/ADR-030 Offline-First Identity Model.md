@@ -156,8 +156,27 @@ App-wiring (клиент): срез 1 выполнен 2026-12-22 — email-ло
 `APP_VERSION`, регистрация устройства, экран входа и auth-gate в `apps/client`.
 Logout при сетевом сбое очищает сессию fail-safe и логирует ошибку; сбой
 очистки storage приоритетнее ошибки revoke (детали — в спеке среза §2).
-Ветка `feat/app-wiring`, PR — по готовности владельцу. Pairing, SyncEngine+
-IndexedDB на клиенте и apps/mobile — отдельные ТЗ. Факты —
+
+App-wiring (клиент): срез 2 выполнен 2026-12-23 — SyncEngine + IndexedDB на
+клиенте: composition root `userDataSync` в `apps/client` (ожидание
+registration gate, идемпотентный start по accountId, logout drain по
+ADR-016 §6: stop → awaitIdle → финальный push → countOutbox; при count===0 —
+полное удаление per-account БД `omp-userdata-<accountId>`, при остатке —
+предупреждение + backup-экспорт (desktop: download, tv/mobile: overlay-
+fallback); blocked/error при удалении — консервативно: syncError +
+`{state:'unpushed', exportAvailable:false}` (blocked НЕ отменяет удаление —
+запрос в очереди стирает БД после закрытия блокирующих соединений, spec
+§5.3; same-name open ждёт за ним (spec §2.8.2); retention НЕ гарантируется,
+экспорт не предлагается), fail-safe). Engine:
+start app-start/account-login, interval 5 мин + событие online. Device id —
+app-level UUIDv7 (`omp.device.v1`, per-install, переживает смену аккаунта);
+D4.1 НЕ изменялся: тот же инъектированный CSPRNG, тот же layout, fail-closed;
+BigInt-free baseline — guard-тест `bigint-guard.test.ts` + dist-скан как
+барьеры; 409 `device_account_conflict` → статус в Настройках + sync
+откладывается (перепривязка — follow-up).
+
+Ветка `feat/app-wiring-slice2`, PR — по готовности владельцу. Pairing и
+apps/mobile — отдельные ТЗ. Факты —
 `06-Backend/Accounts Billing and Entitlements.md`, запуск и лимиты —
 `backend/cmd/README.md`.
 

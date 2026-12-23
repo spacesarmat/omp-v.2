@@ -557,6 +557,90 @@ body {
   color: var(--omp-color-important);
 }
 
+/* Account row: registration status + logout (Task 13). These classes were
+   referenced by SettingsScreen since Task 6 but undefined until now. */
+.omp-settings__row {
+  display: flex;
+  align-items: center;
+  /* Wrap: the unpushed block (warning + count + two buttons) exceeds the
+     360px mobile design width; without wrapping the last button clips. */
+  flex-wrap: wrap;
+  margin-top: var(--omp-spacing-3);
+}
+
+/* Sibling margin instead of flex gap (Chromium 53 baseline). */
+.omp-settings__row > * + * {
+  margin-left: var(--omp-spacing-3);
+}
+
+.omp-settings__text {
+  color: var(--omp-color-muted);
+  font-size: var(--omp-font-base);
+}
+
+.omp-settings__text--error {
+  color: var(--omp-color-important);
+}
+
+.omp-settings__text--pending {
+  color: var(--omp-color-muted);
+}
+
+/* Derived: 40px minimum touch target (mobile TZ 6), same recipe as
+   .omp-settings__option. */
+.omp-settings__button {
+  min-height: 40px;
+  padding: var(--omp-spacing-2) var(--omp-spacing-5);
+  border: 0;
+  border-radius: var(--omp-radius-lg);
+  background: var(--omp-color-surface);
+  color: var(--omp-color-text);
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+  cursor: pointer;
+}
+
+/* Read-only backup overlay for tv/mobile WebView (no file-save UI, design
+   §6.3): full JSON or summary in a scrollable <pre>; close proceeds logout.
+   Derived: above the fixed bottom bar (z 30) and splash (z 30), like the
+   catalog FAB (z 40); max-height 60vh keeps the close button reachable. */
+.omp-settings__overlay {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 40;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: var(--omp-spacing-5);
+  background: var(--omp-color-bg);
+  /* auto (not hidden): on a very short viewport the overlay scrolls to the
+     close button instead of clipping it (cheap insurance). */
+  overflow: auto;
+}
+
+.omp-settings__overlay > * + * {
+  margin-top: var(--omp-spacing-3);
+}
+
+.omp-settings__overlay pre {
+  box-sizing: border-box;
+  width: 100%;
+  max-height: 60vh;
+  margin: 0;
+  padding: var(--omp-spacing-3);
+  border-radius: var(--omp-radius-lg);
+  background: var(--omp-color-surface);
+  color: var(--omp-color-text);
+  font-size: var(--omp-font-sm);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 /*
  * Catalog screen (TZ «Дизайн каталога TMDB» 2026-12-10, variant C;
  * Penpot «OMP» / «Каталог TMDB»). TEST-ONLY device-mockup styling:
