@@ -48,6 +48,9 @@ export interface StoreSeam {
   close(): void;
   countOutbox(): Promise<number>;
   exportAll(): Promise<ExportBundle>;
+  /** Releases DEVICE_UNKNOWN holds on ops (ADR-030 D5.2/F4) after the
+   *  registration gate passes; returns the number released. */
+  releaseDeviceHolds(): Promise<number>;
 }
 
 /** Structural view of SyncEngine the service drives (engine.ts). */
@@ -271,6 +274,23 @@ export function createUserDataSync(
               return;
             }
             pendingStore = opened;
+            // DEVICE_UNKNOWN holds (ADR-030 D5.2/F4): ops held while the
+            // device was unregistered are released now that the registration
+            // gate passed, so a push round picks them up. Fire-and-forget:
+            // a release failure is recorded as syncError and does NOT block
+            // startup — the holds survive and the next start() releases
+            // again (also covers the leftover store from an unpushed
+            // logout, whose ops may carry deviceUnknown holds).
+            opened
+              .releaseDeviceHolds()
+              .catch((releaseError: unknown): void => {
+                if (generation === startGeneration) {
+                  syncError = toError(
+                    releaseError,
+                    'userDataSync: device hold release failed',
+                  );
+                }
+              });
             let engine: EngineSeam;
             try {
               engine = seams.createEngine(opened, services.transport, {

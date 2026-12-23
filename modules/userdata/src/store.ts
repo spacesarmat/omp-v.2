@@ -899,6 +899,26 @@ export class UserDataStore {
     await this.updateOutboxOp(opId, { hold: undefined });
   }
 
+  /**
+   * Releases EVERY DEVICE_UNKNOWN hold currently queued (ADR-030 D5.2/F4):
+   * the caller invokes this once a successful device registration is known,
+   * and the next push round sends the held ops. Scans the first `limit`
+   * pending ops in creation order; ops beyond the window stay held and are
+   * cleared by a later call. Missing ops are no-ops; the returned count is
+   * the number of holds actually cleared. Idempotent.
+   */
+  async releaseDeviceHolds(limit = 1000): Promise<number> {
+    const ops = await this.pendingOps(limit);
+    let released = 0;
+    for (const op of ops) {
+      if (op.hold === 'deviceUnknown') {
+        await this.releaseDeviceHold(op.opId);
+        released += 1;
+      }
+    }
+    return released;
+  }
+
   // ---------- ADR-030 D2.3: default profile + pending reconciliation (meta, device-local) ----------
 
   /** Id of the device default profile (meta `defaultProfileId`; never synced). */

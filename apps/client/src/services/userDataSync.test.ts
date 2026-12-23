@@ -45,11 +45,13 @@ interface StoreSeamCalls {
   closeCount: number;
   countOutboxCount: number;
   exportAllCount: number;
+  releaseDeviceHoldsCount: number;
 }
 
 interface StoreSeamOptions {
   countOutboxResult?: number;
   countOutboxError?: Error;
+  releaseDeviceHoldsError?: Error;
 }
 
 function makeStoreSeam(events: EventLog, options?: StoreSeamOptions): {
@@ -61,6 +63,7 @@ function makeStoreSeam(events: EventLog, options?: StoreSeamOptions): {
     closeCount: 0,
     countOutboxCount: 0,
     exportAllCount: 0,
+    releaseDeviceHoldsCount: 0,
   };
   const bundle: ExportBundle = {
     format: 'omp-userdata-export',
@@ -91,6 +94,17 @@ function makeStoreSeam(events: EventLog, options?: StoreSeamOptions): {
       calls.exportAllCount += 1;
       events.push('store:exportAll');
       return Promise.resolve(bundle);
+    },
+    releaseDeviceHolds(): Promise<number> {
+      calls.releaseDeviceHoldsCount += 1;
+      events.push('store:releaseDeviceHolds');
+      if (
+        options !== undefined &&
+        options.releaseDeviceHoldsError !== undefined
+      ) {
+        return Promise.reject(options.releaseDeviceHoldsError);
+      }
+      return Promise.resolve(0);
     },
   };
   return { seam, calls };
@@ -261,6 +275,33 @@ describe('createUserDataSync', () => {
     });
   });
 
+  it('device hold release runs only after the registration gate and survives a release failure', () => {
+    const events: string[] = [];
+    const engine = makeEngineSeam(events);
+    const store = makeStoreSeam(events, {
+      releaseDeviceHoldsError: new Error('release failed'),
+    });
+    const seams = makeSeams(events, { store: store, engine: engine });
+    const sync = createUserDataSync({
+      services: makeServices(),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start');
+    return tick().then(() => {
+      // Registration gate passed: the release ran exactly once, before the
+      // engine started (ordering pinned by the drain test above).
+      expect(store.calls.releaseDeviceHoldsCount).toBe(1);
+      expect(events.indexOf('store:releaseDeviceHolds')).toBeGreaterThan(-1);
+      // Fail-safe: a release failure is recorded as syncError but does NOT
+      // block startup — engine created and started anyway.
+      expect(seams.createEngineCalls).toHaveLength(1);
+      expect(engine.calls.startCount).toBe(1);
+      expect(sync.getSyncError()).not.toBe(null);
+      expect(String(sync.getSyncError())).toContain('release failed');
+    });
+  });
+
   it('happy path: gate passes, store opens, engine starts and runs one sync', () => {
     const events: string[] = [];
     const engine = makeEngineSeam(events);
@@ -335,6 +376,7 @@ describe('createUserDataSync', () => {
         // Ordering pinned: skipping awaitIdle or syncOnce('manual') fails.
         expect(events).toEqual([
           'store:init',
+          'store:releaseDeviceHolds',
           'engine:create',
           'engine:start',
           'engine:syncOnce:app-start',

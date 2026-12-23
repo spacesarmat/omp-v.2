@@ -157,6 +157,31 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
     expect(await store.countOutbox()).toBe(1);
   });
 
+  // releaseDeviceHolds (ADR-030 D5.2/F4): after a successful device
+  // registration the caller clears every DEVICE_UNKNOWN hold so the next
+  // push round sends the held ops. Only deviceUnknown holds are touched
+  // (consent holds belong to the consent flow); missing ops are no-ops.
+  it('releaseDeviceHolds clears only deviceUnknown holds and returns the count', async () => {
+    await store.enqueue({ entity: 'progress', entityKey: 'a', fields: {} });
+    await store.enqueue({ entity: 'watchlist', entityKey: 'b', fields: {} });
+    await store.enqueue({ entity: 'progress', entityKey: 'c', fields: {} });
+    const ops = await store.pendingOps(10);
+    await store.updateOutboxOp(ops[0]!.opId, { hold: 'deviceUnknown' });
+    await store.updateOutboxOp(ops[1]!.opId, { hold: 'consent' });
+    expect(await store.releaseDeviceHolds()).toBe(1);
+    const after = await store.pendingOps(10);
+    expect(after[0]!.hold).toBeUndefined();
+    // The consent hold must survive the device-hold sweep.
+    expect(after[1]!.hold).toBe('consent');
+    expect(after[2]!.hold).toBeUndefined();
+    // Idempotent: nothing deviceUnknown left.
+    expect(await store.releaseDeviceHolds()).toBe(0);
+  });
+
+  it('releaseDeviceHolds is a no-op with nothing held', async () => {
+    expect(await store.releaseDeviceHolds()).toBe(0);
+  });
+
   it('countOutbox drops acked ops', async () => {
     await store.enqueue({ entity: 'progress', entityKey: 'a', fields: {} });
     await store.enqueue({ entity: 'progress', entityKey: 'b', fields: {} });
