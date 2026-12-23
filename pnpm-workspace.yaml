@@ -8,14 +8,22 @@ packages:
 allowBuilds:
   esbuild: true
 
-# Security: css-what <8.1.0 is vulnerable (CVE-2026-141399, CVE-2026-141400,
-# CVE-2026-141401). The only path into the tree is
-# @preact/preset-vite > vite-prerender-plugin > node-html-parser > css-select@5.2.2,
-# which pins css-what ^6.1.0; no upstream release widens that range, so
-# Dependabot cannot compute the update. Override forces the patched major.
-# css-what 8.1.0 types/signatures are identical to 6.2.2 for the surface
-# css-select uses (parse, SelectorType, AttributeAction); css-what is ESM-only
-# (engines node >=20.19.0), loaded via require() from CJS css-select — supported
-# by require(esm) on Node >=20.19/22.12 (repo: local Node 24, CI Node 22).
+# Security: the @preact/preset-vite build chain carries vulnerable minors:
+# @preact/preset-vite > vite-prerender-plugin > node-html-parser. Upstream
+# (preactjs/vite-prerender-plugin#48) declined the node-html-parser 9 bump
+# ("npm audit is junk"; the plugin only parses user-supplied HTML), and no
+# release widens the range, so Dependabot cannot compute the updates.
+# Overrides force the patched chain per node-html-parser 9's own design:
+#   node-html-parser 9 -> css-select ^7 -> domutils ^4.1.2
+#   (css-what ^8, domutils 4.1.x fixes CVE-2026-145165 High + the DoS set;
+#    "There is no fix for domutils 3.x", so the tail must move together).
+# The surface the plugin uses (parse, querySelectorAll, get/hasAttribute)
+# is unchanged in node-html-parser 9; verified by the client build +
+# workspace suites. Node >= 20.19/22.12 required for css-what's
+# require(esm) from CJS css-select (repo: local Node 24, CI Node 22).
+minimumReleaseAgeExclude:
+  - node-html-parser@9.0.23
+
 overrides:
   css-what: "^8.1.0"
+  node-html-parser: "^9.0.23"
