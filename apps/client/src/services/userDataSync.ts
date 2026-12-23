@@ -276,12 +276,15 @@ export function createUserDataSync(
             pendingStore = opened;
             // DEVICE_UNKNOWN holds (ADR-030 D5.2/F4): ops held while the
             // device was unregistered are released now that the registration
-            // gate passed, so a push round picks them up. Fire-and-forget:
-            // a release failure is recorded as syncError and does NOT block
-            // startup — the holds survive and the next start() releases
-            // again (also covers the leftover store from an unpushed
-            // logout, whose ops may carry deviceUnknown holds).
-            opened
+            // gate passed. The sweep is AWAITED before the engine starts so
+            // the FIRST round already sees the cleared holds (fire-and-forget
+            // would race syncOnce's queue read and delay recovery to the
+            // 5-minute timer — Greptile PR #73). Fail-safe: a release failure
+            // is recorded as syncError and does NOT block startup — the holds
+            // survive and the next start() releases again (also covers the
+            // leftover store from an unpushed logout, whose ops may carry
+            // deviceUnknown holds).
+            return opened
               .releaseDeviceHolds()
               .catch((releaseError: unknown): void => {
                 if (generation === startGeneration) {
@@ -290,25 +293,34 @@ export function createUserDataSync(
                     'userDataSync: device hold release failed',
                   );
                 }
+              })
+              .then((): void => {
+                // Checkpoint: superseded during the sweep — drop the opened
+                // store, do NOT publish anything.
+                if (generation !== startGeneration) {
+                  opened.close();
+                  pendingStore = undefined;
+                  return;
+                }
+                let engine: EngineSeam;
+                try {
+                  engine = seams.createEngine(opened, services.transport, {
+                    deviceId: services.deviceId.get(),
+                    clientVersion: clientVersion,
+                  });
+                } catch (error: unknown) {
+                  opened.close();
+                  pendingStore = undefined;
+                  throw error;
+                }
+                pendingEngine = engine;
+                storeRef = opened;
+                engineRef = engine;
+                startedAccountId = accountId;
+                startInFlight = false;
+                engine.start();
+                void engine.syncOnce(reason);
               });
-            let engine: EngineSeam;
-            try {
-              engine = seams.createEngine(opened, services.transport, {
-                deviceId: services.deviceId.get(),
-                clientVersion: clientVersion,
-              });
-            } catch (error: unknown) {
-              opened.close();
-              pendingStore = undefined;
-              throw error;
-            }
-            pendingEngine = engine;
-            storeRef = opened;
-            engineRef = engine;
-            startedAccountId = accountId;
-            startInFlight = false;
-            engine.start();
-            void engine.syncOnce(reason);
           });
       })
       .catch((error: unknown) => {

@@ -158,9 +158,10 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
   });
 
   // releaseDeviceHolds (ADR-030 D5.2/F4): after a successful device
-  // registration the caller clears every DEVICE_UNKNOWN hold so the next
-  // push round sends the held ops. Only deviceUnknown holds are touched
-  // (consent holds belong to the consent flow); missing ops are no-ops.
+  // registration the caller clears EVERY DEVICE_UNKNOWN hold — the sweep
+  // walks the whole outbox with an IDB cursor, so holds beyond any page
+  // size are still released. Only deviceUnknown holds are touched (consent
+  // holds belong to the consent flow); missing ops are no-ops.
   it('releaseDeviceHolds clears only deviceUnknown holds and returns the count', async () => {
     await store.enqueue({ entity: 'progress', entityKey: 'a', fields: {} });
     await store.enqueue({ entity: 'watchlist', entityKey: 'b', fields: {} });
@@ -176,6 +177,24 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
     expect(after[2]!.hold).toBeUndefined();
     // Idempotent: nothing deviceUnknown left.
     expect(await store.releaseDeviceHolds()).toBe(0);
+  });
+
+  it('releaseDeviceHolds sweeps the whole queue (no paging window)', async () => {
+    // 1200 ops with every third held: the sweep must release ALL of them
+    // (the old page-based window would have missed most).
+    for (let i = 0; i < 1200; i += 1) {
+      await store.enqueue({ entity: 'progress', entityKey: 'k' + i, fields: {} });
+    }
+    const all = await store.pendingOps(2000);
+    expect(all).toHaveLength(1200);
+    let expected = 0;
+    for (let i = 0; i < all.length; i += 3) {
+      await store.updateOutboxOp(all[i]!.opId, { hold: 'deviceUnknown' });
+      expected += 1;
+    }
+    expect(await store.releaseDeviceHolds()).toBe(expected);
+    const ops = await store.pendingOps(2000);
+    expect(ops.filter((o) => o.hold === 'deviceUnknown')).toHaveLength(0);
   });
 
   it('releaseDeviceHolds is a no-op with nothing held', async () => {

@@ -902,20 +902,37 @@ export class UserDataStore {
   /**
    * Releases EVERY DEVICE_UNKNOWN hold currently queued (ADR-030 D5.2/F4):
    * the caller invokes this once a successful device registration is known,
-   * and the next push round sends the held ops. Scans the first `limit`
-   * pending ops in creation order; ops beyond the window stay held and are
-   * cleared by a later call. Missing ops are no-ops; the returned count is
-   * the number of holds actually cleared. Idempotent.
+   * and the next push round sends the held ops. Sweeps the WHOLE outbox via
+   * a readwrite IDB cursor — no paging window, so no op is left held behind
+   * the sweep (Greptile PR #73). Other hold kinds (consent) and missing ops
+   * are untouched no-ops. Returns the number of holds cleared. Idempotent.
    */
-  async releaseDeviceHolds(limit = 1000): Promise<number> {
-    const ops = await this.pendingOps(limit);
+  async releaseDeviceHolds(): Promise<number> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readwrite');
+    const store = tx.objectStore('outbox');
     let released = 0;
-    for (const op of ops) {
-      if (op.hold === 'deviceUnknown') {
-        await this.releaseDeviceHold(op.opId);
-        released += 1;
-      }
-    }
+    const request = store.openCursor();
+    await new Promise<void>((resolve, reject) => {
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (cursor === null) {
+          resolve();
+          return;
+        }
+        const op = cursor.value as OutboxOp;
+        if (op.hold === 'deviceUnknown') {
+          // Same clear semantics as updateOutboxOp: delete the key.
+          const target = op as unknown as Record<string, unknown>;
+          delete target.hold;
+          cursor.update(op);
+          released += 1;
+        }
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
     return released;
   }
 
