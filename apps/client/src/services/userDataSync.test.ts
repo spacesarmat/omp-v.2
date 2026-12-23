@@ -452,8 +452,9 @@ describe('createUserDataSync', () => {
         // connections close. A same-name open issued now would wait behind
         // the delete and then see a wiped database, so do NOT reopen: the
         // outcome is conservative 'unpushed' without a count, the error is
-        // recorded, and the store is released.
-        expect(outcome).toEqual({ state: 'unpushed' });
+        // recorded, and the store is released. exportAvailable=false tells
+        // Settings not to offer the export button (Greptile round 5).
+        expect(outcome).toEqual({ state: 'unpushed', exportAvailable: false });
         expect(sync.getSyncError()).not.toBe(null);
         expect(seams.deleteCalls).toEqual(['omp-userdata-acc-1']);
         expect(seams.openStoreCalls).toHaveLength(1); // init only, no reopen

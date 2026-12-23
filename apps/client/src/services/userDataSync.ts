@@ -25,10 +25,13 @@ import { APP_VERSION } from '../version';
 import { appRandomSource } from '../session/csprng';
 import type { BackendServices } from './backend';
 
-/** Outcome of the pre-logout drain (design §6.2). */
+/** Outcome of the pre-logout drain (design §6.2). `exportAvailable` is
+ *  present (false) ONLY when no store is retained — a blocked/failed
+ *  database delete publishes no store (Fix L), so Settings must not offer
+ *  a backup export that cannot work; absent = export possible. */
 export type LogoutOutcome =
   | { state: 'cleared' }
-  | { state: 'unpushed'; count?: number };
+  | { state: 'unpushed'; count?: number; exportAvailable?: boolean };
 
 /** Minimal sync-round result for the engine seam. The service itself reads
  *  no sync result (the final logout push is best-effort), but the seam needs
@@ -368,11 +371,16 @@ export function createUserDataSync(
                 // outcome promptly (no count — unknown; data retention is
                 // NOT assumed). storeRef stays undefined; exportBackup
                 // rejects until a later start() opens a fresh store.
+                // Greptile PR #69 round 5: exportAvailable=false tells
+                // Settings NOT to offer the (always-failing) export button.
                 syncError = toError(
                   error,
                   'userDataSync: database delete failed',
                 );
-                return { state: 'unpushed' } as LogoutOutcome;
+                return {
+                  state: 'unpushed',
+                  exportAvailable: false,
+                } as LogoutOutcome;
               },
             );
         }

@@ -376,15 +376,24 @@ export function SettingsScreen(props: SettingsScreenProps) {
               {logoutOutcome.count !== undefined ? (
                 <span class="omp-settings__text">{String(logoutOutcome.count)}</span>
               ) : null}
-              <button
-                ref={exportRef}
-                type="button"
-                class="omp-settings__button"
-                disabled={exportBusy}
-                onClick={exportAndFinish}
-              >
-                {props.translate('settings.account.exportBackup')}
-              </button>
+              {/* Greptile PR #69 round 5: after a blocked/failed database
+                  delete no store is retained, so exportBackup() can only
+                  reject — explain instead of offering a dead button. */}
+              {logoutOutcome.exportAvailable === false ? (
+                <span class="omp-settings__text omp-settings__text--error">
+                  {props.translate('settings.account.exportUnavailable')}
+                </span>
+              ) : (
+                <button
+                  ref={exportRef}
+                  type="button"
+                  class="omp-settings__button"
+                  disabled={exportBusy}
+                  onClick={exportAndFinish}
+                >
+                  {props.translate('settings.account.exportBackup')}
+                </button>
+              )}
               <button
                 ref={withoutExportRef}
                 type="button"

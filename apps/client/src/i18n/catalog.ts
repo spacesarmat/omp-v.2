@@ -79,6 +79,8 @@ export const catalogs: Record<Language, Catalog> = {
     'settings.account.syncing': 'Синхронизируем…',
     'settings.account.exported': 'Backup экспортирован',
     'settings.account.exportSummary': 'Показана сводка — файл backup не сохранён',
+    'settings.account.exportUnavailable':
+      'Экспорт недоступен: очистка базы не завершилась штатно. Выберите «Выйти без экспорта».',
     'settings.account.deviceConflict':
       'Устройство привязано к другому аккаунту — требуется перепривязка',
     'settings.account.exportClose': 'Закрыть',
@@ -163,6 +165,8 @@ export const catalogs: Record<Language, Catalog> = {
     'settings.account.syncing': 'Syncing…',
     'settings.account.exported': 'Backup exported',
     'settings.account.exportSummary': 'Summary only — no backup file was saved',
+    'settings.account.exportUnavailable':
+      'Backup export is unavailable: the database cleanup did not complete. Choose "Sign out without export".',
     'settings.account.deviceConflict': 'Device is bound to another account — re-pairing required',
     'settings.account.exportClose': 'Close',
     'settings.server': 'Backend',
