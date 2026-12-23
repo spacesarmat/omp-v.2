@@ -207,13 +207,18 @@ describe('createPairingClient', () => {
     });
   });
 
-  it('cancel posts the poll secret and resolves on success', () => {
+  it('cancel sends the secret in the X-Pairing-Secret header and the session token', () => {
     responders.push(() => ({ status: 204, bodyText: '' }));
     return client.cancel('p-1', 'sec-1').then(() => {
       const req = requests[requests.length - 1]!;
       expect(req.method).toBe('POST');
       expect(req.path).toBe('/v1/pairing/p-1/cancel');
-      expect(req.body).toEqual({ pollSecret: 'sec-1' });
+      // The backend cancel handler reads the credential from the HEADER
+      // (handler.go:888-889) and the approving identity from Authorization —
+      // a JSON body is ignored (Greptile PR #75).
+      expect(req.headers['X-Pairing-Secret']).toBe('sec-1');
+      expect(req.headers['Authorization']).toBe('Bearer sess-token');
+      expect(req.body).toBeUndefined();
     });
   });
 

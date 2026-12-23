@@ -365,14 +365,20 @@ export function createPairingClient(deps: PairingClientDeps): PairingClient {
     },
 
     cancel(pairingId, pollSecret) {
+      // The backend cancel handler reads the TV credential from the
+      // X-Pairing-Secret HEADER and the approving identity from the
+      // Authorization header (handler.go:887-889) — a JSON body is ignored
+      // (Greptile PR #75). Both callers send their credential: the TV sends
+      // the poll secret; the companion's Reject sends the session token
+      // (empty secret — the service falls back to the session identity).
       return request(
         deps.port,
         'POST',
         '/v1/pairing/' + encodeURIComponent(pairingId) + '/cancel',
-        { pollSecret: pollSecret },
-        false,
+        undefined,
+        true,
         deps.getToken,
-        {},
+        { 'X-Pairing-Secret': pollSecret },
       ).then(() => undefined);
     },
 
