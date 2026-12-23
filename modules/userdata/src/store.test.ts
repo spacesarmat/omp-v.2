@@ -783,3 +783,54 @@ describe('device UUID (ADR-030 D3.1, phase 1 Task 3)', () => {
     expect(JSON.stringify(bundle)).not.toContain(deviceId);
   });
 });
+
+describe('UserDataStore (kept-activity epoch comparison, ADR-030 slice 2)', () => {
+  let store: UserDataStore;
+
+  beforeEach(async () => {
+    store = new UserDataStore({
+      factory: new IDBFactory(),
+      now: () => 1,
+      randomId: (() => {
+        let n = 0;
+        return () => `op-${(n += 1)}`;
+      })(),
+    });
+    await store.init('acc1');
+  });
+
+  async function putProfileRow(row: Record<string, unknown>): Promise<void> {
+    const tx = store.database.db.transaction('profiles', 'readwrite');
+    tx.objectStore('profiles').put(row);
+    await txDone(tx);
+  }
+
+  it('keep preserves a row whose NEWER epoch is a long decimal string (above 2^53)', async () => {
+    // ADR-030 slice 2: epochs are compared as decimal STRINGS (production
+    // code forbids big-integer types). A 16-digit epoch above 2^53 must
+    // still order NUMERICALLY: the newer server version is never
+    // overwritten by the kept offline value (skip condition row >= epoch).
+    await putProfileRow({
+      profileId: 'p1',
+      kind: 'adult',
+      name: 'P1',
+      familyVisible: true,
+      createdAt: 1,
+      dataEpoch: '1234567890123456', // 16 digits > 2^53: the approved epoch
+    });
+    await store.putProgress({
+      ...PROGRESS,
+      positionMs: 99,
+      dataEpoch: '1234567890123457', // newer long epoch: the server version
+    });
+
+    await store.resolveHeldOp('op-1', 'keep');
+
+    const rows = await readAll<Progress>(store.database, 'progress');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.positionMs).toBe(99); // untouched: never overwritten
+    expect(rows[0]!.dataEpoch).toBe('1234567890123457'); // newer epoch kept
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops[0]?.userSavedEpoch).toBe('1234567890123456'); // approval binds E
+  });
+});

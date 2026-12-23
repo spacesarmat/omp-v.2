@@ -32,6 +32,7 @@
  */
 
 import type { UserDataDatabase } from '../database.js';
+import { compareDecimalStrings } from '../decimal.js';
 import { UserDataError } from '../errors.js';
 import {
   markProfilesRecoveryObservedInTx,
@@ -199,15 +200,15 @@ interface WipeTargets {
 
 /**
  * Wipe-epoch ordering for the wipe-marker flow (plan: `appliedWipeEpochs`).
- * Server epochs are bigint counters serialized as decimal strings: decimal
- * values compare NUMERICALLY with BigInt (CodeRabbit Minor, PR #41 round 9 -
- * Number loses precision above 2^53, which could skip a newer wipe or keep a
- * stale row while recording the wipe as applied); for a non-numeric (opaque)
- * epoch any DIFFERENT value counts as newer - each distinct epoch applies
- * once, the same epoch never re-applies (CodeRabbit Major, PR #41 round 8).
+ * Server epochs are counters serialized as decimal strings: decimal values
+ * compare NUMERICALLY as strings (CodeRabbit Minor, PR #41 round 9 - Number
+ * loses precision above 2^53, which could skip a newer wipe or keep a stale
+ * row while recording the wipe as applied); for a non-numeric (opaque) epoch
+ * any DIFFERENT value counts as newer - each distinct epoch applies once, the
+ * same epoch never re-applies (CodeRabbit Major, PR #41 round 8).
  */
-function decimalEpoch(value: string): bigint | undefined {
-  return /^\d+$/.test(value) ? BigInt(value) : undefined;
+function decimalEpoch(value: string): string | undefined {
+  return /^\d+$/.test(value) ? value : undefined;
 }
 
 function isNewerWipeEpoch(epoch: string, applied: string | undefined): boolean {
@@ -217,7 +218,7 @@ function isNewerWipeEpoch(epoch: string, applied: string | undefined): boolean {
   const e = decimalEpoch(epoch);
   const a = decimalEpoch(applied);
   if (e !== undefined && a !== undefined) {
-    return e > a;
+    return compareDecimalStrings(e, a) > 0;
   }
   return epoch !== applied;
 }
@@ -228,7 +229,7 @@ function isNewerWipeEpoch(epoch: string, applied: string | undefined): boolean {
  * plan keeps rows with epoch >= E, including rows pulled during the deferral
  * window). Epoch-less rows are KEPT: they get stamped before the wipe applies
  * (plan), and an unparseable epoch is never a reason to delete on a guess.
- * Decimal epochs compare with BigInt (round-9 precision fix).
+ * Decimal epochs compare as decimal strings (round-9 precision fix).
  */
 function isStaleRowEpoch(rowEpoch: unknown, wipeEpoch: string): boolean {
   if (typeof rowEpoch !== 'string' || rowEpoch === '') {
@@ -237,7 +238,7 @@ function isStaleRowEpoch(rowEpoch: unknown, wipeEpoch: string): boolean {
   const r = decimalEpoch(rowEpoch);
   const e = decimalEpoch(wipeEpoch);
   if (r !== undefined && e !== undefined) {
-    return r < e;
+    return compareDecimalStrings(r, e) < 0;
   }
   return false;
 }

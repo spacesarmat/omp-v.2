@@ -12,6 +12,7 @@
  */
 
 import { openUserDataDatabase, type UserDataDatabase } from './database.js';
+import { compareDecimalStrings } from './decimal.js';
 import { UserDataError } from './errors.js';
 import { defaultUuid7 } from './uuid.js';
 import {
@@ -1065,7 +1066,7 @@ export class UserDataStore {
       }
       const rowEpoch = row['dataEpoch'];
       if (typeof rowEpoch === 'string' && /^\d+$/.test(rowEpoch) && /^\d+$/.test(epoch)) {
-        if (BigInt(rowEpoch) >= BigInt(epoch)) {
+        if (compareDecimalStrings(rowEpoch, epoch) >= 0) {
           return; // newer/equal generation: preserve the server version
         }
       } else if (typeof rowEpoch === 'string' && rowEpoch !== '' && rowEpoch !== epoch) {
