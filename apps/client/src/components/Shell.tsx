@@ -119,7 +119,15 @@ function handleKeyDown(
       // under the attach-once window listener (no stale closure). A full
       // nav/content focus-scope model is a larger design decision and is
       // left to the TV device-verification slice.
-      if (props.router.current() === 'settings') {
+      // Language-cycle gate (Greptile PR #69 round 2): while the logout
+      // flow (drain -> warning -> backup overlay) is active, Up/Down
+      // belongs to the overlay — it scrolls the backup <pre> — so the
+      // saved language must not change behind it. Same ref-based gate as
+      // Enter/Escape below (the window listener attaches once).
+      if (
+        props.router.current() === 'settings' &&
+        (logoutFlowActiveRef === undefined || !logoutFlowActiveRef.current)
+      ) {
         event.preventDefault();
         const current = props.settings.get().language;
         const delta = event.key === 'ArrowDown' ? 1 : -1;
