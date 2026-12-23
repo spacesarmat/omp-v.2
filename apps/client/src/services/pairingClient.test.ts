@@ -14,7 +14,9 @@ interface LoggedRequest {
   headers: Record<string, string>;
 }
 
-type Responder = (req: LoggedRequest) => { status: number; bodyText: string };
+type Responder = (
+  req: LoggedRequest,
+) => { status: number; bodyText: string; headers?: Record<string, string> };
 
 function makePort(
   log: LoggedRequest[],
@@ -45,7 +47,11 @@ function makePort(
         body: req.body,
         headers: req.headers === undefined ? {} : req.headers,
       });
-      return Promise.resolve({ status: res.status, bodyText: res.bodyText, headers: {} });
+      return Promise.resolve({
+        status: res.status,
+        bodyText: res.bodyText,
+        headers: res.headers === undefined ? {} : res.headers,
+      });
     },
   };
   return { port: port, index: () => index };
@@ -349,6 +355,39 @@ describe('createPairingClient', () => {
             expect(String(e.message)).not.toContain('sec-VERY-SECRET');
           },
         );
+    });
+
+    it('backs off on 429 using Retry-After, then continues to approved', () => {
+      responders.push(() => ({
+        status: 429,
+        bodyText: JSON.stringify({ error: 'rate_limited' }),
+        headers: { 'retry-after': '3' },
+      }));
+      responders.push(() => ({
+        status: 200,
+        bodyText: JSON.stringify(APPROVED_POLL),
+      }));
+      const loopPromise = client
+        .pollLoop('p-1', 'sec-1', { intervalMs: 1500, timeoutMs: 300000 });
+      return flush()
+        .then(() => {
+          // Round 1 ran synchronously and hit the 429: the backoff timer
+          // (retry-after 3s) is scheduled. Advance past it.
+          advance(1000 + 3000);
+          return flush();
+        })
+        .then(() => {
+          // Round 2 polls again and gets approved.
+          advance(1000 + 3000 + 1500);
+          return loopPromise;
+        })
+        .then((res) => {
+          if (res.outcome !== 'approved') {
+            throw new Error('expected approved, got ' + res.outcome);
+          }
+          expect(res.token).toBe('dt-1');
+          expect(requests.length).toBe(2);
+        });
     });
   });
 });

@@ -71,7 +71,11 @@ interface WireBody {
   [key: string]: unknown;
 }
 
-function wireError(status: number, bodyText: string): Error {
+function wireError(
+  status: number,
+  bodyText: string,
+  headers: Record<string, string>,
+): Error {
   // Wire codes only: the body may carry {error: "rate_limited"} style
   // codes; the poll secret and tokens NEVER enter the message.
   let code = '';
@@ -87,7 +91,27 @@ function wireError(status: number, bodyText: string): Error {
   } catch (parseError: unknown) {
     void parseError;
   }
-  return new Error('pairing: HTTP ' + status + (code ? ' ' + code : ''));
+  const base = 'pairing: HTTP ' + status + (code ? ' ' + code : '');
+  if (status === 429) {
+    const ra = headers['retry-after'];
+    const seconds = ra === undefined ? NaN : parseInt(ra, 10);
+    const err = new PairingRateLimitedError(
+      isNaN(seconds) ? 0 : seconds,
+    );
+    return err;
+  }
+  return new Error(base);
+}
+
+/** 429 with Retry-After: a dedicated error the poll loop backs off on
+ *  (the pairing pollLimiter is 5/min/IP — a 1-2s client poll exhausts it;
+ *  ADR-021 rate-limit mitigation requires respecting the budget). */
+export class PairingRateLimitedError extends Error {
+  retryAfterSeconds: number;
+  constructor(retryAfterSeconds: number) {
+    super('pairing: HTTP 429 rate_limited');
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
 }
 
 function request(
@@ -129,7 +153,7 @@ function request(
     })
     .then((res) => {
       if (res.status >= 400) {
-        throw wireError(res.status, res.bodyText);
+        throw wireError(res.status, res.bodyText, res.headers);
       }
       return { status: res.status, bodyText: res.bodyText };
     });
@@ -411,6 +435,20 @@ export function createPairingClient(deps: PairingClientDeps): PairingClient {
               scheduleNext();
             })
             .catch((pollError: unknown) => {
+              // 429 rate_limited: back off by Retry-After (the pairing poll
+              // limiter is 5/min/IP — a 1-2s client poll exhausts it; the
+              // ADR-021 flow REQUIRES respecting the budget instead of
+              // failing the loop — Greptile/CodeRabbit UAT finding).
+              if (
+                pollError instanceof PairingRateLimitedError &&
+                pollError.retryAfterSeconds > 0
+              ) {
+                const delayMs = pollError.retryAfterSeconds * 1000;
+                handle = schedule(function (): void {
+                  round();
+                }, delayMs);
+                return;
+              }
               reject(pollError);
             });
         }
