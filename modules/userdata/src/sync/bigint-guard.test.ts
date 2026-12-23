@@ -9,7 +9,8 @@ import { describe, expect, it } from 'vitest';
 //                       "BigInt" — it needs its own pattern below)
 //   \bbigint\b          bigint primitive type annotation
 //   \d+n\b              decimal bigint literal (e.g. 123n)
-//   0x[0-9a-fA-F]+n\b   hex bigint literal (e.g. 0xffn)
+//   0[xX][0-9a-fA-F_]+n\b  hex bigint literal — both prefix cases (0x/0X)
+//                       and _ separators (e.g. 0xffn, 0XFFn, 0xFF_FFn)
 //   BigUint64Array      unsigned 64-bit typed array
 // Scan set mirrors tsconfig.json exclude: all src/**/*.ts except
 // *.test.ts and *.testutil.ts.
@@ -17,7 +18,7 @@ const FORBIDDEN: RegExp[] = [
   /BigInt/,
   /\bbigint\b/,
   /\d+n\b/,
-  /0x[0-9a-fA-F]+n\b/,
+  /0[xX][0-9a-fA-F_]+n\b/,
   /BigUint64Array/,
 ];
 
@@ -48,6 +49,10 @@ describe('bigint guard', () => {
     expect(findBigIntViolations('BigInt(5)')).toEqual(['BigInt']);
     expect(findBigIntViolations('let y: bigint;')).toEqual(['bigint']);
     expect(findBigIntViolations('const z = 0xffn;')).toEqual(['0xffn']);
+    // Widened hex pattern (CodeRabbit PR #69): uppercase prefix and _
+    // separators are still bigint literals.
+    expect(findBigIntViolations('const x = 0XFFn;')).toEqual(['0XFFn']);
+    expect(findBigIntViolations('const x = 0xFF_FFn;')).toEqual(['0xFF_FFn']);
     // Typed arrays pinned explicitly: BigInt64Array via /BigInt/ substring,
     // BigUint64Array via its own pattern.
     expect(findBigIntViolations('const t = new BigInt64Array(8);')).toEqual(['BigInt']);

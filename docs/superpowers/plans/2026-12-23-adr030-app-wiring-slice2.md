@@ -82,10 +82,10 @@
 - Текущий `uuid.ts` (прочитать целиком перед правкой): `rand` — `Uint8Array(10)`, big-endian; `readCounter` читает все 10 байт и маскирует 74 битами (`v & COUNTER_MASK`) — старшие 6 бит байта `rand[0]` отбрасываются. Counter 74 бита: `randA = counter >> 62n` (старшие 12 бит = биты 73..62 → bytes[6..7]), `randB = counter & ((1n<<62n)-1n)` (биты 61..0 → bytes[8..15]).
 - Переполнение counter (текущее поведение, СОХРАНИТЬ): `counter + 1 >= COUNTER_MAX` → `ms = currentMs + 1` + reseed из CSPRNG (НЕ throw). Fresh millisecond → reseed из CSPRNG. Иначе → инкремент.
 - Новая схема лимбов (эквивалентная раскладка тех же 74 бит; верифицирована в дизайне v2): `low` = биты 0..52 (53 бита, 0..2^53-1), `high` = биты 53..73 (21 бит, 0..0x1fffff).
-  - Seeding из `rand` (10 байт): `low = rand[9] | rand[8]<<8 | rand[7]<<16 | rand[6]<<24 | rand[5]<<32 | rand[4]<<40 | ((rand[3]&0x1f)<<48)`; `high = (rand[3]>>>5) | ((rand[2]&0xff)<<3) | ((rand[1]&0xff)<<11) | ((rand[0]&0x03)<<19)`.
-  - Инкремент без BigInt: `counterLow += 1`; если `counterLow === 0x1fffffffffffff` (2^53-1) → `counterLow = 0; counterHigh += 1`; если и `counterHigh === 0x1fffff` → overflow (ms+1 + reseed).
+  - Seeding из `rand` (10 байт): `low = rand[9] + rand[8]*2**8 + rand[7]*2**16 + rand[6]*2**24 + rand[5]*2**32 + rand[4]*2**40 + (rand[3]&0x1f)*2**48` (JS `<<`/`>>>` усечаются до 32 бит / wrap по mod 32 — offset ≥32 ТОЛЬКО умножением; формула `high` ниже не меняется — все её сдвиги <32); `high = (rand[3]>>>5) | ((rand[2]&0xff)<<3) | ((rand[1]&0xff)<<11) | ((rand[0]&0x03)<<19)`.
+  - Инкремент без BigInt — ПЕРЕД инкрементом (как в uuid.ts:96-102): если `counterLow === 2^53-1` → `counterHigh += 1; counterLow = 0` (проверка ПЕРЕД: инкремент-затем-проверка пропускает максимальное low-состояние); overflow ⇔ `high === 0x1fffff && low === 2^53-1` → ms+1 + reseed.
   - Overflow-условие ⇔ `high === 0x1fffff && low === 0x1fffffffffffff`.
-  - Обратная раскладка counter → bytes: `bytes[6] = 0x70 | ((high >>> 17) & 0x0f)`; `bytes[7] = (high >>> 9) & 0xff`; `bytes[8] = 0x80 | ((high >>> 3) & 0x3f)`; `bytes[9] = ((high & 0x07) << 5) | (low >>> 48)`; `bytes[10..15]` = биты 47..0 из `low`: для k=40 и k=32 использовать `Math.floor(low / 2**k) & 0xff` (деление на степень двойки точно для low < 2^53; операторы `>>>` с операндом ≥32 НЕЛЬЗЯ — берут modulo 32), для k=24/16/8/0 — обычные `>>>`.
+  - Обратная раскладка counter → bytes: `bytes[6] = 0x70 | ((high >>> 17) & 0x0f)`; `bytes[7] = (high >>> 9) & 0xff`; `bytes[8] = 0x80 | ((high >>> 3) & 0x3f)`; `bytes[9] = ((high & 0x07) << 5) | Math.floor(low / 2**48)`; `bytes[10..15]` = биты 47..0 из `low`: для k=48/40/32 использовать `Math.floor(low / 2**k) & 0xff` (деление на степень двойки точно для low < 2^53; операторы `>>>` с операндом ≥32 НЕЛЬЗЯ — берут modulo 32), для k=24/16/8/0 — обычные `>>>`.
 - Design v2 commit-after-randomSource семантика (Greptile P1, PR #55) ОБЯЗАТЕЛЬНА: вычислить `ms`/counter в локалях; `randomSource` вызывается ДО коммита; при throw — состояние (`lastMs`/limbs) не меняется, ошибка пробрасывается.
 - `noUncheckedIndexedAccess: true` — все `rand[i]` требуют `!` или проверки.
 - `ms`-часть (bytes[0..5], 48 бит) и `toUuidHex` — не трогать.
@@ -171,7 +171,7 @@ Run: `pnpm --filter @omp/userdata exec vitest run src/decimal.test.ts` → PASS.
 - Ветвление (SEMANTICS БЕЗ ИЗМЕНЕНИЙ — см. файл-заголовок uuid.ts и текущий код :62-76):
   - `currentMs !== lastMs` (fresh millisecond) → `randomSource(rand)` + seed из байт (формулы limbs из «Ключевых фактов»);
   - иначе если overflow (перед инкрементом `counterHigh === 0x1fffff && counterLow === 0x1fffffffffffff`) → `ms = currentMs + 1`, `randomSource(rand)` + reseed;
-  - иначе → инкремент лимбов (`counterLow += 1`, carry в `counterHigh` при достижении 2^53-1).
+  - иначе → инкремент лимбов: ПЕРЕД инкрементом проверить `counterLow === 2^53-1` → `counterHigh += 1; counterLow = 0` (uuid.ts:96-102), иначе `counterLow += 1`.
 - Seed (замена `readCounter`): из 10 байт `rand` вычислить `low`/`high` формулами из «Ключевых фактов» (старшие 6 бит `rand[0]` отбрасываются — эквивалент маски 74 битами).
 - Раскладка counter → bytes[6..15]: формулы из «Ключевых фактов».
 - Commit-after-randomSource (Greptile P1, PR #55): вычислить `ms`, `nextHigh`, `nextLow` в локалях; `randomSource` вызывается до коммита; при throw состояние не мутируется.

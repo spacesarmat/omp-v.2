@@ -110,6 +110,10 @@ export function App(props: AppProps) {
   // to true after login(), which already started registration). Prevents
   // double device registration (Greptile P2, PR #67).
   const isInitialMount = useRef(true);
+  // loggedIn as of the last run of the fresh-login effect below (CodeRabbit
+  // PR #69): initialized to the mount-time value, so a returning session
+  // (already logged in at mount) shows NO false->true transition.
+  const wasLoggedIn = useRef(loggedIn);
 
   // Startup retry: register the device for a returning session, then start
   // user-data sync. Runs only on initial mount so a fresh login - which
@@ -136,17 +140,19 @@ export function App(props: AppProps) {
     }
   }, [services, sync, loggedIn]);
 
-  // Fresh login (loggedIn flips false -> true after the initial mount): start
-  // user-data sync; login() already started the registration and the service
-  // waits for the registration gate itself. On the initial mount this effect
-  // ALSO runs (isInitialMount was consumed by the effect above), so the double
-  // start is prevented by the service's per-accountId idempotence
-  // (userDataSync.ts start()), not by the ref guard.
+  // Fresh login ONLY (loggedIn flips false -> true AFTER mount): start
+  // user-data sync; login() already started registration and the service
+  // waits for the gate itself. A RETURNING session must NOT start here: its
+  // start is owned by the startup effect above, BEHIND
+  // ensureDeviceRegistered() — after a reload loginRegistration is
+  // undefined, so the service gate does not protect this path, and a
+  // premature push would earn a durable DEVICE_UNKNOWN hold that nothing
+  // releases (CodeRabbit PR #69). On mount wasLoggedIn.current === loggedIn,
+  // so no fresh start fires for a returning session.
   useEffect(() => {
-    if (isInitialMount.current) {
-      return;
-    }
-    if (loggedIn) {
+    const freshLogin = loggedIn && !wasLoggedIn.current;
+    wasLoggedIn.current = loggedIn;
+    if (freshLogin) {
       sync.start('account-login');
     }
   }, [sync, loggedIn]);

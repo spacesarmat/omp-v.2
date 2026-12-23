@@ -127,6 +127,26 @@ export function createUuid7(options: CreateUuid7Options): () => string {
   };
 }
 
+export interface CreateUuid4Options {
+  /** CSPRNG source; required; fail-closed when absent (ADR-030 D4.1/F3). */
+  randomSource: UuidRandomSource;
+}
+
+/** UUIDv4 (RFC 4122): fully random bytes, version nibble 4, variant 10xx.
+ *  Outbox operation ids stay v4 per ADR-030 Q4 (sortability not needed);
+ *  feed an injected CSPRNG for Chromium-53-safe generation (no
+ *  crypto.randomUUID). Big-integer-free like createUuid7 (Chromium-53-safe). */
+export function createUuid4(options: CreateUuid4Options): () => string {
+  const { randomSource } = options;
+  const bytes = new Uint8Array(16);
+  return () => {
+    randomSource(bytes);
+    bytes[6] = (bytes[6]! & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8]! & 0x3f) | 0x80; // variant RFC 4122
+    return toUuidHex(bytes);
+  };
+}
+
 /** Default CSPRNG source over crypto.getRandomValues (secure context).
  * Fail-closed: no getRandomValues -> UserDataError('INVALID_INPUT'); never Math.random. */
 export function resolveCsprngSource(): UuidRandomSource {

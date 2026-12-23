@@ -609,4 +609,44 @@ describe('createUserDataSync', () => {
         expect(closeIdx).toBeLessThan(events.lastIndexOf('store:init'));
       });
   });
+
+  // CodeRabbit PR #69 (Fix I): after an unpushed logout the store is
+  // retained (engine state reset). A SECOND logout (user left Settings and
+  // returned) enters the no-engine branch and must NOT close the retained
+  // store or report it cleared — the DB still holds unpushed data.
+  it('a second logout after an unpushed one keeps the retained store unpushed', () => {
+    const events: string[] = [];
+    const store = makeStoreSeam(events, { countOutboxResult: 1 });
+    const seams = makeSeams(events, {
+      store: store,
+      engine: makeEngineSeam(events),
+    });
+    const sync = createUserDataSync({
+      services: makeServices(),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start');
+    return tick()
+      .then(() => sync.handleLogout())
+      .then((outcome) => {
+        // First logout: unpushed remainder keeps store + database.
+        expect(outcome).toEqual({ state: 'unpushed', count: 1 });
+        expect(store.calls.closeCount).toBe(0);
+        return sync.handleLogout();
+      })
+      .then((outcome) => {
+        // Second logout: conservative unpushed, NO store close, no delete.
+        expect(outcome.state).toBe('unpushed');
+        expect('count' in outcome).toBe(false);
+        expect(store.calls.closeCount).toBe(0);
+        expect(seams.deleteCalls).toHaveLength(0);
+        // The retained store is still usable for the backup export.
+        return sync.exportBackup();
+      })
+      .then((json) => {
+        expect(typeof json).toBe('string');
+        expect(store.calls.exportAllCount).toBe(1);
+      });
+  });
 });

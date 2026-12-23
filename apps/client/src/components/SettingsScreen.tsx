@@ -67,8 +67,23 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const exportRef = useRef<HTMLButtonElement | null>(null);
   const withoutExportRef = useRef<HTMLButtonElement | null>(null);
   const exportCloseRef = useRef<HTMLButtonElement | null>(null);
+  // Overlay mirror refs (CodeRabbit PR #69): formControls() and the overlay
+  // keydown listener read these refs, so they never see a stale overlay
+  // state between render and key events.
+  const exportStateRef = useRef<{ text: string | null; summary: string | null } | null>(null);
+  const preRef = useRef<HTMLPreElement | null>(null);
 
   function formControls(): HTMLElement[] {
+    // Overlay open: restrict the d-pad scope to the overlay's Close button
+    // (CodeRabbit PR #69) — arrows must not move through the covered,
+    // disabled Settings controls behind it.
+    if (exportStateRef.current !== null) {
+      const out: HTMLElement[] = [];
+      if (exportCloseRef.current !== null) {
+        out.push(exportCloseRef.current);
+      }
+      return out;
+    }
     const out: HTMLElement[] = [];
     const push = (el: HTMLElement | null) => {
       if (el !== null && el !== undefined) {
@@ -126,6 +141,35 @@ export function SettingsScreen(props: SettingsScreenProps) {
     };
   }, [props.onLogoutFlowChange]);
 
+  useEffect(() => {
+    // Overlay input scope (CodeRabbit PR #69): Escape closes the overlay
+    // (routes Back through closeExportOverlay instead of leaving Settings —
+    // Shell's Escape is gated inert while the logout flow is active), and
+    // Up/Down scroll the backup <pre> — CSS overflow alone is not
+    // remote-operable because Shell consumes arrow keys for focus.
+    if (exportState === null) {
+      return;
+    }
+    function onOverlayKeyDown(event: KeyboardEvent): void {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeExportOverlay();
+        return;
+      }
+      const pre = preRef.current;
+      if (pre !== null && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        event.preventDefault();
+        const step = event.key === 'ArrowDown' ? 48 : -48;
+        const max = pre.scrollHeight - pre.clientHeight;
+        pre.scrollTop = Math.max(0, Math.min(pre.scrollTop + step, max));
+      }
+    }
+    window.addEventListener('keydown', onOverlayKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onOverlayKeyDown);
+    };
+  }, [exportState]);
+
   function saveBackendUrl(): void {
     setSaveBusy(true);
     setSaveStatus(null);
@@ -157,6 +201,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
     props.onLogoutFlowChange(true);
     setLogoutBusy(true);
     setLogoutOutcome(null);
+    exportStateRef.current = null;
     setExportState(null);
     setExportedShown(false);
     props.sync.handleLogout().then(
@@ -213,6 +258,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
         console.error('[omp] backup summary failed:', parseError);
       }
     }
+    exportStateRef.current = { text: summary === null ? text : null, summary: summary };
     setExportState({ text: summary === null ? text : null, summary: summary });
   }
 
@@ -234,6 +280,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   // Overlay close: the backup was read; the logout proceeds now (tv/mobile -
   // finishing earlier would unmount the overlay before it is read).
   function closeExportOverlay(): void {
+    exportStateRef.current = null;
     setExportState(null);
     finishLogout();
   }
@@ -325,12 +372,14 @@ export function SettingsScreen(props: SettingsScreenProps) {
           {exportState !== null ? (
             <div class="omp-settings__overlay">
               <span class="omp-settings__text">
-                {props.translate('settings.account.exported')}
+                {exportState.summary !== null
+                  ? props.translate('settings.account.exportSummary')
+                  : props.translate('settings.account.exported')}
               </span>
               {exportState.summary !== null ? (
                 <p class="omp-settings__text">{exportState.summary}</p>
               ) : (
-                <pre>{exportState.text}</pre>
+                <pre ref={preRef}>{exportState.text}</pre>
               )}
               <button
                 ref={exportCloseRef}

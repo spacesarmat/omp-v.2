@@ -16,6 +16,7 @@ import type { ExportBundle, SyncApi, SyncTriggerReason } from '@omp/userdata';
 import {
   UserDataStore,
   SyncEngine,
+  createUuid4,
   createUuid7,
   deleteUserDataDatabase,
   userDataDatabaseName,
@@ -117,10 +118,13 @@ export function createUserDataSync(
   const clientVersion = resolveClientVersion(
     opts.clientVersion !== undefined ? opts.clientVersion : APP_VERSION,
   );
-  // One uuid7 generator per service, fed by the shared app CSPRNG (R2):
-  // the module defaults (crypto.randomUUID / defaultUuid7 via globalThis)
-  // are NOT Chromium 53-safe, so randomId/uuidProvider are injected.
+  // ID generators fed by the shared app CSPRNG (R2): the module defaults
+  // (crypto.randomUUID / defaultUuid7 via globalThis) are NOT Chromium 53-
+  // safe. uuid7 -> entity ids (uuidProvider, ADR-030 D4.1); uuid4 -> outbox
+  // operation ids (randomId) — ADR-030 Q4 keeps opIds v4 (sortability is not
+  // needed for outbox ops). Both injected, both CSPRNG-fed.
   const uuid7 = createUuid7({ randomSource: appRandomSource });
+  const uuid4 = createUuid4({ randomSource: appRandomSource });
 
   const seams: UserDataSyncSeams =
     opts.seams !== undefined
@@ -132,7 +136,7 @@ export function createUserDataSync(
           ): Promise<UserDataStore> {
             const store = new UserDataStore({
               factory: idbFactory,
-              randomId: uuid7,
+              randomId: uuid4,
               uuidProvider: uuid7,
             });
             return store.init(accountId).then(
@@ -319,18 +323,16 @@ export function createUserDataSync(
     const accountId = startedAccountId;
     if (engine === undefined || store === undefined || accountId === null) {
       // start never completed (failed / not attempted): nothing to drain.
-      // A leftover store (unpushed logout, engine already reset) is closed,
-      // not leaked; fail-safe: a throwing close() is ignored.
-      if (storeRef !== undefined) {
-        try {
-          storeRef.close();
-        } catch (closeError: unknown) {
-          void closeError;
-        }
-        storeRef = undefined;
-      }
+      // A retained store (previous unpushed logout / blocked-delete reopen)
+      // MUST NOT be reported as cleared (CodeRabbit PR #69): keep it for the
+      // backup export and return the conservative 'unpushed' outcome (no
+      // count — unknown); the next start() closes the leftover (design §6.1
+      // step 4). Fail-safe: reset engine state; there is nothing to close.
       resetEngineState();
-      return Promise.resolve({ state: 'cleared' });
+      if (storeRef !== undefined) {
+        return Promise.resolve({ state: 'unpushed' } as LogoutOutcome);
+      }
+      return Promise.resolve({ state: 'cleared' } as LogoutOutcome);
     }
     // stop()/awaitIdle() run INSIDE the .then chain: a synchronous throw
     // becomes a rejection handled by the .catch below, so handleLogout()
