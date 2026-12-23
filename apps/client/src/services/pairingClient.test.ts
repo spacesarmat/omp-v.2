@@ -5,7 +5,7 @@
 // Secrets hygiene: pollSecret/deviceToken never appear in error messages.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createPairingClient } from './pairingClient';
-import type { HttpPort } from '@omp/userdata-transport';
+import type { HttpPort, HttpPortResponse } from '@omp/userdata-transport';
 
 interface LoggedRequest {
   method: string;
@@ -22,7 +22,7 @@ function makePort(
 ): { port: HttpPort; index: () => number } {
   let index = 0;
   const port: HttpPort = {
-    request(req): Promise<{ status: number; bodyText: string }> {
+    request(req): Promise<HttpPortResponse> {
       log.push({
         method: req.method,
         path: req.path,
@@ -33,7 +33,11 @@ function makePort(
       const respond = responders[Math.min(index, responders.length - 1)];
       index += 1;
       if (respond === undefined) {
-        return Promise.resolve({ status: 500, bodyText: 'no responder' });
+        return Promise.resolve({
+          status: 500,
+          bodyText: 'no responder',
+          headers: {},
+        });
       }
       const res = respond({
         method: req.method,
@@ -41,7 +45,7 @@ function makePort(
         body: req.body,
         headers: req.headers === undefined ? {} : req.headers,
       });
-      return Promise.resolve(res);
+      return Promise.resolve({ status: res.status, bodyText: res.bodyText, headers: {} });
     },
   };
   return { port: port, index: () => index };

@@ -36,7 +36,10 @@ const GF_LOG: number[] = [0];
     }
   }
   for (let i = 255; i < 512; i += 1) {
-    GF_EXP[i] = GF_EXP[i - 255];
+    const mirror = GF_EXP[i - 255];
+    if (mirror !== undefined) {
+      GF_EXP[i] = mirror;
+    }
   }
 })();
 
@@ -44,7 +47,14 @@ function gfMul(a: number, b: number): number {
   if (a === 0 || b === 0) {
     return 0;
   }
-  return GF_EXP[GF_LOG[a] + GF_LOG[b]];
+  const logA = GF_LOG[a];
+  const logB = GF_LOG[b];
+  if (logA === undefined || logB === undefined) {
+    return 0;
+  }
+  const sum = logA + logB;
+  const exp = GF_EXP[sum];
+  return exp === undefined ? 0 : exp;
 }
 
 /** Generator polynomial of degree n over GF(256): product (x - a^i). */
@@ -52,11 +62,19 @@ function rsGenerator(n: number): number[] {
   let poly = [1];
   for (let i = 0; i < n; i += 1) {
     const next: number[] = [0];
+    const ai = GF_EXP[i];
     for (let j = 0; j < poly.length; j += 1) {
-      next.push(poly[j]);
-      next[next.length - 1] = gfMul(poly[j], GF_EXP[i]);
+      const pj = poly[j];
+      if (pj === undefined || ai === undefined) {
+        continue;
+      }
+      next.push(pj);
+      next[next.length - 1] = gfMul(pj, ai);
       if (j > 0) {
-        next[j] = next[j] ^ poly[j];
+        const left = next[j];
+        if (left !== undefined) {
+          next[j] = left ^ pj;
+        }
       }
     }
     poly = next;
@@ -66,25 +84,38 @@ function rsGenerator(n: number): number[] {
 
 function rsEncode(data: number[], ecCount: number): number[] {
   const gen = rsGenerator(ecCount);
-  const rem = data.map((v) => v).concat([0]);
+  const rem = data.slice();
   for (let i = 0; i < ecCount; i += 1) {
     rem.push(0);
   }
   for (let i = 0; i < data.length; i += 1) {
-    const factor = rem[i] ^ 0;
-    if (factor === 0) {
+    const factor = rem[i];
+    if (factor === undefined || factor === 0) {
       continue;
     }
     for (let j = 0; j < gen.length; j += 1) {
-      rem[i + j] = rem[i + j] ^ gfMul(gen[j], factor);
+      const gj = gen[j];
+      const cur = rem[i + j];
+      if (gj === undefined || cur === undefined) {
+        continue;
+      }
+      rem[i + j] = cur ^ gfMul(gj, factor);
     }
   }
   // Remainder after dividing by the shifted generator.
   return rem.slice(data.length);
 }
 
-function byteCapacity(version: number): number {
+function versionEntry(version: number): { total: number; ec: number; blocks: number[] } {
   const v = VERSION_TABLE[version - 1];
+  if (v === undefined) {
+    throw new Error('qr: unsupported version ' + version);
+  }
+  return v;
+}
+
+function byteCapacity(version: number): number {
+  const v = versionEntry(version);
   let data = 0;
   for (let i = 0; i < v.blocks.length; i += 1) {
     const b = v.blocks[i];
@@ -158,7 +189,7 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
     bytes.push(payload.charCodeAt(i) & 0xff);
   }
   const version = pickVersion(bytes.length);
-  const v = VERSION_TABLE[version - 1];
+  const v = versionEntry(version);
 
   // --- 1. Data bit stream: mode(0100) + count + bytes + terminator + pads.
   const stream = new BitBuffer();
@@ -187,7 +218,10 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
   const padBytes = [0xec, 0x11];
   let padIndex = 0;
   while (stream.length() < totalData * 8) {
-    stream.pushByte(padBytes[padIndex % 2]);
+    const pad = padBytes[padIndex % 2];
+    if (pad !== undefined) {
+      stream.pushByte(pad);
+    }
     padIndex += 1;
   }
 
