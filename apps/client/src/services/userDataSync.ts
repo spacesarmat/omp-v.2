@@ -323,11 +323,11 @@ export function createUserDataSync(
     const accountId = startedAccountId;
     if (engine === undefined || store === undefined || accountId === null) {
       // start never completed (failed / not attempted): nothing to drain.
-      // A retained store (previous unpushed logout / blocked-delete reopen)
-      // MUST NOT be reported as cleared (CodeRabbit PR #69): keep it for the
-      // backup export and return the conservative 'unpushed' outcome (no
-      // count — unknown); the next start() closes the leftover (design §6.1
-      // step 4). Fail-safe: reset engine state; there is nothing to close.
+      // A retained store (previous unpushed logout) MUST NOT be reported as
+      // cleared (CodeRabbit PR #69): keep it for the backup export and
+      // return the conservative 'unpushed' outcome (no count — unknown); the
+      // next start() closes the leftover (design §6.1 step 4). Fail-safe:
+      // reset engine state; there is nothing to close.
       resetEngineState();
       if (storeRef !== undefined) {
         return Promise.resolve({ state: 'unpushed' } as LogoutOutcome);
@@ -355,38 +355,24 @@ export function createUserDataSync(
             .deleteDatabase(userDataDatabaseName(accountId))
             .then(
               (): LogoutOutcome => ({ state: 'cleared' }),
-              (error: unknown): Promise<LogoutOutcome> => {
-                // Blocked/failed delete (Greptile PR #69): per the IndexedDB
-                // spec, a blocked delete is QUEUED — NOT cancelled — and
-                // completes once blocking connections close. Conservative
-                // outcome: record the error, reopen a store so the user can
-                // save a backup BEFORE any queued delete wipes the DB; the
-                // reopened connection also blocks the queued delete until it
-                // closes (coordination — do NOT close it during the flow).
-                // No count: the count was 0 at check time; another tab may
-                // have added rows since — unknown. resetEngineState() above
-                // already cleared startedAccountId, so the next start()
-                // closes this leftover store (design §6.1 step 4).
+              (error: unknown): LogoutOutcome => {
+                // Blocked/failed delete (Greptile PR #69, Fix L): per the
+                // IndexedDB spec, a blocked delete is QUEUED — NOT cancelled
+                // — and completes once the blocking connections close. A
+                // same-name open issued now waits in the connection queue
+                // behind the delete (spec §2.8.2), and when the delete
+                // completes it wipes the database, so reopening cannot
+                // preserve data or guarantee an export window (cross-tab
+                // coordination would be needed — follow-up). Do NOT reopen:
+                // record the error and return the conservative 'unpushed'
+                // outcome promptly (no count — unknown; data retention is
+                // NOT assumed). storeRef stays undefined; exportBackup
+                // rejects until a later start() opens a fresh store.
                 syncError = toError(
                   error,
                   'userDataSync: database delete failed',
                 );
-                if (factory !== undefined) {
-                  return seams.openStore(accountId, factory).then(
-                    (reopened: StoreSeam): LogoutOutcome => {
-                      storeRef = reopened;
-                      return { state: 'unpushed' } as LogoutOutcome;
-                    },
-                    (reopenError: unknown): LogoutOutcome => {
-                      syncError = toError(
-                        reopenError,
-                        'userDataSync: backup store reopen failed',
-                      );
-                      return { state: 'unpushed' } as LogoutOutcome;
-                    },
-                  );
-                }
-                return Promise.resolve({ state: 'unpushed' } as LogoutOutcome);
+                return { state: 'unpushed' } as LogoutOutcome;
               },
             );
         }

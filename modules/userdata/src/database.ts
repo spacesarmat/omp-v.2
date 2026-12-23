@@ -154,9 +154,11 @@ export async function openUserDataDatabase(
  * connections to the database are closed (store.close()). Per the
  * IndexedDB spec, a blocked delete is NOT cancelled: the request stays
  * QUEUED and completes once the blocking connections close, while the
- * promise rejects with OPEN_FAILED. Callers MUST treat blocked
- * conservatively (keep the data / offer a backup export) — never assume
- * "the database stays in place" nor success (design v2 section 10).
+ * promise rejects with OPEN_FAILED. A same-name open issued while the
+ * delete is queued waits behind it in the connection queue (spec §2.8.2),
+ * so callers cannot rely on reopening to keep the data or export a
+ * backup: treat blocked conservatively without assuming either success
+ * or retention (design v2 section 10).
  * Deleting a database that does not exist succeeds (idempotent).
  */
 export function deleteUserDataDatabase(name: string): Promise<void> {

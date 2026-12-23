@@ -20,7 +20,7 @@
 // No unit tests (owner decision: no DOM test libraries); verification is
 // typecheck + build + the Task 8 manual matrix.
 
-import { useEffect, useState, useRef } from 'preact/hooks';
+import { useEffect, useState, useRef, useCallback } from 'preact/hooks';
 import type { FocusModel } from '../navigation/focus';
 import type { ContentFocusModel } from '../navigation/content-focus';
 import type { FormFocusModel } from '../navigation/form-focus';
@@ -190,6 +190,14 @@ export function Shell(props: ShellProps) {
   // (deps stay the stable stores only — do NOT add state to the deps).
   const [logoutFlowActive, setLogoutFlowActive] = useState(false);
   const logoutFlowActiveRef = useRef(false);
+  // Stable header for Settings (CodeRabbit PR #69 round 4): SettingsScreen's
+  // gate-release cleanup depends on this callback, so an inline arrow would
+  // re-run that cleanup on every Shell re-render and drop the gate mid-flow.
+  // The ref and state setter are stable for the shell lifetime.
+  const onLogoutFlowChange = useCallback((active: boolean) => {
+    logoutFlowActiveRef.current = active;
+    setLogoutFlowActive(active);
+  }, []);
 
   useEffect(() => {
     const unsubscribeRoute = props.router.subscribe(setRoute);
@@ -303,10 +311,7 @@ export function Shell(props: ShellProps) {
             sync={props.sync}
             platform={props.platform}
             onLoggedOut={props.onLoggedOut}
-            onLogoutFlowChange={(active: boolean) => {
-              logoutFlowActiveRef.current = active;
-              setLogoutFlowActive(active);
-            }}
+            onLogoutFlowChange={onLogoutFlowChange}
             formFocus={props.formFocus}
           />
         ) : (

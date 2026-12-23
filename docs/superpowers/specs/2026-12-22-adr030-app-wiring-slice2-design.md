@@ -189,9 +189,9 @@ BigInt-free `@omp/userdata`.
     `bytes[6] = 0x70 | ((randA >>> 8) & 0x0f)`, `bytes[7] = randA & 0xff`;
   - `randB` (биты 0..61): верхние 6 бит (56..61) = `(high >>> 3) & 0x3f` →
     `bytes[8] = 0x80 | ...`; `bytes[9] = ((high & 0x07) << 5) | Math.floor(low / 2**48)`;
-    `bytes[10..15]` = байты `low`: для offset 48/40/32 — `Math.floor(low / 2**k) & 0xff`
-    (деление точно для low < 2^53; `>>>` с операндом ≥32 wrap-ится modulo 32 —
-    НЕЛЬЗЯ), для 24/16/8/0 — обычные `>>>`.
+    `bytes[10..15]` = младшие 48 бит `low` (шесть байт, offset 40/32/24/16/8/0):
+    для 40/32 — `Math.floor(low / 2**k) & 0xff` (деление точно для low < 2^53;
+    `>>>` с операндом ≥32 wrap-ится modulo 32 — НЕЛЬЗЯ), для 24/16/8/0 — `>>>`.
 - Семантика commit-after-randomSource (Greptile P1, PR #55), монотонность
   внутри мс, seed-per-ms — без изменений; `CreateUuid7Options`,
   `UuidRandomSource`, `resolveCsprngSource`, `defaultUuid7` — без изменений.

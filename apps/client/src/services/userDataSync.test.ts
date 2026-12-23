@@ -430,7 +430,7 @@ describe('createUserDataSync', () => {
       });
   });
 
-  it('a blocked delete yields conservative unpushed and reopens the store for backup', () => {
+  it('a blocked delete yields conservative unpushed without reopening the store', () => {
     const events: string[] = [];
     const store = makeStoreSeam(events);
     const seams = makeSeams(events, {
@@ -447,20 +447,25 @@ describe('createUserDataSync', () => {
     return tick()
       .then(() => sync.handleLogout())
       .then((outcome) => {
-        // Greptile PR #69 (Fix C): a blocked delete is QUEUED per the
-        // IndexedDB spec (not cancelled) — the outcome must be conservative:
-        // keep data ('unpushed'), record the error, and reopen a store so
-        // the backup can be saved before any queued delete wipes the DB.
+        // Greptile PR #69 (Fix L): a blocked delete is QUEUED per the
+        // IndexedDB spec (not cancelled) and completes once the blocking
+        // connections close. A same-name open issued now would wait behind
+        // the delete and then see a wiped database, so do NOT reopen: the
+        // outcome is conservative 'unpushed' without a count, the error is
+        // recorded, and the store is released.
         expect(outcome).toEqual({ state: 'unpushed' });
         expect(sync.getSyncError()).not.toBe(null);
         expect(seams.deleteCalls).toEqual(['omp-userdata-acc-1']);
-        expect(seams.openStoreCalls).toHaveLength(2);
-        // Reopen happened: exportBackup works afterwards.
-        return sync.exportBackup();
-      })
-      .then((json) => {
-        expect(typeof json).toBe('string');
-        expect(store.calls.exportAllCount).toBe(1);
+        expect(seams.openStoreCalls).toHaveLength(1); // init only, no reopen
+        // No store is retained: exportBackup rejects without touching it.
+        return sync.exportBackup().then(
+          () => {
+            throw new Error('expected exportBackup to reject');
+          },
+          () => {
+            expect(store.calls.exportAllCount).toBe(0);
+          },
+        );
       });
   });
 
@@ -553,6 +558,55 @@ describe('createUserDataSync', () => {
         expect(engine.calls.startCount).toBe(0);
         expect(events.indexOf('engine:create')).toBe(-1);
         expect(sync.getSyncError()).toBe(null);
+      });
+  });
+
+  it('logout during openStore then account switch drops A and never starts its engine', () => {
+    const events: string[] = [];
+    const openGate = deferred();
+    const holder = { accountId: 'A' };
+    const store = makeStoreSeam(events);
+    const engine = makeEngineSeam(events);
+    const seams = makeSeams(events, {
+      store: store,
+      engine: engine,
+      openStoreGate: openGate.promise,
+    });
+    const sync = createUserDataSync({
+      services: makeServices({ accountHolder: holder }),
+      factory,
+      seams: seams.seams,
+    });
+    sync.start('app-start');
+    return tick() // chain A reaches openStore and parks at the gate
+      .then(() => sync.handleLogout())
+      .then((outcome) => {
+        expect(outcome).toEqual({ state: 'cleared' }); // fast path: no engine yet
+        // Account B logs in while A's openStore() is still pending: the
+        // resolved open must not publish A's store/engine for B's session
+        // (CodeRabbit PR #69).
+        holder.accountId = 'B';
+        openGate.resolve();
+        return tick();
+      })
+      .then(() => {
+        expect(seams.openStoreCalls.map((call) => call.accountId)).toEqual(['A']);
+        expect(store.calls.closeCount).toBeGreaterThanOrEqual(1);
+        expect(events.indexOf('engine:create')).toBe(-1);
+        expect(engine.calls.startCount).toBe(0);
+        expect(sync.getSyncError()).toBe(null);
+        // B then starts cleanly for its own account.
+        sync.start('account-login');
+        return tick();
+      })
+      .then(() => {
+        expect(seams.openStoreCalls.map((call) => call.accountId)).toEqual([
+          'A',
+          'B',
+        ]);
+        expect(engine.calls.startCount).toBe(1);
+        expect(engine.calls.syncReasons).not.toContain('app-start');
+        expect(engine.calls.syncReasons).toContain('account-login');
       });
   });
 

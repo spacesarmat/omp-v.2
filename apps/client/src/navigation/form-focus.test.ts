@@ -171,3 +171,57 @@ describe('form-focus setQuery', () => {
     expect(model.engaged()).toBe(false);
   });
 });
+
+describe('form-focus overlay scope', () => {
+  it('engages on demand with the requested control ringed', () => {
+    const elements = asElements(2);
+    const model = createFormFocusModel(() => elements);
+    const transitions: boolean[] = [];
+    model.onEngagementChange((engaged) => {
+      transitions.push(engaged);
+    });
+    model.engage(1);
+    expect(model.engaged()).toBe(true);
+    expect(model.index()).toBe(1);
+    expect(ringed(elements)).toEqual([1]);
+    expect(transitions).toEqual([true]);
+  });
+
+  it('clamps the engage index to the control list', () => {
+    const elements = asElements(2);
+    const model = createFormFocusModel(() => elements);
+    model.engage(9);
+    expect(model.index()).toBe(1);
+    expect(ringed(elements)).toEqual([1]);
+    model.engage(-1);
+    expect(model.index()).toBe(0);
+    expect(ringed(elements)).toEqual([0]);
+  });
+
+  it('keeps the scope engaged on ArrowUp while locked', () => {
+    // CodeRabbit PR #69 round 4: the backup overlay must keep the d-pad on
+    // Close while Up/Down scroll the backup content, never disengage to Shell.
+    const elements = asElements(2);
+    const model = createFormFocusModel(() => elements);
+    const transitions: boolean[] = [];
+    model.onEngagementChange((engaged) => {
+      transitions.push(engaged);
+    });
+    model.setLocked(true);
+    model.engage(0);
+    expect(model.handleKey('ArrowUp')).toBe(true);
+    expect(model.engaged()).toBe(true);
+    expect(model.index()).toBe(0);
+    expect(ringed(elements)).toEqual([0]);
+    expect(transitions).toEqual([true]);
+  });
+
+  it('disengages on ArrowUp from the first control when unlocked', () => {
+    const elements = asElements(2);
+    const model = createFormFocusModel(() => elements);
+    model.engage(0);
+    expect(model.handleKey('ArrowUp')).toBe(true);
+    expect(model.engaged()).toBe(false);
+    expect(ringed(elements)).toEqual([]);
+  });
+});

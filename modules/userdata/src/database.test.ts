@@ -118,4 +118,39 @@ describe('deleteUserDataDatabase (task 8: ADR-016 logout clearing)', () => {
     expect(await fresh.countOutbox()).toBe(1);
     fresh.close();
   });
+
+  it('a blocked delete stays queued, wipes data once connections close, and reopen behind it is empty', async () => {
+    const seed = new UserDataStore({ factory });
+    await seed.init('t8');
+    await seed.putProgress(PROGRESS);
+    expect(await seed.countOutbox()).toBe(1);
+    seed.close();
+
+    const blocker = await openUserDataDatabase({ factory, accountId: 't8' });
+    // The blocked delete rejects, but per the IndexedDB spec the request
+    // stays QUEUED behind the open connection.
+    const blocked: unknown = await deleteUserDataDatabase(DB_NAME).catch(
+      (err: unknown) => err,
+    );
+    expect(blocked).toBeInstanceOf(UserDataError);
+    expect((blocked as UserDataError).code).toBe('OPEN_FAILED');
+
+    // The blocking connection stays usable after the blocked event.
+    const writeTx = blocker.db.transaction('meta', 'readwrite');
+    writeTx.objectStore('meta').put({ key: 'blocked-delete-probe', value: 1 });
+    await txDone(writeTx);
+
+    // Closing the blocker lets the queued delete complete first; an open
+    // issued right after close waits behind the delete (spec §2.8.2) and
+    // starts from a fresh, EMPTY database (Greptile PR #69, Fix L).
+    blocker.close();
+    const fresh = await openUserDataDatabase({ factory, accountId: 't8' });
+    try {
+      expect(await readAll(fresh, 'progress')).toEqual([]);
+      expect(await readAll(fresh, 'meta')).toEqual([]);
+      expect(await readAll(fresh, 'outbox')).toEqual([]);
+    } finally {
+      fresh.close();
+    }
+  });
 });

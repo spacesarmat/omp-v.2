@@ -72,6 +72,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   // state between render and key events.
   const exportStateRef = useRef<{ text: string | null; summary: string | null } | null>(null);
   const preRef = useRef<HTMLPreElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
 
   function formControls(): HTMLElement[] {
     // Overlay open: restrict the d-pad scope to the overlay's Close button
@@ -108,6 +109,22 @@ export function SettingsScreen(props: SettingsScreenProps) {
   }, [props.formFocus]);
 
   useEffect(() => {
+    // Overlay input scope (CodeRabbit PR #69 round 4): opening the backup
+    // overlay locks the form focus scope (ArrowUp must not disengage back to
+    // Shell navigation) and engages it with the Close button already
+    // selected. Closing releases the lock and disengages.
+    if (exportState === null) {
+      return;
+    }
+    props.formFocus.setLocked(true);
+    props.formFocus.engage(0);
+    return () => {
+      props.formFocus.setLocked(false);
+      props.formFocus.reset();
+    };
+  }, [exportState, props.formFocus]);
+
+  useEffect(() => {
     // Reflect registration state so pending/failure is visible (Greptile P2).
     // device_account_conflict (HTTP 409) gets its own status: the device is
     // bound to another account, re-pairing required (design §6.3). The
@@ -141,12 +158,33 @@ export function SettingsScreen(props: SettingsScreenProps) {
     };
   }, [props.onLogoutFlowChange]);
 
+  // Remote scrolling of the backup overlay (CodeRabbit PR #69 round 4):
+  // the <pre> scrolls internally; the summary <p> scrolls with the overlay
+  // container. Scroll whichever region actually overflows.
+  function scrollBackup(direction: number): void {
+    const pre = preRef.current;
+    const overlay = overlayRef.current;
+    let target: HTMLElement | null = null;
+    if (pre !== null && pre.scrollHeight > pre.clientHeight) {
+      target = pre;
+    } else if (overlay !== null && overlay.scrollHeight > overlay.clientHeight) {
+      target = overlay;
+    }
+    if (target === null) {
+      return;
+    }
+    const step = direction > 0 ? 48 : -48;
+    const max = target.scrollHeight - target.clientHeight;
+    target.scrollTop = Math.max(0, Math.min(target.scrollTop + step, max));
+  }
+
   useEffect(() => {
     // Overlay input scope (CodeRabbit PR #69): Escape closes the overlay
     // (routes Back through closeExportOverlay instead of leaving Settings —
     // Shell's Escape is gated inert while the logout flow is active), and
-    // Up/Down scroll the backup <pre> — CSS overflow alone is not
-    // remote-operable because Shell consumes arrow keys for focus.
+    // Up/Down scroll the backup content — CSS overflow alone is not
+    // remote-operable because Shell consumes arrow keys for focus. The
+    // locked form scope above consumes those arrows without disengaging.
     if (exportState === null) {
       return;
     }
@@ -156,12 +194,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
         closeExportOverlay();
         return;
       }
-      const pre = preRef.current;
-      if (pre !== null && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
         event.preventDefault();
-        const step = event.key === 'ArrowDown' ? 48 : -48;
-        const max = pre.scrollHeight - pre.clientHeight;
-        pre.scrollTop = Math.max(0, Math.min(pre.scrollTop + step, max));
+        scrollBackup(event.key === 'ArrowDown' ? 1 : -1);
       }
     }
     window.addEventListener('keydown', onOverlayKeyDown);
@@ -370,7 +405,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
           ) : null}
           {/* tv/mobile overlay: read-only backup view; close proceeds logout. */}
           {exportState !== null ? (
-            <div class="omp-settings__overlay">
+            <div class="omp-settings__overlay" ref={overlayRef}>
               <span class="omp-settings__text">
                 {exportState.summary !== null
                   ? props.translate('settings.account.exportSummary')
