@@ -138,9 +138,10 @@ export function App(props: AppProps) {
 
   // Fresh login (loggedIn flips false -> true after the initial mount): start
   // user-data sync; login() already started the registration and the service
-  // waits for the registration gate itself. The mount path is handled by the
-  // initial-mount effect above; a double start is additionally prevented by
-  // the service's per-accountId idempotence (userDataSync.ts start()).
+  // waits for the registration gate itself. On the initial mount this effect
+  // ALSO runs (isInitialMount was consumed by the effect above), so the double
+  // start is prevented by the service's per-accountId idempotence
+  // (userDataSync.ts start()), not by the ref guard.
   useEffect(() => {
     if (isInitialMount.current) {
       return;
