@@ -36,8 +36,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # The "..." suffix includes workspace dependencies: contract tests
+      # import built dist, and @omp/torrserver depends on @omp/diagnostics
+      # (and contracts), whose dist does not exist in a fresh checkout.
+      # Without it tsc failed with TS2307 (Cannot find module
+      # '@omp/diagnostics') — the torrserver-contract job failed on every
+      # nightly since at least 2026-12-16.
       - name: Build packages (contract tests import built dist)
-        run: pnpm --filter @omp/torrserver build
+        run: pnpm --filter "@omp/torrserver..." build
 
       - name: Start TorrServer container
         run: |
