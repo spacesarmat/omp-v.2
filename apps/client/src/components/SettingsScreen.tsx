@@ -382,11 +382,15 @@ export function SettingsScreen(props: SettingsScreenProps) {
             </div>
           ) : null}
           {/* Unpushed remainder (inline, no modal - TV d-pad friendly): the
-              number is a separate element, translate() has no interpolation. */}
+              number is a separate element, translate() has no interpolation.
+              CodeRabbit PR #69 round 7: the blocked-delete outcome must NOT
+              promise retention or recommend export — separate warning. */}
           {logoutOutcome !== null && logoutOutcome.state === 'unpushed' ? (
             <div class="omp-settings__row">
               <span class="omp-settings__text">
-                {props.translate('settings.account.unpushedWarning')}
+                {logoutOutcome.exportAvailable === false
+                  ? props.translate('settings.account.unpushedWarningNoExport')
+                  : props.translate('settings.account.unpushedWarning')}
               </span>
               {logoutOutcome.count !== undefined ? (
                 <span class="omp-settings__text">{String(logoutOutcome.count)}</span>
