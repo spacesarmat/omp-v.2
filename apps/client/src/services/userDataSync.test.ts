@@ -528,10 +528,13 @@ describe('createUserDataSync', () => {
     // Greptile PR #73: after a successful publish the pendingStore marker
     // must be cleared — otherwise a LATER logout (after a 'cleared' logout
     // deleted the DB and a registration-failed re-login) would see the
-    // stale closed store and report a false 'unpushed'.
+    // stale closed store and report a false 'unpushed'. The SAME service
+    // instance is reused (App lifetime), so the stale marker is really
+    // exercised.
     const events: string[] = [];
     const engine = makeEngineSeam(events);
     const holder = { accountId: 'acc-1' };
+    const regHolder = { err: null as Error | null };
     const gate: { promise: Promise<number>; resolve: (v: number) => void } = (() => {
       let resolveHandle: (v: number) => void = () => undefined;
       const promise = new Promise<number>((resolve) => {
@@ -547,7 +550,10 @@ describe('createUserDataSync', () => {
     });
     const seams = makeSeams(events, { store: store, engine: engine });
     const sync = createUserDataSync({
-      services: makeServices({ accountHolder: holder }),
+      services: makeServices({
+        accountHolder: holder,
+        registrationErrorHolder: regHolder,
+      }),
       factory,
       seams: seams.seams,
     });
@@ -561,28 +567,15 @@ describe('createUserDataSync', () => {
       // Clean logout: empty outbox -> drained -> DB deleted -> 'cleared'.
       return sync.handleLogout().then((outcome) => {
         expect(outcome).toEqual({ state: 'cleared' });
-        return null;
-      });
-    }).then(() => {
-      // Registration for the next sign-in FAILS (pending re-pairing): the
-      // start never opens a store, and the logout must be 'cleared' (no
-      // stale pending marker).
-      holder.accountId = 'acc-2';
-      const regHolder = { err: new Error('device_account_conflict') as Error | null };
-      const sync2 = createUserDataSync({
-        services: makeServices({
-          accountHolder: holder,
-          registrationErrorHolder: regHolder,
-        }),
-        factory,
-        seams: makeSeams(events, {
-          store: makeStoreSeam(events),
-          engine: makeEngineSeam(events),
-        }).seams,
-      });
-      sync2.start('account-login');
-      return tick().then(() => {
-        return sync2.handleLogout().then((outcome) => {
+        // Registration for the next sign-in FAILS (pending re-pairing): the
+        // start never opens a store, and the SAME service's logout must be
+        // 'cleared' (no stale pending marker from the earlier publish).
+        holder.accountId = 'acc-2';
+        regHolder.err = new Error('device_account_conflict');
+        sync.start('account-login');
+        return tick();
+      }).then(() => {
+        return sync.handleLogout().then((outcome) => {
           expect(outcome).toEqual({ state: 'cleared' });
         });
       });

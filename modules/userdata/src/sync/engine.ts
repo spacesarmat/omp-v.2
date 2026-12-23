@@ -145,11 +145,24 @@ export class SyncEngine {
     }
     const run = this.#run(reason);
     this.#inFlight = run;
-    void run.finally(() => {
-      if (this.#inFlight === run) {
-        this.#inFlight = undefined;
-      }
-    });
+    // Chromium 53 baseline: Promise.prototype.finally is Chrome 63+ and the
+    // client ships no polyfill for it — a bare .finally() would THROW on
+    // every sync round on a real TV (found by Greptile, PR #73). The
+    // two-branch .then form clears the in-flight marker on settle AND on
+    // rejection (the contract says run never rejects; the rejection branch
+    // is defensive and costs nothing).
+    void run.then(
+      () => {
+        if (this.#inFlight === run) {
+          this.#inFlight = undefined;
+        }
+      },
+      () => {
+        if (this.#inFlight === run) {
+          this.#inFlight = undefined;
+        }
+      },
+    );
     return run;
   }
 

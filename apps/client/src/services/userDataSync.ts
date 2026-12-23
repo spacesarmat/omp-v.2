@@ -334,16 +334,18 @@ export function createUserDataSync(
                 pendingEngine = engine;
                 storeRef = opened;
                 engineRef = engine;
-                // Ownership handoff: the store is published; the pending
-                // markers must not outlive it (a later logout with an empty
-                // outbox would otherwise see the closed store and report a
-                // false 'unpushed' — Greptile PR #73).
-                pendingStore = undefined;
-                pendingEngine = undefined;
                 startedAccountId = accountId;
                 startInFlight = false;
                 engine.start();
                 void engine.syncOnce(reason);
+                // Ownership handoff AFTER both startup calls: a synchronous
+                // throw from engine.start()/syncOnce() (Chromium 53 had one
+                // at run.finally — fixed in engine.ts) leaves
+                // pendingEngine/storeRef set for the catch below, which now
+                // closes the store and stops the engine instead of leaking
+                // them (Greptile PR #73).
+                pendingStore = undefined;
+                pendingEngine = undefined;
               });
           });
       })
@@ -356,11 +358,21 @@ export function createUserDataSync(
           return;
         }
         syncError = toError(error, 'userDataSync: sync start failed');
+        // Full cleanup INCLUDING published refs: a synchronous throw from
+        // engine.start()/syncOnce() after the ownership handoff leaves
+        // storeRef/engineRef set (Greptile PR #73) — without this, a failed
+        // startup would leak a running engine + open store.
         if (pendingStore !== undefined) {
           pendingStore.close();
         }
         if (pendingEngine !== undefined) {
           pendingEngine.stop();
+        }
+        if (engineRef !== undefined) {
+          engineRef.stop();
+        }
+        if (storeRef !== undefined) {
+          storeRef.close();
         }
         pendingStore = undefined;
         pendingEngine = undefined;
