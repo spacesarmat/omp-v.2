@@ -168,6 +168,52 @@ describe('polyfills (Chromium 53 baseline)', () => {
     }
   });
 
+  // Native queueMicrotask reports a throwing callback as an UNCAUGHT error
+  // (window.onerror / window error listeners), not as an unhandled promise
+  // rejection (CodeRabbit PR #76). The polyfill rethrows from a macrotask:
+  // the fake window's setTimeout captures the rethrow the way the real
+  // browser reports it to global error listeners.
+  it('reports a throwing callback through the uncaught-error path', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadWindow = 'window' in g;
+    const savedWindow = g.window;
+    let thrown: unknown;
+    let thrownAsync = false;
+    const fakeWindow: Record<string, unknown> = {
+      setTimeout: (fn: () => void): void => {
+        // Emulate the browser: the exception thrown inside the macrotask
+        // surfaces to the global error reporting, not to a promise chain.
+        thrownAsync = true;
+        try {
+          fn();
+        } catch (error) {
+          thrown = error;
+        }
+      },
+    };
+    g.window = fakeWindow;
+    try {
+      await import('./polyfills');
+      let ran = false;
+      (fakeWindow.queueMicrotask as (cb: () => void) => void)(() => {
+        ran = true;
+        throw new Error('boom');
+      });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      expect(ran).toBe(true);
+      expect(thrownAsync).toBe(true);
+      expect((thrown as Error).message).toBe('boom');
+    } finally {
+      if (hadWindow) {
+        g.window = savedWindow;
+      } else {
+        delete g.window;
+      }
+    }
+  });
+
   it('keeps the native queueMicrotask when present', async () => {
     const g = globalThis as Record<string, unknown>;
     const hadWindow = 'window' in g;

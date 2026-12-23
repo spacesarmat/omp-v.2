@@ -102,7 +102,11 @@ if (typeof String.prototype.padEnd !== 'function') {
 // and the splash phase machine never left 'initializing'. Promise-based
 // install preserves the microtask ordering the native API guarantees.
 // Window-guarded: the classic bundle always runs in a browser (window is
-// the C53 global), and the polyfill tests point window at the Node global.
+// the C53 global), and the polyfill tests point window at a fake object.
+// A throwing callback must surface as an UNCAUGHT error (window.onerror /
+// window error listeners), not as an unhandled promise rejection
+// (CodeRabbit PR #76): the rethrow therefore happens from a macrotask,
+// where the throw reaches the global error reporting path.
 if (
   typeof window !== 'undefined' &&
   typeof window.queueMicrotask !== 'function'
@@ -110,7 +114,17 @@ if (
   window.queueMicrotask = function queueMicrotaskPolyfill(
     callback: () => void,
   ): void {
-    void Promise.resolve().then(callback);
+    void Promise.resolve().then(function (): void {
+      try {
+        callback();
+      } catch (error) {
+        // Native queueMicrotask reports the exception out-of-band; a bare
+        // throw inside .then would only become an unhandled rejection.
+        window.setTimeout(function (): void {
+          throw error;
+        }, 0);
+      }
+    });
   };
 }
 
