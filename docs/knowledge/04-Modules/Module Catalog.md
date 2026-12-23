@@ -23,8 +23,8 @@ tags: [modules]
 | Subtitles | Субтитры | idea |
 | Metadata | Метаданные медиа | idea |
 | TorrServer | Подключение TorrServer: адаптеры Local/Cloud, discovery, локальный движок | proposed |
-| User Data | Пользовательские данные на устройстве (IndexedDB, outbox, sync engine) | proposed |
-| User Data Transport | HTTP-транспорт к /v1/sync/* + devices/register (XHR-порт, Chromium 53) | in-progress |
+| User Data | Пользовательские данные на устройстве (IndexedDB, outbox, sync engine) | implemented ([User Data](User%20Data.md)) |
+| User Data Transport | HTTP-транспорт к /v1/sync/* + devices/register (XHR-порт, Chromium 53) | implemented (PR #64 смерджён 2026-12-21) |
 | Profiles | Личные профили и семейный экран | proposed |
 | Pairing | QR-пейринг TV с телефоном/десктопом (device code flow) | proposed |
 | Engine Manager | Выбор и fallback torrent-движков (TOR-005), событийный мост | in-progress |
