@@ -1,10 +1,13 @@
 // Pairing transport (re-pairing slice): the client side of the ADR-021
 // device-code flow over the EXISTING backend endpoints — no backend changes.
-// Chromium 53 baseline: promise .then chains only — no async/await, no
-// optional chaining, no nullish coalescing, no object spread — and a bare
-// XMLHttpRequest (authClient's XHR discipline is the established pattern).
+// Same port architecture as the transport/auth (one prefixed HttpPort for
+// ALL backend calls — backend.ts:54-57). Chromium 53 baseline: promise
+// .then chains only — no async/await, no optional chaining, no nullish
+// coalescing, no object spread.
 // Secrets hygiene: the poll secret and any device token NEVER appear in
 // error messages (fail-safe surface: wire codes only).
+import type { HttpPort } from '@omp/userdata-transport';
+
 export interface PairingStartResult {
   pairingId: string;
   userCode: string;
@@ -54,44 +57,82 @@ export interface PairingLoopOptions {
 }
 
 export interface PairingClientDeps {
-  baseUrl: () => string;
+  port: HttpPort;
   /** The approving side's SESSION token (preview/approve are session-only;
    *  ADR-021). The TV-side calls (start/poll/cancel) do not use it. */
   getToken: () => string | null;
-  xhrFactory: () => XMLHttpRequest;
   now: () => number;
   /** Injectable timers (tests drive a scripted clock); default globals. */
   scheduleTimeout?: (fn: () => void, ms: number) => unknown;
   clearScheduled?: (handle: unknown) => void;
 }
 
-interface RequestResult {
-  status: number;
-  text: string;
+interface WireBody {
+  [key: string]: unknown;
 }
 
-function parseJson(text: string): unknown {
+function wireError(status: number, bodyText: string): Error {
+  // Wire codes only: the body may carry {error: "rate_limited"} style
+  // codes; the poll secret and tokens NEVER enter the message.
+  let code = '';
   try {
-    return JSON.parse(text) as unknown;
+    const body = JSON.parse(bodyText) as unknown;
+    if (
+      typeof body === 'object' &&
+      body !== null &&
+      typeof (body as Record<string, unknown>).error === 'string'
+    ) {
+      code = (body as Record<string, unknown>).error as string;
+    }
   } catch (parseError: unknown) {
     void parseError;
-    return undefined;
-  }
-}
-
-/** Extracts the lowercase snake wire code from an error body and builds a
- *  short message. Secrets NEVER enter: the caller passes no secret text. */
-function wireError(status: number, text: string): Error {
-  const body = parseJson(text);
-  let code = '';
-  if (
-    typeof body === 'object' &&
-    body !== null &&
-    typeof (body as Record<string, unknown>).error === 'string'
-  ) {
-    code = (body as Record<string, unknown>).error as string;
   }
   return new Error('pairing: HTTP ' + status + (code ? ' ' + code : ''));
+}
+
+function request(
+  port: HttpPort,
+  method: 'GET' | 'POST',
+  path: string,
+  body: WireBody | undefined,
+  withToken: boolean,
+  getToken: () => string | null,
+  extraHeaders: Record<string, string>,
+): Promise<{ status: number; bodyText: string }> {
+  const headers: Record<string, string> = {};
+  const extraKeys = Object.keys(extraHeaders);
+  for (let i = 0; i < extraKeys.length; i += 1) {
+    const k = extraKeys[i];
+    if (k !== undefined) {
+      const v = extraHeaders[k];
+      if (v !== undefined) {
+        headers[k] = v;
+      }
+    }
+  }
+  if (withToken) {
+    const token = getToken();
+    if (token !== null) {
+      headers['Authorization'] = 'Bearer ' + token;
+    }
+  }
+  return port
+    .request({
+      method: method,
+      path: path,
+      body: body,
+      headers: headers,
+    })
+    .then(null, (cause: unknown) => {
+      void cause;
+      throw new Error('pairing: network unavailable');
+    })
+    .then((res) => {
+      if (res.status >= 400) {
+        throw wireError(res.status, res.bodyText);
+      }
+      return { status: res.status, bodyText: res.bodyText };
+    });
 }
 
 export function createPairingClient(deps: PairingClientDeps): {
@@ -128,109 +169,53 @@ export function createPairingClient(deps: PairingClientDeps): {
           clearTimeout(handle as ReturnType<typeof setTimeout>);
         };
 
-  function request(
-    method: string,
-    path: string,
-    body: string | null,
-    withToken: boolean,
-    extraHeaders: Record<string, string>,
-  ): Promise<RequestResult> {
-    return new Promise<RequestResult>((resolve, reject) => {
-      const xhr = deps.xhrFactory();
-      xhr.onreadystatechange = function (): void {
-        if (xhr.readyState !== 4) {
-          return;
-        }
-        if (xhr.status === 0) {
-          reject(new Error('pairing: network unavailable'));
-          return;
-        }
-        if (xhr.status >= 400) {
-          reject(wireError(xhr.status, xhr.responseText));
-          return;
-        }
-        resolve({ status: xhr.status, text: xhr.responseText });
-      };
-      xhr.open(method, deps.baseUrl() + path);
-      if (body !== null) {
-        xhr.setRequestHeader('Content-Type', 'application/json');
-      }
-      if (withToken) {
-        const token = deps.getToken();
-        if (token !== null) {
-          xhr.setRequestHeader('Authorization', 'Bearer ' + token);
-        }
-      }
-      const extraKeys = Object.keys(extraHeaders);
-      for (let i = 0; i < extraKeys.length; i += 1) {
-        const k = extraKeys[i];
-        if (k !== undefined) {
-          const v = extraHeaders[k];
-          if (v !== undefined) {
-            xhr.setRequestHeader(k, v);
-          }
-        }
-      }
-      xhr.send(body);
-    });
-  }
-
-  function postJson(
-    path: string,
-    payload: Record<string, string>,
-    withToken: boolean,
-  ): Promise<RequestResult> {
-    // Explicit JSON build (no object spread, Chromium 53 rule).
-    let json = '{';
-    const keys = Object.keys(payload);
-    for (let i = 0; i < keys.length; i += 1) {
-      const k = keys[i];
-      if (k === undefined) {
-        continue;
-      }
-      json +=
-        (i > 0 ? ',' : '') + JSON.stringify(k) + ':' + JSON.stringify(payload[k]);
-    }
-    json += '}';
-    return request('POST', path, json, withToken, {});
-  }
-
   function pollFn(
     pairingId: string,
     pollSecret: string,
   ): Promise<PairingPollResult> {
     return request(
+      deps.port,
       'GET',
       '/v1/pairing/' + encodeURIComponent(pairingId),
-      null,
+      undefined,
       false,
+      deps.getToken,
       { 'X-Pairing-Secret': pollSecret },
     ).then((res) => {
-      const body = parseJson(res.text) as Partial<PairingPollResult>;
+      let body: unknown;
+      try {
+        body = JSON.parse(res.bodyText) as unknown;
+      } catch (parseError: unknown) {
+        void parseError;
+        throw new Error('pairing: malformed poll response');
+      }
+      const parsed = body as Partial<PairingPollResult>;
       if (
-        typeof body !== 'object' ||
-        body === null ||
-        typeof body.status !== 'string'
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        typeof parsed.status !== 'string'
       ) {
         throw new Error('pairing: malformed poll response');
       }
       return {
-        status: body.status,
+        status: parsed.status,
         deviceToken:
-          typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
+          typeof parsed.deviceToken === 'string' ? parsed.deviceToken : undefined,
         accountId:
-          typeof body.accountId === 'string' ? body.accountId : undefined,
+          typeof parsed.accountId === 'string' ? parsed.accountId : undefined,
         profileId:
-          typeof body.profileId === 'string' ? body.profileId : undefined,
+          typeof parsed.profileId === 'string' ? parsed.profileId : undefined,
         sourceUrl:
-          typeof body.sourceUrl === 'string' ? body.sourceUrl : undefined,
+          typeof parsed.sourceUrl === 'string' ? parsed.sourceUrl : undefined,
       };
     });
   }
 
   return {
     start(input) {
-      return postJson(
+      return request(
+        deps.port,
+        'POST',
         '/v1/pairing/start',
         {
           deviceName: input.deviceName,
@@ -238,23 +223,34 @@ export function createPairingClient(deps: PairingClientDeps): {
           appVersion: input.appVersion === undefined ? '' : input.appVersion,
         },
         false,
+        deps.getToken,
+        {},
       ).then((res) => {
-        const body = parseJson(res.text) as Partial<PairingStartResult>;
+        let body: unknown;
+        try {
+          body = JSON.parse(res.bodyText) as unknown;
+        } catch (parseError: unknown) {
+          void parseError;
+          throw new Error('pairing: malformed start response');
+        }
+        const parsed = body as Partial<PairingStartResult>;
         if (
-          typeof body !== 'object' ||
-          body === null ||
-          typeof body.pairingId !== 'string' ||
-          typeof body.userCode !== 'string' ||
-          typeof body.pollSecret !== 'string'
+          typeof parsed !== 'object' ||
+          parsed === null ||
+          typeof parsed.pairingId !== 'string' ||
+          typeof parsed.userCode !== 'string' ||
+          typeof parsed.pollSecret !== 'string'
         ) {
           throw new Error('pairing: malformed start response');
         }
         return {
-          pairingId: body.pairingId,
-          userCode: body.userCode,
-          pollSecret: body.pollSecret,
-          expiresAt: typeof body.expiresAt === 'string' ? body.expiresAt : '',
-          qrPayload: typeof body.qrPayload === 'string' ? body.qrPayload : '',
+          pairingId: parsed.pairingId,
+          userCode: parsed.userCode,
+          pollSecret: parsed.pollSecret,
+          expiresAt:
+            typeof parsed.expiresAt === 'string' ? parsed.expiresAt : '',
+          qrPayload:
+            typeof parsed.qrPayload === 'string' ? parsed.qrPayload : '',
         };
       });
     },
@@ -263,13 +259,21 @@ export function createPairingClient(deps: PairingClientDeps): {
 
     preview(userCode) {
       return request(
+        deps.port,
         'GET',
         '/v1/pairing/preview?userCode=' + encodeURIComponent(userCode),
-        null,
+        undefined,
         true,
+        deps.getToken,
         {},
       ).then((res) => {
-        const body = parseJson(res.text);
+        let body: unknown;
+        try {
+          body = JSON.parse(res.bodyText) as unknown;
+        } catch (parseError: unknown) {
+          void parseError;
+          throw new Error('pairing: malformed preview response');
+        }
         if (
           typeof body === 'object' &&
           body !== null &&
@@ -281,53 +285,68 @@ export function createPairingClient(deps: PairingClientDeps): {
             code: typeof code === 'string' ? code : 'pairing_code_invalid',
           } as PairingPreviewRejected;
         }
-        const preview = body as Partial<PairingPreviewResult>;
+        const parsed = body as Partial<PairingPreviewResult>;
         if (
-          typeof preview !== 'object' ||
-          preview === null ||
-          typeof preview.pairingId !== 'string'
+          typeof parsed !== 'object' ||
+          parsed === null ||
+          typeof parsed.pairingId !== 'string'
         ) {
           throw new Error('pairing: malformed preview response');
         }
         return {
-          pairingId: preview.pairingId,
+          pairingId: parsed.pairingId,
           deviceName:
-            typeof preview.deviceName === 'string' ? preview.deviceName : '',
+            typeof parsed.deviceName === 'string' ? parsed.deviceName : '',
           platform:
-            typeof preview.platform === 'string' ? preview.platform : '',
+            typeof parsed.platform === 'string' ? parsed.platform : '',
           appVersion:
-            typeof preview.appVersion === 'string'
-              ? preview.appVersion
+            typeof parsed.appVersion === 'string'
+              ? parsed.appVersion
               : undefined,
           expiresAt:
-            typeof preview.expiresAt === 'string' ? preview.expiresAt : '',
+            typeof parsed.expiresAt === 'string' ? parsed.expiresAt : '',
         } as PairingPreviewResult;
       });
     },
 
     approve(pairingId, profileId) {
-      return postJson(
+      return request(
+        deps.port,
+        'POST',
         '/v1/pairing/approve',
         { pairingId: pairingId, profileId: profileId, sourceUrl: '' },
         true,
+        deps.getToken,
+        {},
       ).then((res) => {
-        const body = parseJson(res.text) as Partial<PairingApproveResult>;
+        let body: unknown;
+        try {
+          body = JSON.parse(res.bodyText) as unknown;
+        } catch (parseError: unknown) {
+          void parseError;
+          throw new Error('pairing: malformed approve response');
+        }
+        const parsed = body as Partial<PairingApproveResult>;
         if (
-          typeof body !== 'object' ||
-          body === null ||
-          typeof body.deviceId !== 'string'
+          typeof parsed !== 'object' ||
+          parsed === null ||
+          typeof parsed.deviceId !== 'string'
         ) {
           throw new Error('pairing: malformed approve response');
         }
-        return { status: String(body.status), deviceId: body.deviceId };
+        return { status: String(parsed.status), deviceId: parsed.deviceId };
       });
     },
 
     cancel(pairingId, pollSecret) {
-      return postJson(
+      return request(
+        deps.port,
+        'POST',
         '/v1/pairing/' + encodeURIComponent(pairingId) + '/cancel',
         { pollSecret: pollSecret },
         false,
+        deps.getToken,
+        {},
       ).then(() => undefined);
     },
 
@@ -343,10 +362,7 @@ export function createPairingClient(deps: PairingClientDeps): {
           resolve(outcome);
         }
         function scheduleNext(): void {
-          if (
-            opts.isCancelled !== undefined &&
-            opts.isCancelled() === true
-          ) {
+          if (opts.isCancelled !== undefined && opts.isCancelled() === true) {
             settle({ outcome: 'cancelledByUser' });
             return;
           }
@@ -359,10 +375,7 @@ export function createPairingClient(deps: PairingClientDeps): {
           }, opts.intervalMs);
         }
         function round(): void {
-          if (
-            opts.isCancelled !== undefined &&
-            opts.isCancelled() === true
-          ) {
+          if (opts.isCancelled !== undefined && opts.isCancelled() === true) {
             settle({ outcome: 'cancelledByUser' });
             return;
           }
