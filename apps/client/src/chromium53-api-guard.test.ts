@@ -16,74 +16,74 @@ import { describe, expect, it } from 'vitest';
 const TOKENS: Array<{ name: string; re: RegExp; bad: string; good: string }> = [
   {
     name: 'Promise.finally (Chrome 63+)',
-    re: /\.finally\(/,
-    bad: 'p.finally(() => {});',
+    re: /\.finally\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'p.finally(() => {}); p.finally<unknown>(() => {});',
     good: 'p.then(onOk, onErr);',
   },
   {
     name: 'Promise.allSettled (Chrome 76+)',
-    re: /allSettled\(/,
-    bad: 'Promise.allSettled(tasks);',
+    re: /allSettled\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'Promise.allSettled(tasks); Promise.allSettled<Result>(tasks);',
     good: 'Promise.all(tasks);',
   },
   {
     name: 'Promise.any (Chrome 85+)',
-    re: /Promise\.any\(/,
-    bad: 'Promise.any(tasks);',
+    re: /Promise\.any\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'Promise.any(tasks); Promise.any<T>(tasks);',
     good: 'Promise.race(tasks);',
   },
   {
     name: 'Array.flat/flatMap (Chrome 69+)',
-    re: /\.flat(?:Map)?\(/,
-    bad: 'rows.flat(); items.flatMap(f);',
+    re: /\.flat(?:Map)?\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'rows.flat(); items.flatMap(f); items.flatMap<F>(f);',
     good: 'items.reduce((a, x) => a.concat(f(x)), []);',
   },
   {
     name: 'String.replaceAll (Chrome 85+)',
-    re: /\.replaceAll\(/,
-    bad: 's.replaceAll("a", "b");',
+    re: /\.replaceAll\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 's.replaceAll("a", "b"); s.replaceAll<R>("a", "b");',
     good: 's.replace(/a/g, "b");',
   },
   {
     name: 'String.trimStart (Chrome 66+)',
-    re: /\.trimStart\(/,
-    bad: 's.trimStart();',
+    re: /\.trimStart\s*\(/,
+    bad: 's.trimStart(); s.trimStart ();',
     good: 's.replace(/^\\s+/, "");',
   },
   {
     name: 'String.trimEnd (Chrome 66+)',
-    re: /\.trimEnd\(/,
-    bad: 's.trimEnd();',
+    re: /\.trimEnd\s*\(/,
+    bad: 's.trimEnd(); s.trimEnd ();',
     good: 's.replace(/\\s+$/, "");',
   },
   {
     name: 'Object.fromEntries (Chrome 73+)',
-    re: /Object\.fromEntries\(/,
-    bad: 'Object.fromEntries(pairs);',
+    re: /Object\.fromEntries\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'Object.fromEntries(pairs); Object.fromEntries<Map<string, number>>(pairs);',
     good: 'pairs.reduce((a, [k, v]) => { a[k] = v; return a; }, {});',
   },
   {
     name: 'structuredClone (Chrome 98+)',
-    re: /structuredClone\(/,
-    bad: 'structuredClone(obj);',
+    re: /structuredClone\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'structuredClone(obj); structuredClone<T>(obj);',
     good: 'JSON.parse(JSON.stringify(obj));',
   },
   {
     name: 'Array.prototype.at (Chrome 92+)',
-    re: /\.at\(/,
-    bad: 'list.at(-1);',
+    re: /\.at\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'list.at(-1); list.at<T>(-1);',
     good: 'list[list.length - 1];',
   },
   {
     name: 'Array.findLast/findLastIndex (Chrome 97+)',
-    re: /\.findLast(?:Index)?\(/,
-    bad: 'list.findLast(f); list.findLastIndex(f);',
+    re: /\.findLast(?:Index)?\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'list.findLast(f); list.findLastIndex(f); list.findLast<T>(f);',
     good: 'list.filter(f).pop();',
   },
   {
     name: 'Object.hasOwn (Chrome 93+)',
-    re: /Object\.hasOwn\(/,
-    bad: 'Object.hasOwn(obj, "k");',
+    re: /Object\.hasOwn\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'Object.hasOwn(obj, "k"); Object.hasOwn<Obj>(obj, "k");',
     good: 'Object.prototype.hasOwnProperty.call(obj, "k");',
   },
   {
@@ -112,8 +112,8 @@ const TOKENS: Array<{ name: string; re: RegExp; bad: string; good: string }> = [
   },
   {
     name: 'queueMicrotask (Chrome 71+)',
-    re: /\bqueueMicrotask\b/,
-    bad: 'queueMicrotask(fn);',
+    re: /\bqueueMicrotask\s*(?:<[^(]*?>)?\s*\(/,
+    bad: 'queueMicrotask(fn); queueMicrotask<T>(fn);',
     good: 'Promise.resolve().then(fn);',
   },
 ];
@@ -151,6 +151,31 @@ describe('chromium53 api guard', () => {
     for (const t of TOKENS) {
       expect(findChromium53ApiViolations(t.bad), t.name).toContain(t.name);
       expect(findChromium53ApiViolations(t.good), t.name).toEqual([]);
+    }
+  });
+
+  it('call patterns survive type arguments and whitespace before the paren', () => {
+    // Greptile PR #74: valid TS calls like Promise.allSettled<Result>(tasks)
+    // or items.flatMap<F>(f) (and whitespace before "(") must NOT bypass
+    // the guard. Nested generic arguments are out of scope (one level is
+    // the realistic shape; this is defense-in-depth, not a parser).
+    const bypassers: Array<[string, string]> = [
+      ['p.finally<unknown>(() => {});', 'Promise.finally (Chrome 63+)'],
+      ['Promise.allSettled<Result>(tasks);', 'Promise.allSettled (Chrome 76+)'],
+      ['Promise.any<T>(tasks);', 'Promise.any (Chrome 85+)'],
+      ['items.flatMap<F>(f);', 'Array.flat/flatMap (Chrome 69+)'],
+      ['s.replaceAll<R>("a", "b");', 'String.replaceAll (Chrome 85+)'],
+      ['s.trimStart ();', 'String.trimStart (Chrome 66+)'],
+      ['s.trimEnd ();', 'String.trimEnd (Chrome 66+)'],
+      ['Object.fromEntries<Map<string, number>>(pairs);', 'Object.fromEntries (Chrome 73+)'],
+      ['structuredClone<T>(obj);', 'structuredClone (Chrome 98+)'],
+      ['list.at<T>(-1);', 'Array.prototype.at (Chrome 92+)'],
+      ['list.findLast<T>(f);', 'Array.findLast/findLastIndex (Chrome 97+)'],
+      ['Object.hasOwn<Obj>(obj, "k");', 'Object.hasOwn (Chrome 93+)'],
+      ['queueMicrotask<T>(fn);', 'queueMicrotask (Chrome 71+)'],
+    ];
+    for (const [code, name] of bypassers) {
+      expect(findChromium53ApiViolations(code), code).toContain(name);
     }
   });
 
