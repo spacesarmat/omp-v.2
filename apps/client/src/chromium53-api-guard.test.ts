@@ -112,8 +112,12 @@ const TOKENS: Array<{ name: string; re: RegExp; bad: string; good: string }> = [
   },
   {
     name: 'queueMicrotask (Chrome 71+)',
-    re: /\bqueueMicrotask\s*(?:<[^(]*?>)?\s*\(/,
-    bad: 'queueMicrotask(fn); queueMicrotask<T>(fn);',
+    // BARE-WORD pattern: reading the missing global throws ReferenceError on
+    // Chromium 53 even without a call (`const schedule = queueMicrotask;`),
+    // so a call-shaped pattern would let bare references escape (Greptile
+    // PR #74). Same rule as the other missing-global tokens above.
+    re: /\bqueueMicrotask\b/,
+    bad: 'queueMicrotask(fn); const schedule = queueMicrotask;',
     good: 'Promise.resolve().then(fn);',
   },
 ];
