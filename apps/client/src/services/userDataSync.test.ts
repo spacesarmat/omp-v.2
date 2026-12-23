@@ -26,6 +26,10 @@ function tick(): Promise<void> {
 // only recorded/passed through.
 const factory = {} as IDBFactory;
 
+// Shared ordered event log: every seam call pushes one marker string, so the
+// drain/reopen cases can pin SEQUENCING (not just counts) of the calls.
+type EventLog = string[];
+
 interface StoreSeamCalls {
   initAccountIds: string[];
   closeCount: number;
@@ -38,7 +42,7 @@ interface StoreSeamOptions {
   countOutboxError?: Error;
 }
 
-function makeStoreSeam(options?: StoreSeamOptions): {
+function makeStoreSeam(events: EventLog, options?: StoreSeamOptions): {
   seam: StoreSeam;
   calls: StoreSeamCalls;
 } {
@@ -57,13 +61,16 @@ function makeStoreSeam(options?: StoreSeamOptions): {
   const seam: StoreSeam = {
     init(accountId: string): Promise<void> {
       calls.initAccountIds.push(accountId);
+      events.push('store:init');
       return Promise.resolve();
     },
     close(): void {
       calls.closeCount += 1;
+      events.push('store:close');
     },
     countOutbox(): Promise<number> {
       calls.countOutboxCount += 1;
+      events.push('store:countOutbox');
       if (options !== undefined && options.countOutboxError !== undefined) {
         return Promise.reject(options.countOutboxError);
       }
@@ -72,6 +79,7 @@ function makeStoreSeam(options?: StoreSeamOptions): {
     },
     exportAll(): Promise<ExportBundle> {
       calls.exportAllCount += 1;
+      events.push('store:exportAll');
       return Promise.resolve(bundle);
     },
   };
@@ -85,7 +93,10 @@ interface EngineSeamCalls {
   awaitIdleCount: number;
 }
 
-function makeEngineSeam(): { seam: EngineSeam; calls: EngineSeamCalls } {
+function makeEngineSeam(events: EventLog): {
+  seam: EngineSeam;
+  calls: EngineSeamCalls;
+} {
   const calls: EngineSeamCalls = {
     startCount: 0,
     stopCount: 0,
@@ -95,16 +106,20 @@ function makeEngineSeam(): { seam: EngineSeam; calls: EngineSeamCalls } {
   const seam: EngineSeam = {
     start(): void {
       calls.startCount += 1;
+      events.push('engine:start');
     },
     stop(): void {
       calls.stopCount += 1;
+      events.push('engine:stop');
     },
     syncOnce(reason?: SyncTriggerReason): Promise<SyncResultLike> {
       calls.syncReasons.push(reason);
+      events.push('engine:syncOnce:' + String(reason));
       return Promise.resolve({ ok: true, error: null });
     },
     awaitIdle(): Promise<void> {
       calls.awaitIdleCount += 1;
+      events.push('engine:awaitIdle');
       return Promise.resolve();
     },
   };
@@ -153,7 +168,7 @@ interface SeamsOptions {
   deleteError?: Error;
 }
 
-function makeSeams(options: SeamsOptions): {
+function makeSeams(events: EventLog, options: SeamsOptions): {
   seams: UserDataSyncSeams;
   openStoreCalls: Array<{ accountId: string; factory: IDBFactory }>;
   createEngineCalls: EngineOptsSeam[];
@@ -177,6 +192,7 @@ function makeSeams(options: SeamsOptions): {
       opts: EngineOptsSeam,
     ): EngineSeam {
       createEngineCalls.push(opts);
+      events.push('engine:create');
       if (options.createEngineError !== undefined) {
         throw options.createEngineError;
       }
@@ -184,6 +200,7 @@ function makeSeams(options: SeamsOptions): {
     },
     deleteDatabase(name: string): Promise<void> {
       deleteCalls.push(name);
+      events.push('deleteDb:' + name);
       if (options.deleteError !== undefined) {
         return Promise.reject(options.deleteError);
       }
@@ -195,12 +212,13 @@ function makeSeams(options: SeamsOptions): {
 
 describe('createUserDataSync', () => {
   it('registration gate: a registration error blocks start without a service error', () => {
+    const events: string[] = [];
     const services = makeServices({
       registrationError: new Error('device_account_conflict'),
     });
-    const seams = makeSeams({
-      store: makeStoreSeam(),
-      engine: makeEngineSeam(),
+    const seams = makeSeams(events, {
+      store: makeStoreSeam(events),
+      engine: makeEngineSeam(events),
     });
     const sync = createUserDataSync({ services, factory, seams: seams.seams });
     sync.start('app-start');
@@ -213,9 +231,11 @@ describe('createUserDataSync', () => {
   });
 
   it('happy path: gate passes, store opens, engine starts and runs one sync', () => {
-    const seams = makeSeams({
-      store: makeStoreSeam(),
-      engine: makeEngineSeam(),
+    const events: string[] = [];
+    const engine = makeEngineSeam(events);
+    const seams = makeSeams(events, {
+      store: makeStoreSeam(events),
+      engine: engine,
     });
     const sync = createUserDataSync({
       services: makeServices(),
@@ -230,14 +250,18 @@ describe('createUserDataSync', () => {
       expect(seams.createEngineCalls).toEqual([
         { deviceId: 'dev-1', clientVersion: '0.1.0' },
       ]);
+      // Engine started exactly once; the initial sync carries the reason.
+      expect(engine.calls.startCount).toBe(1);
+      expect(engine.calls.syncReasons).toContain('app-start');
       expect(sync.getSyncError()).toBe(null);
     });
   });
 
   it('idempotent start: two starts for the same account open the store once', () => {
-    const seams = makeSeams({
-      store: makeStoreSeam(),
-      engine: makeEngineSeam(),
+    const events: string[] = [];
+    const seams = makeSeams(events, {
+      store: makeStoreSeam(events),
+      engine: makeEngineSeam(events),
     });
     const sync = createUserDataSync({
       services: makeServices(),
@@ -254,10 +278,10 @@ describe('createUserDataSync', () => {
   });
 
   it('handleLogout with an empty outbox drains, closes and deletes the database', () => {
-    const seams = makeSeams({
-      store: makeStoreSeam(),
-      engine: makeEngineSeam(),
-    });
+    const events: string[] = [];
+    const store = makeStoreSeam(events);
+    const engine = makeEngineSeam(events);
+    const seams = makeSeams(events, { store: store, engine: engine });
     const sync = createUserDataSync({
       services: makeServices(),
       factory,
@@ -270,12 +294,36 @@ describe('createUserDataSync', () => {
         expect(outcome).toEqual({ state: 'cleared' });
         expect(seams.deleteCalls).toEqual(['omp-userdata-acc-1']);
         expect(sync.getSyncError()).toBe(null);
+        // Full drain brief, step by step: stop -> awaitIdle ->
+        // syncOnce('manual') -> countOutbox -> close -> delete.
+        expect(engine.calls.stopCount).toBe(1);
+        expect(engine.calls.awaitIdleCount).toBe(1);
+        expect(engine.calls.syncReasons).toContain('manual');
+        expect(store.calls.countOutboxCount).toBe(1);
+        expect(store.calls.closeCount).toBe(1);
+        // Ordering pinned: skipping awaitIdle or syncOnce('manual') fails.
+        expect(events).toEqual([
+          'store:init',
+          'engine:create',
+          'engine:start',
+          'engine:syncOnce:app-start',
+          'engine:stop',
+          'engine:awaitIdle',
+          'engine:syncOnce:manual',
+          'store:countOutbox',
+          'store:close',
+          'deleteDb:omp-userdata-acc-1',
+        ]);
       });
   });
 
   it('handleLogout with unpushed ops keeps the database and exports a backup', () => {
-    const store = makeStoreSeam({ countOutboxResult: 3 });
-    const seams = makeSeams({ store: store, engine: makeEngineSeam() });
+    const events: string[] = [];
+    const store = makeStoreSeam(events, { countOutboxResult: 3 });
+    const seams = makeSeams(events, {
+      store: store,
+      engine: makeEngineSeam(events),
+    });
     const sync = createUserDataSync({
       services: makeServices(),
       factory,
@@ -286,7 +334,9 @@ describe('createUserDataSync', () => {
       .then(() => sync.handleLogout())
       .then((outcome) => {
         expect(outcome).toEqual({ state: 'unpushed', count: 3 });
+        // close/delete NOT called: the database is kept for backup export.
         expect(seams.deleteCalls).toHaveLength(0);
+        expect(store.calls.closeCount).toBe(0);
         return sync.exportBackup();
       })
       .then((json) => {
@@ -298,9 +348,10 @@ describe('createUserDataSync', () => {
   });
 
   it('handleLogout without start is a cleared no-op', () => {
-    const seams = makeSeams({
-      store: makeStoreSeam(),
-      engine: makeEngineSeam(),
+    const events: string[] = [];
+    const seams = makeSeams(events, {
+      store: makeStoreSeam(events),
+      engine: makeEngineSeam(events),
     });
     const sync = createUserDataSync({
       services: makeServices(),
@@ -315,9 +366,12 @@ describe('createUserDataSync', () => {
   });
 
   it('countOutbox failure yields conservative unpushed without a count', () => {
-    const seams = makeSeams({
-      store: makeStoreSeam({ countOutboxError: new Error('idb read failed') }),
-      engine: makeEngineSeam(),
+    const events: string[] = [];
+    const seams = makeSeams(events, {
+      store: makeStoreSeam(events, {
+        countOutboxError: new Error('idb read failed'),
+      }),
+      engine: makeEngineSeam(events),
     });
     const sync = createUserDataSync({
       services: makeServices(),
@@ -335,9 +389,10 @@ describe('createUserDataSync', () => {
   });
 
   it('a blocked delete still clears the logout and records the error', () => {
-    const seams = makeSeams({
-      store: makeStoreSeam(),
-      engine: makeEngineSeam(),
+    const events: string[] = [];
+    const seams = makeSeams(events, {
+      store: makeStoreSeam(events),
+      engine: makeEngineSeam(events),
       deleteError: new Error('delete blocked'),
     });
     const sync = createUserDataSync({
@@ -362,9 +417,10 @@ describe('createUserDataSync', () => {
   });
 
   it('an absent IndexedDB factory records a sync error and never opens a store', () => {
-    const seams = makeSeams({
-      store: makeStoreSeam(),
-      engine: makeEngineSeam(),
+    const events: string[] = [];
+    const seams = makeSeams(events, {
+      store: makeStoreSeam(events),
+      engine: makeEngineSeam(events),
     });
     const sync = createUserDataSync({
       services: makeServices(),
@@ -378,8 +434,12 @@ describe('createUserDataSync', () => {
   });
 
   it('start after an unpushed logout reopens the store and closes the leftover first', () => {
-    const store = makeStoreSeam({ countOutboxResult: 3 });
-    const seams = makeSeams({ store: store, engine: makeEngineSeam() });
+    const events: string[] = [];
+    const store = makeStoreSeam(events, { countOutboxResult: 3 });
+    const seams = makeSeams(events, {
+      store: store,
+      engine: makeEngineSeam(events),
+    });
     const sync = createUserDataSync({
       services: makeServices(),
       factory,
@@ -394,9 +454,12 @@ describe('createUserDataSync', () => {
       .then(() => tick())
       .then(() => {
         expect(seams.openStoreCalls).toHaveLength(2);
-        // The leftover store from the unpushed logout is closed before the
-        // second open (design §6.1 step 4).
-        expect(store.calls.closeCount).toBeGreaterThanOrEqual(1);
+        // The leftover store from the unpushed logout is closed BEFORE the
+        // second open (design §6.1 step 4) — ordering, not just a count.
+        expect(store.calls.closeCount).toBe(1);
+        const closeIdx = events.indexOf('store:close');
+        expect(closeIdx).toBeGreaterThanOrEqual(0);
+        expect(closeIdx).toBeLessThan(events.lastIndexOf('store:init'));
       });
   });
 });

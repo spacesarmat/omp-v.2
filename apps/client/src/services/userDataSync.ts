@@ -188,8 +188,11 @@ export function createUserDataSync(
     startInFlight = true;
     let pendingStore: StoreSeam | undefined;
     let pendingEngine: EngineSeam | undefined;
-    services
-      .waitForLoginRegistration()
+    // The gate wait is invoked INSIDE the .then chain: a synchronous throw
+    // becomes a rejection handled by the .catch below, so start() never
+    // throws and startInFlight is always reset (R3 invariant).
+    Promise.resolve()
+      .then(() => services.waitForLoginRegistration())
       .then(() => {
         if (services.getRegistrationError() !== null) {
           // Registration error (incl. 409) is owned by backend services;
@@ -259,13 +262,27 @@ export function createUserDataSync(
     const accountId = startedAccountId;
     if (engine === undefined || store === undefined || accountId === null) {
       // start never completed (failed / not attempted): nothing to drain.
-      storeRef = undefined;
+      // A leftover store (unpushed logout, engine already reset) is closed,
+      // not leaked; fail-safe: a throwing close() is ignored.
+      if (storeRef !== undefined) {
+        try {
+          storeRef.close();
+        } catch (closeError: unknown) {
+          void closeError;
+        }
+        storeRef = undefined;
+      }
       resetEngineState();
       return Promise.resolve({ state: 'cleared' });
     }
-    engine.stop();
-    return engine
-      .awaitIdle()
+    // stop()/awaitIdle() run INSIDE the .then chain: a synchronous throw
+    // becomes a rejection handled by the .catch below, so handleLogout()
+    // never throws (never-throws invariant).
+    return Promise.resolve()
+      .then(() => {
+        engine.stop();
+        return engine.awaitIdle();
+      })
       .then(() => engine.syncOnce('manual'))
       .then(() => store.countOutbox())
       .then((count: number): Promise<LogoutOutcome> => {
@@ -293,9 +310,9 @@ export function createUserDataSync(
         return Promise.resolve({ state: 'unpushed', count: count });
       })
       .catch((error: unknown) => {
-        // Any step failure (awaitIdle/syncOnce/countOutbox): record;
-        // conservative outcome without a count (UI renders the counter only
-        // when present).
+        // Any step failure (stop/awaitIdle/syncOnce/countOutbox, incl.
+        // synchronous throws): record; conservative outcome without a count
+        // (UI renders the counter only when present).
         syncError = toError(error, 'userDataSync: logout drain failed');
         return { state: 'unpushed' };
       });
