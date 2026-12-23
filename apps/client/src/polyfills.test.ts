@@ -101,6 +101,8 @@ describe('polyfills (Chromium 53 baseline)', () => {
       expect('ab'.padStart(2, '0')).toBe('ab');
       // Longer target + multi-char fill string.
       expect('x'.padStart(5, 'ab')).toBe('ababx');
+      // Empty fill: native semantics — string unchanged (no infinite loop).
+      expect('x'.padStart(3, '')).toBe('x');
       // No-op when already long enough.
       expect('abc'.padStart(2, '0')).toBe('abc');
       // Default fill is a space.
@@ -117,6 +119,8 @@ describe('polyfills (Chromium 53 baseline)', () => {
       await import('./polyfills');
       expect('x'.padEnd(3, '0')).toBe('x00');
       expect('x'.padEnd(5, 'ab')).toBe('xabab');
+      // Empty fill: native semantics — string unchanged (no infinite loop).
+      expect('x'.padEnd(3, '')).toBe('x');
       expect('abc'.padEnd(2)).toBe('abc');
       expect('x'.padEnd(3)).toBe('x  ');
     } finally {

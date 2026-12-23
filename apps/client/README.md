@@ -2,6 +2,18 @@
 
 Общий UI shell и application composition (Preact + Vite, цель Chromium 53 — LG webOS 4+).
 
+## Сборка (classic IIFE, TV-client-phase)
+
+Единый **classic IIFE-бандл** для всех платформ: Chromium 53 (webOS 4+) не
+исполняет `<script type="module">`, а classic-скрипт исполняют и modern-браузеры.
+`vite.config.ts` собирает `format: 'iife'` + `inlineDynamicImports` (single-chunk
+policy) и через `transformIndexHtml`-плагин переписывает тег в
+`<script defer src="./assets/index-*.js">` — `defer` обязателен (classic-скрипт
+в `<head>` без него исполняется до `<div id="root">`; module-скрипты deferred
+по умолчанию). Runtime-полифиллы (`Object.entries/values`, `padStart/padEnd`)
+— `src/polyfills.ts`, импортируется **первым** в entry: в single-chunk IIFE
+порядок исполнения = порядок импортов. Dev-server остаётся ESM (для modern).
+
 ## Backend wiring (ADR-030 app-wiring, срез 1)
 
 Этот срез подключает клиент к бэкенду `backend/cmd/omp-server`:

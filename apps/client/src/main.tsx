@@ -1,9 +1,14 @@
+// Runtime API polyfills (Chromium 53) must EXECUTE before any app or
+// dependency module code: inside the single classic IIFE chunk execution
+// order follows import order, so this import is intentionally the very
+// first one (Greptile PR#72: module-level built-in calls in future
+// dependencies would otherwise run before the polyfills load).
+import './polyfills';
 import { render } from 'preact';
 import { App } from './App';
 // Stylesheet order (plan Task 1.5): tokens + base first (styles.css
 // @imports tokens.css), then platform overrides (desktop, tv). Single
 // entry point; file structure per client TZ section 5.1.
-import './polyfills';
 import './styles/styles.css';
 import './styles/desktop.css';
 import './styles/tv.css';

@@ -116,9 +116,14 @@ IndexedDB на устройстве (storage). Сети нет (транспор
   bare `indexedDB` (window-свойство, Chromium 53-safe). Клиент инжектирует
   `factory` (bare `indexedDB` с typeof-guard), `randomId`/`uuidProvider`
   (`createUuid7` с app CSPRNG).
-- Известный риск (TV-client-phase): built-ins не транспилируются Vite-target —
-  `Object.entries` (Chrome 54+; store.ts), `padStart` (Chrome 57+; dedupe.ts),
-  ESM (Chrome 61+); legacy-bundling + полифиллы — отдельная задача.
+- Built-in gaps (TV-client-phase, РЕШЕНО PR #72, 2026-12-23): клиент
+  собирается в единый classic IIFE-бандл (не ESM — Chromium 53 не исполняет
+  module-скрипты, `<script defer>` в index.html через transformIndexHtml),
+  а `apps/client/src/polyfills.ts` (импортируется ПЕРВЫМ в entry — в
+  single-chunk IIFE порядок исполнения = порядок импортов) полифиллит
+  `Object.entries`/`Object.values` и `padStart/padEnd` только при
+  отсутствии built-in. Оставшийся риск: проверка на реальном Chromium 53
+  (device-verification фаза).
 - Проверки на реальных устройствах не выполнены (fake-indexeddb).
 
 ## Data and Migrations
@@ -163,5 +168,6 @@ IndexedDB на устройстве (storage). Сети нет (транспор
 
 ## Open Questions
 
-- TV-client-phase: legacy-bundling/полифиллы для built-in gaps.
+- ~~TV-client-phase: legacy-bundling/полифиллы для built-in gaps~~ —
+  решено PR #72 (classic IIFE bundle + polyfills.ts, см. Known Risks).
 - Платформенная доставка backup (download/share) — зона клиента.
