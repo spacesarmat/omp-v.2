@@ -3,6 +3,7 @@ import { App } from './App';
 // Stylesheet order (plan Task 1.5): tokens + base first (styles.css
 // @imports tokens.css), then platform overrides (desktop, tv). Single
 // entry point; file structure per client TZ section 5.1.
+import './polyfills';
 import './styles/styles.css';
 import './styles/desktop.css';
 import './styles/tv.css';

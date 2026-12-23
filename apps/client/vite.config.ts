@@ -11,7 +11,30 @@ const pkg = JSON.parse(
 ) as { version: string };
 
 export default defineConfig({
-  plugins: [preact()],
+  plugins: [
+    preact(),
+    // Classic script tag for the IIFE bundle (TV-client-phase): Vite's HTML
+    // transform always writes type="module" + crossorigin regardless of the
+    // output format, but Chromium 53 does not execute module scripts
+    // (ES modules are Chrome 61+). The emitted chunk IS IIFE
+    // (build.rollupOptions.output.format), so the tag must be classic —
+    // and it needs `defer`: a classic script in <head> executes immediately
+    // during parsing, BEFORE <div id="root"> exists (module scripts are
+    // deferred by default, which is why the ESM build worked). `defer`
+    // restores the post-parse execution; supported since the oldest
+    // Chromium. Generic replacement: any module script tag the build emits
+    // (hash in src stays). Dev server is untouched — its tags reference
+    // /main.tsx and /@vite/client, not a built chunk.
+    {
+      name: 'omp:classic-script-tag',
+      transformIndexHtml(html: string): string {
+        return html.replace(
+          /<script type="module" crossorigin (src="\.\/assets\/index-[^"]+\.js")><\/script>/,
+          '<script defer $1></script>',
+        );
+      },
+    },
+  ],
   // Relative base: assets must load from WebView / file:// contexts (mobile
   // WebView, Tauri, TV web-app), not only from a server root.
   base: './',
@@ -28,12 +51,25 @@ export default defineConfig({
   build: {
     // Chromium 53 (LG webOS 4.0) is the shared baseline for all shipped code
     // (splash TZ section 2.2; plan TV-compatibility block). The target governs
-    // JS syntax transpilation only: ESM output stays, and classic-script
-    // (IIFE/legacy) bundling for TV engines is TV-client-phase work
-    // (plan decision 17). No code splitting: a single-entry static graph
-    // produces one chunk; TV devices have limited resources (plan
-    // TV-constraints block), so any future dynamic import must stay
-    // single-chunk (build.rollupOptions.output.inlineDynamicImports).
+    // JS syntax transpilation only.
     target: 'chrome53',
+    // TV-client-phase (classic IIFE bundle): Chromium 53 does not execute
+    // <script type="module"> (ES modules are Chrome 61+), so the single
+    // classic IIFE chunk is emitted instead of ESM. One classic script runs
+    // on every platform (modern browsers execute classic scripts natively);
+    // runtime API polyfills live in src/polyfills.ts (imported FIRST in the
+    // entry — inside the single chunk execution order follows import order).
+    // No legacy/system-js machinery at this bundle size. Rollup IIFE
+    // constraints: inline dynamic imports (already the repo policy — no code
+    // splitting) and no modulePreload (module-only feature). The hashed
+    // chunk name stays for web cache-busting; the plugin below rewrites the
+    // HTML tag for the classic (non-module) script.
+    modulePreload: false,
+    rollupOptions: {
+      output: {
+        format: 'iife',
+        inlineDynamicImports: true,
+      },
+    },
   },
 });
