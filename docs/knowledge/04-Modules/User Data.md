@@ -63,6 +63,12 @@ stop(): void;
 // store.ts — UserDataStore
 countOutbox(): Promise<number>; // число ops в outbox (решение logout:
                                 // очистить БД или backup-экспорт)
+releaseDeviceHolds(): Promise<number>; // снять ВСЕ hold='deviceUnknown'
+// (ADR-030 D5.2/F4): вызывается клиентом после успешной регистрации
+// устройства; курсор по ВСЕЙ outbox (без окна постраничной выборки —
+// Greptile PR #73), hold других типов (consent) не трогает, idempotent,
+// возвращает число снятых holds; ошибка свипа — syncError в сервисе,
+// startup НЕ блокируется (holds переживут до следующего start).
 
 // database.ts
 userDataDatabaseName(accountId: string): string; // `omp-userdata-<accountId>`

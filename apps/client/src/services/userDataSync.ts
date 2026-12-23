@@ -48,6 +48,9 @@ export interface StoreSeam {
   close(): void;
   countOutbox(): Promise<number>;
   exportAll(): Promise<ExportBundle>;
+  /** Releases DEVICE_UNKNOWN holds on ops (ADR-030 D5.2/F4) after the
+   *  registration gate passes; returns the number released. */
+  releaseDeviceHolds(): Promise<number>;
 }
 
 /** Structural view of SyncEngine the service drives (engine.ts). */
@@ -171,6 +174,12 @@ export function createUserDataSync(
 
   let storeRef: StoreSeam | undefined;
   let engineRef: EngineSeam | undefined;
+  // Pending (opening/starting) chain state lives at SERVICE scope so
+  // handleLogout can see a store that is still opening (CodeRabbit PR #73:
+  // a logout during the device-hold sweep must not report 'cleared' while
+  // the database exists with potentially unpushed ops).
+  let pendingStore: StoreSeam | undefined;
+  let pendingEngine: EngineSeam | undefined;
   let startedAccountId: string | null = null;
   let startInFlight = false;
   let pendingAccountId: string | null = null;
@@ -212,8 +221,6 @@ export function createUserDataSync(
     }
     pendingAccountId = accountId;
     const generation = startGeneration;
-    let pendingStore: StoreSeam | undefined;
-    let pendingEngine: EngineSeam | undefined;
     // The gate wait is invoked INSIDE the .then chain: a synchronous throw
     // becomes a rejection handled by the .catch below, so start() never
     // throws and the in-flight flag is always released (R3 invariant).
@@ -232,6 +239,15 @@ export function createUserDataSync(
           startInFlight = false;
           pendingAccountId = null;
           return;
+        }
+        // A fresh start for THIS account supersedes any recorded error from
+        // a previous account/session (CodeRabbit PR #73): clear it BEFORE
+        // any early return — including the registration-error one, so
+        // account B with a failed registration does not see account A's
+        // failure — and before this chain runs, so its own failures
+        // re-record it for the current account only.
+        if (generation === startGeneration) {
+          syncError = null;
         }
         if (services.getRegistrationError() !== null) {
           // Registration error (incl. 409) is owned by backend services;
@@ -271,24 +287,66 @@ export function createUserDataSync(
               return;
             }
             pendingStore = opened;
-            let engine: EngineSeam;
-            try {
-              engine = seams.createEngine(opened, services.transport, {
-                deviceId: services.deviceId.get(),
-                clientVersion: clientVersion,
+            // DEVICE_UNKNOWN holds (ADR-030 D5.2/F4): ops held while the
+            // device was unregistered are released now that the registration
+            // gate passed. The sweep is AWAITED before the engine starts so
+            // the FIRST round already sees the cleared holds (fire-and-forget
+            // would race syncOnce's queue read and delay recovery to the
+            // 5-minute timer — Greptile PR #73). Fail-safe: a release failure
+            // is recorded as syncError and does NOT block startup — the holds
+            // survive and the next start() releases again (also covers the
+            // leftover store from an unpushed logout, whose ops may carry
+            // deviceUnknown holds).
+            return opened
+              .releaseDeviceHolds()
+              .catch((releaseError: unknown): void => {
+                if (generation === startGeneration) {
+                  syncError = toError(
+                    releaseError,
+                    'userDataSync: device hold release failed',
+                  );
+                }
+              })
+              .then((): void => {
+                // Checkpoint: superseded during the sweep — drop the opened
+                // store, do NOT publish anything. Ownership-guarded: a NEWER
+                // startup may already own the shared pendingStore reference
+                // (Greptile PR #73) — clear it only if it still points at
+                // THIS startup's store.
+                if (generation !== startGeneration) {
+                  opened.close();
+                  if (pendingStore === opened) {
+                    pendingStore = undefined;
+                  }
+                  return;
+                }
+                let engine: EngineSeam;
+                try {
+                  engine = seams.createEngine(opened, services.transport, {
+                    deviceId: services.deviceId.get(),
+                    clientVersion: clientVersion,
+                  });
+                } catch (error: unknown) {
+                  opened.close();
+                  pendingStore = undefined;
+                  throw error;
+                }
+                pendingEngine = engine;
+                storeRef = opened;
+                engineRef = engine;
+                startedAccountId = accountId;
+                startInFlight = false;
+                engine.start();
+                void engine.syncOnce(reason);
+                // Ownership handoff AFTER both startup calls: a synchronous
+                // throw from engine.start()/syncOnce() (Chromium 53 had one
+                // at run.finally — fixed in engine.ts) leaves
+                // pendingEngine/storeRef set for the catch below, which now
+                // closes the store and stops the engine instead of leaking
+                // them (Greptile PR #73).
+                pendingStore = undefined;
+                pendingEngine = undefined;
               });
-            } catch (error: unknown) {
-              opened.close();
-              pendingStore = undefined;
-              throw error;
-            }
-            pendingEngine = engine;
-            storeRef = opened;
-            engineRef = engine;
-            startedAccountId = accountId;
-            startInFlight = false;
-            engine.start();
-            void engine.syncOnce(reason);
           });
       })
       .catch((error: unknown) => {
@@ -300,12 +358,24 @@ export function createUserDataSync(
           return;
         }
         syncError = toError(error, 'userDataSync: sync start failed');
+        // Full cleanup INCLUDING published refs: a synchronous throw from
+        // engine.start()/syncOnce() after the ownership handoff leaves
+        // storeRef/engineRef set (Greptile PR #73) — without this, a failed
+        // startup would leak a running engine + open store.
         if (pendingStore !== undefined) {
           pendingStore.close();
         }
         if (pendingEngine !== undefined) {
           pendingEngine.stop();
         }
+        if (engineRef !== undefined) {
+          engineRef.stop();
+        }
+        if (storeRef !== undefined) {
+          storeRef.close();
+        }
+        pendingStore = undefined;
+        pendingEngine = undefined;
         storeRef = undefined;
         engineRef = undefined;
         resetEngineState();
@@ -332,8 +402,19 @@ export function createUserDataSync(
       // next start() closes the leftover (design §6.1 step 4). Fail-safe:
       // reset engine state; there is nothing to close.
       resetEngineState();
-      if (storeRef !== undefined) {
-        return Promise.resolve({ state: 'unpushed' } as LogoutOutcome);
+      if (storeRef !== undefined || pendingStore !== undefined) {
+        // CodeRabbit PR #73: a store still OPENING (the device-hold sweep is
+        // in flight) owns the database via pendingStore while storeRef/
+        // engineRef are still undefined — logout must not report cleared
+        // without inspecting it. A retained store keeps the backup export
+        // working; a pending one publishes nothing yet, so export is
+        // unavailable (round-5 semantics). The superseded startup
+        // continuation closes the pending store WITHOUT deleting: the data
+        // stays on disk for the same account's next sign-in.
+        return Promise.resolve({
+          state: 'unpushed',
+          exportAvailable: storeRef !== undefined,
+        } as LogoutOutcome);
       }
       return Promise.resolve({ state: 'cleared' } as LogoutOutcome);
     }

@@ -533,6 +533,69 @@ body {
   font-size: var(--omp-font-base);
 }
 
+/* Login screen fields (LoginScreen, follow-up batch): same field styling
+   as Settings — before this the login inputs/labels had no rules at all
+   (backend-UAT observation). */
+.omp-field label {
+  display: block;
+  margin-bottom: var(--omp-spacing-2);
+  color: var(--omp-color-muted);
+  font-size: var(--omp-font-sm);
+}
+
+.omp-field input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 40px;
+  padding: var(--omp-spacing-2) var(--omp-spacing-3);
+  border: 0;
+  border-radius: var(--omp-radius-lg);
+  background: var(--omp-color-surface);
+  color: var(--omp-color-text);
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+}
+
+.omp-login__button {
+  min-height: 40px;
+  padding: var(--omp-spacing-2) var(--omp-spacing-5);
+  border: 0;
+  border-radius: var(--omp-radius-lg);
+  background: var(--omp-color-surface);
+  color: var(--omp-color-text);
+  font-family: inherit;
+  font-size: var(--omp-font-base);
+  cursor: pointer;
+}
+
+.omp-hint {
+  margin: var(--omp-spacing-2) 0 0;
+  color: var(--omp-color-muted);
+  font-size: var(--omp-font-sm);
+}
+
+/* Login error line (auth failure / rate-limit Retry-After) and the
+   backend-save feedback: same status-line treatment as Settings. */
+.omp-error,
+.omp-feedback {
+  margin-top: var(--omp-spacing-3);
+  color: var(--omp-color-important);
+  font-size: var(--omp-font-base);
+}
+
+.omp-feedback--ok {
+  color: var(--omp-color-active);
+}
+
+.omp-feedback--invalid {
+  color: var(--omp-color-important);
+}
+
+.omp-error span {
+  margin-left: var(--omp-spacing-3);
+  color: var(--omp-color-muted);
+}
+
 .omp-settings__actions {
   display: flex;
   align-items: center;

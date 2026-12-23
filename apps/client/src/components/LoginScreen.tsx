@@ -186,6 +186,7 @@ export function LoginScreen(props: LoginScreenProps) {
       <button
         ref={saveRef}
         type="button"
+        class="omp-login__button"
         disabled={saveBusy}
         onClick={saveBackendUrl}
       >
@@ -219,6 +220,7 @@ export function LoginScreen(props: LoginScreenProps) {
           <button
             ref={sendCodeRef}
             type="button"
+            class="omp-login__button"
             disabled={busy}
             onClick={requestCode}
           >
@@ -241,6 +243,7 @@ export function LoginScreen(props: LoginScreenProps) {
           <button
             ref={verifyRef}
             type="button"
+            class="omp-login__button"
             disabled={busy}
             onClick={verifyCode}
           >
@@ -249,6 +252,7 @@ export function LoginScreen(props: LoginScreenProps) {
           <button
             ref={backRef}
             type="button"
+            class="omp-login__button"
             onClick={() => setStep('email')}
           >
             {props.translate('login.back')}

@@ -899,6 +899,64 @@ export class UserDataStore {
     await this.updateOutboxOp(opId, { hold: undefined });
   }
 
+  /**
+   * Releases EVERY DEVICE_UNKNOWN hold currently queued (ADR-030 D5.2/F4):
+   * the caller invokes this once a successful device registration is known,
+   * and the next push round sends the held ops. Sweeps the WHOLE outbox via
+   * a readwrite IDB cursor — no paging window, so no op is left held behind
+   * the sweep (Greptile PR #73). Other hold kinds (consent) and missing ops
+   * are untouched no-ops. Returns the number of holds cleared. Idempotent.
+   */
+  async releaseDeviceHolds(): Promise<number> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readwrite');
+    const store = tx.objectStore('outbox');
+    let released = 0;
+    const request = store.openCursor();
+    await new Promise<void>((resolve, reject) => {
+      // The transaction can abort AFTER a successful cursor callback (e.g. a
+      // quota failure on cursor.update): that request already succeeded and
+      // gets no error event, so without abort handling the promise would
+      // never settle and startup would hang (CodeRabbit PR #73).
+      let settled = false;
+      const settle = (err: unknown): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (err === undefined) {
+          resolve();
+        } else {
+          reject(err instanceof Error ? err : new Error('outbox sweep failed'));
+        }
+      };
+      tx.onabort = () => settle(tx.error ?? new Error('outbox sweep aborted'));
+      request.onsuccess = () => {
+        try {
+          const cursor = request.result;
+          if (cursor === null) {
+            settle(undefined);
+            return;
+          }
+          const op = cursor.value as OutboxOp;
+          if (op.hold === 'deviceUnknown') {
+            // Same clear semantics as updateOutboxOp: delete the key.
+            const target = op as unknown as Record<string, unknown>;
+            delete target.hold;
+            cursor.update(op);
+            released += 1;
+          }
+          cursor.continue();
+        } catch (err) {
+          settle(err);
+        }
+      };
+      request.onerror = () => settle(request.error);
+    });
+    await done(tx);
+    return released;
+  }
+
   // ---------- ADR-030 D2.3: default profile + pending reconciliation (meta, device-local) ----------
 
   /** Id of the device default profile (meta `defaultProfileId`; never synced). */

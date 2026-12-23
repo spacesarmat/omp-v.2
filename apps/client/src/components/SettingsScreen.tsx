@@ -73,6 +73,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const exportStateRef = useRef<{ text: string | null; summary: string | null } | null>(null);
   const preRef = useRef<HTMLPreElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  // syncError surfaced in Settings (follow-up key): read once on mount — the
+  // service records start/logout failures fail-safe; null = nothing to show.
+  const [syncErrorShown, setSyncErrorShown] = useState(false);
 
   function formControls(): HTMLElement[] {
     // Overlay open: restrict the d-pad scope to the overlay's Close button
@@ -107,6 +110,14 @@ export function SettingsScreen(props: SettingsScreenProps) {
     // Shell's d-pad handler can route to them (Greptile P1).
     props.formFocus.setQuery(formControls);
   }, [props.formFocus]);
+
+  useEffect(() => {
+    // Surface the service's last sync failure (start/logout) once when the
+    // screen mounts: fail-safe errors were invisible until now.
+    if (props.sync.getSyncError() !== null) {
+      setSyncErrorShown(true);
+    }
+  }, [props.sync]);
 
   useEffect(() => {
     // Overlay input scope (CodeRabbit PR #69 round 4): opening the backup
@@ -374,6 +385,15 @@ export function SettingsScreen(props: SettingsScreenProps) {
               {props.translate('settings.account.logout')}
             </button>
           </div>
+          {syncErrorShown ? (
+            <div class="omp-settings__row">
+              {/* syncError surfaced (follow-up key): the last start/logout
+                  failure recorded fail-safe by the service. */}
+              <span class="omp-settings__text omp-settings__text--error">
+                {props.translate('settings.account.syncError')}
+              </span>
+            </div>
+          ) : null}
           {logoutBusy ? (
             <div class="omp-settings__row">
               <span class="omp-settings__text omp-settings__text--pending">
