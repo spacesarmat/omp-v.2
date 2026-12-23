@@ -1,54 +1,41 @@
 {
   "version": "1.0",
-  "timestamp": "2026-12-23T10:05:00+03:00",
+  "timestamp": "2026-12-23T19:10:00+03:00",
   "phase": "none",
-  "phase_name": "ADR-030 app-wiring slice 2 — COMPLETE (all tasks closed, owner report written)",
+  "phase_name": "ADR-030 app-wiring slice 2 — MERGED; post-merge slices (domutils override, TV classic bundle, backend UAT) complete",
   "phase_dir": "docs/superpowers/specs",
-  "plan": "docs/superpowers/plans/2026-12-23-adr030-app-wiring-slice2.md",
+  "plan": "docs/superpowers/plans/2026-12-23-tv-classic-bundle.md",
   "task": null,
-  "total_tasks": 14,
+  "total_tasks": 0,
   "status": "completed",
   "completed_tasks": [
-    { "id": 1, "name": "PR #68 app-wiring follow-ups", "status": "done", "commit": "c0488a0" },
-    { "id": 2, "name": "Slice 2 design + owner decisions + BigInt variant A", "status": "done", "progress": "Design v2 approved 2026-12-23" },
-    { "id": 3, "name": "Implementation plan WP1-WP6", "status": "done", "progress": "920 lines verified; SDD ledger .superpowers/sdd/2026-12-23-adr030-app-wiring-slice2/progress.md" },
-    { "id": 4, "name": "Task 1: branch feat/app-wiring-slice2", "status": "done", "progress": "from main @ c0488a0" },
-    { "id": 5, "name": "WP1 Tasks 2-5 (BigInt-free)", "status": "done", "progress": "a2c121c+f26e709 (T2), ab80b98+af9c685 (T3), 0e3fc81 (T4 guard), T5 verification suite 318/318 — all Approved/closed" },
-    { "id": 6, "name": "WP3 Tasks 6-8 (additive API)", "status": "done", "progress": "27396e6 awaitIdle, 00e9be0 countOutbox, 1805191 deleteUserDataDatabase — all Approved (T8 zero findings)" },
-    { "id": 7, "name": "WP2 Task 9 (UUIDv7 device-id)", "status": "done", "commit": "0576960", "progress": "csprng.ts shared (R2), [47] validator, lazy fail-closed; Approved" },
-    { "id": 8, "name": "WP4 Task 10-11 (userDataSync + App wiring)", "status": "done", "progress": "4cd048b+edaa509 (R7 test strengthening), dbc4fd0+a5985e5 (wiring + comment reword); mount-race ACCEPTED acceptable-as-is" },
-    { "id": 9, "name": "WP5 Task 12-13 (i18n + logout UI)", "status": "done", "progress": "c768be3 (7 keys), 8d838d6+634d380 (R8 wrap+export guard); tv/mobile deferral ACCEPTED" },
-    { "id": 10, "name": "WP6 Task 14 (docs)", "status": "done", "commit": "ad12cd1", "progress": "ADR-030/ADR-016/Catalog/User Data.md/README; byte-verified; PR placeholder kept" },
-    { "id": 11, "name": "Task 15 (final verification + owner report)", "status": "done", "progress": "954/954 tests EXIT=0, typecheck/lint/build EXIT=0, dist-Scan bigint hits: 0; owner report .superpowers/sdd/2026-12-23-adr030-app-wiring-slice2/owner-report.md" }
+    { "id": 1, "name": "Slice 2 review cycle (PR #69): Greptile 3 rounds + CodeRabbit 7 rounds, all findings verified/fixed/replied", "status": "done", "progress": "commits 4b09163, c069662, 1e0ac67, 15899db, 3ad8271, 9fd2a35, c7899ce, eecb6c3; 30+ replies, wrong reply 5029669041 retracted via PATCH" },
+    { "id": 2, "name": "PR #69 (slice 2) merged", "status": "done", "commit": "0c04a06" },
+    { "id": 3, "name": "Nightly torrserver-contract fix (deps build via filter '...')", "status": "done", "commit": "d6dee5e", "progress": "PR #70 merged 78c5b18; failed every nightly since 2026-12-16 (TS2307 @omp/diagnostics); local repro + fix verified; validate on next scheduled run" },
+    { "id": 4, "name": "domutils security override (node-html-parser 9 → css-select 7 → domutils 4.1.2)", "status": "done", "commit": "af66e45", "progress": "PR #71 merged; Dependabot security_update_not_possible resolved; upstream declined (vite-prerender-plugin#48)" },
+    { "id": 5, "name": "TV-client-phase: classic IIFE bundle + Chromium 53 API polyfills", "status": "done", "commit": "2253aa2", "progress": "PR #72 merged 9c32b0c; iife+defer tag (classic script in head runs before #root — found live), polyfills.ts (entries/values/padStart/padEnd) imported first; Greptile round-2 3×P2 fixed; docs/knowledge + README updated" },
+    { "id": 6, "name": "Backend-backed UAT: all 15 paths verified live", "status": "done", "progress": "uat-report.md: login/register(UUIDv7)/pull/push(server rows via psql)/batch push/logout cleared/unpushed ×2/held epoch-less op/overlay JSON/SUMMARY >200KB/desktop download 268985B/409 conflict/sign-out-without-export/fail-safe logout/429 rate limit" }
   ],
   "remaining_tasks": [],
   "blockers": [],
   "async_jobs": [],
   "human_actions_pending": [
     {
-      "action": "Owner decision: (1) push/merge/PR for feat/app-wiring-slice2 (16 commits, nothing pushed); (2) whether to commit plan+design docs (.planning/, docs/superpowers/) as a separate docs: commit",
-      "context": "Slice 2 complete; plan forbids automatic push/merge; owner report lists all deviations/follow-ups",
+      "action": "Next queue (owner picks order): (1) real-device testing on LG webOS 4 (TV 192.168.1.156, rooted SSH :9922 — network wake possible) / Tizen; (2) follow-up batch: releaseDeviceHold wiring, syncError UI key, login-screen field styles (pre-existing gap), export/backup UI; (3) pairing/re-pairing ТЗ; (4) mobile wiring (ADR-023); (5) reconciliation UI + WS triggers; HttpPort abort; native backup delivery; production email provider",
+      "context": "All merged to main @ 9c32b0c. Known deferred design decision: cross-tab writers/deletion coordination for blocked delete; retained-store-on-account-switch (lifecycle identity) observed live in UAT",
       "blocking": false
     }
   ],
   "decisions": [
-    { "decision": "Canonical app-level UUIDv7 device id (omp.device.v1); retain on account switch; surface device_account_conflict; defer sync until re-pairing", "rationale": "ADR-030 D1/D3/D4 + owner decision", "phase": "none" },
-    { "decision": "First sync waits for successful device registration; failure -> no push, record error, retry next start/login", "rationale": "ADR-030 D5.2", "phase": "none" },
-    { "decision": "ADR-016 logout clearing incl. warning + backup export for unpushed ops; drain via awaitIdle", "rationale": "Owner option; HttpPort has no abort (follow-up)", "phase": "none" },
-    { "decision": "BigInt variant A: module BigInt-free in production; app reuses createUuid7 with injected CSPRNG", "rationale": "Owner chose 2026-12-22", "phase": "none" },
-    { "decision": "R1-R8 rulings (required delete-name; shared csprng; synchronous startInFlight; T2/T3 bundled fixes; global-factory deviation ACCEPTED; T10 test strengthening; T13 UI fix)", "rationale": "Recorded in SDD ledger progress.md", "phase": "none" },
-    { "decision": "Mount-race on returning session: recorded reason 'account-login', sync concurrent with startup registration — acceptable-as-is", "rationale": "Task 11 reviewer independent verification; service coalesces, self-heals", "phase": "none" },
-    { "decision": "tv/mobile backup overlay defers finishLogout to overlay close", "rationale": "Task 13 reviewer: sound (immediate finish unmounts overlay)", "phase": "none" },
-    { "decision": "syncError NOT surfaced in UI this slice; formatBackupJson runtime-unused (tested contract)", "rationale": "Brief line 28 decision; native-delivery follow-up", "phase": "none" }
+    { "decision": "Single classic IIFE bundle for ALL platforms (owner delegated TV serving choice): no plugin-legacy/dual-build/nomodule; classic <script defer> works on Chromium 53+ and modern", "rationale": "Single-chunk policy makes ESM valueless; zero new dependencies; one dist for every package", "phase": "none" },
+    { "decision": "pnpm workspace overrides in pnpm-workspace.yaml (css-what ^8.1.0 + node-html-parser ^9.0.23) for the @preact/preset-vite chain", "rationale": "Upstream declined bumps (vite-prerender-plugin#48); security advisories only patchable via chain move; pnpm 12 reads overrides from workspace-yaml not package.json", "phase": "none" },
+    { "decision": "domutils/data-loss on blocked delete + cross-tab coordination: owner design decision (tracked follow-up)", "rationale": "Greptile/CodeRabbit rounds 4-6; Web Locks (Chrome 69+) and BroadcastChannel (54+) unavailable on Chromium 53; module-boundary change needs design", "phase": "none" }
   ],
   "uncommitted_files": [
-    ".planning/",
     ".qwen/",
-    ".superpowers/ (git-excluded via .git/info/exclude)",
-    "docs/superpowers/specs/2026-12-22-adr030-app-wiring-slice2-design.md",
-    "docs/superpowers/plans/2026-12-23-adr030-app-wiring-slice2.md",
-    "graphify-out/"
+    "graphify-out/",
+    ".superpowers/ (git-excluded via .git/info/exclude)"
   ],
-  "next_action": "Slice 2 COMPLETE. Await owner decision on push/merge/PR and plan/design docs commit. Owner report: .superpowers/sdd/2026-12-23-adr030-app-wiring-slice2/owner-report.md",
-  "context_notes": "Branch feat/app-wiring-slice2 @ 634d380: 16 commits on main @ c0488a0. Nothing pushed; no open PRs; no upstream. Workspace: 954/954 tests, typecheck/lint/build EXIT=0, client build zero chrome53 warnings, dist-Scan bigint hits: 0. NOT exercised: unpushed/overlay/download/409/summary UI paths (no backend), no device tests. Full follow-up list in owner-report.md section 5."
+  "next_action": "LG webOS device test (network wake → SSH :9922 → chromium CDP → classic bundle E2E with local backend) — owner requested; then follow-up batch.",
+  "context_notes": "main @ 9c32b0c (0c04a06 slice-2 merge + 78c5b18 #70 + 9c32b0c #72). Workspace green: client 219/219 (20 files), full pnpm test/typecheck/lint/build EXIT=0, dist BigInt 0. Chromium 53 syntax+API closed (classic IIFE + defer + polyfills); real-device check pending. UAT report: .superpowers/sdd/2026-12-23-adr030-app-wiring-slice2/uat-report.md (15 paths; observations: retained-store-on-account-switch live, login fields unstyled pre-existing, engine online-trigger on injected eventTarget). SDD ledger: .superpowers/sdd/2026-12-23-adr030-app-wiring-slice2/progress.md."
 }
