@@ -83,8 +83,9 @@ deleteUserDataDatabase(name: string): Promise<void>; // name ОБЯЗАТЕЛЕ�
 
 // uuid.ts
 createUuid7(options: CreateUuid7Options): () => string; // randomSource инжектируется
-defaultUuid7(): () => string; // lazy-memoized дефолт; читает globalThis.crypto —
-                              // НЕ для Chromium 53 app-путей (инжектировать createUuid7)
+defaultUuid7(): () => string; // lazy-memoized дефолт; читает bare `crypto` с
+                              // typeof-guard (Chromium 53-safe; PR #76) —
+                              // app-пути по-прежнему инжектируют createUuid7
 resolveCsprngSource(): UuidRandomSource; // inject-only; без getRandomValues —
                                          // UserDataError('INVALID_INPUT'), fail-closed
 ```
@@ -117,11 +118,19 @@ IndexedDB на устройстве (storage). Сети нет (транспор
 ## Platform Support
 
 - Chromium 53 baseline (Tizen 4+/webOS 4+): production-код НЕ трогает
-  `globalThis` (единственное исключение — `resolveCsprngSource`, читает
-  `globalThis.crypto`; inject-only path). `deleteUserDataDatabase` использует
-  bare `indexedDB` (window-свойство, Chromium 53-safe). Клиент инжектирует
-  `factory` (bare `indexedDB` с typeof-guard), `randomId`/`uuidProvider`
-  (`createUuid7` с app CSPRNG).
+  `globalThis` (исправлено PR #76, 2026-12-23: `resolveCsprngSource` читает
+  bare `crypto` с typeof-guard вместо `globalThis.crypto` — bare-чтение
+  `globalThis` давало ReferenceError вместо fail-closed ошибки на реальном
+  webOS 4 TV; событие найдено CDP-инструментацией на устройстве).
+  `deleteUserDataDatabase` использует bare `indexedDB` (window-свойство,
+  Chromium 53-safe). Клиент инжектирует `factory` (bare `indexedDB` с
+  typeof-guard), `randomId`/`uuidProvider` (`createUuid7` с app CSPRNG).
+- Runtime polyfills клиента (PR #76): `apps/client/src/polyfills.ts`
+  (первый импорт classic-чанка) добавляет `queueMicrotask` (Chrome 71+;
+  Preact 11 планирует через него КАЖДЫЙ re-render — на реальном TV первый
+  setState падал с ReferenceError и splash застревал в 'initializing') и
+  `window.globalThis = window` (алиас для bare-чтений в зависимостях).
+  Оба устанавливаются только при отсутствии built-in.
 - Built-in gaps (TV-client-phase, РЕШЕНО PR #72, 2026-12-23): клиент
   собирается в единый classic IIFE-бандл (не ESM — Chromium 53 не исполняет
   module-скрипты, `<script defer>` в index.html через transformIndexHtml),

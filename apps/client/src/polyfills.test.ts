@@ -127,4 +127,156 @@ describe('polyfills (Chromium 53 baseline)', () => {
       restoreBuiltin(String.prototype, 'padEnd', saved);
     }
   });
+
+  // Live TV finding (2026-12-24, webOS 4.0 / Chromium 53): Preact 11
+  // schedules every re-render through queueMicrotask; on Chromium 53 the
+  // first setState threw `queueMicrotask is not defined` as an unhandled
+  // rejection and the splash phase machine never left 'initializing'. The
+  // polyfill must exist and behave like the native (microtask-ordered) call.
+  // The tests use an isolated fake-window object: the polyfill is
+  // window-guarded, so a fresh object without the built-ins exercises the
+  // install path without mutating the Node engine globals.
+  it('installs queueMicrotask on the window scope when absent', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadWindow = 'window' in g;
+    const savedWindow = g.window;
+    const fakeWindow: Record<string, unknown> = {};
+    g.window = fakeWindow;
+    try {
+      await import('./polyfills');
+      expect(typeof fakeWindow.queueMicrotask).toBe('function');
+      // Microtask semantics: the callback runs before timers and after the
+      // synchronous tail (same ordering the native API guarantees).
+      const order: string[] = [];
+      (fakeWindow.queueMicrotask as (cb: () => void) => void)(() => {
+        order.push('micro');
+      });
+      setTimeout(() => {
+        order.push('timer');
+      }, 0);
+      order.push('sync');
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      expect(order).toEqual(['sync', 'micro', 'timer']);
+    } finally {
+      if (hadWindow) {
+        g.window = savedWindow;
+      } else {
+        delete g.window;
+      }
+    }
+  });
+
+  // Native queueMicrotask reports a throwing callback as an UNCAUGHT error
+  // (window.onerror / window error listeners), not as an unhandled promise
+  // rejection (CodeRabbit PR #76). The polyfill rethrows from a macrotask:
+  // the fake window's setTimeout captures the rethrow the way the real
+  // browser reports it to global error listeners.
+  it('reports a throwing callback through the uncaught-error path', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadWindow = 'window' in g;
+    const savedWindow = g.window;
+    let thrown: unknown;
+    let thrownAsync = false;
+    const fakeWindow: Record<string, unknown> = {
+      setTimeout: (fn: () => void): void => {
+        // Emulate the browser: the exception thrown inside the macrotask
+        // surfaces to the global error reporting, not to a promise chain.
+        thrownAsync = true;
+        try {
+          fn();
+        } catch (error) {
+          thrown = error;
+        }
+      },
+    };
+    g.window = fakeWindow;
+    try {
+      await import('./polyfills');
+      let ran = false;
+      (fakeWindow.queueMicrotask as (cb: () => void) => void)(() => {
+        ran = true;
+        throw new Error('boom');
+      });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      expect(ran).toBe(true);
+      expect(thrownAsync).toBe(true);
+      expect((thrown as Error).message).toBe('boom');
+    } finally {
+      if (hadWindow) {
+        g.window = savedWindow;
+      } else {
+        delete g.window;
+      }
+    }
+  });
+
+  it('keeps the native queueMicrotask when present', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadWindow = 'window' in g;
+    const savedWindow = g.window;
+    const native = (): void => {
+      void 0;
+    };
+    const fakeWindow: Record<string, unknown> = {
+      queueMicrotask: native,
+    };
+    g.window = fakeWindow;
+    try {
+      await import('./polyfills');
+      // Nothing missing -> the polyfill must not override the existing.
+      expect(fakeWindow.queueMicrotask).toBe(native);
+    } finally {
+      if (hadWindow) {
+        g.window = savedWindow;
+      } else {
+        delete g.window;
+      }
+    }
+  });
+
+  // Same TV finding chain: any bundled dependency reading the bare global
+  // `globalThis` (uuid.ts used `globalThis.crypto`) throws a ReferenceError
+  // on Chromium 53 (Chrome 71+). The alias polyfill makes the bare global
+  // resolve to the window object.
+  it('installs window.globalThis as a self-reference when absent', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadWindow = 'window' in g;
+    const savedWindow = g.window;
+    const fakeWindow: Record<string, unknown> = {};
+    g.window = fakeWindow;
+    try {
+      await import('./polyfills');
+      expect(fakeWindow.globalThis).toBe(fakeWindow);
+    } finally {
+      if (hadWindow) {
+        g.window = savedWindow;
+      } else {
+        delete g.window;
+      }
+    }
+  });
+
+  it('keeps the existing globalThis when present', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadWindow = 'window' in g;
+    const savedWindow = g.window;
+    const marker: Record<string, unknown> = { existing: true };
+    marker.globalThis = marker;
+    g.window = marker;
+    try {
+      await import('./polyfills');
+      // Nothing missing -> the polyfill must not override the existing.
+      expect(marker.globalThis).toBe(marker);
+    } finally {
+      if (hadWindow) {
+        g.window = savedWindow;
+      } else {
+        delete g.window;
+      }
+    }
+  });
 });

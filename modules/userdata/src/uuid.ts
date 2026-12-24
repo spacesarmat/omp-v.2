@@ -148,9 +148,18 @@ export function createUuid4(options: CreateUuid4Options): () => string {
 }
 
 /** Default CSPRNG source over crypto.getRandomValues (secure context).
- * Fail-closed: no getRandomValues -> UserDataError('INVALID_INPUT'); never Math.random. */
+ * Fail-closed: no getRandomValues -> UserDataError('INVALID_INPUT'); never Math.random.
+ * Chromium 53 baseline: the bare `crypto` global is window-scope and available
+ * there; `globalThis` is NOT (Chrome 71+) — reading `globalThis.crypto` throws
+ * a ReferenceError on the real webOS 4.0 TV instead of the fail-closed error
+ * (live finding 2026-12-24), so the lookup goes through the bare global with
+ * a typeof guard. */
 export function resolveCsprngSource(): UuidRandomSource {
-  const cryptoImpl = globalThis.crypto;
+  const cryptoImpl =
+    typeof crypto !== 'undefined' &&
+    typeof crypto.getRandomValues === 'function'
+      ? crypto
+      : undefined;
   if (!cryptoImpl || typeof cryptoImpl.getRandomValues !== 'function') {
     throw new UserDataError(
       'INVALID_INPUT',

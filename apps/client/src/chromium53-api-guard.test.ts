@@ -8,7 +8,9 @@ import { describe, expect, it } from 'vitest';
 // after Chromium 53 stay missing and crash on device (Promise.finally in
 // engine.ts was exactly this bug — Greptile PR #73). This guard scans all
 // shipped TypeScript for known post-53 API tokens. APIs already covered by
-// src/polyfills.ts (Object.entries/values, padStart/padEnd) are NOT listed:
+// src/polyfills.ts (Object.entries/values, padStart/padEnd, queueMicrotask
+// — Preact 11 schedules every re-render through it; the real TV died on the
+// first setState, live finding 2026-12-24 — and globalThis) are NOT listed:
 // they are safe anywhere in shipped code.
 // Scan set: the TypeScript trees that ship to the device (client + the
 // workspace modules the client imports), production files only
@@ -110,16 +112,10 @@ const TOKENS: Array<{ name: string; re: RegExp; bad: string; good: string }> = [
     bad: 'new ResizeObserver(cb);',
     good: 'window resize event;',
   },
-  {
-    name: 'queueMicrotask (Chrome 71+)',
-    // BARE-WORD pattern: reading the missing global throws ReferenceError on
-    // Chromium 53 even without a call (`const schedule = queueMicrotask;`),
-    // so a call-shaped pattern would let bare references escape (Greptile
-    // PR #74). Same rule as the other missing-global tokens above.
-    re: /\bqueueMicrotask\b/,
-    bad: 'queueMicrotask(fn); const schedule = queueMicrotask;',
-    good: 'Promise.resolve().then(fn);',
-  },
+  // queueMicrotask (Chrome 71+) intentionally NOT listed: src/polyfills.ts
+  // installs it (Preact 11 schedules every re-render through it; the real
+  // webOS 4.0 TV died on the first setState — live finding 2026-12-24).
+  // Same rule as Object.entries/padStart above.
 ];
 
 export function findChromium53ApiViolations(text: string): string[] {
@@ -176,7 +172,6 @@ describe('chromium53 api guard', () => {
       ['list.at<T>(-1);', 'Array.prototype.at (Chrome 92+)'],
       ['list.findLast<T>(f);', 'Array.findLast/findLastIndex (Chrome 97+)'],
       ['Object.hasOwn<Obj>(obj, "k");', 'Object.hasOwn (Chrome 93+)'],
-      ['queueMicrotask<T>(fn);', 'queueMicrotask (Chrome 71+)'],
     ];
     for (const [code, name] of bypassers) {
       expect(findChromium53ApiViolations(code), code).toContain(name);
