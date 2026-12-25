@@ -1,0 +1,172 @@
+import { describe, it, expect } from 'vitest';
+import {
+  BackendInstancesProvider,
+  type InstancesFetcher,
+} from './backendProvider.js';
+import type { DiscoveredInstance } from './candidates.js';
+
+interface FetchCall {
+  url: string;
+  auth?: string;
+  signal?: AbortSignal;
+}
+
+function makeFetcher(
+  responses: Array<
+    | { status: number; body?: unknown }
+    | { error: Error }
+  >,
+) {
+  const calls: FetchCall[] = [];
+  let i = 0;
+  const fetcher: InstancesFetcher = (url, init) => {
+    calls.push({
+      url,
+      auth: (init?.headers as Record<string, string> | undefined)?.Authorization,
+      signal: init?.signal,
+    });
+    const r = responses[Math.min(i++, responses.length - 1)];
+    if ('error' in r) return Promise.reject(r.error);
+    return Promise.resolve({
+      ok: r.status >= 200 && r.status < 300,
+      status: r.status,
+      json: () => Promise.resolve(r.body),
+    });
+  };
+  return { fetcher, calls };
+}
+
+function collect(provider: BackendInstancesProvider): Promise<DiscoveredInstance[]> {
+  const found: DiscoveredInstance[] = [];
+  return provider.start((c) => found.push(c)).then(() => found);
+}
+
+describe('BackendInstancesProvider', () => {
+  it('maps endpoint instances to mdns DiscoveredInstances with bearer auth', async () => {
+    const { fetcher, calls } = makeFetcher([
+      {
+        status: 200,
+        body: {
+          instances: [
+            {
+              instanceName: 'TorrServer',
+              host: '192.168.1.121',
+              port: 8090,
+              version: 'MatriX.152',
+              path: '/',
+              status: 'ok',
+            },
+            {
+              instanceName: 'TLS',
+              host: '192.168.1.50',
+              port: 8090,
+              httpsPort: '8443',
+              status: 'ok',
+            },
+          ],
+        },
+      },
+    ]);
+    const provider = new BackendInstancesProvider({
+      baseUrl: 'http://192.168.1.121:8080/',
+      token: () => 'tok123',
+      fetcher,
+    });
+
+    const found = await collect(provider);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe('http://192.168.1.121:8080/v1/torrserver/instances');
+    expect(calls[0]?.auth).toBe('Bearer tok123');
+    expect(found).toHaveLength(2);
+    expect(found[0]).toEqual({
+      instanceName: 'TorrServer',
+      host: '192.168.1.121',
+      port: 8090,
+      https: false,
+      txt: { version: 'MatriX.152', path: '/' },
+      source: 'mdns',
+    });
+    expect(found[1]?.https).toBe(true);
+    expect(found[1]?.txt).toEqual({ httpsPort: '8443' });
+  });
+
+  it('does not fetch without a token', async () => {
+    const { fetcher, calls } = makeFetcher([{ status: 200, body: { instances: [] } }]);
+    const provider = new BackendInstancesProvider({
+      baseUrl: 'http://backend:8080',
+      token: () => null,
+      fetcher,
+    });
+
+    const found = await collect(provider);
+
+    expect(calls).toHaveLength(0);
+    expect(found).toHaveLength(0);
+  });
+
+  it('resolves silently on fetch errors and non-200 responses', async () => {
+    for (const response of [
+      { error: new Error('network down') },
+      { status: 404, body: { error: 'not_found' } },
+      { status: 500, body: { error: 'internal' } },
+    ] satisfies Array<{ status: number; body?: unknown } | { error: Error }>) {
+      const { fetcher } = makeFetcher([response]);
+      const provider = new BackendInstancesProvider({
+        baseUrl: 'http://backend:8080',
+        token: () => 'tok',
+        fetcher,
+      });
+      const found = await collect(provider);
+      expect(found).toHaveLength(0);
+    }
+  });
+
+  it('skips malformed entries', async () => {
+    const { fetcher } = makeFetcher([
+      {
+        status: 200,
+        body: {
+          instances: [
+            { host: '', port: 8090 },
+            { host: '192.168.1.5', port: 0 },
+            { host: '192.168.1.6', port: '8090' },
+            { host: '192.168.1.7', port: 8090 },
+          ],
+        },
+      },
+    ]);
+    const provider = new BackendInstancesProvider({
+      baseUrl: 'http://backend:8080',
+      token: () => 'tok',
+      fetcher,
+    });
+
+    const found = await collect(provider);
+
+    expect(found).toHaveLength(1);
+    expect(found[0]?.host).toBe('192.168.1.7');
+  });
+
+  it('stop() aborts the in-flight fetch', async () => {
+    let seenAborted = false;
+    const fetcher: InstancesFetcher = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          seenAborted = true;
+          reject(new Error('aborted'));
+        });
+      });
+    const provider = new BackendInstancesProvider({
+      baseUrl: 'http://backend:8080',
+      token: () => 'tok',
+      fetcher,
+    });
+
+    const pending = collect(provider);
+    await provider.stop();
+    await pending; // resolves silently on the abort rejection
+
+    expect(seenAborted).toBe(true);
+  });
+});

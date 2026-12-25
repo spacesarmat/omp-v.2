@@ -8,6 +8,7 @@ export * from './discovery/store.js';
 export * from './discovery/candidates.js';
 export * from './discovery/probe.js';
 export * from './discovery/service.js';
+export * from './discovery/backendProvider.js';
 export * from './engine/port.js';
 export * from './engine/lifecycle.js';
 export * from './engine/install.js';

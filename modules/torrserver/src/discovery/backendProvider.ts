@@ -1,0 +1,128 @@
+import { NOOP_LOGGER, type Logger } from '@omp/diagnostics';
+import type { DiscoveredInstance } from './candidates.js';
+import type { DiscoveryProvider } from './service.js';
+
+/**
+ * Backend instances discovery provider (ADR-033): one DiscoveryProvider that
+ * fetches the self-hosted backend's `GET /v1/torrserver/instances` (metadata
+ * only) and replays the list as `mdns`-source candidates. For TV/web
+ * runtimes without platform mDNS this is the LAN discovery path; the ADR-018
+ * fallback chain (QR → cloud → manual) stays untouched when the endpoint is
+ * unavailable (backend bridge off, no token, network errors).
+ *
+ * Security: the endpoint answer is untrusted - no automatic connection and
+ * no credentials are attached here (ADR-018 Security); the discovery service
+ * probes candidates unauthenticated and the user selects explicitly.
+ */
+
+/** Shape of the backend instances response (06-Backend/TorrServer LAN Discovery). */
+export interface InstancesResponse {
+  instances?: Array<{
+    instanceName?: string;
+    host?: string;
+    port?: number;
+    httpsPort?: string;
+    version?: string;
+    path?: string;
+    status?: string;
+  }>;
+}
+
+/** Minimal fetch surface so tests inject a fake; production passes global fetch. */
+export type InstancesFetcher = (
+  url: string,
+  init?: { headers?: Record<string, string>; signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
+
+export interface BackendInstancesOptions {
+  /** Backend origin (omp.config.v1 backendUrl); trailing slashes are trimmed. */
+  baseUrl: string;
+  /** Current bearer (session or device token); null/undefined skips the fetch. */
+  token: () => string | null | undefined;
+  fetcher?: InstancesFetcher;
+  logger?: Logger;
+}
+
+const SCOPE = 'torrserver.discovery.backend';
+
+export class BackendInstancesProvider implements DiscoveryProvider {
+  readonly #baseUrl: string;
+  readonly #token: () => string | null | undefined;
+  readonly #fetcher: InstancesFetcher;
+  readonly #logger: Logger;
+  #controller: AbortController | null = null;
+
+  constructor(options: BackendInstancesOptions) {
+    this.#baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.#token = options.token;
+    this.#fetcher =
+      options.fetcher ??
+      ((url, init) => fetch(url, init) as Promise<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>);
+    this.#logger = options.logger ?? NOOP_LOGGER;
+  }
+
+  async start(onFound: (c: DiscoveredInstance) => void): Promise<void> {
+    const token = this.#token();
+    if (!token) {
+      // Not logged in / no device token: the endpoint would 401 anyway.
+      this.#logger.debug(SCOPE, 'backend instances: no bearer token, skipping');
+      return;
+    }
+    this.#controller = new AbortController();
+    const controller = this.#controller;
+    try {
+      const res = await this.#fetcher(`${this.#baseUrl}/v1/torrserver/instances`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        this.#logger.warn(SCOPE, 'backend instances: endpoint unavailable', {
+          status: res.status,
+        });
+        return;
+      }
+      const body = (await res.json()) as InstancesResponse;
+      for (const item of body.instances ?? []) {
+        const candidate = toCandidate(item);
+        if (candidate) onFound(candidate);
+      }
+    } catch (err) {
+      if (controller.signal.aborted) {
+        this.#logger.debug(SCOPE, 'backend instances: fetch aborted');
+        return;
+      }
+      this.#logger.warn(SCOPE, 'backend instances: fetch failed', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.#controller?.abort();
+    this.#controller = null;
+  }
+}
+
+/** Maps one endpoint entry; malformed entries (no host, port out of range) drop. */
+function toCandidate(item: NonNullable<InstancesResponse['instances']>[number]): DiscoveredInstance | null {
+  if (typeof item.host !== 'string' || item.host.trim() === '') return null;
+  if (typeof item.port !== 'number' || !Number.isInteger(item.port) || item.port < 1 || item.port > 65535) {
+    return null;
+  }
+  const txt: DiscoveredInstance['txt'] = {};
+  if (item.version !== undefined) txt.version = item.version;
+  if (item.path !== undefined) txt.path = item.path;
+  if (item.httpsPort !== undefined) txt.httpsPort = item.httpsPort;
+  return {
+    instanceName: item.instanceName ?? 'TorrServer',
+    host: item.host,
+    port: item.port,
+    https: item.httpsPort !== undefined,
+    txt,
+    source: 'mdns',
+  };
+}
