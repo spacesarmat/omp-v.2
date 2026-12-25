@@ -77,14 +77,17 @@ setup»). Security Principles («HTTPS для внешних соединени�
 - SSRF-поверхность не расширяется: валидация остаётся клиентской, правило
   только разрешает соединение к уже выбранному пользователем LAN-хосту.
 - Клиенты, работавшие с loopback/https, не меняют поведение.
-- **CORS-предпосылка (важно для TV E2E):** валидация лишь снимает
+- **CORS (реализовано в omp-server, 2026-12-25):** валидация лишь снимала
   клиентский запрет; кросс-ориджинный запрос LAN-http с webOS требует,
   чтобы обслуживающая сторона отвечала CORS-заголовками и на `OPTIONS`
   preflight (`Content-Type: application/json` + `Authorization` триггерят
   preflight; LG документирует CORS-поведение webOS TV). `omp-server`
-  сейчас CORS-заголовков НЕ отдаёт — до живого TV E2E нужен либо
-  CORS-суффикс на сервере, либо same-origin прокси/раздача; это отдельное
-  решение владельца (backend-изменение вне скоупа этого ADR).
+  отвечает middleware `withCORS`: preflight 204 + ACAO `*`,
+  `Methods: GET/POST/DELETE/OPTIONS`, `Headers: Authorization,
+  Content-Type, X-Client-Version, X-Pairing-Secret`, `Expose-Headers:
+  Retry-After` (429-backoff пейринга). ACAO `*` безопасен: авторизация
+  Bearer-in-header, cookies нет — злой странице заголовки ничего не дают
+  без токена. Live-проверка preflight через реальный сервер — 2026-12-25.
 - Следующий шаг: живой TV E2E (логин/sync) с LAN-бэкендом — после
   решения по CORS.
 
