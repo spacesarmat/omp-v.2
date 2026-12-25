@@ -6,8 +6,10 @@
   "scripts": {
     "build": "pnpm -r build",
     "lint": "eslint .",
+    "pretest": "pnpm build",
     "test": "pnpm -r test",
     "codegen": "pnpm -r codegen",
+    "pretypecheck": "pnpm build",
     "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {
