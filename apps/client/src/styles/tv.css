@@ -245,7 +245,12 @@
 [data-omp-platform="tv"] .omp-main::before {
   content: '';
   position: fixed;
-  left: var(--omp-tv-nav-w);
+  /* Full-bleed: the left boundary of the gradient used to sit exactly at
+     the nav edge and read as a hard vertical line (owner live feedback).
+     The nav column is opaque and paints above, so the ambient can span
+     the whole viewport — in collapsed mode the 84px rail covers its own
+     part the same way, with no seam anywhere. */
+  left: 0;
   right: 0;
   top: 0;
   bottom: 0;
@@ -754,9 +759,20 @@
 }
 
 /* Collapsed items: icons visible (they are hidden in the expanded TV
-   column), labels hidden, everything centered. */
+   column), labels hidden, everything centered. The Моё item's logo mark
+   (omp-nav__logo-icon) is a normal icon here — without this it renders
+   as an EMPTY tile in the collapsed rail. Icons bumped to 26px for
+   icon-only readability (base 24px is mobile-bar sized). */
 .omp-shell[data-omp-nav='collapsed'] .omp-nav__icon {
   display: inline-flex;
+  width: 26px;
+  height: 26px;
+}
+
+.omp-shell[data-omp-nav='collapsed'] .omp-nav__logo-icon {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
 }
 
 .omp-shell[data-omp-nav='collapsed'] .omp-nav__label {
@@ -764,9 +780,17 @@
 }
 
 .omp-shell[data-omp-nav='collapsed'] .omp-nav__item {
-  text-align: center;
+  /* ONE shape for every nav button (owner: «у кнопок в меню нет общего
+     стиля»): 48x48 rounded icon tile; active/inactive differ ONLY in
+     color/background (same geometry). */
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  box-sizing: border-box;
   justify-content: center;
-  padding: var(--omp-spacing-4) 0;
+  align-items: center;
+  text-align: center;
+  border-radius: var(--omp-radius-xl);
 }
 
 /* Collapsed: the status footer hides entirely (no room for text). */

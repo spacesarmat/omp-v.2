@@ -81,9 +81,9 @@ describe('createRouter', () => {
 describe('ROUTE_IDS', () => {
   it('lists the five nav routes in nav order', () => {
     expect(ROUTE_IDS).toEqual([
+      'mine',
       'catalog',
       'new',
-      'mine',
       'remote',
       'settings',
     ]);
