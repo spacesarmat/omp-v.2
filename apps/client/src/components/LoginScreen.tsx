@@ -15,6 +15,11 @@ import type { AuthErrorCode } from '../auth/authClient';
 import type { BackendServices } from '../services/backend';
 import { createFormFocusModel } from '../navigation/form-focus';
 import type { PlatformAdapter } from '../platform/platform';
+// Owner brand asset (same source of truth as the splash logo; colors are
+// baked literals, safe as <img> per the splash owner decision).
+import logoUrl from '../assets/logo.svg';
+
+const LOGO_SVG_URL: string = logoUrl;
 
 const AUTH_ERROR_CODES: AuthErrorCode[] = [
   'invalid_email',
@@ -169,24 +174,29 @@ export function LoginScreen(props: LoginScreenProps) {
   }
 
   return (
-    <section class="omp-screen omp-tv-focus-scope">
-      <h1 class="omp-screen__title">{props.translate('login.title')}</h1>
-      <div class="omp-field">
-        <label>{props.translate('settings.server.url')}</label>
-        <input
-          ref={serverUrlRef}
-          type="text"
-          value={backendUrl}
-          onInput={(e) => {
-            setInput((e.target as HTMLInputElement).value, setBackendUrl);
-          }}
-        />
-        <p class="omp-hint">{props.translate('settings.server.hint')}</p>
-      </div>
-      <button
-        ref={saveRef}
-        type="button"
-        class="omp-login__button"
+    <section class="omp-screen omp-login omp-tv-focus-scope">
+      <div class="omp-login__card">
+        <div class="omp-login__brand" aria-hidden="true">
+          <img class="omp-login__brand-logo" src={LOGO_SVG_URL} alt="" />
+          <span class="omp-login__brand-name">OMP</span>
+        </div>
+        <h1 class="omp-screen__title">{props.translate('login.title')}</h1>
+        <div class="omp-field">
+          <label>{props.translate('settings.server.url')}</label>
+          <input
+            ref={serverUrlRef}
+            type="text"
+            value={backendUrl}
+            onInput={(e) => {
+              setInput((e.target as HTMLInputElement).value, setBackendUrl);
+            }}
+          />
+          <p class="omp-hint">{props.translate('settings.server.hint')}</p>
+        </div>
+        <button
+          ref={saveRef}
+          type="button"
+          class="omp-login__button"
         disabled={saveBusy}
         onClick={saveBackendUrl}
       >
@@ -220,7 +230,7 @@ export function LoginScreen(props: LoginScreenProps) {
           <button
             ref={sendCodeRef}
             type="button"
-            class="omp-login__button"
+            class="omp-login__button omp-login__button--primary"
             disabled={busy}
             onClick={requestCode}
           >
@@ -243,7 +253,7 @@ export function LoginScreen(props: LoginScreenProps) {
           <button
             ref={verifyRef}
             type="button"
-            class="omp-login__button"
+            class="omp-login__button omp-login__button--primary"
             disabled={busy}
             onClick={verifyCode}
           >
@@ -270,6 +280,7 @@ export function LoginScreen(props: LoginScreenProps) {
           )}
         </div>
       )}
+      </div>
     </section>
   );
 }
