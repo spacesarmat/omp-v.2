@@ -21,6 +21,8 @@ import { listActiveProfiles } from '../services/profilesList';
 import type { Platform } from '../platform/platform';
 import type { FormFocusModel } from '../navigation/form-focus';
 import { TmdbSettingsSection } from './TmdbSettings';
+import { TorrServerSection } from './TorrServerSection';
+import type { TorrServerDiscovery } from '../services/torrserverDiscovery';
 
 // Language options (ru/en). Exported: Shell's d-pad key handling cycles
 // these on the Settings screen (CodeRabbit finding, PR #14), so the list
@@ -45,6 +47,9 @@ export interface SettingsScreenProps {
   platform: Platform;
   onLoggedOut: () => void;
   formFocus: FormFocusModel;
+  // TorrServer discovery wiring (ADR-033 slice): threaded from App like
+  // sync; the settings section renders it.
+  torrserver: TorrServerDiscovery;
 }
 
 export function SettingsScreen(props: SettingsScreenProps) {
@@ -1042,6 +1047,11 @@ export function SettingsScreen(props: SettingsScreenProps) {
             {module.id === 'tmdb' ? (
               <TmdbSettingsSection
                 settings={props.settings}
+                translate={props.translate}
+              />
+            ) : module.id === 'torrserver' ? (
+              <TorrServerSection
+                discovery={props.torrserver}
                 translate={props.translate}
               />
             ) : null}

@@ -31,6 +31,7 @@ import type { Language, SettingsStore } from '../settings/settings';
 import type { Translate } from '../i18n/i18n';
 import type { BackendServices } from '../services/backend';
 import type { UserDataSyncServices } from '../services/userDataSync';
+import type { TorrServerDiscovery } from '../services/torrserverDiscovery';
 import { NavBar } from './NavBar';
 import { StubScreen } from './StubScreen';
 import { CatalogScreen } from './CatalogScreen';
@@ -70,6 +71,9 @@ export interface ShellProps {
   // threaded through to SettingsScreen (export path, Task 13). Created once
   // in App; stable identity like the stores.
   sync: UserDataSyncServices;
+  // TorrServer discovery wiring (ADR-033 slice): threaded to SettingsScreen
+  // like sync; created once in App.
+  torrserver: TorrServerDiscovery;
   onLoggedOut: () => void;
 }
 
@@ -419,6 +423,7 @@ export function Shell(props: ShellProps) {
             onLoggedOut={props.onLoggedOut}
             onLogoutFlowChange={onLogoutFlowChange}
             formFocus={props.formFocus}
+            torrserver={props.torrserver}
           />
         ) : (
           <StubScreen

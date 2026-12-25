@@ -5,6 +5,7 @@ import {
   TORRSERVER_SOURCES_STORAGE_KEY,
 } from './torrserverPersistence';
 import type { TorrServerSource } from '@omp/torrserver';
+import type { StorageLike } from '../settings/settings';
 
 function source(over: Partial<TorrServerSource> = {}): TorrServerSource {
   return {
@@ -21,7 +22,7 @@ function source(over: Partial<TorrServerSource> = {}): TorrServerSource {
 function memoryStorage(): StorageLike & { dump(): Record<string, string> } {
   const map: Record<string, string> = {};
   return {
-    getItem: (key) => (key in map ? map[key] : null),
+    getItem: (key) => (key in map ? (map[key] ?? null) : null),
     setItem: (key, value) => {
       map[key] = value;
     },
@@ -42,7 +43,7 @@ describe('createTorrServerSourcePersistence', () => {
     await persistence.delete('id-1');
     all = await persistence.getAll();
     expect(all).toHaveLength(1);
-    expect(all[0].sourceId).toBe('id-2');
+    expect(all[0]?.sourceId).toBe('id-2');
 
     // Persisted under the versioned key as a JSON array.
     const raw = storage.dump()[TORRSERVER_SOURCES_STORAGE_KEY];

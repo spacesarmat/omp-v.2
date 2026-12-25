@@ -76,7 +76,7 @@ const req: TransportRequest = { method: 'GET', url: 'http://192.168.1.5:8090/ech
 describe('createTorrServerHttpTransport', () => {
   it('passes through a 200 response with body and headers', async () => {
     const xhr = makeFakeXhr('ok');
-    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr });
+    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr as unknown as XMLHttpRequest });
 
     const res = await transport.request(req);
 
@@ -89,7 +89,7 @@ describe('createTorrServerHttpTransport', () => {
 
   it('passes through a 401 without treating it as failure', async () => {
     const xhr = makeFakeXhr('unauthorized');
-    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr });
+    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr as unknown as XMLHttpRequest });
 
     const res = await transport.request(req);
 
@@ -98,7 +98,7 @@ describe('createTorrServerHttpTransport', () => {
 
   it('rejects on timeout and aborts nothing twice', async () => {
     const xhr = makeFakeXhr('timeout');
-    const transport = createTorrServerHttpTransport({ timeoutMs: 3000, xhrFactory: () => xhr });
+    const transport = createTorrServerHttpTransport({ timeoutMs: 3000, xhrFactory: () => xhr as unknown as XMLHttpRequest });
 
     await expect(transport.request(req)).rejects.toThrow();
     expect(xhr.timeout).toBe(3000);
@@ -106,14 +106,14 @@ describe('createTorrServerHttpTransport', () => {
 
   it('rejects on network error', async () => {
     const xhr = makeFakeXhr('error');
-    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr });
+    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr as unknown as XMLHttpRequest });
 
     await expect(transport.request(req)).rejects.toThrow();
   });
 
   it('never sets an Authorization header', async () => {
     const xhr = makeFakeXhr('ok');
-    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr });
+    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr as unknown as XMLHttpRequest });
 
     await transport.request({ method: 'GET', url: 'http://192.168.1.5:8090/echo' });
 
@@ -122,7 +122,7 @@ describe('createTorrServerHttpTransport', () => {
 
   it('defaults the timeout to 3000ms', async () => {
     const xhr = makeFakeXhr('ok');
-    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr });
+    const transport = createTorrServerHttpTransport({ xhrFactory: () => xhr as unknown as XMLHttpRequest });
 
     await transport.request(req);
 

@@ -50,7 +50,9 @@ export function createTorrServerHttpTransport(
           const names = Object.keys(headers);
           for (const name of names) {
             if (name.toLowerCase() === 'authorization') continue; // never creds
-            xhr.setRequestHeader(name, headers[name]);
+            const value = headers[name];
+            if (value === undefined) continue;
+            xhr.setRequestHeader(name, value);
           }
         }
         xhr.onload = () => {

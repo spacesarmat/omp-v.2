@@ -10,7 +10,7 @@ import type { TransportRequest, TransportResponse } from '@omp/torrserver';
 function memoryStorage() {
   const map: Record<string, string> = {};
   return {
-    getItem: (key: string) => (key in map ? map[key] : null),
+    getItem: (key: string) => (key in map ? (map[key] ?? null) : null),
     setItem: (key: string, value: string) => {
       map[key] = value;
     },
@@ -60,8 +60,8 @@ describe('createTorrServerDiscovery', () => {
     expect(sources.length).toBeGreaterThanOrEqual(1);
     const mdns = sources.filter((s) => s.discovery === 'mdns');
     expect(mdns).toHaveLength(1);
-    expect(mdns[0].baseUrl).toBe('http://192.168.1.5:8090');
-    expect(mdns[0].version).toBe('MatriX.152');
+    expect(mdns[0]?.baseUrl).toBe('http://192.168.1.5:8090');
+    expect(mdns[0]?.version).toBe('MatriX.152');
   });
 
   it('refresh resolves with an empty list when the endpoint is 404 (bridge off)', async () => {

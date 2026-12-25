@@ -28,6 +28,10 @@ import { createTranslator } from './i18n/i18n';
 import { APP_VERSION } from './version';
 import { createBackendServices } from './services/backend';
 import {
+  createTorrServerDiscovery,
+  type TorrServerDiscovery,
+} from './services/torrserverDiscovery';
+import {
   createUserDataSync,
   type UserDataSyncServices,
 } from './services/userDataSync';
@@ -101,6 +105,15 @@ export function App(props: AppProps) {
   // happens lazily at the first start() (userDataSync.ts).
   const [sync] = useState<UserDataSyncServices>(() =>
     createUserDataSync({ services }),
+  );
+  // TorrServer discovery wiring (ADR-033 slice): created once per mount
+  // next to sync; the settings section renders it (task-4 pattern).
+  const [torrserver] = useState<TorrServerDiscovery>(() =>
+    createTorrServerDiscovery({
+      services,
+      storage: createBrowserStorage() || undefined,
+      platform: props.platform,
+    }),
   );
   const [loggedIn, setLoggedIn] = useState(
     () => services.session.get() !== null,
@@ -188,6 +201,7 @@ export function App(props: AppProps) {
           services={services}
           formFocus={formFocus}
           sync={sync}
+          torrserver={torrserver}
           onLoggedOut={() => setLoggedIn(false)}
         />
       ) : (
