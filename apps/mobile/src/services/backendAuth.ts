@@ -4,7 +4,10 @@
 // limit), typed error codes verified against the backend (backend/internal/
 // auth). Mobile stays self-contained: StorageLike is re-declared here with
 // the same shape as apps/client/src/settings/settings.ts (no cross-app
-// imports), same pattern as networkBindings.ts.
+// imports), same pattern as networkBindings.ts. SecretStore is imported
+// from @omp/torrserver (modules/torrserver/src/discovery/store.ts) so the
+// Keystore impl (task 8) and discovery share one contract: put/get/delete
+// with get returning string | undefined.
 //
 // Security (ADR-018 / ADR-023 §4, binding): the session token goes ONLY
 // into the SecretStore under SESSION_SECRET_REF (Keystore/Keychain; the
@@ -13,17 +16,11 @@
 // BACKEND_BASE_URL_KEY. getSession() is sync so provider token-getters
 // (task 6: () => auth.getSession()?.token ?? null) stay synchronous.
 
+import type { SecretStore } from '@omp/torrserver';
+
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
-}
-
-/** Minimal string-ref secret store; Task 8 provides the Keystore impl,
- *  tests use a memory store. Async to match platform keychain APIs. */
-export interface SecretStore {
-  get(ref: string): Promise<string | null>;
-  set(ref: string, value: string): Promise<void>;
-  delete(ref: string): Promise<void>;
 }
 
 export interface Session {
@@ -242,20 +239,20 @@ export function createBackendAuth(
           ? { token: parsed.token }
           : { token: parsed.token, accountId: rawAccountId };
       // Token goes ONLY into the SecretStore (ADR-023 §4) + memory.
-      await secrets.set(SESSION_SECRET_REF, session.token);
+      await secrets.put(SESSION_SECRET_REF, session.token);
       memorySession = session;
       return session;
     },
 
     async init(): Promise<void> {
-      let raw: string | null;
+      let raw: string | undefined;
       try {
         raw = await secrets.get(SESSION_SECRET_REF);
       } catch (error) {
         void error;
-        raw = null;
+        raw = undefined;
       }
-      memorySession = raw !== null && raw !== '' ? { token: raw } : null;
+      memorySession = raw !== undefined && raw !== '' ? { token: raw } : null;
     },
 
     getSession(): Session | null {

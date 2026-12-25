@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import type { SecretStore } from '@omp/torrserver';
 
 import {
   BACKEND_BASE_URL_KEY,
   SESSION_SECRET_REF,
   AuthError,
   createBackendAuth,
-  type SecretStore,
   type StorageLike,
 } from './backendAuth';
 
@@ -22,13 +22,15 @@ function createMemoryStorage(): StorageLike & { dump(): Map<string, string> } {
   };
 }
 
+// Memory fake of the @omp/torrserver SecretStore contract (put/get/delete,
+// get returns string | undefined); Task 8 provides the real Keystore impl.
 function createMemorySecretStore(): SecretStore & { dump(): Map<string, string> } {
   const map = new Map<string, string>();
   return {
-    get: async (ref: string) => map.get(ref) ?? null,
-    set: async (ref: string, value: string) => {
-      map.set(ref, value);
+    put: async (ref: string, secret: string) => {
+      map.set(ref, secret);
     },
+    get: async (ref: string) => map.get(ref),
     delete: async (ref: string) => {
       map.delete(ref);
     },
@@ -111,7 +113,7 @@ describe('createBackendAuth', () => {
     expect(empty.getSession()).toBeNull();
 
     const secrets = createMemorySecretStore();
-    await secrets.set(SESSION_SECRET_REF, 'tok-restored');
+    await secrets.put(SESSION_SECRET_REF, 'tok-restored');
     const auth = createBackendAuth(storage, secrets);
     await auth.init();
     expect(auth.getSession()).toEqual({ token: 'tok-restored' });
