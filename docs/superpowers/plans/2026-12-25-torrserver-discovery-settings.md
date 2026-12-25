@@ -109,11 +109,11 @@
 
 **Files:** none (verification only; evidence screenshot under `Temp/opencode/`).
 
-- [ ] **Step 1:** Restart TorrServer spike process (`TorrServer-windows-amd64.exe --path <data> --port 8090`; EnableBonjour already persisted in its settings.json) and confirm staging omp-server runs with `TORRSERVER_MDNS=1` (log line "torrserver mDNS bridge enabled").
-- [ ] **Step 2:** Build client (`pnpm --filter @omp/client build`), deploy `apps/client/dist` to the staging bundle location used by the TV (precedent: `Temp/opencode/omptv`, bundle `index-*.js`).
-- [ ] **Step 3:** CDP driver (pattern: `Temp/opencode/cdp-qrflow.mjs` - old CDP has no `awaitPromise` serialization; use fire-and-poll globals): navigate to Settings, open TorrServer section, click Refresh, assert the discovered instance (192.168.1.121:8090, version MatriX.152) renders; screenshot evidence.
-- [ ] **Step 4:** Negative: stop TorrServer, Refresh again - list empties gracefully, manual add still works; screenshot.
-- [ ] **Step 5:** Report results in the task report (no commit; if fixes were needed, they get their own task commits).
+- [x] **Step 1:** Restart TorrServer spike process (`TorrServer-windows-amd64.exe --path <data> --port 8090`; EnableBonjour already persisted in its settings.json) and confirm staging omp-server runs with `TORRSERVER_MDNS=1` (log line "torrserver mDNS bridge enabled").
+- [x] **Step 2:** Build client (`pnpm --filter @omp/client build`), deploy `apps/client/dist` to the staging bundle location used by the TV (precedent: `Temp/opencode/omptv`, bundle `index-*.js`).
+- [x] **Step 3:** CDP driver (pattern: `Temp/opencode/cdp-qrflow.mjs` - old CDP has no `awaitPromise` serialization; use fire-and-poll globals): navigate to Settings, open TorrServer section, click Refresh, assert the discovered instance (192.168.1.121:8090, version MatriX.152) renders; screenshot evidence. POSITIVE OK 2026-12-25: instance + trust warning rendered; screenshots `tv-torrserver-ui-positive.png`/`-negative.png`. Fix commit `855f6d4` was required first (Chromium 53 runtime APIs in shipped modules - see below).
+- [x] **Step 4:** Negative: stop TorrServer, Refresh again - stale sources persist by design (24h TTL), manual add still works (NEG2 OK: manual source rendered), manual remove clean (NEG-REMOVE: manual source gone from storage+UI; live discovered instance re-discovered on refresh by design). One-off route reset after 4 rapid remove clicks did NOT reproduce (0 console errors on re-test).
+- [x] **Step 5:** Report results in the task report (no commit; if fixes were needed, they get their own task commits). Fix commit: `855f6d4` - guard now scans modules/torrserver/src; structuredClone (98+), AbortController (66+), crypto.randomUUID (92+) replaced with C53-safe equivalents (uuid.ts CSPRNG reuse in userdata mediaLinks/profiles/torrents/store); new guard token crypto.randomUUID.
 
 ---
 
