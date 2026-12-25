@@ -31,13 +31,13 @@ func TestWithCORSAnswersPreflight(t *testing.T) {
 		t.Errorf("ACAO = %q, want *", got)
 	}
 	methods := rec.Header().Get("Access-Control-Allow-Methods")
-	for _, m := range []string{"GET", "POST", "OPTIONS"} {
+	for _, m := range []string{"GET", "POST", "DELETE", "OPTIONS"} {
 		if !strings.Contains(methods, m) {
 			t.Errorf("ACAM = %q, missing %s", methods, m)
 		}
 	}
 	headers := rec.Header().Get("Access-Control-Allow-Headers")
-	for _, h := range []string{"Authorization", "Content-Type", "X-Client-Version"} {
+	for _, h := range []string{"Authorization", "Content-Type", "X-Client-Version", "X-Pairing-Secret"} {
 		if !strings.Contains(headers, h) {
 			t.Errorf("ACAH = %q, missing %s", headers, h)
 		}
@@ -65,6 +65,12 @@ func TestWithCORSPassesThroughAndMarksResponses(t *testing.T) {
 		}
 		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
 			t.Errorf("%s: ACAO = %q, want * (client cannot read the response cross-origin)", method, got)
+		}
+		// Retry-After drives the pairing poll's 429 backoff (pairingClient
+		// reads headers['retry-after']); without Expose-Headers the browser
+		// hides it from getAllResponseHeaders() cross-origin (Greptile P1).
+		if got := rec.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "Retry-After") {
+			t.Errorf("%s: Access-Control-Expose-Headers = %q, want Retry-After", method, got)
 		}
 		if rec.Header().Get("X-Handler-Marker") != "seen" {
 			t.Errorf("%s: handler headers lost", method)

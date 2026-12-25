@@ -85,6 +85,15 @@ Backend стал запускаемым: `backend/cmd/omp-server` — compositio
 который при старте применяет миграции и поднимает auth + userdata на одном
 mux.
 
+- **CORS (2026-12-25, ADR-032 prerequisite)** — middleware `withCORS`
+  оборачивает mux (`withHijackCleaner(withCORS(mux))`): `OPTIONS`
+  preflight → 204 до роутинга с `ACAO: *`,
+  `Methods: GET/POST/DELETE/OPTIONS`, `Headers: Authorization,
+  Content-Type, X-Client-Version, X-Pairing-Secret`, `Max-Age: 600`;
+  обычные ответы получают `ACAO: *` + `Expose-Headers: Retry-After`
+  (429-backoff пейринга). `ACAO *` обоснован Bearer-in-header-авторизацией
+  без cookies; DELETE нужен wipe/device-revoke. Тесты — `cors_test.go`,
+  live-проверка preflight — 2026-12-25.
 - **Миграции при старте** — `backend/internal/db` (`Migrate`): runner-owned
   таблица `schema_migrations (name, applied_at)`, per-file `pool.Exec`
   (один multi-statement запрос = одна implicit-транзакция на файл),

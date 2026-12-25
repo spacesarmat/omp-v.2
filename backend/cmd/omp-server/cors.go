@@ -21,9 +21,17 @@ import (
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+		// Retry-After drives the pairing poll's 429 backoff; browsers hide
+		// non-simple response headers from cross-origin XHR unless exposed
+		// here (Greptile PR #78 P1).
+		w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
 		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Client-Version")
+			// DELETE serves /v1/userdata (privacy wipe) and /v1/devices/{id}
+			// (revoke); X-Pairing-Secret authenticates pairing poll/cancel —
+			// omitting either rejects the preflight and breaks those flows
+			// cross-origin (Greptile PR #78 P1).
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Client-Version, X-Pairing-Secret")
 			w.Header().Set("Access-Control-Max-Age", "600")
 			w.WriteHeader(http.StatusNoContent)
 			return
