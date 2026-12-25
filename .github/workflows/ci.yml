@@ -50,6 +50,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # tmdb-key.local.ts is gitignored (owner rule 2026-12-25: the test-build
+      # key must not leak into the repo). Fresh clones copy the tracked example
+      # (EMBEDDED_KEY = undefined, storage stays the source) so the mobile
+      # tsc --noEmit resolves the import - the flow tmdb-key.ts documents.
+      - name: Prepare gitignored tmdb key placeholder
+        run: cp apps/mobile/src/data/tmdb-key.local.example.ts apps/mobile/src/data/tmdb-key.local.ts
+
       - name: Lint
         run: pnpm lint
 
