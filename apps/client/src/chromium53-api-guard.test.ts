@@ -71,6 +71,14 @@ const TOKENS: Array<{ name: string; re: RegExp; bad: string; good: string }> = [
     good: 'JSON.parse(JSON.stringify(obj));',
   },
   {
+    // Live TV finding (ADR-033 slice task 5): the module's source-id default
+    // used it; store.ts now has a C53-safe fallbackSourceId.
+    name: 'crypto.randomUUID (Chrome 92+)',
+    re: /randomUUID\s*\(/,
+    bad: 'crypto.randomUUID(); globalThis.crypto.randomUUID();',
+    good: 'Math.random().toString(36);',
+  },
+  {
     name: 'Array.prototype.at (Chrome 92+)',
     re: /\.at\s*(?:<[^(]*?>)?\s*\(/,
     bad: 'list.at(-1); list.at<T>(-1);',
@@ -185,6 +193,10 @@ describe('chromium53 api guard', () => {
       join(root, 'apps', 'client', 'src'),
       join(root, 'modules', 'userdata', 'src'),
       join(root, 'modules', 'userdata-transport', 'src'),
+      // @omp/torrserver ships to the device through the client dependency
+      // (ADR-033 slice, task 2): its runtime APIs must honor the C53
+      // baseline too (structuredClone/AbortController live findings).
+      join(root, 'modules', 'torrserver', 'src'),
     ];
     const files = trees.map((t) => productionFiles(t)).flat();
     // Sanity: the scan set is non-trivial (client alone has 20+ files).

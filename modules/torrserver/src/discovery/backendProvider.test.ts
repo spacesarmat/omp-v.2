@@ -148,25 +148,29 @@ describe('BackendInstancesProvider', () => {
     expect(found[0]?.host).toBe('192.168.1.7');
   });
 
-  it('stop() aborts the in-flight fetch', async () => {
-    let seenAborted = false;
-    const fetcher: InstancesFetcher = (_url, init) =>
-      new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => {
-          seenAborted = true;
-          reject(new Error('aborted'));
-        });
+  it('stop() marks the in-flight fetch signal aborted', async () => {
+    // Chromium 53 baseline (ADR-033 slice task 5): the provider uses a
+    // flag-based abort handle (the platform abort-controller global is
+    // Chrome 66+), so stop() flips signal.aborted; fetchers observe the
+    // flag instead of receiving an abort event.
+    let captured: { aborted: boolean } | undefined;
+    const fetcher: InstancesFetcher = (_url, init) => {
+      captured = init?.signal as unknown as { aborted: boolean };
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ instances: [] }),
       });
+    };
     const provider = new BackendInstancesProvider({
       baseUrl: 'http://backend:8080',
       token: () => 'tok',
       fetcher,
     });
 
-    const pending = collect(provider);
+    await provider.start(() => {});
     await provider.stop();
-    await pending; // resolves silently on the abort rejection
 
-    expect(seenAborted).toBe(true);
+    expect(captured?.aborted).toBe(true);
   });
 });

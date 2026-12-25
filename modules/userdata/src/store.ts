@@ -14,7 +14,7 @@
 import { openUserDataDatabase, type UserDataDatabase } from './database.js';
 import { compareDecimalStrings } from './decimal.js';
 import { UserDataError } from './errors.js';
-import { defaultUuid7 } from './uuid.js';
+import { createUuid4, defaultUuid7, resolveCsprngSource } from './uuid.js';
 import {
   exportAll as exportAllFn,
   importAll as importAllFn,
@@ -545,13 +545,11 @@ export class UserDataStore {
     this.#randomId =
       opts.randomId ??
       (() => {
-        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-          return crypto.randomUUID();
-        }
-        throw new UserDataError(
-          'INVALID_INPUT',
-          'crypto.randomUUID is unavailable; pass randomId explicitly',
-        );
+        // ADR-030 D4.1/F3: shared Chromium-53-safe CSPRNG generator; the
+        // platform UUID API is Chrome 92+ (absent on webOS 4.0 - live
+        // finding, ADR-033 slice task 5). Fail-closed: no CSPRNG ->
+        // UserDataError('INVALID_INPUT'); callers may pass randomId.
+        return createUuid4({ randomSource: resolveCsprngSource() })();
       });
     // Lazy default (ADR-030 D4.1/F3): throws on the first nextEntityId() call,
     // not at construction — same pattern as the #randomId default above.

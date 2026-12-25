@@ -11,7 +11,7 @@ import {
   type DiscoveredInstance,
 } from './candidates.js';
 import { DEFAULT_PROBE_CONCURRENCY, probeAll, type CandidateProber } from './probe.js';
-import type { TorrServerSource, TorrServerSourceStore } from './store.js';
+import { cloneSource, type TorrServerSource, type TorrServerSourceStore } from './store.js';
 
 /**
  * Discovery orchestration (plan task 1.5).
@@ -275,12 +275,12 @@ export class DiscoveryService {
     }
 
     this.#cache = sortSources(await this.#store.list());
-    return this.#cache.map((source) => structuredClone(source));
+    return this.#cache.map((source) => cloneSource(source));
   }
 
   /** The source list from the last refresh(), sorted; safe to mutate. */
   list(): TorrServerSource[] {
-    return this.#cache.map((source) => structuredClone(source));
+    return this.#cache.map((source) => cloneSource(source));
   }
 
   #onCandidate(candidate: DiscoveredInstance): void {

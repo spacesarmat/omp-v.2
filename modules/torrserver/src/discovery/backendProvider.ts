@@ -45,12 +45,35 @@ export interface BackendInstancesOptions {
 
 const SCOPE = 'torrserver.discovery.backend';
 
+/**
+ * Abort handle for the in-flight endpoint fetch. The platform abort-
+ * controller global is Chrome 66+ (absent on the webOS 4.0 TV - live
+ * finding, ADR-033 slice task 5), and Chromium 53 fetch ignores `signal`
+ * entirely, so a flag-based controller keeps the stop() semantics
+ * (in-flight fetch gets marked; its results are discarded) without the
+ * missing global.
+ */
+export interface ProviderAbortController {
+  readonly signal: AbortSignal;
+  abort(): void;
+}
+
+function createProviderAbortController(): ProviderAbortController {
+  const state = { aborted: false };
+  return {
+    signal: state as unknown as AbortSignal,
+    abort: () => {
+      state.aborted = true;
+    },
+  };
+}
+
 export class BackendInstancesProvider implements DiscoveryProvider {
   readonly #baseUrl: string;
   readonly #token: () => string | null | undefined;
   readonly #fetcher: InstancesFetcher;
   readonly #logger: Logger;
-  #controller: AbortController | null = null;
+  #controller: ProviderAbortController | null = null;
 
   constructor(options: BackendInstancesOptions) {
     this.#baseUrl = options.baseUrl.replace(/\/+$/, '');
@@ -72,7 +95,7 @@ export class BackendInstancesProvider implements DiscoveryProvider {
       this.#logger.debug(SCOPE, 'backend instances: no bearer token, skipping');
       return;
     }
-    this.#controller = new AbortController();
+    this.#controller = createProviderAbortController();
     const controller = this.#controller;
     try {
       const res = await this.#fetcher(`${this.#baseUrl}/v1/torrserver/instances`, {
