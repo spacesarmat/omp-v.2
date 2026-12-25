@@ -40,4 +40,7 @@ tags: [adr]
 - Юрисдикция/рынок для платежей (предусловие реализации ADR-009).
 - Жизненный цикл движка на FFI-шве: ENC-3B (init rustls-platform-verifier) + teardown latency (drain при invalidate/stop) — открытые вопросы, см. [[11-ADR/Engine Lifecycle Open Decision|Engine Lifecycle Open Decision]]; ожидается ADR.
 
+## Предложено
+- ADR-033: TorrServer LAN Discovery — backend mDNS-мост (opt-in, флаг off по умолчанию; `enbility/zeroconf` MIT) как путь discovery для TV/web-рантайма + клиентские нативные провайдеры по ADR-018 отдельной задачей; spike-план на Windows/webOS; не меняет ADR-018.
+
 Технологические ориентиры не заменяют техническую проверку и детальные ADR.
