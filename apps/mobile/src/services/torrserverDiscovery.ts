@@ -1,0 +1,327 @@
+// TorrServer discovery wiring (mobile, plan task 6). Mirrors the client
+// precedent apps/client/src/services/torrserverDiscovery.ts: composes the
+// module's DiscoveryService with the backend instances provider (ADR-033),
+// the HTTP prober transport and the device-local source store; the active
+// selection persists the chosen sourceId for the playback wiring.
+// Mobile stays self-contained: StorageLike is re-used from backendAuth.ts
+// (same shape as networkBindings.ts / settings.ts, no cross-app imports).
+// Secrets stay in a memory SecretStore for this slice - the Keystore impl
+// (task 8) and the real wiring (task 13) replace it.
+//
+// Security (TorrServer Integration spec): probing is unauthenticated, the
+// backend endpoint answer is never auto-connected and the session token is
+// read synchronously via auth.getSession() (task 5 contract).
+
+import {
+  BackendInstancesProvider,
+  DiscoveryService,
+  HttpCandidateProber,
+  TorrServerSourceStore,
+  parseBaseUrl,
+  probeAll as probeCandidates,
+} from '@omp/torrserver';
+import type {
+  AddManualSourceInput,
+  DiscoveredInstance,
+  DiscoveryProvider,
+  HttpTransport,
+  InstancesFetcher,
+  ProbeResultKind,
+  SecretStore,
+  SourcePersistence,
+  TorrServerSource,
+  TransportRequest,
+  TransportResponse,
+} from '@omp/torrserver';
+import type { BackendAuth, StorageLike } from './backendAuth';
+
+export const TORRSERVER_ACTIVE_STORAGE_KEY = 'omp.torrserver.active.v1';
+export const TORRSERVER_SOURCES_STORAGE_KEY = 'omp.torrserver.sources.v1';
+
+/** One source's probe verdict; feeds the screen model statuses (task 3). */
+export type ProbeResult = ProbeResultKind;
+
+export interface MobileDiscovery {
+  store: TorrServerSourceStore;
+  service: DiscoveryService;
+  /** Restart providers (re-fetch the endpoint) and return the sorted sources. */
+  refresh(): Promise<TorrServerSource[]>;
+  addManual(input: AddManualSourceInput): Promise<TorrServerSource>;
+  remove(sourceId: string): Promise<void>;
+  select(sourceId: string): Promise<void>;
+  getActive(): Promise<TorrServerSource | undefined>;
+  /** Unauthenticated /echo probe of every stored source, keyed by sourceId. */
+  probeAll(): Promise<Record<string, ProbeResult>>;
+}
+
+export interface CreateMobileTorrServerDiscoveryOptions {
+  auth: BackendAuth;
+  storage: StorageLike;
+  /** Task 9's native mDNS provider slots in here (module contract). */
+  extraProviders?: DiscoveryProvider[];
+  /** Test seam: fake for the backend instances endpoint fetch. */
+  fetcher?: InstancesFetcher;
+  /** Test seam: fake for the probe transport. */
+  transport?: HttpTransport;
+}
+
+// --- source persistence (StorageLike-backed, ports the client sample
+// apps/client/src/services/torrserverPersistence.ts: fail-safe reads, corrupt
+// records dropped, memory cache mirrors writes) -----------------------------
+
+const DISCOVERY_KINDS = ['manual', 'mdns', 'loopback'];
+const SOURCE_KINDS = ['local', 'lan', 'cloud'];
+
+function isSource(value: unknown): value is TorrServerSource {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.sourceId !== 'string' ||
+    record.sourceId === '' ||
+    typeof record.baseUrl !== 'string' ||
+    record.baseUrl === ''
+  ) {
+    return false;
+  }
+  if (typeof record.lastSeenAt !== 'number' || !isFinite(record.lastSeenAt)) {
+    return false;
+  }
+  if (
+    typeof record.discovery !== 'string' ||
+    DISCOVERY_KINDS.indexOf(record.discovery) === -1
+  ) {
+    return false;
+  }
+  if (typeof record.kind !== 'string' || SOURCE_KINDS.indexOf(record.kind) === -1) {
+    return false;
+  }
+  // Same guard as the client sample (CodeRabbit PR #79): a record with an
+  // invalid baseUrl would throw inside store addressOf() on the next add.
+  try {
+    parseBaseUrl(record.baseUrl);
+  } catch (error) {
+    void error;
+    return false;
+  }
+  return true;
+}
+
+function readArray(storage: StorageLike, key: string): TorrServerSource[] {
+  let raw: string | null;
+  try {
+    raw = storage.getItem(key);
+  } catch (error) {
+    void error;
+    return [];
+  }
+  if (raw === null || raw === '') return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    void error;
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const sources: TorrServerSource[] = [];
+  for (const item of parsed) {
+    if (isSource(item)) sources.push(item);
+  }
+  return sources;
+}
+
+function writeArray(storage: StorageLike, key: string, sources: TorrServerSource[]): void {
+  try {
+    storage.setItem(key, JSON.stringify(sources));
+  } catch (error) {
+    void error;
+  }
+}
+
+function createTorrServerSourcePersistence(storage: StorageLike): SourcePersistence {
+  let memory: TorrServerSource[] | null = null;
+
+  function current(): TorrServerSource[] {
+    if (memory !== null) return memory;
+    memory = readArray(storage, TORRSERVER_SOURCES_STORAGE_KEY);
+    return memory;
+  }
+
+  function persist(sources: TorrServerSource[]): void {
+    memory = sources;
+    writeArray(storage, TORRSERVER_SOURCES_STORAGE_KEY, sources);
+  }
+
+  return {
+    getAll: () => Promise.resolve(current().slice()),
+    put: (record: TorrServerSource) => {
+      const sources = current().slice();
+      const index = sources.findIndex((source) => source.sourceId === record.sourceId);
+      if (index === -1) {
+        sources.push(record);
+      } else {
+        sources[index] = record;
+      }
+      persist(sources);
+      return Promise.resolve();
+    },
+    delete: (sourceId: string) => {
+      const sources = current().slice();
+      persist(sources.filter((source) => source.sourceId !== sourceId));
+      return Promise.resolve();
+    },
+  };
+}
+
+/** In-memory SecretStore (Map-backed); task 8/13 swaps in the Keystore impl. */
+function createMemorySecretStore(): SecretStore {
+  const map = new Map<string, string>();
+  return {
+    put: (ref: string, secret: string) => {
+      map.set(ref, secret);
+      return Promise.resolve();
+    },
+    get: (ref: string) => Promise.resolve(map.get(ref)),
+    delete: (ref: string) => {
+      map.delete(ref);
+      return Promise.resolve();
+    },
+  };
+}
+
+// --- default probe transport -------------------------------------------------
+
+/**
+ * fetch-based HttpTransport for candidate probing (mobile has no Chromium-53
+ * limit; the client precedent is XHR-based). NEVER attaches credentials -
+ * probes carry no Authorization (user selection attaches them later via
+ * SecureTransport). RN fetch exposes no negotiated-TLS info, so `tls` is
+ * absent (self-signed detection needs the platform transport, task 9+).
+ */
+function createFetchTransport(): HttpTransport {
+  return {
+    async request(req: TransportRequest): Promise<TransportResponse> {
+      const res = await fetch(req.url, { method: req.method, headers: req.headers });
+      const headers: Record<string, string> = {};
+      res.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+      return { status: res.status, headers, body: await res.text() };
+    },
+  };
+}
+
+// --- candidate mapping -------------------------------------------------------
+
+/** Stored source -> prober candidate (same address/scheme/port as stored). */
+function instanceOf(source: TorrServerSource): DiscoveredInstance {
+  const url = parseBaseUrl(source.baseUrl);
+  const https = url.protocol === 'https:';
+  const port = url.port !== '' ? Number(url.port) : https ? 443 : 80;
+  return {
+    instanceName: source.instanceName,
+    host: url.hostname.replace(/^\[|\]$/g, ''),
+    port,
+    https,
+    txt: source.version === undefined ? {} : { version: source.version },
+    source: 'probe',
+  };
+}
+
+// --- factory -----------------------------------------------------------------
+
+export function createMobileTorrServerDiscovery(
+  options: CreateMobileTorrServerDiscoveryOptions,
+): MobileDiscovery {
+  const { auth, storage } = options;
+  const store = new TorrServerSourceStore({
+    persistence: createTorrServerSourcePersistence(storage),
+    secrets: createMemorySecretStore(),
+  });
+  const transport =
+    options.transport === undefined ? createFetchTransport() : options.transport;
+  const prober = new HttpCandidateProber({ transport });
+  const provider = new BackendInstancesProvider({
+    // No backend configured yet: an empty origin can only produce a failing
+    // fetch, which the provider catches and degrades (token-less start() is
+    // a no-op anyway - module contract).
+    baseUrl: auth.getBaseUrl() ?? '',
+    token: () => auth.getSession()?.token ?? null,
+    fetcher: options.fetcher,
+  });
+  const service = new DiscoveryService([provider, ...(options.extraProviders ?? [])], prober, store);
+
+  function readActiveId(): string | null {
+    let raw: string | null;
+    try {
+      raw = storage.getItem(TORRSERVER_ACTIVE_STORAGE_KEY);
+    } catch (error) {
+      void error;
+      return null;
+    }
+    if (raw === null || raw === '') return null;
+    return raw;
+  }
+
+  // In-memory active id (client precedent, CodeRabbit PR #79): seeded from
+  // storage at creation and updated BEFORE the persistence attempt, so the
+  // selection survives storage failures; persistence stays best-effort.
+  let activeId: string | null = readActiveId();
+
+  function writeActiveId(sourceId: string | null): void {
+    activeId = sourceId;
+    try {
+      // StorageLike has no removeItem: an empty value reads as "none".
+      storage.setItem(
+        TORRSERVER_ACTIVE_STORAGE_KEY,
+        sourceId === null ? '' : sourceId,
+      );
+    } catch (error) {
+      void error;
+    }
+  }
+
+  return {
+    store,
+    service,
+    refresh: () =>
+      // Restart providers so the backend endpoint is re-fetched on every
+      // manual refresh (client precedent: stop() aborts in-flight fetches).
+      service
+        .stop()
+        .then(() => service.start())
+        .then(() => service.refresh()),
+    addManual: (input: AddManualSourceInput) => store.addManual(input),
+    remove: (sourceId: string) =>
+      store.remove(sourceId).then(() => {
+        if (activeId === sourceId) writeActiveId(null);
+      }),
+    select: (sourceId: string) =>
+      store.list().then((sources) => {
+        const found = sources.some((source) => source.sourceId === sourceId);
+        if (!found) {
+          throw new Error('torrserver discovery: unknown source ' + sourceId);
+        }
+        writeActiveId(sourceId);
+      }),
+    getActive: () => {
+      const id = activeId;
+      if (id === null) return Promise.resolve(undefined);
+      return store.get(id);
+    },
+    probeAll: async () => {
+      const sources = await store.list();
+      const instances = sources.map(instanceOf);
+      const results = await probeCandidates(instances, prober);
+      const statuses: Record<string, ProbeResult> = {};
+      for (let i = 0; i < results.length; i += 1) {
+        const source = sources[i];
+        const result = results[i];
+        if (source !== undefined && result !== undefined) {
+          statuses[source.sourceId] = result.result;
+        }
+      }
+      return statuses;
+    },
+  };
+}
