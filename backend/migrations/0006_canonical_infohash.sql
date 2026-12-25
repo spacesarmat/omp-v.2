@@ -87,17 +87,20 @@ ORDER BY account_id, survivor, media_type, tmdb_id, season, episode,
 -- 2) Delete every link of every merged-group member (the keepers are staged
 --    in the temp table; separate statements so the deletes are committed to
 --    the snapshot before the inserts run).
-WITH grp AS (
-    SELECT account_id, lower(infohash) AS canon
-    FROM torrents
-    GROUP BY account_id, lower(infohash)
-    HAVING count(*) > 1
-)
+--    Shape note (owner-approved 2026-12-25, ADR-034): DELETE ... USING (CTE)
+--    is refused by pgrust v0.4-beta's Gravity engine ("a write target without
+--    a single producer chain"); the group set is an EXISTS subquery instead.
+--    Rewritten shapes verified equivalent on PostgreSQL 18 and pgrust v0.4-beta.
 DELETE FROM torrent_media_links l
-USING grp g
-JOIN torrents t
-  ON t.account_id = g.account_id AND lower(t.infohash) = g.canon
-WHERE l.account_id = t.account_id AND l.infohash = t.infohash;
+WHERE EXISTS (
+  SELECT 1 FROM torrents t
+  JOIN (SELECT account_id, lower(infohash) AS canon
+        FROM torrents
+        GROUP BY account_id, lower(infohash)
+        HAVING count(*) > 1) g
+    ON t.account_id = g.account_id AND lower(t.infohash) = g.canon
+  WHERE t.account_id = l.account_id AND t.infohash = l.infohash
+);
 
 -- 3) Re-insert the keepers under the survivor hash.
 INSERT INTO torrent_media_links
@@ -111,42 +114,34 @@ FROM _mig0006_keepers;
 --    cannot outlive its torrent (4.6 parent-liveness). Scoped to merged
 --    groups; runs BEFORE the losers are deleted (the survivor row is still
 --    present either way, the scoping keeps unrelated data untouched).
-WITH dup AS (
-    SELECT account_id,
-           (array_agg(infohash ORDER BY (infohash = lower(infohash)) DESC, seq))[1] AS survivor
-    FROM torrents
-    GROUP BY account_id, lower(infohash)
-    HAVING count(*) > 1
-)
+--    Shape note: UPDATE ... FROM (CTE) is refused by pgrust v0.4-beta
+--    Gravity; the tombstoned-survivor set is a row-IN subquery instead.
 UPDATE torrent_media_links l
 SET deleted = true
-FROM dup d
-JOIN torrents t
-  ON t.account_id = d.account_id AND t.infohash = d.survivor
-WHERE l.account_id = d.account_id
-  AND l.infohash   = d.survivor
-  AND t.deleted    = true
-  AND l.deleted    = false;
+WHERE (l.account_id, l.infohash) IN (
+  SELECT t.account_id, t.infohash
+  FROM torrents t
+  JOIN (SELECT account_id,
+               (array_agg(infohash ORDER BY (infohash = lower(infohash)) DESC, seq))[1] AS survivor
+        FROM torrents
+        GROUP BY account_id, lower(infohash)
+        HAVING count(*) > 1) d
+    ON t.account_id = d.account_id AND t.infohash = d.survivor
+  WHERE t.deleted = true
+) AND l.deleted = false;
 
 -- 5) Delete the loser torrent rows (their links were consolidated in steps
---    1-3).
-WITH grp AS (
-    SELECT account_id,
-           lower(infohash) AS canon,
-           (array_agg(infohash ORDER BY (infohash = lower(infohash)) DESC, seq))[1] AS survivor
-    FROM torrents
-    GROUP BY account_id, lower(infohash)
-),
-loser AS (
-    SELECT t.account_id, t.infohash AS loser_hash, g.survivor
-    FROM torrents t
-    JOIN grp g
-      ON g.account_id = t.account_id AND g.canon = lower(t.infohash)
-    WHERE t.infohash <> g.survivor
-)
+--    1-3). Shape note: EXISTS form per step 2's note (pgrust Gravity).
 DELETE FROM torrents t
-USING loser lo
-WHERE t.account_id = lo.account_id AND t.infohash = lo.loser_hash;
+WHERE EXISTS (
+  SELECT 1
+  FROM (SELECT t2.account_id, lower(t2.infohash) AS canon,
+               (array_agg(t2.infohash ORDER BY (t2.infohash = lower(t2.infohash)) DESC, t2.seq))[1] AS survivor
+        FROM torrents t2
+        GROUP BY t2.account_id, lower(t2.infohash)
+        HAVING count(*) > 1) g
+  WHERE g.account_id = t.account_id AND g.canon = lower(t.infohash) AND t.infohash <> g.survivor
+);
 
 -- 6) Rename the remaining non-canonical hashes (solo rows and uppercase
 --    survivors) to lowercase. The FK is dropped, so either order works;
@@ -164,14 +159,17 @@ UPDATE torrents            SET infohash = lower(infohash) WHERE infohash <> lowe
 --     after it) could leave a live link under a solo deleted torrent, and
 --     bootstrap would then deliver it as live. Runs after the rename, so
 --     both keys are lowercase and the join is exact; a no-op for links step
---     4 already tombstoned and for links of live torrents.
+--     4 already tombstoned and for links of live torrents. Shape note:
+--     EXISTS form per step 2's note (pgrust Gravity).
 UPDATE torrent_media_links l
 SET deleted = true
-FROM torrents t
-WHERE t.account_id = l.account_id
-  AND t.infohash   = l.infohash
-  AND t.deleted    = true
-  AND l.deleted    = false;
+WHERE EXISTS (
+  SELECT 1 FROM torrents t
+  WHERE t.account_id = l.account_id
+    AND t.infohash   = l.infohash
+    AND t.deleted    = true
+    AND l.deleted    = false
+);
 
 -- 7) Re-add the FK (validates every row; exactly one constraint, the
 --    original auto-generated name).

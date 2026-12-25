@@ -1,0 +1,863 @@
+/**
+ * Catalog screen — TMDB feed for the «Каталог» bottom-bar tab (spec
+ * docs/superpowers/specs/2026-12-25-mobile-catalog-tmdb-design.md, option A:
+ * owner-entered device key). Reuses apps/client tmdb core via
+ * createMobileTmdbClient; paged discover feed with infinite scroll (owner
+ * 2026-12-25; core untouched — data/tmdb-{trending,discover,people}.ts).
+ * Owner 2026-12-25 (rev 2): the old title spot carries the control row —
+ * modes Фильмы/Сериалы/Люди, Поиск (variant pending owner choice, no-op),
+ * sorting cycle, genre filter panel, and four grid layouts (owner grid task:
+ * 2 per row / 3 per row / detailed list / simple list). States per owner
+ * decision 2026-12-25: no-key form WITHOUT skeleton grid; skeleton only while
+ * a key exists and data loads; error offers retry; empty when the feed
+ * returns nothing.
+ */
+import { useEffect, useRef, useState } from 'react';
+import {
+  Dimensions,
+  FlatList,
+  Image,
+  Linking,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { colors, fontSize, fontWeight, radius } from './tokens';
+import { OmpButton, OmpInput } from './components';
+import { createMobileTmdbClient } from '../data/tmdb-client';
+import { resolveTmdbKey, saveTmdbKey } from '../data/tmdb-key';
+import { fetchPeoplePage } from '../data/tmdb-people';
+import type { PersonCard } from '../data/tmdb-people';
+import { fetchTrendingPage } from '../data/tmdb-trending';
+import {
+  fetchDiscoverPage,
+  fetchGenres,
+  SORT_LABELS,
+  SORT_ORDER,
+} from '../data/tmdb-discover';
+import type { GenreOption, SortId } from '../data/tmdb-discover';
+import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
+import type { TmdbClient } from '../../../client/src/tmdb/client';
+
+type Phase =
+  | { name: 'boot' }
+  | { name: 'noKey' }
+  | { name: 'loading' }
+  | { name: 'ready' }
+  | { name: 'empty' }
+  | { name: 'error' };
+
+type Mode = 'trending' | 'films' | 'series' | 'people';
+
+type GridMode = 'cols2' | 'cols3' | 'detailed' | 'simple';
+
+// «В тренде» (owner 2026-12-25: named instead of «Все») mirrors the TMDB
+// home-page feed: /trending/all/week, mixed movies+tv, popularity order.
+const MODES: Array<{ id: Mode; label: string }> = [
+  { id: 'trending', label: 'В тренде' },
+  { id: 'films', label: 'Фильмы' },
+  { id: 'series', label: 'Сериалы' },
+  { id: 'people', label: 'Люди' },
+];
+
+// Owner grid task 2026-12-25: four display layouts, cycled by «Сетка».
+const GRID_MODES: GridMode[] = ['cols2', 'cols3', 'detailed', 'simple'];
+const GRID_LABELS: Record<GridMode, string> = {
+  cols2: '2',
+  cols3: '3',
+  detailed: 'подробно',
+  simple: 'список',
+};
+
+const TMDB_SIGNUP_URL = 'https://www.themoviedb.org/settings/api';
+const TMDB_ATTRIBUTION =
+  'This product uses the TMDB API but is not endorsed or certified by TMDB.';
+
+// Owner 2026-12-25: decade «Год» filter, mirroring the themoviedb.org/movie
+// and /tv pages (release-date window via discover).
+const DECADES: number[] = [2020, 2010, 2000, 1990, 1980, 1970];
+
+const GRID_PADDING = 16;
+const GRID_GAP = 8;
+const WINDOW_WIDTH = Dimensions.get('window').width;
+
+type GridItem = { kind: 'chip'; chip: Chip } | { kind: 'person'; person: PersonCard };
+
+function kindForMode(mode: Mode): MediaKind | null {
+  if (mode === 'films') {
+    return 'movie';
+  }
+  if (mode === 'series') {
+    return 'tv';
+  }
+  return null;
+}
+
+export function CatalogScreen() {
+  const [phase, setPhase] = useState<Phase>({ name: 'boot' });
+  const [mode, setMode] = useState<Mode>('trending');
+  const [gridMode, setGridMode] = useState<GridMode>('cols3');
+  const [sortId, setSortId] = useState<SortId>('popularity');
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [genres, setGenres] = useState<GenreOption[]>([]);
+  const [selectedGenre, setSelectedGenre] = useState<number | null>(null);
+  const [decade, setDecade] = useState<number | null>(null);
+  const [keyDraft, setKeyDraft] = useState('');
+  const [formError, setFormError] = useState('');
+  const [busy, setBusy] = useState(false);
+  // Poster URLs that failed to load fall back to the empty-poster placeholder.
+  const [failedPosters, setFailedPosters] = useState<ReadonlySet<string>>(new Set());
+  // Paged feed state (infinite scroll, owner 2026-12-25).
+  const [chips, setChips] = useState<Chip[]>([]);
+  const [page, setPage] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState(false);
+  // People feed state (mode «Люди»).
+  const [people, setPeople] = useState<PersonCard[]>([]);
+  const [peoplePage, setPeoplePage] = useState(0);
+  const [peopleHasMore, setPeopleHasMore] = useState(false);
+  const clientRef = useRef<TmdbClient | null>(null);
+  const seenRef = useRef<Set<string>>(new Set());
+  const seenPeopleRef = useRef<Set<string>>(new Set());
+
+  // Layout metrics per grid mode (owner grid task 2026-12-25).
+  const columns = gridMode === 'cols2' ? 2 : gridMode === 'cols3' ? 3 : 1;
+  const cardWidth =
+    gridMode === 'cols2' || gridMode === 'cols3'
+      ? (WINDOW_WIDTH - GRID_PADDING * 2 - GRID_GAP * (columns - 1)) / columns
+      : 0;
+  const posterHeight = cardWidth === 0 ? 0 : Math.round(cardWidth * 1.5);
+  const showImages = gridMode === 'cols2' || gridMode === 'cols3' || gridMode === 'detailed';
+  const thumbWidth = 110;
+  const thumbHeight = 165;
+
+  function appendChips(incoming: Chip[]) {
+    const fresh = incoming.filter((chip) => !seenRef.current.has(chip.key));
+    for (const chip of fresh) {
+      seenRef.current.add(chip.key);
+    }
+    if (fresh.length > 0) {
+      setChips((prev) => prev.concat(fresh));
+    }
+  }
+
+  function appendPeople(incoming: PersonCard[]) {
+    const fresh = incoming.filter((p) => !seenPeopleRef.current.has(p.key));
+    for (const p of fresh) {
+      seenPeopleRef.current.add(p.key);
+    }
+    if (fresh.length > 0) {
+      setPeople((prev) => prev.concat(fresh));
+    }
+  }
+
+  async function loadFeed(
+    kind: MediaKind | 'trending',
+    sort: SortId = sortId,
+    genreId: number | null = selectedGenre,
+    decadeId: number | null = decade,
+  ) {
+    const client = clientRef.current;
+    if (client === null) {
+      return;
+    }
+    setPhase({ name: 'loading' });
+    seenRef.current = new Set();
+    setChips([]);
+    setPage(0);
+    setHasMore(false);
+    setMoreError(false);
+    try {
+      const first =
+        kind === 'trending'
+          ? await fetchTrendingPage(client, 1)
+          : await fetchDiscoverPage(client, kind, sort, genreId, 1, decadeId);
+      appendChips(first.chips);
+      setPage(1);
+      setHasMore(first.hasMore);
+      setPhase(first.chips.length === 0 ? { name: 'empty' } : { name: 'ready' });
+    } catch (error) {
+      void error;
+      setPhase({ name: 'error' });
+    }
+  }
+
+  async function boot(apiKey: string) {
+    try {
+      const client = await createMobileTmdbClient(apiKey);
+      clientRef.current = client;
+      await loadFeed('trending');
+    } catch (error) {
+      void error;
+      setPhase({ name: 'error' });
+    }
+  }
+
+  async function loadPeople(pageToLoad: number) {
+    const client = clientRef.current;
+    if (client === null) {
+      return;
+    }
+    try {
+      const res = await fetchPeoplePage(client, pageToLoad);
+      appendPeople(res.cards);
+      setPeoplePage(pageToLoad);
+      setPeopleHasMore(res.hasMore);
+    } catch (error) {
+      void error;
+      setMoreError(true);
+    }
+  }
+
+  async function loadMore() {
+    if (loadingMore) {
+      return;
+    }
+    if (mode === 'people') {
+      if (!peopleHasMore) {
+        return;
+      }
+      setLoadingMore(true);
+      setMoreError(false);
+      try {
+        await loadPeople(peoplePage + 1);
+      } finally {
+        setLoadingMore(false);
+      }
+      return;
+    }
+    const client = clientRef.current;
+    if (client === null || !hasMore) {
+      return;
+    }
+    setLoadingMore(true);
+    setMoreError(false);
+    try {
+      const next = page + 1;
+      const res =
+        mode === 'trending'
+          ? await fetchTrendingPage(client, next)
+          : await fetchDiscoverPage(
+              client,
+              kindForMode(mode) as MediaKind,
+              sortId,
+              selectedGenre,
+              next,
+              decade,
+            );
+      appendChips(res.chips);
+      setPage(next);
+      setHasMore(res.hasMore);
+    } catch (error) {
+      void error;
+      setMoreError(true);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  function onModePress(id: Mode) {
+    if (id === mode) {
+      return;
+    }
+    setMode(id);
+    setMoreError(false);
+    if (id === 'trending') {
+      void loadFeed('trending');
+      return;
+    }
+    const kind = kindForMode(id);
+    if (kind !== null) {
+      void loadFeed(kind);
+    } else if (people.length === 0) {
+      if (clientRef.current !== null) {
+        void loadPeople(1);
+      } else {
+        // People need the same key; without one show the key form.
+        setPhase({ name: 'noKey' });
+      }
+    }
+  }
+
+  function onSortPress() {
+    // Sorting applies to the discover feeds only («В тренде» is fixed
+    // popularity order — the TMDB home-page feed has no sort control).
+    if (mode === 'trending' || mode === 'people') {
+      return;
+    }
+    const next = SORT_ORDER[(SORT_ORDER.indexOf(sortId) + 1) % SORT_ORDER.length];
+    if (next === undefined) {
+      return;
+    }
+    setSortId(next);
+    const kind = kindForMode(mode);
+    if (kind !== null) {
+      void loadFeed(kind, next);
+    }
+  }
+
+  function onFilterToggle() {
+    const next = !filterOpen;
+    setFilterOpen(next);
+    const kind = kindForMode(mode);
+    if (next && kind !== null && genres.length === 0 && clientRef.current !== null) {
+      void fetchGenres(clientRef.current, kind)
+        .then(setGenres)
+        .catch(() => undefined);
+    }
+  }
+
+  function onGenrePress(id: number | null) {
+    setSelectedGenre(id);
+    const kind = kindForMode(mode);
+    if (kind !== null) {
+      void loadFeed(kind, sortId, id, decade);
+    }
+  }
+
+  function onDecadePress(value: number | null) {
+    setDecade(value);
+    const kind = kindForMode(mode);
+    if (kind !== null) {
+      void loadFeed(kind, sortId, selectedGenre, value);
+    }
+  }
+
+  function onGridPress() {
+    const idx = GRID_MODES.indexOf(gridMode);
+    const next = GRID_MODES[(idx + 1) % GRID_MODES.length];
+    if (next !== undefined) {
+      setGridMode(next);
+    }
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    resolveTmdbKey()
+      .then((key) => {
+        if (cancelled) {
+          return;
+        }
+        if (key === undefined) {
+          setPhase({ name: 'noKey' });
+        } else {
+          void boot(key);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPhase({ name: 'error' });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function retry() {
+    const key = await resolveTmdbKey();
+    if (key === undefined) {
+      setPhase({ name: 'noKey' });
+    } else {
+      await boot(key);
+    }
+  }
+
+  async function onSaveKey() {
+    if (busy) {
+      return;
+    }
+    const trimmed = keyDraft.trim();
+    if (trimmed === '') {
+      setFormError('Введите ключ');
+      return;
+    }
+    setBusy(true);
+    try {
+      if (trimmed.length > 1024) {
+        setFormError('Ключ слишком длинный');
+        return;
+      }
+      // Validate BEFORE persisting: a rejected key must not survive in
+      // storage (boot would otherwise load it and fail again).
+      try {
+        const client = await createMobileTmdbClient(trimmed);
+        const ok = await client.checkKey();
+        if (!ok) {
+          setFormError('Ключ не принят');
+          return;
+        }
+      } catch (error) {
+        void error;
+        setFormError('Ключ не принят');
+        return;
+      }
+      const saved = await saveTmdbKey(trimmed);
+      if (!saved) {
+        setFormError('Ключ слишком длинный');
+        return;
+      }
+      setFormError('');
+      setKeyDraft('');
+      await boot(trimmed);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const visibleItems: GridItem[] =
+    mode === 'people'
+      ? people.map((person) => ({ kind: 'person', person }))
+      : chips.map((chip) => ({ kind: 'chip', chip }));
+
+  const footer =
+    loadingMore || moreError ? (
+      loadingMore ? (
+        <Text style={styles.footerText}>Загрузка…</Text>
+      ) : (
+        <View style={styles.footerBlock}>
+          <Text style={styles.footerText}>Не удалось загрузить ещё</Text>
+          <OmpButton
+            label="Повторить"
+            padHorizontal={24}
+            onPress={() => void loadMore()}
+          />
+        </View>
+      )
+    ) : undefined;
+
+  function posterBlock(
+    url: string | null,
+    width: number,
+    height: number,
+    radiusValue: number,
+  ) {
+    if (url !== null && !failedPosters.has(url)) {
+      return (
+        <Image
+          source={{ uri: url }}
+          style={{ width, height, borderRadius: radiusValue }}
+          resizeMode="cover"
+          onError={() =>
+            setFailedPosters((prev) => {
+              const next = new Set(prev);
+              next.add(url);
+              return next;
+            })
+          }
+        />
+      );
+    }
+    return (
+      <View
+        style={{ width, height, borderRadius: radiusValue, backgroundColor: colors.surface }}
+      />
+    );
+  }
+
+  function renderItem(item: GridItem) {
+    const title = item.kind === 'chip' ? item.chip.title : item.person.name;
+    const photo = item.kind === 'chip' ? item.chip.poster : item.person.photo;
+    const meta =
+      item.kind === 'chip'
+        ? item.chip.rating === ''
+          ? item.chip.year
+          : item.chip.year + ' • ' + item.chip.rating
+        : '';
+    if (gridMode === 'detailed') {
+      return (
+        <View style={styles.rowItem}>
+          {showImages ? posterBlock(photo, thumbWidth, thumbHeight, radius.md) : null}
+          <View style={styles.rowInfo}>
+            <Text style={styles.rowTitle} numberOfLines={2}>
+              {title}
+            </Text>
+            {meta !== '' ? <Text style={styles.rowMeta}>{meta}</Text> : null}
+          </View>
+        </View>
+      );
+    }
+    if (gridMode === 'simple') {
+      return (
+        <View style={styles.simpleRow}>
+          <Text style={styles.rowTitle} numberOfLines={1}>
+            {title}
+          </Text>
+          {meta !== '' ? <Text style={styles.rowMeta}>{meta}</Text> : null}
+        </View>
+      );
+    }
+    return (
+      <View style={[styles.card, { width: cardWidth }]}>
+        {showImages ? posterBlock(photo, cardWidth, posterHeight, radius.md) : null}
+        <Text style={styles.cardTitle} numberOfLines={1}>
+          {title}
+        </Text>
+        {meta !== '' ? <Text style={styles.cardMeta}>{meta}</Text> : null}
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.container}>
+      {/* Owner 2026-12-25 (rev 2): control row in the old title spot —
+          modes, search (no-op until variant chosen), sort cycle, genre
+          filter, grid layout cycle. */}
+      <View style={styles.filterRow}>
+        {MODES.map((m) => (
+          <Pressable
+            key={m.id}
+            style={[styles.filterChip, mode === m.id ? styles.filterChipActive : null]}
+            onPress={() => onModePress(m.id)}
+          >
+            <Text style={[styles.filterText, mode === m.id ? styles.filterTextActive : null]}>
+              {m.label}
+            </Text>
+          </Pressable>
+        ))}
+        <Pressable style={styles.filterChip} onPress={undefined}>
+          <Text style={styles.filterText}>Поиск</Text>
+        </Pressable>
+        {/* Sort/genres are discover-only; the trending feed has neither. */}
+        {mode === 'films' || mode === 'series' ? (
+          <>
+            <Pressable style={styles.filterChip} onPress={onSortPress}>
+              <Text style={styles.filterText}>Сорт: {SORT_LABELS[sortId]}</Text>
+            </Pressable>
+            <Pressable
+              style={[
+                styles.filterChip,
+                filterOpen || selectedGenre !== null || decade !== null
+                  ? styles.filterChipActive
+                  : null,
+              ]}
+              onPress={onFilterToggle}
+            >
+              <Text
+                style={[
+                  styles.filterText,
+                  filterOpen || selectedGenre !== null || decade !== null
+                    ? styles.filterTextActive
+                    : null,
+                ]}
+              >
+                Фильтры
+              </Text>
+            </Pressable>
+          </>
+        ) : null}
+        <Pressable style={styles.filterChip} onPress={onGridPress}>
+          <Text style={styles.filterText}>Сетка: {GRID_LABELS[gridMode]}</Text>
+        </Pressable>
+      </View>
+
+      {filterOpen && (mode === 'films' || mode === 'series') ? (
+        <View style={styles.filterPanel}>
+          <ScrollView
+            horizontal
+            style={styles.genreScroll}
+            showsHorizontalScrollIndicator={false}
+          >
+            <Pressable
+              style={[styles.genreChip, selectedGenre === null ? styles.filterChipActive : null]}
+              onPress={() => onGenrePress(null)}
+            >
+              <Text
+                style={[styles.filterText, selectedGenre === null ? styles.filterTextActive : null]}
+              >
+                Все
+              </Text>
+            </Pressable>
+            {genres.map((g) => (
+              <Pressable
+                key={g.id}
+                style={[styles.genreChip, selectedGenre === g.id ? styles.filterChipActive : null]}
+                onPress={() => onGenrePress(g.id)}
+              >
+                <Text style={[styles.filterText, selectedGenre === g.id ? styles.filterTextActive : null]}>
+                  {g.name}
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+          {/* «Год» decades — same filter family as themoviedb.org/movie, /tv. */}
+          <ScrollView
+            horizontal
+            style={styles.genreScroll}
+            showsHorizontalScrollIndicator={false}
+          >
+            <Pressable
+              style={[styles.genreChip, decade === null ? styles.filterChipActive : null]}
+              onPress={() => onDecadePress(null)}
+            >
+              <Text
+                style={[styles.filterText, decade === null ? styles.filterTextActive : null]}
+              >
+                Все годы
+              </Text>
+            </Pressable>
+            {DECADES.map((d) => (
+              <Pressable
+                key={d}
+                style={[styles.genreChip, decade === d ? styles.filterChipActive : null]}
+                onPress={() => onDecadePress(d)}
+              >
+                <Text style={[styles.filterText, decade === d ? styles.filterTextActive : null]}>
+                  {d}-е
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
+
+      {phase.name === 'noKey' ? (
+        <View style={styles.noKeyBlock}>
+          <Text style={styles.noKeyTitle}>Нет ключа TMDB</Text>
+          <Text style={styles.noKeyHint}>
+            Бесплатный ключ: themoviedb.org → Settings → API
+          </Text>
+          <OmpButton
+            label="Зарегистрироваться и получить ключ"
+            padHorizontal={8}
+            onPress={() => {
+              Linking.openURL(TMDB_SIGNUP_URL).catch(() => undefined);
+            }}
+          />
+          <OmpInput
+            placeholder="API key"
+            value={keyDraft}
+            onChangeText={(text) => {
+              setKeyDraft(text);
+              if (formError !== '') {
+                setFormError('');
+              }
+            }}
+          />
+          <OmpButton label="Сохранить" onPress={() => void onSaveKey()} />
+          {formError !== '' ? <Text style={styles.formError}>{formError}</Text> : null}
+          <Text style={styles.attribution}>{TMDB_ATTRIBUTION}</Text>
+        </View>
+      ) : phase.name === 'error' ? (
+        <View style={styles.centerBlock}>
+          <Text style={styles.noKeyHint}>Не удалось загрузить каталог</Text>
+          <OmpButton
+            label="Повторить"
+            padHorizontal={24}
+            onPress={() => void retry()}
+          />
+        </View>
+      ) : phase.name === 'loading' ? (
+        <View style={styles.skeletonWrap}>
+          {Array.from({ length: 6 }).map((_, i) => (
+            <View key={i} style={{ width: cardWidth === 0 ? WINDOW_WIDTH - 32 : cardWidth }}>
+              <View
+                style={{
+                  height: posterHeight === 0 ? 165 : posterHeight,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.surface,
+                }}
+              />
+              <View style={styles.skeletonLine} />
+              <View style={[styles.skeletonLine, styles.skeletonLineShort]} />
+            </View>
+          ))}
+        </View>
+      ) : visibleItems.length === 0 ? (
+        <View style={styles.centerBlock}>
+          <Text style={styles.noKeyHint}>Пока нет данных</Text>
+        </View>
+      ) : (
+        <FlatList
+          // FlatList invariant: numColumns change requires a fresh instance.
+          key={gridMode}
+          data={visibleItems}
+          keyExtractor={(item) =>
+            item.kind === 'chip' ? item.chip.key : item.person.key
+          }
+          numColumns={columns}
+          contentContainerStyle={[
+            styles.grid,
+            columns === 1 ? styles.gridStack : styles.gridCols,
+            { paddingBottom: 76 },
+          ]}
+          columnWrapperStyle={columns > 1 ? styles.gridRow : undefined}
+          showsVerticalScrollIndicator={false}
+          onEndReached={() => void loadMore()}
+          onEndReachedThreshold={0.6}
+          ListFooterComponent={footer}
+          renderItem={({ item }) => renderItem(item)}
+        />
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: colors.bg,
+  },
+  filterRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginHorizontal: 16,
+    marginTop: 10,
+    marginBottom: 10,
+  },
+  filterChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surface,
+  },
+  filterChipActive: {
+    backgroundColor: colors.accent,
+  },
+  filterText: {
+    color: colors.muted,
+    fontSize: fontSize.sm,
+    fontWeight: fontWeight.medium,
+  },
+  filterTextActive: {
+    color: colors.onAccent,
+  },
+  filterPanel: {
+    marginBottom: 2,
+  },
+  genreScroll: {
+    flexGrow: 0,
+    marginBottom: 8,
+    paddingHorizontal: 16,
+  },
+  genreChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surface,
+    marginRight: 8,
+  },
+  noKeyBlock: {
+    marginHorizontal: 16,
+    gap: 12,
+  },
+  noKeyTitle: {
+    color: colors.text,
+    fontSize: fontSize.xl,
+    fontWeight: fontWeight.semibold,
+  },
+  noKeyHint: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
+  },
+  formError: {
+    color: colors.accent,
+    fontSize: fontSize.sm,
+    fontWeight: fontWeight.medium,
+  },
+  attribution: {
+    color: colors.muted,
+    fontSize: fontSize.xs,
+    fontWeight: fontWeight.regular,
+    marginTop: 4,
+  },
+  centerBlock: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
+  },
+  grid: {
+    paddingHorizontal: 16,
+    gap: 8,
+  },
+  // numColumns rows are laid out by columnWrapperStyle; the container itself
+  // must stay vertical (flexDirection: row here broke multi-column layout).
+  gridStack: {
+    flexDirection: 'column',
+  },
+  gridCols: {},
+  gridRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  card: {
+    width: 0, // overridden inline per grid mode
+  },
+  cardTitle: {
+    color: colors.text,
+    fontSize: fontSize.md,
+    fontWeight: fontWeight.semibold,
+    marginTop: 6,
+  },
+  cardMeta: {
+    color: colors.muted,
+    fontSize: fontSize.sm,
+    fontWeight: fontWeight.regular,
+    marginTop: 1,
+  },
+  rowItem: {
+    flexDirection: 'row',
+    gap: 10,
+    width: WINDOW_WIDTH - 32,
+  },
+  rowInfo: {
+    flex: 1,
+    gap: 4,
+    justifyContent: 'center',
+  },
+  rowTitle: {
+    color: colors.text,
+    fontSize: fontSize.lg,
+    fontWeight: fontWeight.semibold,
+  },
+  rowMeta: {
+    color: colors.muted,
+    fontSize: fontSize.sm,
+    fontWeight: fontWeight.regular,
+  },
+  simpleRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    width: WINDOW_WIDTH - 32,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.surface,
+  },
+  skeletonWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    paddingHorizontal: 16,
+  },
+  skeletonLine: {
+    height: 10,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surface,
+    marginTop: 6,
+  },
+  skeletonLineShort: {
+    width: '60%',
+    marginTop: 4,
+  },
+  footerText: {
+    color: colors.muted,
+    fontSize: fontSize.sm,
+    fontWeight: fontWeight.regular,
+    textAlign: 'center',
+    marginVertical: 8,
+  },
+  footerBlock: {
+    alignItems: 'center',
+    gap: 8,
+    marginVertical: 8,
+  },
+});
