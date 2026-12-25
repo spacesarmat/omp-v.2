@@ -257,20 +257,15 @@
 }
 
 /*
- * Ambient light (production): a soft fixed glow behind EVERYTHING —
- * warm yellow wash from the top-left (brand accent) and green lifts in
- * the corners, over the owner's #0D1117 base. Painted on BODY (the
- * canvas) so the login screen (outside the shell) shares it; the
- * opaque nav column and fixed bands cover their own parts. Pure
- * gradients; replaced the former .omp-main::before overlay which (as a
- * positioned sibling) painted OVER the catalog's static content.
+ * App background (owner decision 2026-12-25, уточнение: плоскость ПОД
+ * формой входа — ровно #0D1117, без тонировок): the TV canvas is a
+ * FLAT #0D1117 — the ambient radials tinted it away from the
+ * documented value and were removed by the owner. The Penpot token
+ * stays #101115 for mobile/desktop; tv.css overrides --omp-color-bg so
+ * every token consumer matches.
  */
 [data-omp-platform="tv"] body {
-  background:
-    radial-gradient(1100px 620px at 28% -6%, rgba(245, 183, 0, 0.09), transparent 62%),
-    radial-gradient(900px 700px at 12% 55%, rgba(58, 221, 131, 0.05), transparent 60%),
-    radial-gradient(1400px 800px at 88% 118%, rgba(58, 221, 131, 0.06), transparent 65%),
-    linear-gradient(180deg, #131820 0%, var(--omp-tv-bg) 55%, var(--omp-tv-bg) 100%);
+  background: var(--omp-tv-bg);
   background-color: var(--omp-tv-bg);
 }
 
