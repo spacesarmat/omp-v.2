@@ -136,6 +136,7 @@ status}]}`, где status — результат /echo-пробы с хоста 
 - ADR-015 (TorrServer Integration Mode), ADR-018 (Discovery and Local Engine),
   ADR-021 (QR Pairing and TV Discovery), ADR-032 (LAN Plaintext Transport).
 - `07-Integrations/TorrServer Integration.md`,
-  `15-Research/TorrServer Integration.md` (mDNS facts, EnableBonjour).
+  `15-Research/TorrServer Integration.md` (mDNS facts, EnableBonjour),
+  `06-Backend/TorrServer LAN Discovery.md` (контракт моста и endpoint).
 - Опрос библиотек 2026-12-25: hashicorp/mdns issue #51; enbility/zeroconf;
   pion/mdns; grandcat/zeroconf.
