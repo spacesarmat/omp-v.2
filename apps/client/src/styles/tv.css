@@ -241,9 +241,10 @@
   pointer-events: none;
   z-index: 0;
   background:
-    radial-gradient(900px 420px at 24% -8%, rgba(245, 183, 0, 0.07), transparent 60%),
-    radial-gradient(1200px 620px at 85% 115%, rgba(58, 221, 131, 0.05), transparent 65%),
-    linear-gradient(180deg, #14171e 0%, #101115 55%, #0d0e12 100%);
+    radial-gradient(1100px 620px at 28% -6%, rgba(245, 183, 0, 0.09), transparent 62%),
+    radial-gradient(900px 700px at 12% 55%, rgba(58, 221, 131, 0.05), transparent 60%),
+    radial-gradient(1400px 800px at 88% 118%, rgba(58, 221, 131, 0.06), transparent 65%),
+    linear-gradient(180deg, #15181f 0%, #101115 55%, #0c0d11 100%);
 }
 
 /*
