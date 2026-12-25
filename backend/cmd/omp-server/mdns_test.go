@@ -50,29 +50,17 @@ func TestMDNSBrowseClosedChannelBeforeResultDoesNotPanic(t *testing.T) {
 	restore := browseFn
 	t.Cleanup(func() { browseFn = restore })
 
-	// Greptile PR #80: the browse goroutine inside mdnsBrowse reads browseFn
-	// when it is scheduled, which can happen AFTER the test returns and
-	// cleanup restores browseFn (data race + real zeroconf.Browse call).
-	// mdnsBrowse now captures browseFn before starting the goroutine
-	// (CodeRabbit PR #80), so the restore cannot race with the read; the
-	// started signal additionally makes the closed-receive path deterministic
-	// (CodeRabbit: cancel must not beat close(entries)).
-	started := make(chan struct{})
+	// CodeRabbit PR #80: with Background() ctx.Done never fires, and the fake
+	// closes entries then reports context.Canceled - whichever branch the main
+	// select picks (closed raw or browseErr/drain), the closed receive is
+	// exercised deterministically. Cancelling instead would let the select
+	// take ctx.Done() before ever receiving from the closed channel.
 	browseFn = func(ctx context.Context, service, domain string, entries chan<- *zeroconf.ServiceEntry, _ ...zeroconf.ClientOption) error {
 		close(entries) // closed before any result is reported
-		close(started)
-		<-ctx.Done() // never returns on its own; cancellation ends it
-		return ctx.Err()
+		return context.Canceled
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- mdnsBrowse(ctx, "_test._tcp", make(chan mdnsbridge.Entry, 4))
-	}()
-	<-started // browseFn has been read; cleanup's restore cannot race with it
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
+	if err := mdnsBrowse(context.Background(), "_test._tcp", make(chan mdnsbridge.Entry, 4)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("mdnsBrowse err = %v, want context.Canceled", err)
 	}
 }
