@@ -33,6 +33,9 @@ services:
       # to .env: codes then appear in the server log (plaintext codes in logs
       # = local only, never production; Greptile PR #79).
       DEV_EMAIL_PROVIDER: ${DEV_EMAIL_PROVIDER:-1}
+      # Empty/unset = codes stay hidden; set to 1 in .env for local debugging
+      # only (see the warning above and .env.example).
+      DEV_EMAIL_EXPOSE_CODES: ${DEV_EMAIL_EXPOSE_CODES:-}
     ports:
       - "${OMP_SERVER_PORT:-8080}:8080"
     depends_on:
