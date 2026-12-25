@@ -454,7 +454,7 @@ type pollRow struct {
 	profileID  *uuid.UUID
 	sourceURL  *string
 	approvedAt *time.Time
-	tokenEnc   []byte // NULL for non-approved pairings (LEFT JOIN)
+	tokenEnc   []byte     // NULL for non-approved pairings (LEFT JOIN)
 	deviceID   *uuid.UUID // device_tokens.device_id of the sealed token (LEFT JOIN)
 }
 
