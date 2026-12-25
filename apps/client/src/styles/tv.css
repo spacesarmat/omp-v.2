@@ -547,6 +547,20 @@
   z-index: 1;
 }
 
+/*
+ * Stub screens (Новинки/Моё/Пульт placeholders): the ONLY screens that
+ * center — scoped to their own class so long forms (settings/login)
+ * keep the top-aligned layout and never clip their top edge when the
+ * content overflows the viewport (flex centering overflow problem).
+ */
+[data-omp-platform="tv"] .omp-screen--stub {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
 [data-omp-platform="tv"] .omp-login {
   /* The LoginScreen renders .omp-screen directly; center the form
      column and cap its width (TV reading distance). */
@@ -554,8 +568,25 @@
   margin: 0 auto;
 }
 
+[data-omp-platform="tv"] .omp-settings {
+  max-width: 980px;
+  margin: 0 auto;
+}
+
+[data-omp-platform="tv"] .omp-settings__section {
+  margin-bottom: var(--omp-spacing-6);
+}
+
 [data-omp-platform="tv"] .omp-screen__title {
-  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale));
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 1.3);
+  margin-bottom: var(--omp-spacing-5);
+}
+
+[data-omp-platform="tv"] .omp-screen__body {
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.9);
+  color: var(--omp-color-muted);
+  margin: 0;
+  line-height: 1.6;
 }
 
 [data-omp-platform="tv"] .omp-field label {
@@ -636,10 +667,6 @@
  */
 [data-omp-platform="tv"] .omp-settings {
   max-width: 980px;
-}
-
-[data-omp-platform="tv"] .omp-settings__section {
-  margin-bottom: var(--omp-spacing-6);
 }
 
 [data-omp-platform="tv"] .omp-settings__label {
@@ -739,7 +766,7 @@
 .omp-shell[data-omp-nav='collapsed'] .omp-nav__item {
   text-align: center;
   justify-content: center;
-  padding: var(--omp-spacing-3) 0;
+  padding: var(--omp-spacing-4) 0;
 }
 
 /* Collapsed: the status footer hides entirely (no room for text). */

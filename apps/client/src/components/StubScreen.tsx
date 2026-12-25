@@ -10,7 +10,7 @@ export interface StubScreenProps {
 
 export function StubScreen(props: StubScreenProps) {
   return (
-    <section class="omp-screen">
+    <section class="omp-screen omp-screen--stub">
       <h1 class="omp-screen__title">{props.title}</h1>
       <p class="omp-screen__body">{props.body}</p>
     </section>
