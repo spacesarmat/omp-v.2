@@ -48,9 +48,26 @@ func mdnsBrowse(ctx context.Context, service string, entries chan<- mdnsbridge.E
 	// raw, so a range-only loop would block forever on a socket/multicast
 	// failure and ignore cancellation. Buffered announcements are drained
 	// when browsing finishes normally, so deliveries are not lost.
+	// CodeRabbit PR #79 (post-merge): zeroconf CLOSES raw when its mainloop
+	// ends (params.done -> close(l.Entries), zeroconf v2.2.0 service.go), so
+	// both receives check ok - a closed receive must never feed nil into
+	// translateEntries (nil dereference panic).
 	for {
 		select {
-		case e := <-raw:
+		case e, ok := <-raw:
+			if !ok {
+				// Browsing ended: prefer a reported Browse error; a nil
+				// result means browsing ended by cancellation.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case err := <-browseErr:
+					if err != nil {
+						return err
+					}
+					return ctx.Err()
+				}
+			}
 			for _, entry := range translateEntries(e) {
 				select {
 				case entries <- entry:
@@ -62,7 +79,10 @@ func mdnsBrowse(ctx context.Context, service string, entries chan<- mdnsbridge.E
 		drain:
 			for {
 				select {
-				case e := <-raw:
+				case e, ok := <-raw:
+					if !ok {
+						break drain
+					}
 					for _, entry := range translateEntries(e) {
 						select {
 						case entries <- entry:
