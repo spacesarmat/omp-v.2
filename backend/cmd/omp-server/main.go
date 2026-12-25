@@ -128,8 +128,11 @@ func run() error {
 	// WebSocket survives the Write/ReadTimeout marks below (net/http skips its
 	// own deadline clearing on the hijacked path, server.go:2140-2145).
 	srv := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           withHijackCleaner(mux),
+		Addr: cfg.Addr,
+		// withCORS (ADR-032 prerequisite) answers the OPTIONS preflight and
+		// marks responses CORS-allowed for the LAN web apps; auth stays
+		// Bearer-in-header, so the wildcard origin grants nothing extra.
+		Handler:           withHijackCleaner(withCORS(mux)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
