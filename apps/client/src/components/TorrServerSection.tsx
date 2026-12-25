@@ -58,7 +58,6 @@ export function TorrServerSection(props: TorrServerSectionProps) {
   // Initial load on mount (best-effort; failures surface in-section).
   useEffect(() => {
     refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Form-focus registration (MAJOR-2): collect the section's live controls
@@ -78,7 +77,6 @@ export function TorrServerSection(props: TorrServerSectionProps) {
       }
       return out;
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function addManual(): void {

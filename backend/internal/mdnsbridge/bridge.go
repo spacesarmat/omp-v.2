@@ -26,6 +26,18 @@ const ServiceType = "_torrserver._tcp"
 // second keeps recovery fast without log-spamming a permanently broken LAN.
 const restartBackoff = 500 * time.Millisecond
 
+// maxInstances caps the discovery table: mDNS has no authentication, so any
+// LAN device can announce unique host:port values endlessly (Greptile PR #79).
+// The cap bounds both memory and the /echo probe fan-out; a real home LAN has
+// a handful of TorrServer instances, so 256 is generous.
+const maxInstances = 256
+
+// entryTTL is how long an entry survives without a re-announcement; entries
+// older than this are swept on the next ingest. TorrServer re-announces
+// periodically, so a quiet entry is gone or dead. A var (not const) so tests
+// can shorten it.
+var entryTTL = 10 * time.Minute
+
 // Entry is one mDNS announcement as seen by the bridge. The zeroconf adapter
 // translates zeroconf.ServiceEntry into this shape so the package itself has
 // no dependency on the mDNS library.
@@ -63,16 +75,23 @@ const (
 	StatusUnverified = "unverified"
 )
 
+// tableEntry pairs an instance with its last announcement time, so stale
+// entries (no re-announcement within entryTTL) can be swept.
+type tableEntry struct {
+	inst     Instance
+	lastSeen time.Time
+}
+
 // Bridge collects mDNS announcements into a deduplicated instance table.
 // All state is behind mu; Run is the only writer, Instances the only reader.
 type Bridge struct {
 	mu    sync.Mutex
-	byKey map[string]*Instance // host:port -> instance
+	byKey map[string]*tableEntry // host:port -> entry
 }
 
 // NewBridge builds an empty bridge.
 func NewBridge() *Bridge {
-	return &Bridge{byKey: make(map[string]*Instance)}
+	return &Bridge{byKey: make(map[string]*tableEntry)}
 }
 
 // Run browses ServiceType until ctx is canceled. Browse runs in a goroutine
@@ -119,8 +138,9 @@ func (b *Bridge) Run(ctx context.Context, browse BrowseFunc, probe Prober) error
 	}
 }
 
-// ingest records one announcement: dedupe by (host, port), skip unusable
-// hosts, parse the TXT fields and probe /echo synchronously so the stored
+// ingest records one announcement: dedupe by (host, port) and refresh
+// lastSeen on re-announcement, skip unusable hosts, parse the TXT fields,
+// sweep stale/overflow entries and probe /echo synchronously so the stored
 // status is final when Instances() can see the entry.
 func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 	host := usableHost(e.Host)
@@ -128,13 +148,16 @@ func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 		return
 	}
 	key := host + ":" + strconv.Itoa(e.Port)
+	now := time.Now()
 	b.mu.Lock()
-	if _, exists := b.byKey[key]; exists {
+	if existing, ok := b.byKey[key]; ok {
+		existing.lastSeen = now
 		b.mu.Unlock()
 		return
 	}
 	inst := parseEntry(e, host)
-	b.byKey[key] = &inst
+	b.byKey[key] = &tableEntry{inst: inst, lastSeen: now}
+	b.evictLocked(now)
 	b.mu.Unlock()
 
 	version, ok := probe(ctx, host, strconv.Itoa(e.Port))
@@ -145,12 +168,37 @@ func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 		return
 	}
 	if ok {
-		cur.Status = StatusOK
-		if cur.Version == "" {
-			cur.Version = version
+		cur.inst.Status = StatusOK
+		if cur.inst.Version == "" {
+			cur.inst.Version = version
 		}
 	} else {
-		cur.Status = StatusUnverified
+		cur.inst.Status = StatusUnverified
+	}
+}
+
+// evictLocked drops entries not re-announced within entryTTL, then enforces
+// maxInstances by evicting the least recently seen entries (Greptile PR #79:
+// unauthenticated mDNS announcements must not grow the table without bound).
+// Callers hold mu.
+func (b *Bridge) evictLocked(now time.Time) {
+	for key, entry := range b.byKey {
+		if now.Sub(entry.lastSeen) > entryTTL {
+			delete(b.byKey, key)
+		}
+	}
+	for len(b.byKey) > maxInstances {
+		oldestKey := ""
+		oldest := time.Time{}
+		first := true
+		for key, entry := range b.byKey {
+			if first || entry.lastSeen.Before(oldest) {
+				oldestKey = key
+				oldest = entry.lastSeen
+				first = false
+			}
+		}
+		delete(b.byKey, oldestKey)
 	}
 }
 
@@ -159,8 +207,8 @@ func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 func (b *Bridge) Instances() []Instance {
 	b.mu.Lock()
 	out := make([]Instance, 0, len(b.byKey))
-	for _, inst := range b.byKey {
-		out = append(out, *inst)
+	for _, entry := range b.byKey {
+		out = append(out, entry.inst)
 	}
 	b.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool {

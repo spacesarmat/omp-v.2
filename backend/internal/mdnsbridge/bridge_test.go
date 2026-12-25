@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -227,4 +228,84 @@ func TestDefaultProberRejectsForeignBody(t *testing.T) {
 	if _, ok := DefaultProber()(context.Background(), host, port); ok {
 		t.Error("probe accepted a non-TorrServer body, want rejection")
 	}
+}
+
+// TestEvictLockedExpiresStaleAndCapsTable checks the two anti-spam guards
+// (Greptile PR #79) deterministically: entries past entryTTL are dropped and
+// the table never exceeds maxInstances (least recently seen evicted first).
+func TestEvictLockedExpiresStaleAndCapsTable(t *testing.T) {
+	now := time.Now()
+	b := NewBridge()
+	b.byKey["a:1"] = &tableEntry{inst: Instance{Host: "a", Port: 1}, lastSeen: now.Add(-2 * entryTTL)}
+	b.byKey["stale:4"] = &tableEntry{inst: Instance{Host: "stale", Port: 4}, lastSeen: now.Add(-2 * entryTTL)}
+	b.byKey["b:2"] = &tableEntry{inst: Instance{Host: "b", Port: 2}, lastSeen: now.Add(-time.Second)}
+	for i := 0; i < maxInstances-1; i++ {
+		b.byKey[strconv.Itoa(i)+":3"] = &tableEntry{inst: Instance{Port: 3}, lastSeen: now}
+	}
+	b.byKey["fresh:5"] = &tableEntry{inst: Instance{Host: "fresh", Port: 5}, lastSeen: now}
+
+	b.evictLocked(now)
+
+	if _, ok := b.byKey["a:1"]; ok {
+		t.Error("entry a:1 survived, want expiry past entryTTL")
+	}
+	if _, ok := b.byKey["stale:4"]; ok {
+		t.Error("entry stale:4 survived, want expiry past entryTTL")
+	}
+	if _, ok := b.byKey["b:2"]; ok {
+		t.Error("entry b:2 survived, want least-recently-seen evicted at the cap")
+	}
+	if _, ok := b.byKey["fresh:5"]; !ok {
+		t.Error("entry fresh:5 evicted, want the newest entry kept at the cap")
+	}
+	if len(b.byKey) > maxInstances {
+		t.Errorf("table holds %d entries, want <= cap %d", len(b.byKey), maxInstances)
+	}
+}
+
+// TestBridgeSweepsStaleEntryOnIngest proves the sweep is wired into ingest:
+// an entry not re-announced within entryTTL is gone once the next
+// announcement triggers a sweep.
+func TestBridgeSweepsStaleEntryOnIngest(t *testing.T) {
+	orig := entryTTL
+	entryTTL = 40 * time.Millisecond
+	t.Cleanup(func() { entryTTL = orig })
+
+	browse := func(ctx context.Context, _ string, ch chan<- Entry) error {
+		select {
+		case ch <- Entry{InstanceName: "Old", Host: "192.168.1.90", Port: 8090}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		// Old ages past the TTL (sleeps only overshoot, so the margin holds).
+		select {
+		case <-time.After(80 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case ch <- Entry{InstanceName: "New", Host: "192.168.1.91", Port: 8090}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	b, _ := runBridge(t, browse, okProbe)
+
+	waitForInstances(t, b, 1) // Old is present before it expires
+	deadline := time.Now().Add(2 * time.Second)
+	var names []string
+	for time.Now().Before(deadline) {
+		got := b.Instances()
+		names = nil
+		for _, inst := range got {
+			names = append(names, inst.InstanceName)
+		}
+		if len(names) == 1 && names[0] == "New" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("instances = %v, want only [New] (Old expired without re-announcement)", names)
 }

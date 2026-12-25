@@ -178,6 +178,10 @@ export function LoginScreen(props: LoginScreenProps) {
     setStep('qr');
     setQrState('starting');
     setErrorKey(null);
+    // A fresh attempt starts with a cleared cancel flag. The old code reset
+    // the flag inside the start callback, which undid a cancel issued while
+    // pairing.start was still pending (Greptile PR #79).
+    qrCancelFlagRef.current = false;
     const runToken: { cancelled: boolean } = { cancelled: false };
     qrRunTokenRef.current = runToken;
     props.services.pairing
@@ -191,7 +195,6 @@ export function LoginScreen(props: LoginScreenProps) {
           return;
         }
         qrRunRef.current = { pairingId: res.pairingId, pollSecret: res.pollSecret };
-        qrCancelFlagRef.current = false;
         setQrPayload(res.qrPayload);
         setQrUserCode(res.userCode);
         setQrState('waiting');
@@ -245,6 +248,15 @@ export function LoginScreen(props: LoginScreenProps) {
 
   function handleQrCancel(): void {
     qrCancelFlagRef.current = true;
+    // Cancel the run token too: a pending pairing.start must not resume into
+    // pollLoop after this cancel (Greptile PR #79 - a cancelled QR login
+    // could still authenticate). Nulling the token also trips the pollLoop
+    // isCancelled guard (qrRunTokenRef.current !== runToken).
+    const token = qrRunTokenRef.current;
+    if (token !== null) {
+      token.cancelled = true;
+    }
+    qrRunTokenRef.current = null;
     const run = qrRunRef.current;
     if (run !== null) {
       props.services.pairing
