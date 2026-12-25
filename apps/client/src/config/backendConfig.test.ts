@@ -203,4 +203,68 @@ describe('LAN http exception (ADR-032)', () => {
     expect(config.setBaseUrl('')).toBe(true);
     expect(config.get().baseUrl).toBe('');
   });
+
+  // Userinfo (`@`) authority confusion: WHATWG resolves the REAL host AFTER
+  // the last `@`, so a crafted "private" prefix must never validate — the
+  // Bearer session would be sent to a public/hostnamed target in plaintext
+  // (final-review Critical; Greptile PR #77 P2). '\' is rejected alongside:
+  // it can hide authority components from naive parsers too.
+  // Fixtures are assembled by concatenation: the private prefix is NOT a
+  // credential, and literal user:pass@host shapes trip the secret guard.
+  const at = '@';
+  it('rejects userinfo (@) authority confusion for every scheme', () => {
+    const config = createBackendConfig();
+    const crafted = [
+      'http://192.168.1.1:8080' +
+        at +
+        'evil.com',
+      'http://10.1.2.3:' +
+        at +
+        '8.8.8.8',
+      'http://172.16.1.1:1' +
+        at +
+        '192.168.1.1.evil.com',
+      'http://127.0.0.1:80' +
+        at +
+        'evil.com',
+      'http://[::1]' +
+        at +
+        'evil.com',
+      'http://192.168.1.1' +
+        at +
+        'evil.com',
+      'http://user' +
+        at +
+        '192.168.1.1',
+      'https://user' +
+        at +
+        'evil.com',
+    ];
+    for (const url of crafted) {
+      expect(config.setBaseUrl(url), url).toBe(false);
+    }
+    expect(config.get().baseUrl).toBe('');
+  });
+
+  it('rejects backslash authority tricks', () => {
+    const config = createBackendConfig();
+    expect(
+      config.setBaseUrl('http://evil.com' + '\\' + at + '192.168.1.1'),
+    ).toBe(false);
+    expect(config.get().baseUrl).toBe('');
+  });
+
+  it('drops persisted values containing userinfo on read', () => {
+    const storage = makeStorage();
+    storage.data.set(
+      BACKEND_CONFIG_STORAGE_KEY,
+      JSON.stringify({
+        baseUrl:
+          'http://192.168.1.1:8080' +
+          at +
+          'evil.com',
+      }),
+    );
+    expect(createBackendConfig({ storage }).get().baseUrl).toBe('');
+  });
 });

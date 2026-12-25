@@ -121,6 +121,14 @@ function isValidBaseUrl(value: unknown): value is string {
   if (value.indexOf('?') !== -1 || value.indexOf('#') !== -1) {
     return false;
   }
+  // Userinfo (`@`) authority confusion and `\` authority tricks: WHATWG
+  // resolves the REAL host after the LAST `@`, so `http://192.168.1.1:8080@
+  // evil.com` would validate as "private" but send the Bearer session to a
+  // public/hostnamed target in plaintext. Base URLs never legitimately
+  // carry userinfo (final-review Critical; Greptile PR #77 P2).
+  if (value.indexOf('@') !== -1 || value.indexOf('\\') !== -1) {
+    return false;
+  }
   if (!BACKEND_URL_RE.test(value)) {
     return false;
   }

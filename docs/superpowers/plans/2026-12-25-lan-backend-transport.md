@@ -122,6 +122,14 @@ git commit -m "feat(client): allow plaintext http for RFC1918 private-LAN backen
 
 **Files:** — (только операционные шаги; отдельный отчёт владельцу)
 
+**CORS-предпосылка (final-review Important, ADR-032 Consequences):**
+`omp-server` сейчас не отдаёт CORS-заголовки и не обрабатывает `OPTIONS`
+preflight; xhr-запросы с `Content-Type: application/json` +
+`Authorization` префлайтятся. До живого E2E владелец выбирает:
+(a) CORS-суффикс на omp-server (backend-изменение — отдельный PR),
+(b) same-origin прокси/раздача, (c) верифицированное исключение webOS.
+Без одного из вариантов Step 3 упадёт на preflight ещё до валидации URL.
+
 - [ ] **Step 1: Поднять omp-server на PC (локальный бэкенд + Postgres, как в UAT от 2026-12-23).**
 - [ ] **Step 2: TV: hosted-запуск свежего dist; в поле «Адрес сервера» ввести `http://<PC-IP>:<порт>`; Сохранить; перезапуск app.**
 - [ ] **Step 3: CDP-проверка: логин (email → код из лога DEV_EMAIL_PROVIDER), sync push/pull, скриншоты; проверить LAN-URL принят (это и есть тестируемое изменение).**
