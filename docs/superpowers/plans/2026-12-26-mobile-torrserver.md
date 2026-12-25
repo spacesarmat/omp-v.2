@@ -88,9 +88,10 @@
 
 **Interfaces:**
 - Consumes: результат пробы `ProbeResult = { reachable: boolean }`, состояние движка `LocalEngineState = { enabled: boolean; healthy: boolean }`, `activeSource: TorrServerSource | undefined`.
-- Produces: `decideGate(input: { activeSource?: TorrServerSource; probe?: ProbeResult; localEngine: LocalEngineState }): 'home' | 'screen'` — `'home'` iff (`activeSource` задан И `probe.reachable`) ИЛИ (`localEngine.enabled && localEngine.healthy`); иначе `'screen'`. `probe === undefined` (проба не завершена) → `'screen'` для стартового решения (App делает фоновую пробу и пере-решает; спека §6).
+- Produces: `decideGate(input: { activeSource?: TorrServerSource; probe?: ProbeResult; localEngine: LocalEngineState }): 'home' | 'screen'` — `'home'` iff (`activeSource` задан И `probe.reachable`) ИЛИ (`localEngine.enabled && localEngine.healthy`); иначе `'screen'`. `probe === undefined` → `'screen'`.
+- Стартовое решение (едино для Task 4 и Task 16, спека §6): активный source задан → **сразу Home** (оптимистичный вход, проба не блокирует первый кадр); проба завершена → `decideGate` с результатом пробы: unreachable → показать экран TorrServer. Активного source нет → `decideGate` (engine healthy → Home, иначе экран).
 
-- [ ] **Step 1:** Тесты: active+ok→home; active+unreachable→screen; нет active, engine healthy→home; engine unhealthy→screen; probe undefined→screen; оба условия→home.
+- [ ] **Step 1:** Тесты: active+ok→home; active+unreachable→screen; нет active, engine healthy→home; engine unhealthy→screen; probe undefined→screen; оба условия→home; **стартовый сценарий** (active задан, probe undefined): Task 16 App использует оптимистичный вход по спеке §6, `decideGate` — только для пере-решения после пробы.
 - [ ] **Step 2-4:** FAIL → implement → PASS.
 - [ ] **Step 5:** Commit: `feat(mobile): torrserver screen gate logic`.
 
@@ -103,12 +104,13 @@
 **Interfaces:**
 - Consumes: эндпоинты как в `apps/client/src/auth/authClient.ts`: `POST /v1/auth/email/code`, `POST /v1/auth/email/verify` (fetch, JSON); коды ошибок `invalid_email|invalid_code|code_expired|rate_limited|NETWORK_ERROR|BAD_RESPONSE|HTTP`.
 - Produces:
-  - `const BACKEND_BASE_URL_KEY = 'omp.backend.baseUrl.v1'`, `const SESSION_KEY = 'omp.backend.session.v1'`
-  - `createBackendAuth(storage: StorageLike, fetchFn?: typeof fetch): BackendAuth`
-  - `BackendAuth`: `getBaseUrl(): string | null`, `setBaseUrl(url: string): Promise<void>`, `requestEmailCode(email: string): Promise<void>`, `verifyEmailCode(email: string, code: string): Promise<Session>` (`Session = { token: string; accountId?: string }`), `getSession(): Session | null`, `logout(): Promise<void>`.
+  - `const BACKEND_BASE_URL_KEY = 'omp.backend.baseUrl.v1'` (baseUrl — не секрет, StorageLike), `const SESSION_SECRET_REF = 'omp.backend.session'` (session token — **только SecretStore**, ADR-023 §4: mobile tokens в Keychain/Keystore)
+  - `createBackendAuth(storage: StorageLike, secrets: SecretStore, fetchFn?: typeof fetch): BackendAuth`
+  - `BackendAuth`: `getBaseUrl(): string | null`, `setBaseUrl(url: string): Promise<void>`, `requestEmailCode(email: string): Promise<void>`, `verifyEmailCode(email: string, code: string): Promise<Session>` (`Session = { token: string; accountId?: string }`; token кладётся в `secrets` под `SESSION_SECRET_REF`, не в `storage`), `init(): Promise<void>` (загружает session из SecretStore в память), `getSession(): Session | null` (синхронный доступ для provider token-геттера), `logout(): Promise<void>` (delete ref + память).
   - URL-нормализация: trim, без trailing slash; невалидный URL → reject `Error('invalid_url')`.
+  - В тестах — memory `SecretStore`; боевая Keystore-реализация — Task 8 (Dependency Control), wiring — Task 13.
 
-- [ ] **Step 1:** Тесты с fetch-mock: code→verify→session сохраняется; ошибка invalid_code типизирована; baseUrl persist; без baseUrl request rejects; logout чистит session.
+- [ ] **Step 1:** Тесты с fetch-mock: code→verify→session в SecretStore; **токен НЕ попадает в StorageLike** (проверка: fake storage пуст); ошибка invalid_code типизирована; baseUrl persist; без baseUrl request rejects; logout чистит ref.
 - [ ] **Step 2-4:** FAIL → implement → PASS.
 - [ ] **Step 5:** Commit: `feat(mobile): backend auth client (email login)`.
 
@@ -120,7 +122,7 @@
 
 **Interfaces:**
 - Consumes: `DiscoveryService`, `BackendInstancesProvider`, `HttpCandidateProber`, `TorrServerSourceStore` из `@omp/torrserver`; `BackendAuth.getSession()` (Task 5); `createTorrServerSourcePersistence`-образец из `apps/client/src/services/torrserverPersistence.ts` (AsyncStorage-версия); memory `SecretStore` (временно; Task 13 заменит).
-- Produces: `createMobileTorrServerDiscovery(deps: { auth: BackendAuth; storage: StorageLike; extraProviders?: DiscoveryProvider[] }): MobileDiscovery` c методами как client-версия: `refresh()`, `addManual(input)`, `remove(id)`, `select(id)`, `getActive()`, `probeAll(): Promise<Record<string, ProbeResult>>` (статусы для model), `store`, `service`. BackendInstancesProvider строится с `token: () => auth.getSession()?.token ?? null` (no-op без токена — контракт модуля).
+- Produces: `createMobileTorrServerDiscovery(deps: { auth: BackendAuth; storage: StorageLike; extraProviders?: DiscoveryProvider[] }): MobileDiscovery` c методами как client-версия: `refresh()`, `addManual(input)`, `remove(id)`, `select(id)`, `getActive()`, `probeAll(): Promise<Record<string, ProbeResult>>` (статусы для model), `store`, `service`. BackendInstancesProvider строится с `token: () => auth.getSession()?.token ?? null` (no-op без токена — контракт модуля); App вызывает `auth.init()` до wiring.
 
 - [ ] **Step 1:** Тесты (fake fetcher/transport): refresh собирает sources из backend-провайдера + manual; без токена провайдер пропускается (refresh не падает); select persist activeId; probeAll возвращает статусы по /echo-mock.
 - [ ] **Step 2-4:** FAIL → implement → PASS.
@@ -169,9 +171,9 @@
 **Interfaces:**
 - Produces: `createNsdProvider(): DiscoveryProvider` — browse `_torrserver._tcp`, emits `DiscoveredInstance` (`source: 'mdns'`, host из resolve, port/httpsPort/version/path из TXT) — формат как в `@omp/torrserver` candidates; permissions: `NEARBY_WIFI_DEVICES` (Android 13+) в `AndroidManifest.xml` + runtime-request helper.
 
-- [ ] **Step 1:** Kotlin-модуль: start/stop browse + resolve; TXT-парсинг (`version=`, `path=/`, `https=`) по事实 ADR-033.
+- [ ] **Step 1:** Kotlin-модуль: start/stop browse + resolve; TXT-парсинг (`version=`, `path=/`, `https=`) по фактам ADR-033.
 - [ ] **Step 2:** JS-обёртка + тесты (mock NativeModule: emitted instances маппятся в DiscoveredInstance; stop очищает).
-- [ ] **Step 3:** Runtime-permission flow (запрос NEARBY_WIFI_DEVICES; отказ → провайдер no-op, UI показывает提示).
+- [ ] **Step 3:** Runtime-permission flow (запрос NEARBY_WIFI_DEVICES; отказ → провайдер no-op, UI показывает подсказку).
 - [ ] **Step 4:** Device smoke S21: TorrServer MatriX с `EnableBonjour` в LAN обнаружен (сигнал: источник в списке).
 - [ ] **Step 5:** Commit: `feat(mobile): native mDNS discovery provider (NsdManager)`.
 
@@ -182,11 +184,14 @@
 - Test: `apps/mobile/src/platform/tlsFingerprint.test.ts`
 
 **Interfaces:**
-- Produces: `getPeerFingerprint(baseUrl: string): Promise<string | null>` (SHA-256 hex публичного ключа, null при plaintext/ошибке); UI-поток: `self_signed` → показать fingerprint → «Доверять» → `store` пишет `tlsFingerprint` (контракт `AddManualSourceInput.tlsFingerprint` / SecureTransport).
+- Produces:
+  - `getPeerFingerprint(baseUrl: string): Promise<string | null>` (SHA-256 hex публичного ключа, null при plaintext/ошибке).
+  - `createMobileHttpTransport(secrets: SecretStore, trust: FingerprintTrustStore): HttpTransport` — нативный HTTPS-транспорт для mobile: использует сохранённый `tlsFingerprint` источника (сверка с peer cert через TrustStore), **пропускает `Authorization`** (в отличие от client XHR, который его strips), возвращает `TlsInfo`. Без этого транспорт self-signed-вход не completes: UI-поток `self_signed` → показать fingerprint → «Доверять» → `store` пишет `tlsFingerprint` → **retry через этот transport**.
+- Wiring: transport подаётся в `HttpCandidateProber` и `SecureTransport` mobile-wiring (Task 6/13 вместо fetch-дефолта).
 
 - [ ] **Step 1 (Dependency Control):** кандидаты (ssl-pinning-библиотека с доступом к peer cert / нативный OkHttp-модуль); решение в заголовок файла.
-- [ ] **Step 2:** Тесты (mock): fingerprint возвращается; plaintext → null; ошибка → null.
-- [ ] **Step 3:** Device smoke S21: self-signed TorrServer → подтверждение → повторное подключение с cred без предупреждения.
+- [ ] **Step 2:** Тесты (mock): fingerprint возвращается; plaintext → null; ошибка → null; **transport: trusted fingerprint → запрос проходит с Authorization; mismatch → fail-closed без cred**.
+- [ ] **Step 3:** Device smoke S21: self-signed TorrServer → подтверждение → retry с cred проходит (тест retry-после-подтверждения).
 - [ ] **Step 4:** Commit: `feat(mobile): TLS fingerprint confirmation`.
 
 ### Task 11: UI — список источников + manual + refresh
@@ -224,10 +229,10 @@
 - Modify: `apps/mobile/src/ui/TorrServerScreen.tsx` (поток self_signed → fingerprint)
 - Modify: `apps/mobile/src/services/torrserverDiscovery.ts` (SecretStore → Task 8)
 
-**Interfaces:** Consumes: `createSecureSecretStore()` (Task 8), `getPeerFingerprint` (Task 10), `store` с creds API.
+**Interfaces:** Consumes: `createSecureSecretStore()` (Task 8), `getPeerFingerprint` + `createMobileHttpTransport` (Task 10), `store` с creds API.
 
 - [ ] **Step 1:** AuthModal: ввод user/password → store (secretRef); creds никогда в persistence (тест: fake persistence не видит пароль).
-- [ ] **Step 2:** self_signed: показать fingerprint, «Доверять» → запись `tlsFingerprint`, retry.
+- [ ] **Step 2:** self_signed: показать fingerprint, «Доверять» → запись `tlsFingerprint` → retry через `createMobileHttpTransport` (trusted fingerprint + Authorization).
 - [ ] **Step 3:** Device smoke S21: auth_required источник → ключ сохранён → playback-путь подключается.
 - [ ] **Step 4:** Commit: `feat(mobile): credentials + fingerprint confirmation flows`.
 
@@ -265,10 +270,11 @@
 
 **Interfaces:** Consumes: `decideGate` (Task 4), фоновая проба Task 6.
 
-- [ ] **Step 1:** App.tsx: стартовое решение — активный source задан → сразу Home + фоновая проба; проба unreachable → показать экран; engine healthy → Home; иначе экран.
-- [ ] **Step 2:** Кнопка handoff (ссылка не хардкодит версию: GitHub releases latest / F-Droid page).
-- [ ] **Step 3:** Тест гейт-поведения в App (extract decision в чистую функцию уже есть — Task 4; UI-тест не обязателен, device smoke — да).
-- [ ] **Step 4:** Commit: `feat(mobile): screen gate + TorrServe handoff`.
+- [ ] **Step 1:** App.tsx стартовое решение (едино с Task 4, спека §6): активный source задан → сразу Home (оптимистичный вход) + фоновая проба; проба завершена → `decideGate` (unreachable → показать экран TorrServer); engine healthy → Home; иначе экран.
+- [ ] **Step 2:** Возвратный путь (спека §6, обязательно): HomeScreen получает `onOpenTorrServer`-колбэк (кнопка/пункт в вкладке «Настройки» — builder выбирает точку входа), App рендерит экран TorrServer поверх Home; проверить после skipped-startup (device smoke: с reachable-источником пользователь может открыть экран и увидеть настройки).
+- [ ] **Step 3:** Кнопка handoff (ссылка не хардкодит версию: GitHub releases latest / F-Droid page).
+- [ ] **Step 4:** Тест гейт-поведения в App (extract decision в чистую функцию уже есть — Task 4; UI-тест не обязателен, device smoke — да).
+- [ ] **Step 5:** Commit: `feat(mobile): screen gate + TorrServe handoff`.
 
 ### Task 17: Финальная интеграция + проверки
 
