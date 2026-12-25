@@ -1015,6 +1015,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
           <button
             ref={saveRef}
             type="button"
+            class="omp-settings__button"
             disabled={saveBusy}
             onClick={saveBackendUrl}
           >
