@@ -50,7 +50,14 @@ func TestMDNSBrowseClosedChannelBeforeResultDoesNotPanic(t *testing.T) {
 	restore := browseFn
 	t.Cleanup(func() { browseFn = restore })
 
+	// Greptile PR #80: the browse goroutine inside mdnsBrowse reads browseFn
+	// when it is scheduled, which can happen AFTER the test returns and
+	// cleanup restores browseFn (data race + real zeroconf.Browse call). The
+	// fake signals that it has started (i.e. read browseFn) before blocking,
+	// and the test waits for that signal before cancelling.
+	started := make(chan struct{})
 	browseFn = func(ctx context.Context, service, domain string, entries chan<- *zeroconf.ServiceEntry, _ ...zeroconf.ClientOption) error {
+		close(started)
 		close(entries) // closed before any result is reported
 		<-ctx.Done()   // never returns on its own; cancellation ends it
 		return ctx.Err()
@@ -61,6 +68,7 @@ func TestMDNSBrowseClosedChannelBeforeResultDoesNotPanic(t *testing.T) {
 	go func() {
 		done <- mdnsBrowse(ctx, "_test._tcp", make(chan mdnsbridge.Entry, 4))
 	}()
+	<-started // browseFn has been read; cleanup's restore cannot race with it
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("mdnsBrowse err = %v, want context.Canceled", err)
