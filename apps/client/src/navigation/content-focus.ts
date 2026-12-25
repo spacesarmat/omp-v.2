@@ -49,12 +49,15 @@ export interface ContentFocusModel {
 
 // The catalog's focusable content buttons in DOM order. Exported for the
 // composition root (App) to inject; tests inject their own query.
+// Poster cards (omp-catalog__chip articles) are included: on TV the d-pad
+// must reach a poster (the owner's focus-scale expectation); Enter on a
+// chip is a no-op until the detail screen exists (Phase 3+).
 export function catalogContentButtons(): HTMLElement[] {
   const root = document.querySelector('.omp-catalog');
   if (root === null) {
     return [];
   }
-  const nodes = root.querySelectorAll('button');
+  const nodes = root.querySelectorAll<HTMLElement>('button, .omp-catalog__chip');
   const out: HTMLElement[] = [];
   for (let i = 0; i < nodes.length; i += 1) {
     const el = nodes[i];
