@@ -262,6 +262,31 @@ export function Shell(props: ShellProps) {
     props.adapter.input === 'd-pad' && !contentEngaged && !formFocusEngaged;
   const language: Language = props.settings.get().language;
 
+  // TV nav status footer (design B, owner-approved 2026-12-25): server
+  // URL, sync state and the short device id. Computed per render — the
+  // status is informative, not live-updating (sync errors surface in
+  // Settings); Chromium 53-safe string building (no template concat APIs
+  // beyond slice, which exists).
+  let navStatusLines: Array<string> | undefined;
+  if (props.platform === 'tv') {
+    navStatusLines = [];
+    const baseUrl = props.services.config.get().baseUrl;
+    if (baseUrl === '') {
+      navStatusLines.push(props.translate('settings.server.sameHost'));
+    } else {
+      navStatusLines.push('omp-server: ' + baseUrl);
+    }
+    const syncError = props.sync.getSyncError();
+    navStatusLines.push(
+      syncError === null
+        ? props.translate('nav.status.syncOk')
+        : props.translate('nav.status.syncError'),
+    );
+    navStatusLines.push(
+      props.translate('nav.status.device') + ': ' + props.services.deviceId.get().slice(0, 8),
+    );
+  }
+
   return (
     <div class="omp-shell">
       <NavBar
@@ -269,6 +294,8 @@ export function Shell(props: ShellProps) {
         focusIndex={focusIndex}
         showFocus={showFocus}
         translate={props.translate}
+        brand={props.platform === 'tv'}
+        statusLines={navStatusLines}
         onSelect={(id: RouteId) => {
           // Navigation gate (Greptile PR #69 finding): hold route changes
           // while the logout sync flow is active.

@@ -33,6 +33,12 @@ export interface NavBarProps {
   showFocus: boolean;
   translate: Translate;
   onSelect(route: RouteId): void;
+  // TV (design B, owner-approved 2026-12-25): the left nav column renders
+  // a brand header and a device/server status footer; hidden on other
+  // platforms (the block is display:none outside [data-omp-platform=tv]
+  // in tv.css). Undefined on mobile/desktop — no markup change there.
+  brand?: boolean;
+  statusLines?: Array<string>;
 }
 
 // Icon per route (owner decision 2026-12-11). The "Моё" item shows the
@@ -75,6 +81,11 @@ export function NavBar(props: NavBarProps) {
 
   return (
     <nav class="omp-nav" aria-label={props.translate('nav.label')}>
+      {props.brand ? (
+        <div class="omp-nav__brand" aria-hidden="true">
+          OMP <span class="omp-nav__brand-accent">▶</span>
+        </div>
+      ) : null}
       {ROUTE_IDS.map((id, index) => {
         const isActive = id === props.route;
         const isFocused = props.showFocus && index === props.focusIndex;
@@ -105,6 +116,15 @@ export function NavBar(props: NavBarProps) {
           </button>
         );
       })}
+      {props.statusLines !== undefined && props.statusLines.length > 0 ? (
+        <div class="omp-nav__status">
+          {props.statusLines.map((line, i) => (
+            <div class="omp-nav__status-line" key={i}>
+              {line}
+            </div>
+          ))}
+        </div>
+      ) : null}
     </nav>
   );
 }

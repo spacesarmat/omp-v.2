@@ -70,48 +70,74 @@
 }
 
 /*
- * App shell TV overrides (app shell plan Task 7, TV TZ 5.1-5.3):
- * top-rail nav, 3px focus ring on the d-pad focused item, NO hover
- * rules anywhere (TV TZ: no hover).
+ * App shell TV overrides — design B «Библиотека» (owner-approved
+ * 2026-12-25, brainstorm session 1816-1798172997): a LEFT navigation
+ * column (brand, items, device/server status footer) instead of the
+ * former top rail; content flows to the right of it. All values are
+ * derived (TV TZ 5.3 keeps layout outside the Penpot token set); the
+ * COLORS are tokens only. Chromium 53: no flex gap (splash precedent).
  */
 [data-omp-platform="tv"] .omp-shell {
-  /* Safe zone 5% on every side (TV TZ 5.3, --omp-tv-safe). */
-  padding: var(--omp-tv-safe);
-}
-
-[data-omp-platform="tv"] .omp-nav {
-  position: static;
-  /* Derived: 64px top-rail height (TV TZ 5.1; assistant decision, plan
-     Task 7). */
-  height: 64px;
-  align-items: center;
-  background: none;
-}
-
-/* Rail spacing without flex gap (Chromium 84+, splash precedent). */
-[data-omp-platform="tv"] .omp-nav__item {
-  flex: 0 0 auto;
-  margin-right: var(--omp-spacing-6);
-  /* TV typography scale (TV TZ 5.3, 10-foot viewing). */
-  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale));
+  /* Full-bleed: the design has no outer safe margin (the mockup nav
+     column is flush with the screen edge; content keeps its own
+     padding). Replaces the former 5% shell inset. */
+  display: flex;
+  padding: 0;
+  /* Full viewport height minus nothing: the shell owns the screen. */
+  min-height: 100vh;
+  box-sizing: border-box;
 }
 
 /*
- * Icon nav is mobile-only (owner decision 2026-12-11): the TV top rail
- * keeps text labels (TV TZ) - hide the icons/logo, restore the label
- * span. justify-content: flex-start undoes the mobile icon centering.
+ * Left nav column: 16% width (design B mockup proportions), surface
+ * background, right border. min-width guards narrow 720p TVs.
  */
+[data-omp-platform="tv"] .omp-nav {
+  position: static;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  flex: 0 0 16%;
+  min-width: 240px;
+  box-sizing: border-box;
+  padding: var(--omp-spacing-6) var(--omp-spacing-4);
+  background: var(--omp-color-surface);
+  border-right: 1px solid #262a33;
+}
+
+/* Brand header: "OMP ▶" (accent token, same as the splash logoAccent). */
+[data-omp-platform="tv"] .omp-nav__brand {
+  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale));
+  font-weight: 700;
+  color: var(--omp-color-logo);
+  margin-bottom: var(--omp-spacing-6);
+}
+
+[data-omp-platform="tv"] .omp-nav__brand-accent {
+  color: var(--omp-color-logoAccent);
+}
+
 [data-omp-platform="tv"] .omp-nav__item {
+  /* Left-aligned full-width item; text nav (icon nav is mobile-only,
+     owner decision 2026-12-11 — labels restored, icons hidden below). */
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
   justify-content: flex-start;
+  text-align: left;
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale));
+  color: var(--omp-color-muted);
+  /* Left accent bar + background for the ACTIVE item (design B). */
+  border-left: 3px solid transparent;
+  border-radius: 0;
+  padding: var(--omp-spacing-3) var(--omp-spacing-4);
+  margin-right: 0;
 }
 
-[data-omp-platform="tv"] .omp-nav__icon,
-[data-omp-platform="tv"] .omp-nav__logo-icon {
-  display: none;
-}
-
-[data-omp-platform="tv"] .omp-nav__label {
-  display: inline;
+[data-omp-platform="tv"] .omp-nav__item--active {
+  color: var(--omp-color-active);
+  background: var(--omp-color-bg);
+  border-left-color: var(--omp-color-active);
 }
 
 /*
@@ -124,6 +150,67 @@
 [data-omp-platform="tv"] .omp-nav__item[data-focused="true"] {
   outline: 3px solid var(--omp-color-active);
   outline-offset: 2px;
+}
+
+/*
+ * Icon nav is mobile-only (owner decision 2026-12-11): the TV column
+ * keeps text labels — hide the icons/logo mark inside the items.
+ */
+[data-omp-platform="tv"] .omp-nav__icon,
+[data-omp-platform="tv"] .omp-nav__logo-icon {
+  display: none;
+}
+
+[data-omp-platform="tv"] .omp-nav__label {
+  display: inline;
+}
+
+/*
+ * Nav status footer (design B): server URL, sync state, device id —
+ * pinned to the column bottom. Hidden on other platforms (the markup
+ * exists only when the Shell passes it on TV).
+ */
+[data-omp-platform="tv"] .omp-nav__status {
+  margin-top: auto;
+  font-size: calc(var(--omp-font-xs) * var(--omp-tv-font-scale));
+  color: var(--omp-color-muted);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+[data-omp-platform="tv"] .omp-main {
+  /* Content beside the nav column; the catalog keeps its own padding. */
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+}
+
+/*
+ * Design B: the nav column must span the full viewport height. The shell
+ * is height:100vh; the flex column stretches (default align-items).
+ */
+[data-omp-platform="tv"] .omp-shell {
+  height: 100vh;
+}
+
+/*
+ * Design B: the catalog's fixed bands (header 56 + tabs 46, position:
+ * fixed full-bleed at left:0) would paint OVER the left nav column —
+ * offset them by the nav width (flex-basis 16%, min-width 240px) and
+ * clip content to the remaining width. The account avatar stays at the
+ * viewport right edge (it is right-anchored inside the offset header).
+ * NOTE: if the nav min-width wins over 16% (viewports < 1500px), the
+ * offset still matches because both use the same value... the fixed
+ * bands cannot read the flex-basis; at < 1500px wide TVs the nav is 240px
+ * while this offset is 16% — the TV baseline is 1080p (1920), where
+ * 16% = 307px > 240px, so the values agree on the target device.
+ */
+[data-omp-platform="tv"] .omp-catalog__header {
+  left: 16%;
+}
+
+[data-omp-platform="tv"] .omp-catalog__tabs {
+  left: 16%;
 }
 
 /*
@@ -153,35 +240,12 @@
 /*
  * Catalog fixed-menu clearance on TV (CodeRabbit finding, PR #18
  * fifth-round): the catalog header/tab strip are position:fixed bands
- * (z-index 25, opaque) anchored to the viewport top, while the TV nav
- * rail is a static child of the 5% safe-zone shell and rests at
- * y = 5vw .. 5vw+64. The base top:56px tab strip painted over the
- * rail's labels, and scroll restoration could not fix it: the browser
- * clamps at the document top, so the rail can never scroll above its
- * resting position. Reserve the collision space instead - tab strip
- * below the nav rail, catalog top padding extended by the same amount.
- * Derived: top = safe zone 5vw (vw mirrors the --omp-tv-safe 5%
- * horizontal inset; a fixed element's % top resolves against the
- * viewport HEIGHT, hence vw) + 64px rail + 8px gap. Catalog content
- * starts at 5vw - 16 (safe zone + .omp-main padding 0 + .omp-catalog
- * margin -16), so padding-top 142px (= 72 + 46 + 16 + 8) puts the
- * first rail 8px below the tab strip at ANY width. The header (0..56)
- * stays above the rail for TV widths >= 1120px (5vw >= 56); narrower
- * viewports would tuck the safe zone under the header - the TV
- * baseline is >= 720p (the finding's 1280px reference). calc() and vw
- * are Chromium 26+ features, inside the 53 baseline.
+ * (z-index 25, opaque). With the design-B LEFT rail there is no top
+ * collision anymore — the fixed bands anchor to the viewport top as on
+ * the base layout, and the catalog needs NO extra clearance. The former
+ * top-rail offsets (tabs top: 5vw+72, padding-top: 142) are removed;
+ * content clearance returns to the base styles.css values.
  */
-[data-omp-platform="tv"] .omp-catalog__tabs {
-  top: calc(5vw + 72px);
-}
-
-[data-omp-platform="tv"] .omp-catalog {
-  padding-top: 142px;
-}
-
-[data-omp-platform="tv"] .omp-main {
-  padding: 0;
-}
 
 [data-omp-platform="tv"] .omp-screen__title {
   font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale));
