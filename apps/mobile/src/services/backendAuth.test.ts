@@ -1,0 +1,234 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  BACKEND_BASE_URL_KEY,
+  SESSION_SECRET_REF,
+  AuthError,
+  createBackendAuth,
+  type SecretStore,
+  type StorageLike,
+} from './backendAuth';
+
+// In-memory fakes (same pattern as networkBindings.test.ts): tests assert
+// real persisted state in the fakes, no mocks of the unit under test.
+function createMemoryStorage(): StorageLike & { dump(): Map<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+    dump: () => map,
+  };
+}
+
+function createMemorySecretStore(): SecretStore & { dump(): Map<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    get: async (ref: string) => map.get(ref) ?? null,
+    set: async (ref: string, value: string) => {
+      map.set(ref, value);
+    },
+    delete: async (ref: string) => {
+      map.delete(ref);
+    },
+    dump: () => map,
+  };
+}
+
+interface FetchCall {
+  url: string;
+  init?: RequestInit;
+}
+
+function jsonResponse(
+  status: number,
+  body: unknown,
+  headers?: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+}
+
+function createFetchSpy(
+  responses: Array<Response | (() => Promise<Response>)>,
+) {
+  const calls: FetchCall[] = [];
+  const fetchFn = async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init });
+    const res = responses.shift();
+    if (res === undefined) throw new Error('no scripted response left');
+    return typeof res === 'function' ? res() : res;
+  };
+  return { calls, fetchFn: fetchFn as unknown as typeof fetch };
+}
+
+describe('createBackendAuth', () => {
+  it('email code -> verify -> session lands in SecretStore, not StorageLike', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { calls, fetchFn } = createFetchSpy([
+      jsonResponse(202, {}),
+      jsonResponse(200, { token: 'tok-123', accountId: 'acc-1' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    await auth.requestEmailCode('user@example.com');
+    expect(calls[0]?.url).toBe('https://backend.example.com/v1/auth/email/code');
+    expect(calls[0]?.init?.method).toBe('POST');
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      email: 'user@example.com',
+    });
+
+    const session = await auth.verifyEmailCode('user@example.com', '123456');
+    expect(session).toEqual({ token: 'tok-123', accountId: 'acc-1' });
+    expect(calls[1]?.url).toBe('https://backend.example.com/v1/auth/email/verify');
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({
+      email: 'user@example.com',
+      code: '123456',
+    });
+
+    // Token ONLY in SecretStore under SESSION_SECRET_REF + in memory.
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-123');
+    expect(auth.getSession()).toEqual({ token: 'tok-123', accountId: 'acc-1' });
+
+    // Token NEVER in StorageLike: storage holds only the baseUrl key.
+    expect(storage.dump().size).toBe(1);
+    expect(storage.dump().get(BACKEND_BASE_URL_KEY)).toBe('https://backend.example.com');
+    for (const value of storage.dump().values()) {
+      expect(value).not.toContain('tok-123');
+    }
+  });
+
+  it('init() loads the session from SecretStore into memory; empty store -> null', async () => {
+    const storage = createMemoryStorage();
+
+    const empty = createBackendAuth(storage, createMemorySecretStore());
+    await empty.init();
+    expect(empty.getSession()).toBeNull();
+
+    const secrets = createMemorySecretStore();
+    await secrets.set(SESSION_SECRET_REF, 'tok-restored');
+    const auth = createBackendAuth(storage, secrets);
+    await auth.init();
+    expect(auth.getSession()).toEqual({ token: 'tok-restored' });
+  });
+
+  it('verify error bodies are typed AuthErrors (invalid_code, rate_limited)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(401, { error: 'invalid_code' }),
+      jsonResponse(429, { error: 'rate_limited' }, { 'retry-after': '30' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    const invalid = await auth
+      .verifyEmailCode('user@example.com', '000000')
+      .catch((error: unknown) => error);
+    expect(invalid).toBeInstanceOf(AuthError);
+    expect((invalid as AuthError).code).toBe('invalid_code');
+    expect((invalid as AuthError).status).toBe(401);
+
+    const limited = await auth
+      .verifyEmailCode('user@example.com', '111111')
+      .catch((error: unknown) => error);
+    expect(limited).toBeInstanceOf(AuthError);
+    expect((limited as AuthError).code).toBe('rate_limited');
+    expect((limited as AuthError).retryAfterSeconds).toBe(30);
+
+    // Failed verify never stores a session.
+    expect(secrets.dump().size).toBe(0);
+    expect(auth.getSession()).toBeNull();
+  });
+
+  it('persists baseUrl normalized (trim, no trailing slash)', async () => {
+    const storage = createMemoryStorage();
+    const auth = createBackendAuth(storage, createMemorySecretStore());
+    expect(auth.getBaseUrl()).toBeNull();
+
+    await auth.setBaseUrl('  https://backend.example.com/  ');
+    expect(auth.getBaseUrl()).toBe('https://backend.example.com');
+    expect(storage.dump().get(BACKEND_BASE_URL_KEY)).toBe('https://backend.example.com');
+  });
+
+  it('rejects invalid URLs with Error("invalid_url") and persists nothing', async () => {
+    const storage = createMemoryStorage();
+    const auth = createBackendAuth(storage, createMemorySecretStore());
+
+    for (const url of ['not a url', 'ftp://backend.example.com', '   ']) {
+      await expect(auth.setBaseUrl(url)).rejects.toThrow('invalid_url');
+    }
+    expect(storage.dump().size).toBe(0);
+    expect(auth.getBaseUrl()).toBeNull();
+  });
+
+  it('requests reject without a baseUrl', async () => {
+    const storage = createMemoryStorage();
+    const { fetchFn, calls } = createFetchSpy([jsonResponse(202, {})]);
+    const auth = createBackendAuth(storage, createMemorySecretStore(), fetchFn);
+
+    await expect(auth.requestEmailCode('user@example.com')).rejects.toThrow('no_base_url');
+    await expect(auth.verifyEmailCode('user@example.com', '123456')).rejects.toThrow(
+      'no_base_url',
+    );
+    expect(calls.length).toBe(0);
+  });
+
+  it('transport failures and malformed bodies map to NETWORK_ERROR / BAD_RESPONSE / HTTP', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      () => Promise.reject(new TypeError('fetch failed')),
+      jsonResponse(500, 'not json'),
+      jsonResponse(200, { token: '' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    const network = await auth
+      .requestEmailCode('user@example.com')
+      .catch((error: unknown) => error);
+    expect(network).toBeInstanceOf(AuthError);
+    expect((network as AuthError).code).toBe('NETWORK_ERROR');
+
+    const http = await auth
+      .verifyEmailCode('user@example.com', '123456')
+      .catch((error: unknown) => error);
+    expect(http).toBeInstanceOf(AuthError);
+    expect((http as AuthError).code).toBe('HTTP');
+    expect((http as AuthError).status).toBe(500);
+
+    const bad = await auth
+      .verifyEmailCode('user@example.com', '123456')
+      .catch((error: unknown) => error);
+    expect(bad).toBeInstanceOf(AuthError);
+    expect((bad as AuthError).code).toBe('BAD_RESPONSE');
+    expect(secrets.dump().size).toBe(0);
+  });
+
+  it('logout deletes the secret ref and clears memory', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(202, {}),
+      jsonResponse(200, { token: 'tok-123', accountId: 'acc-1' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+    await auth.requestEmailCode('user@example.com');
+    await auth.verifyEmailCode('user@example.com', '123456');
+    expect(auth.getSession()).not.toBeNull();
+
+    await auth.logout();
+
+    expect(auth.getSession()).toBeNull();
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
+    // baseUrl (non-secret) survives logout.
+    expect(auth.getBaseUrl()).toBe('https://backend.example.com');
+  });
+});
