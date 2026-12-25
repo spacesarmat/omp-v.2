@@ -141,9 +141,9 @@ func TestLoadConfig(t *testing.T) {
 		{
 			name: "TORRSERVER_MDNS enables the discovery bridge",
 			env: map[string]string{
-				"DATABASE_URL":       "postgres://omp:dummy@localhost:5432/omp",
-				"PAIRING_TOKEN_KEY":  validKey,
-				"TORRSERVER_MDNS":    "1",
+				"DATABASE_URL":      "postgres://omp:dummy@localhost:5432/omp",
+				"PAIRING_TOKEN_KEY": validKey,
+				"TORRSERVER_MDNS":   "1",
 			},
 			check: func(t *testing.T, cfg Config) {
 				t.Helper()
