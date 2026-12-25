@@ -247,6 +247,9 @@ importers:
       '@omp/torrent-engine-contracts':
         specifier: workspace:*
         version: link:../../contracts/torrent-engine
+      '@omp/torrserver':
+        specifier: workspace:*
+        version: link:../../modules/torrserver
       '@react-native-async-storage/async-storage':
         specifier: ^3.2.1
         version: 3.2.1(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)
