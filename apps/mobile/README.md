@@ -8,6 +8,7 @@ ajv против `@omp/event-contracts` на устройстве (S21); см. �
 
 Запуск из корня репозитория:
 
+- `pnpm --filter @omp/mobile test` — vitest (юнит-тесты, environment node, `src/**/*.test.ts`).
 - `pnpm --filter @omp/mobile typecheck` и `build` — `tsc --noEmit` (без Android SDK).
 - `pnpm --filter @omp/mobile start` — Metro dev server.
 - `pnpm --filter @omp/mobile android` / `ios` — запуск на устройстве/эмуляторе/симуляторе.
@@ -30,4 +31,4 @@ ajv против `@omp/event-contracts` на устройстве (S21); см. �
 
 - Android: portrait-only на телефонах (sw < 600dp, `screenOrientation="portrait"`, ADR-022 D3); на планшетах Android 16+ (sw ≥ 600dp) платформа разрешает rotation (targetSdk 36+), ландшафтные раскладки планшетов — отдельная будущая фаза (ADR-022, large-screen exception).
 - Сборка iOS требует macOS; в CI нет macOS-раннера — iOS-джоб отложена (аудит §9.3).
-- В Фазе 2 нет test-раннера: `build` = typecheck; jest — Фаза 3.
+- В Фазе 2 test-раннер не был; юнит-тесты на vitest добавлены Task 1 плана mobile TorrServer (`vitest.config.ts`, `src/**/*.test.ts`).
