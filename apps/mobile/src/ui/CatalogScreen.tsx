@@ -234,8 +234,13 @@ export function CatalogScreen() {
       // by the mount effect's boot closure.
       if (modeRef.current === 'people') {
         setPhase({ name: 'loading' });
+        // Greptile PR #79 (round 4): capture the generation at the START of
+        // the people request, not at boot entry - a mode switch during the
+        // client await bumps genRef, so the boot-captured generation would be
+        // stale and the phase would stay on 'loading' after loadPeople.
+        const peopleGen = genRef.current;
         const ok = await loadPeople(1);
-        if (gen !== genRef.current) {
+        if (peopleGen !== genRef.current) {
           return;
         }
         setPhase(ok ? { name: 'ready' } : { name: 'error' });

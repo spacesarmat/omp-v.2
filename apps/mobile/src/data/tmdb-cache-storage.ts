@@ -14,6 +14,8 @@
 // instead of overwriting them with its own stale snapshot; write-backs are
 // serialized through a promise chain so persisted order matches setItem
 // order (serializing writes alone would not fix the stale snapshots).
+// RETRY (Greptile PR #79): a failed read resets hydrationFailed so a later
+// loadTmdbCacheStorage() retries instead of caching-disabled until restart.
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { TMDB_CACHE_KEY } from '../../../client/src/tmdb/client';
 import type { StorageLike } from '../../../client/src/settings/settings';
@@ -24,7 +26,13 @@ let hydration: Promise<void> | null = null;
 let writeChain: Promise<void> = Promise.resolve();
 
 function hydrate(): Promise<void> {
-  if (hydration === null) {
+  // Greptile PR #79 (round 4): a failed read resets the flag so the NEXT
+  // caller retries the read instead of disabling persistent caching for the
+  // whole app session (reopening the catalog / retry recovers). While a read
+  // is in flight the shared promise is reused, so concurrent callers do not
+  // duplicate requests.
+  if (hydration === null || hydrationFailed) {
+    hydrationFailed = false;
     hydration = AsyncStorage.getItem(TMDB_CACHE_KEY)
       .then((blob) => {
         hydratedBlob = blob;

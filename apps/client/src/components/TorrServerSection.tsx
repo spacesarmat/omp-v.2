@@ -172,8 +172,15 @@ export function TorrServerSection(props: TorrServerSectionProps) {
             <button
               type="button"
               class="omp-settings__button omp-torrserver__select"
-              disabled={busy || row.sourceId === activeId}
+              // Greptile PR #79 (round 4): the ACTIVE row's Select stays in the
+              // focus list (enabled) so the d-pad ring and FormFocusModel's
+              // index do not shift onto Remove when the list changes; the
+              // click guard makes re-selecting the active source a no-op.
+              disabled={busy}
               onClick={() => {
+                if (row.sourceId === activeId) {
+                  return;
+                }
                 select(row.sourceId);
               }}
             >
