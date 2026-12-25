@@ -27,8 +27,12 @@
   --omp-tv-nav-w: 16%;
   --omp-tv-nav-min: 240px;
   /* App background (owner decision 2026-12-25): #0D1117. The ambient
-     gradient is built around this value. */
+     gradient is built around this value; --omp-color-bg is overridden
+     for the TV platform so every consumer of the token (inputs, active
+     nav item, empty states) matches the documented background. The
+     Penpot token itself stays #101115 for mobile/desktop. */
   --omp-tv-bg: #0d1117;
+  --omp-color-bg: var(--omp-tv-bg);
   /* Focus glow (derived): the ring is 3px active-green; the soft halo
      separates the focused card from neighbours on a dark wall. */
   --omp-tv-focus-glow: 0 0 0 7px rgba(58, 221, 131, 0.16);
@@ -266,8 +270,8 @@
     radial-gradient(1100px 620px at 28% -6%, rgba(245, 183, 0, 0.09), transparent 62%),
     radial-gradient(900px 700px at 12% 55%, rgba(58, 221, 131, 0.05), transparent 60%),
     radial-gradient(1400px 800px at 88% 118%, rgba(58, 221, 131, 0.06), transparent 65%),
-    linear-gradient(180deg, #131820 0%, var(--omp-tv-bg) 55%, #0a0d11 100%);
-  background-attachment: fixed;
+    linear-gradient(180deg, #131820 0%, var(--omp-tv-bg) 55%, var(--omp-tv-bg) 100%);
+  background-color: var(--omp-tv-bg);
 }
 
 /*
@@ -291,7 +295,7 @@
   height: 84px;
   padding: 0 40px;
   border-bottom: 1px solid #262a33;
-  background: linear-gradient(180deg, #131820 0%, var(--omp-tv-bg) 100%);
+  background: var(--omp-tv-bg);
 }
 
 [data-omp-platform="tv"] .omp-catalog__title {
@@ -337,7 +341,7 @@
   height: 64px;
   padding: 0 40px;
   border-bottom: 1px solid #262a33;
-  background: linear-gradient(180deg, var(--omp-tv-bg) 0%, #0b0e13 100%);
+  background: var(--omp-tv-bg);
 }
 
 /*
