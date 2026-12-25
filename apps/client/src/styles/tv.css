@@ -712,6 +712,49 @@
   font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.9);
 }
 
+/*
+ * QR login step (owner request 2026-12-25): the QR matrix on a LIGHT
+ * quiet zone (scanner rule, PR #75), the user code large, status text
+ * muted; the cancel button below. Secondary button styling inherited.
+ */
+[data-omp-platform="tv"] .omp-login__qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--omp-spacing-4);
+}
+
+[data-omp-platform="tv"] .omp-login__qr-matrix {
+  border-radius: var(--omp-radius-xl);
+}
+
+[data-omp-platform="tv"] .omp-login__qr-code {
+  margin: 0;
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 0.9);
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  color: var(--omp-color-text);
+}
+
+[data-omp-platform="tv"] .omp-login__qr-hint {
+  margin: 0;
+  max-width: 560px;
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.8);
+  line-height: 1.5;
+  color: var(--omp-color-muted);
+  text-align: center;
+}
+
+[data-omp-platform="tv"] .omp-login__qr-status {
+  margin: 0;
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.85);
+  color: var(--omp-color-muted);
+}
+
+[data-omp-platform="tv"] .omp-login__qr-status--error {
+  color: var(--omp-color-important);
+}
+
 [data-omp-platform="tv"] .omp-screen__body {
   font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.9);
   color: var(--omp-color-muted);

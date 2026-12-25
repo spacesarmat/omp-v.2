@@ -114,16 +114,18 @@ function handleKeyDown(
       return;
     }
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-      // Nav collapse (design B, owner request 2026-12-25): Left on the
-      // FIRST nav item folds the rail to icons / unfolds it back — the
-      // standard Smart-TV sidebar gesture. Only while the nav ring is the
-      // active scope (showFocus mirrors it) and the logout flow is not
+      // Nav collapse (design B, owner request 2026-12-25, refined after
+      // live feedback «не расширяется»): Left folds the rail to icons /
+      // unfolds it back. Gesture scope: (a) the FIRST nav item in any
+      // state, or (b) any nav item while the rail is ALREADY collapsed
+      // (icon-only cycling keeps Right; Left means «open»). Only while
+      // the nav ring is the active scope and the logout flow is not
       // holding input; the ref is read at event time (fresh state).
       if (
         event.key === 'ArrowLeft' &&
-        props.focus.current() === 0 &&
         navCollapse &&
         navCollapse.active &&
+        (props.focus.current() === 0 || navCollapse.collapsed) &&
         (logoutFlowActiveRef === undefined || !logoutFlowActiveRef.current)
       ) {
         event.preventDefault();

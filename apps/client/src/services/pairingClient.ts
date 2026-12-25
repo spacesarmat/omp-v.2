@@ -114,6 +114,16 @@ export class PairingRateLimitedError extends Error {
   }
 }
 
+/** Transport-level failure (network unavailable/timeout/abort): the poll
+ *  loop retries these a bounded number of times instead of ending the QR
+ *  login on the first blip (live finding 2026-12-25: the E2E server
+ *  restart killed the loop and left the TV on a dead QR). */
+export class PairingTransientError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
 function request(
   port: HttpPort,
   method: 'GET' | 'POST',
@@ -149,7 +159,10 @@ function request(
     })
     .then(null, (cause: unknown) => {
       void cause;
-      throw new Error('pairing: network unavailable');
+      // Tagged transient failure: the poll loop retries these (a server
+      // restart / Wi-Fi blip must not kill QR login — live finding
+      // 2026-12-25), while HTTP-status errors reject immediately.
+      throw new PairingTransientError('pairing: network unavailable');
     })
     .then((res) => {
       if (res.status >= 400) {
@@ -385,6 +398,12 @@ export function createPairingClient(deps: PairingClientDeps): PairingClient {
     pollLoop(pairingId, pollSecret, opts) {
       const deadline = deps.now() + opts.timeoutMs;
       let handle: unknown = undefined;
+      // Consecutive transient failures tolerated before giving up: a server
+      // restart / Wi-Fi blip must not kill the QR login for good (live
+      // finding 2026-12-25: the E2E server restart ended the loop and the
+      // TV sat on a dead QR). 429s back off via Retry-After and do NOT count.
+      const MAX_CONSECUTIVE_FAILURES = 5;
+      let consecutiveFailures = 0;
       return new Promise<PairingLoopOutcome>((resolve, reject) => {
         function settle(outcome: PairingLoopOutcome): void {
           if (handle !== undefined) {
@@ -417,6 +436,7 @@ export function createPairingClient(deps: PairingClientDeps): PairingClient {
           }
           pollFn(pairingId, pollSecret)
             .then((res) => {
+              consecutiveFailures = 0;
               if (res.status === 'approved') {
                 settle({
                   outcome: 'approved',
@@ -453,6 +473,16 @@ export function createPairingClient(deps: PairingClientDeps): PairingClient {
                 handle = schedule(function (): void {
                   round();
                 }, delayMs);
+                return;
+              }
+              // Transient failure: retry while the budget lasts.
+              if (pollError instanceof PairingTransientError) {
+                consecutiveFailures += 1;
+                if (consecutiveFailures > MAX_CONSECUTIVE_FAILURES) {
+                  reject(pollError);
+                  return;
+                }
+                scheduleNext();
                 return;
               }
               reject(pollError);
