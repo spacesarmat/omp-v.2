@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -111,8 +112,11 @@ func TestBridgeDedupesByHostPort(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("Instances() = %d entries, want 1 (dedupe by host:port)", len(got))
 	}
-	if got[0].InstanceName != "First" {
-		t.Errorf("kept instance %q, want the first announcement %q", got[0].InstanceName, "First")
+	// Greptile PR #79: a re-announcement refreshes announced metadata, so
+	// the LATEST announcement wins (in-place renames are picked up); the
+	// dedupe guarantee is one entry per host:port, not first-write-wins.
+	if got[0].InstanceName != "Second" {
+		t.Errorf("kept instance %q, want the latest announcement %q", got[0].InstanceName, "Second")
 	}
 }
 
@@ -308,4 +312,109 @@ func TestBridgeSweepsStaleEntryOnIngest(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("instances = %v, want only [New] (Old expired without re-announcement)", names)
+}
+
+// TestBridgeRefreshesAnnouncedMetadataOnReannounce (Greptile PR #79): a
+// re-announcement from the same host:port refreshes name/TXT metadata and,
+// once reprobeInterval passes, re-probes /echo - a failed first probe
+// recovers and in-place server updates are picked up.
+func TestBridgeRefreshesAnnouncedMetadataOnReannounce(t *testing.T) {
+	orig := reprobeInterval
+	reprobeInterval = 20 * time.Millisecond
+	t.Cleanup(func() { reprobeInterval = orig })
+
+	var probes int32
+	probe := func(_ context.Context, _, _ string) (string, bool) {
+		if atomic.AddInt32(&probes, 1) == 1 {
+			return "", false // first probe fails -> unverified
+		}
+		return "9.99", true // re-probe succeeds -> verified
+	}
+	browse := func(ctx context.Context, _ string, ch chan<- Entry) error {
+		select {
+		case ch <- Entry{InstanceName: "Old", Host: "192.168.1.77", Port: 8090,
+			Text: []string{"version=3.10"}}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		// Age past reprobeInterval so the re-announcement triggers a probe.
+		select {
+		case <-time.After(60 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case ch <- Entry{InstanceName: "New", Host: "192.168.1.77", Port: 8090,
+			Text: []string{"version=3.20", "path=/tv", "https=8443"}}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	b, _ := runBridge(t, browse, probe)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got := b.Instances()
+		if len(got) == 1 && got[0].InstanceName == "New" && got[0].Version == "3.20" &&
+			got[0].Path == "/tv" && got[0].HTTPSPort == "8443" && got[0].Status == StatusOK {
+			if atomic.LoadInt32(&probes) < 2 {
+				t.Errorf("probes = %d, want >= 2 (re-probe on re-announcement)", probes)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("instance not refreshed: %+v", b.Instances())
+}
+
+// TestBridgeEvictsStaleEntryOnRead (Greptile PR #79): entries expire on
+// read too - a stable LAN with only re-announcements must still drop
+// departed servers after entryTTL (eviction used to run only on insert).
+func TestBridgeEvictsStaleEntryOnRead(t *testing.T) {
+	orig := entryTTL
+	entryTTL = 40 * time.Millisecond
+	t.Cleanup(func() { entryTTL = orig })
+
+	b := NewBridge()
+	b.byKey["192.168.1.50:8090"] = &tableEntry{
+		inst:       Instance{Host: "192.168.1.50", Port: 8090, Status: StatusOK},
+		lastSeen:   time.Now(),
+		lastProbed: time.Now(),
+	}
+	if got := b.Instances(); len(got) != 1 {
+		t.Fatalf("Instances() = %d entries before TTL, want 1", len(got))
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := b.Instances(); len(got) != 0 {
+		t.Fatalf("Instances() = %d entries after TTL, want 0 (read-time sweep)", len(got))
+	}
+}
+
+// TestDefaultProberRejectsRedirect (Greptile PR #79): a 3xx from an
+// untrusted announcer must NOT be followed - ErrUseLastResponse surfaces
+// the redirect as a non-200 response, which fails the probe even when the
+// redirect target would answer with a plausible version token.
+func TestDefaultProberRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("3.20"))
+	}))
+	t.Cleanup(target.Close)
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	t.Cleanup(redirector.Close)
+
+	host, portStr, err := net.SplitHostPort(strings.TrimPrefix(redirector.URL, "http://"))
+	if err != nil {
+		t.Fatalf("split redirector address: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("parse redirector port: %v", err)
+	}
+	if _, ok := DefaultProber()(context.Background(), host, strconv.Itoa(port)); ok {
+		t.Error("probe followed a redirect to a plausible body, want rejection")
+	}
 }

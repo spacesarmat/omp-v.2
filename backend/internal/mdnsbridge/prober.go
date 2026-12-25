@@ -20,7 +20,17 @@ var echoVersionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+~-]{0,31}$
 // a 2s timeout; the body must be a short plausible version token.
 func DefaultProber() Prober {
 	return func(ctx context.Context, host, port string) (string, bool) {
-		client := &http.Client{Timeout: 2 * time.Second}
+		client := &http.Client{
+			Timeout: 2 * time.Second,
+			// Greptile PR #79: never follow redirects. The announcer is an
+			// untrusted LAN device; a 3xx to a loopback/protected URL would
+			// make the backend issue that GET before any body check.
+			// ErrUseLastResponse surfaces the redirect itself as a non-200,
+			// which fails the StatusCode check below.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 			"http://"+net.JoinHostPort(host, port)+"/echo", nil)
 		if err != nil {

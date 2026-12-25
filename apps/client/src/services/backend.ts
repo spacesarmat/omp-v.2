@@ -107,6 +107,18 @@ export function createBackendServices(
   }
 
   function performRegistration(): Promise<void> {
+    // QR-paired sessions carry a DEVICE token (ADR-031): POST
+    // /v1/devices/register is session-only and rejects device tokens
+    // with 403 (handler.go: "a device token must never re-register - not
+    // even its own"). The device row was created by approve, so there is
+    // nothing to register - resolve cleanly so the startup path proceeds
+    // to sync instead of blocking on registrationError (Greptile PR #79).
+    const current = session.get();
+    if (current !== null && current.tokenKind === 'device') {
+      registrationError = null;
+      notifyRegistration();
+      return Promise.resolve();
+    }
     registrationPendingFlag = true;
     return transport
       .registerDevice({

@@ -33,10 +33,15 @@ const restartBackoff = 500 * time.Millisecond
 const maxInstances = 256
 
 // entryTTL is how long an entry survives without a re-announcement; entries
-// older than this are swept on the next ingest. TorrServer re-announces
-// periodically, so a quiet entry is gone or dead. A var (not const) so tests
-// can shorten it.
+// older than this are swept on the next ingest or read. TorrServer
+// re-announces periodically, so a quiet entry is gone or dead. A var (not
+// const) so tests can shorten it.
 var entryTTL = 10 * time.Minute
+
+// reprobeInterval bounds how often a re-announcement triggers a fresh /echo
+// probe of an already-known instance (Greptile PR #79: metadata refresh and
+// reachability recheck must not fan out probes on every announcement).
+var reprobeInterval = entryTTL / 2
 
 // Entry is one mDNS announcement as seen by the bridge. The zeroconf adapter
 // translates zeroconf.ServiceEntry into this shape so the package itself has
@@ -76,10 +81,12 @@ const (
 )
 
 // tableEntry pairs an instance with its last announcement time, so stale
-// entries (no re-announcement within entryTTL) can be swept.
+// entries (no re-announcement within entryTTL) can be swept, and with the
+// last probe time so re-probes stay bounded (Greptile PR #79).
 type tableEntry struct {
-	inst     Instance
-	lastSeen time.Time
+	inst       Instance
+	lastSeen   time.Time
+	lastProbed time.Time
 }
 
 // Bridge collects mDNS announcements into a deduplicated instance table.
@@ -138,10 +145,16 @@ func (b *Bridge) Run(ctx context.Context, browse BrowseFunc, probe Prober) error
 	}
 }
 
-// ingest records one announcement: dedupe by (host, port) and refresh
+// ingest records one announcement: dedupe by (host, port), refresh
 // lastSeen on re-announcement, skip unusable hosts, parse the TXT fields,
-// sweep stale/overflow entries and probe /echo synchronously so the stored
-// status is final when Instances() can see the entry.
+// sweep stale/overflow entries and probe /echo so the stored status is
+// final when Instances() can see the entry.
+//
+// Re-announcements (Greptile PR #79) are not no-ops: they refresh the
+// announced metadata (instance name, TXT version/path/https - a server
+// updated in place keeps announcing the same host:port) and re-probe
+// /echo on a bounded schedule (reprobeInterval), so a failed first probe
+// recovers and stale status does not outlive the server.
 func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 	host := usableHost(e.Host)
 	if host == "" {
@@ -149,16 +162,39 @@ func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 	}
 	key := host + ":" + strconv.Itoa(e.Port)
 	now := time.Now()
+	reprobe := false
 	b.mu.Lock()
 	if existing, ok := b.byKey[key]; ok {
 		existing.lastSeen = now
+		fresh := parseEntry(e, host)
+		// Only overwrite fields the new announcement actually carries, so a
+		// TXT-less announcement cannot wipe a probe-discovered version.
+		if fresh.InstanceName != "" {
+			existing.inst.InstanceName = fresh.InstanceName
+		}
+		if fresh.Version != "" {
+			existing.inst.Version = fresh.Version
+		}
+		if fresh.HTTPSPort != "" {
+			existing.inst.HTTPSPort = fresh.HTTPSPort
+		}
+		if fresh.Path != "" {
+			existing.inst.Path = fresh.Path
+		}
+		reprobe = now.Sub(existing.lastProbed) > reprobeInterval
+		if reprobe {
+			existing.lastProbed = now
+		}
 		b.mu.Unlock()
-		return
+		if !reprobe {
+			return
+		}
+	} else {
+		inst := parseEntry(e, host)
+		b.byKey[key] = &tableEntry{inst: inst, lastSeen: now, lastProbed: now}
+		b.evictLocked(now)
+		b.mu.Unlock()
 	}
-	inst := parseEntry(e, host)
-	b.byKey[key] = &tableEntry{inst: inst, lastSeen: now}
-	b.evictLocked(now)
-	b.mu.Unlock()
 
 	version, ok := probe(ctx, host, strconv.Itoa(e.Port))
 	b.mu.Lock()
@@ -203,9 +239,13 @@ func (b *Bridge) evictLocked(now time.Time) {
 }
 
 // Instances returns a snapshot sorted by host, then port (deterministic
-// rendering order for clients).
+// rendering order for clients). It also sweeps stale/overflow entries
+// (Greptile PR #79): eviction previously ran only after an INSERT, so on a
+// stable LAN where every announcement is a re-announcement, nothing swept
+// and departed servers never expired. Reading is the natural sweep point.
 func (b *Bridge) Instances() []Instance {
 	b.mu.Lock()
+	b.evictLocked(time.Now())
 	out := make([]Instance, 0, len(b.byKey))
 	for _, entry := range b.byKey {
 		out = append(out, entry.inst)

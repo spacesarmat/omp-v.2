@@ -74,10 +74,16 @@ export function catalogContentButtons(): HTMLElement[] {
 // off-screen would be invisible. The fixed zones (catalog header/tabs)
 // and the mobile bottom nav are measured from the live DOM, so no layout
 // constants are duplicated here; on desktop/tv the nav is not a bottom
-// bar (desktop: side bar, tv: static), so only a small margin applies.
-// Chromium 53 baseline: querySelectorAll, getBoundingClientRect and
-// window.scrollBy all exist there.
+// bar (desktop: side bar, tv: column), so only a small margin applies.
+// Greptile PR #79: the scroll target must be the ACTUAL scroll container -
+// on TV the layout scrolls the .omp-main pane (overflow-y: auto), so
+// window.scrollBy() is a no-op and focus moves offscreen; poster rails
+// are horizontal strips (.omp-catalog__rail-scroll), so the focused item
+// is also scrolled horizontally inside its nearest overflow-x container.
+// Chromium 53 baseline: querySelectorAll, getBoundingClientRect,
+// getComputedStyle and Element/window scrollBy (positional form) exist there.
 export function scrollContentButtonIntoView(el: HTMLElement): void {
+  const platform = document.documentElement.getAttribute('data-omp-platform');
   let top = 0;
   const zones = document.querySelectorAll(
     '.omp-catalog__header, .omp-catalog__tabs',
@@ -93,23 +99,64 @@ export function scrollContentButtonIntoView(el: HTMLElement): void {
   }
   top += 8;
   let bottom = 8;
-  if (
-    document.documentElement.getAttribute('data-omp-platform') === 'mobile'
-  ) {
+  if (platform === 'mobile') {
     const nav = document.querySelector('.omp-nav');
     if (nav !== null) {
       bottom = nav.getBoundingClientRect().height + 8;
     }
   }
   const rect = el.getBoundingClientRect();
+
+  // Vertical: scroll the pane that actually scrolls. TV scrolls .omp-main;
+  // mobile/desktop scroll the window (document).
+  const pane = platform === 'tv' ? document.querySelector('.omp-main') : null;
   let delta = 0;
-  if (rect.top < top) {
-    delta = rect.top - top;
-  } else if (rect.bottom > window.innerHeight - bottom) {
-    delta = rect.bottom - (window.innerHeight - bottom);
+  if (pane !== null) {
+    const paneRect = pane.getBoundingClientRect();
+    const vTop = Math.max(paneRect.top, top);
+    const vBottom = Math.min(paneRect.bottom, window.innerHeight) - bottom;
+    if (rect.top < vTop) {
+      delta = rect.top - vTop;
+    } else if (rect.bottom > vBottom) {
+      delta = rect.bottom - vBottom;
+    }
+  } else {
+    if (rect.top < top) {
+      delta = rect.top - top;
+    } else if (rect.bottom > window.innerHeight - bottom) {
+      delta = rect.bottom - (window.innerHeight - bottom);
+    }
   }
   if (delta !== 0) {
-    window.scrollBy(0, delta);
+    if (pane !== null) {
+      pane.scrollBy(0, delta);
+    } else {
+      window.scrollBy(0, delta);
+    }
+  }
+
+  // Horizontal: reveal the item inside its nearest overflow-x strip
+  // (rail posters scroll horizontally; Greptile PR #79).
+  let strip: HTMLElement | null = el.parentElement;
+  while (strip !== null) {
+    const overflowX = window.getComputedStyle(strip).overflowX;
+    if (overflowX === 'auto' || overflowX === 'scroll') {
+      break;
+    }
+    strip = strip.parentElement;
+  }
+  if (strip !== null) {
+    const stripRect = strip.getBoundingClientRect();
+    const itemRect = el.getBoundingClientRect();
+    let hdelta = 0;
+    if (itemRect.left < stripRect.left + 8) {
+      hdelta = itemRect.left - (stripRect.left + 8);
+    } else if (itemRect.right > stripRect.right - 8) {
+      hdelta = itemRect.right - (stripRect.right - 8);
+    }
+    if (hdelta !== 0) {
+      strip.scrollBy(hdelta, 0);
+    }
   }
 }
 

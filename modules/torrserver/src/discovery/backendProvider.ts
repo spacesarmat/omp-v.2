@@ -40,10 +40,38 @@ export interface BackendInstancesOptions {
   /** Current bearer (session or device token); null/undefined skips the fetch. */
   token: () => string | null | undefined;
   fetcher?: InstancesFetcher;
+  /**
+   * Hard deadline for the endpoint fetch AND the response-body wait
+   * (Greptile PR #79): a stalled backend must not block refresh(), which
+   * would leave TorrServerSection busy and disable Add/Remove/Refresh.
+   * Mirrors the probe deadline pattern (discovery/probe.ts); default 3000 ms.
+   */
+  timeoutMs?: number;
   logger?: Logger;
 }
 
 const SCOPE = 'torrserver.discovery.backend';
+
+export const DEFAULT_BACKEND_TIMEOUT_MS = 3000;
+
+/** Races `work` against a deadline; the timer is always cleared. */
+async function withDeadline<T>(work: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(message));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 /**
  * Abort handle for the in-flight endpoint fetch. The platform abort-
@@ -72,12 +100,14 @@ export class BackendInstancesProvider implements DiscoveryProvider {
   readonly #baseUrl: string;
   readonly #token: () => string | null | undefined;
   readonly #fetcher: InstancesFetcher;
+  readonly #timeoutMs: number;
   readonly #logger: Logger;
   #controller: ProviderAbortController | null = null;
 
   constructor(options: BackendInstancesOptions) {
     this.#baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.#token = options.token;
+    this.#timeoutMs = options.timeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS;
     this.#fetcher =
       options.fetcher ??
       ((url, init) =>
@@ -109,17 +139,27 @@ export class BackendInstancesProvider implements DiscoveryProvider {
     this.#controller = createProviderAbortController();
     const controller = this.#controller;
     try {
-      const res = await this.#fetcher(`${this.#baseUrl}/v1/torrserver/instances`, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: controller.signal,
-      });
+      // Both the fetch and the body wait are deadline-bounded so an
+      // unavailable backend cannot stall refresh() (Greptile PR #79).
+      const res = await withDeadline(
+        this.#fetcher(`${this.#baseUrl}/v1/torrserver/instances`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        }),
+        this.#timeoutMs,
+        'backend instances fetch timed out',
+      );
       if (!res.ok) {
         this.#logger.warn(SCOPE, 'backend instances: endpoint unavailable', {
           status: res.status,
         });
         return;
       }
-      const body = (await res.json()) as InstancesResponse;
+      const body = (await withDeadline(
+        res.json(),
+        this.#timeoutMs,
+        'backend instances body timed out',
+      )) as InstancesResponse;
       for (const item of body.instances ?? []) {
         const candidate = toCandidate(item);
         if (candidate) onFound(candidate);

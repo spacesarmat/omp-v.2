@@ -202,4 +202,41 @@ describe('BackendInstancesProvider', () => {
     expect(calls[0]?.init?.signal).toBeUndefined();
     expect(calls[0]?.url).toBe('http://backend:8080/v1/torrserver/instances');
   });
+
+  it('deadlines the endpoint fetch (Greptile PR #79)', async () => {
+    // A stalled backend response must not block refresh() forever: the
+    // fetch race times out, start() resolves silently with no candidates.
+    const fetcher: InstancesFetcher = () => new Promise(() => {});
+    const provider = new BackendInstancesProvider({
+      baseUrl: 'http://backend:8080',
+      token: () => 'tok',
+      fetcher,
+      timeoutMs: 20,
+    });
+
+    const found = await collect(provider);
+
+    expect(found).toHaveLength(0);
+  });
+
+  it('deadlines the response-body wait (Greptile PR #79)', async () => {
+    // The fetch resolves but the body never arrives: the json() race times
+    // out, start() resolves silently.
+    const fetcher: InstancesFetcher = () =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {}),
+      });
+    const provider = new BackendInstancesProvider({
+      baseUrl: 'http://backend:8080',
+      token: () => 'tok',
+      fetcher,
+      timeoutMs: 20,
+    });
+
+    const found = await collect(provider);
+
+    expect(found).toHaveLength(0);
+  });
 });

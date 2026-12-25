@@ -119,9 +119,24 @@ export function CatalogScreen() {
   const [people, setPeople] = useState<PersonCard[]>([]);
   const [peoplePage, setPeoplePage] = useState(0);
   const [peopleHasMore, setPeopleHasMore] = useState(false);
+  // Initial people load state (Greptile PR #79): the first page has no
+  // FlatList footer yet, so its loading/error need dedicated flags and a
+  // visible retry - previously a failed first load showed only «Пока нет
+  // данных» with no way to retry.
+  const [peopleLoading, setPeopleLoading] = useState(false);
+  const [peopleError, setPeopleError] = useState(false);
+  // Genre list is per-kind (TMDB movie and TV genre ids differ); the ref
+  // tracks which kind `genres` was fetched for so a kind switch refetches.
+  const genresKindRef = useRef<MediaKind | null>(null);
   const clientRef = useRef<TmdbClient | null>(null);
   const seenRef = useRef<Set<string>>(new Set());
   const seenPeopleRef = useRef<Set<string>>(new Set());
+  // Feed generation counter (Greptile PR #79): every feed change
+  // (mode/sort/genre/decade/retry/boot) bumps it; async loads capture it
+  // at start and discard late results, errors and pagination responses
+  // once a newer feed began, so a pending films response can never
+  // append into the series feed or overwrite its page state.
+  const genRef = useRef(0);
 
   // Layout metrics per grid mode (owner grid task 2026-12-25).
   const columns = gridMode === 'cols2' ? 2 : gridMode === 'cols3' ? 3 : 1;
@@ -164,6 +179,8 @@ export function CatalogScreen() {
     if (client === null) {
       return;
     }
+    // This call opens a new feed generation: everything older is stale.
+    const gen = (genRef.current += 1);
     setPhase({ name: 'loading' });
     seenRef.current = new Set();
     setChips([]);
@@ -175,12 +192,18 @@ export function CatalogScreen() {
         kind === 'trending'
           ? await fetchTrendingPage(client, 1)
           : await fetchDiscoverPage(client, kind, sort, genreId, 1, decadeId);
+      if (gen !== genRef.current) {
+        return;
+      }
       appendChips(first.chips);
       setPage(1);
       setHasMore(first.hasMore);
       setPhase(first.chips.length === 0 ? { name: 'empty' } : { name: 'ready' });
     } catch (error) {
       void error;
+      if (gen !== genRef.current) {
+        return;
+      }
       setPhase({ name: 'error' });
     }
   }
@@ -189,26 +212,54 @@ export function CatalogScreen() {
     try {
       const client = await createMobileTmdbClient(apiKey);
       clientRef.current = client;
-      await loadFeed('trending');
+      // Mode-aware (Greptile PR #79): boot/retry reload the SELECTED feed
+      // with the current sort/filters, not a hardcoded trending reset.
+      if (mode === 'people') {
+        setPhase({ name: 'loading' });
+        const ok = await loadPeople(1);
+        setPhase(ok ? { name: 'ready' } : { name: 'error' });
+      } else {
+        const feed = mode === 'trending' ? 'trending' : kindForMode(mode);
+        if (feed !== null) {
+          await loadFeed(feed);
+        }
+      }
     } catch (error) {
       void error;
       setPhase({ name: 'error' });
     }
   }
 
-  async function loadPeople(pageToLoad: number) {
+  async function loadPeople(pageToLoad: number): Promise<boolean> {
     const client = clientRef.current;
     if (client === null) {
-      return;
+      return false;
     }
+    // Generation guard (Greptile PR #79): a mode switch bumps genRef, so a
+    // late people response must not append into the new feed's state.
+    const gen = genRef.current;
     try {
       const res = await fetchPeoplePage(client, pageToLoad);
+      if (gen !== genRef.current) {
+        return false;
+      }
       appendPeople(res.cards);
       setPeoplePage(pageToLoad);
       setPeopleHasMore(res.hasMore);
+      return true;
     } catch (error) {
       void error;
-      setMoreError(true);
+      if (gen !== genRef.current) {
+        return false;
+      }
+      // First page failure with nothing rendered yet -> dedicated people
+      // error state with a visible retry (no footer exists without rows).
+      if (pageToLoad === 1 && people.length === 0) {
+        setPeopleError(true);
+      } else {
+        setMoreError(true);
+      }
+      return false;
     }
   }
 
@@ -216,6 +267,11 @@ export function CatalogScreen() {
     if (loadingMore) {
       return;
     }
+    // Generation guard (Greptile PR #79): capture the feed generation this
+    // pagination belongs to; once a newer feed began (mode/sort/genre/
+    // decade change, retry), drop the late response instead of appending
+    // stale pages into it.
+    const gen = genRef.current;
     if (mode === 'people') {
       if (!peopleHasMore) {
         return;
@@ -248,11 +304,17 @@ export function CatalogScreen() {
               next,
               decade,
             );
+      if (gen !== genRef.current) {
+        return;
+      }
       appendChips(res.chips);
       setPage(next);
       setHasMore(res.hasMore);
     } catch (error) {
       void error;
+      if (gen !== genRef.current) {
+        return;
+      }
       setMoreError(true);
     } finally {
       setLoadingMore(false);
@@ -265,16 +327,30 @@ export function CatalogScreen() {
     }
     setMode(id);
     setMoreError(false);
+    setPeopleError(false);
+    const kind = kindForMode(id);
     if (id === 'trending') {
       void loadFeed('trending');
       return;
     }
-    const kind = kindForMode(id);
     if (kind !== null) {
-      void loadFeed(kind);
+      // Greptile PR #79: genre ids are per-kind (TMDB movie and TV lists
+      // differ), so switching films<->series must drop the stale selection
+      // BEFORE loadFeed reads it (its default genreId would carry the old
+      // kind's id into the new feed) and let the panel refetch for the
+      // new kind (genresKindRef gate in onFilterToggle).
+      if (genresKindRef.current !== null && genresKindRef.current !== kind) {
+        setSelectedGenre(null);
+        setGenres([]);
+        genresKindRef.current = null;
+      }
+      void loadFeed(kind, sortId, genresKindRef.current === kind ? selectedGenre : null, decade);
     } else if (people.length === 0) {
       if (clientRef.current !== null) {
-        void loadPeople(1);
+        // Initial people load: dedicated loading state (no rows -> no
+        // FlatList footer yet), with a visible error+retry on failure.
+        setPeopleLoading(true);
+        void loadPeople(1).finally(() => setPeopleLoading(false));
       } else {
         // People need the same key; without one show the key form.
         setPhase({ name: 'noKey' });
@@ -303,10 +379,17 @@ export function CatalogScreen() {
     const next = !filterOpen;
     setFilterOpen(next);
     const kind = kindForMode(mode);
-    if (next && kind !== null && genres.length === 0 && clientRef.current !== null) {
+    // Greptile PR #79: fetch per kind - after a films<->series switch the
+    // cached list belongs to the other kind (genresKindRef was reset in
+    // onModePress), so it must be refetched for the current kind.
+    if (next && kind !== null && genresKindRef.current !== kind && clientRef.current !== null) {
+      genresKindRef.current = kind;
       void fetchGenres(clientRef.current, kind)
         .then(setGenres)
-        .catch(() => undefined);
+        .catch(() => {
+          // Reset the marker so the next open retries the fetch.
+          genresKindRef.current = null;
+        });
     }
   }
 
@@ -428,6 +511,32 @@ export function CatalogScreen() {
         </View>
       )
     ) : undefined;
+
+  // Skeleton placeholder while a feed loads (shared by the phase-level
+  // loading and the initial people load, Greptile PR #79).
+  const skeleton = (
+    <View style={styles.skeletonWrap}>
+      {Array.from({ length: 6 }).map((_, i) => (
+        <View key={i} style={{ width: cardWidth === 0 ? WINDOW_WIDTH - 32 : cardWidth }}>
+          <View
+            style={{
+              height: posterHeight === 0 ? 165 : posterHeight,
+              borderRadius: radius.md,
+              backgroundColor: colors.surface,
+            }}
+          />
+          <View style={styles.skeletonLine} />
+          <View style={[styles.skeletonLine, styles.skeletonLineShort]} />
+        </View>
+      ))}
+    </View>
+  );
+
+  function retryPeople() {
+    setPeopleError(false);
+    setPeopleLoading(true);
+    void loadPeople(1).finally(() => setPeopleLoading(false));
+  }
 
   function posterBlock(
     url: string | null,
@@ -649,22 +758,24 @@ export function CatalogScreen() {
             padHorizontal={24}
             onPress={() => void retry()}
           />
+          {/* Greptile PR #79: retry alone cannot recover from a rejected
+              key - offer the key form so the user can fix the credential. */}
+          <OmpButton
+            label="Изменить ключ"
+            padHorizontal={24}
+            onPress={() => setPhase({ name: 'noKey' })}
+          />
         </View>
       ) : phase.name === 'loading' ? (
-        <View style={styles.skeletonWrap}>
-          {Array.from({ length: 6 }).map((_, i) => (
-            <View key={i} style={{ width: cardWidth === 0 ? WINDOW_WIDTH - 32 : cardWidth }}>
-              <View
-                style={{
-                  height: posterHeight === 0 ? 165 : posterHeight,
-                  borderRadius: radius.md,
-                  backgroundColor: colors.surface,
-                }}
-              />
-              <View style={styles.skeletonLine} />
-              <View style={[styles.skeletonLine, styles.skeletonLineShort]} />
-            </View>
-          ))}
+        skeleton
+      ) : mode === 'people' && peopleLoading ? (
+        // Initial people load: skeleton instead of an empty grid (no rows
+        // yet means no FlatList footer either).
+        skeleton
+      ) : mode === 'people' && peopleError ? (
+        <View style={styles.centerBlock}>
+          <Text style={styles.noKeyHint}>Не удалось загрузить людей</Text>
+          <OmpButton label="Повторить" padHorizontal={24} onPress={retryPeople} />
         </View>
       ) : visibleItems.length === 0 ? (
         <View style={styles.centerBlock}>

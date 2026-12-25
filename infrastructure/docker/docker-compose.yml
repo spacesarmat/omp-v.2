@@ -24,7 +24,11 @@ services:
       context: ../../backend
       dockerfile: Dockerfile
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-omp}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-omp}?sslmode=disable
+      # Greptile PR #79: the embedded form breaks when POSTGRES_PASSWORD
+      # contains URL delimiters (#, /, ?, @), so an operator-supplied,
+      # URL-encoded DATABASE_URL overrides the embedded form. See
+      # .env.example.
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-omp}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-omp}?sslmode=disable}
       ADDR: ":8080"
       PAIRING_TOKEN_KEY: ${PAIRING_TOKEN_KEY:?set PAIRING_TOKEN_KEY (64 hex) in .env}
       # Dev email provider: no production email path is wired yet. The dev

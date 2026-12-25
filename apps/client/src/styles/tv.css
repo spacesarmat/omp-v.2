@@ -13,7 +13,12 @@
  * no backdrop-filter, no :focus-visible (d-pad focus is data-driven).
  */
 
-:root {
+/* TV-only custom properties. Scoped to the TV platform attribute (not
+   bare :root - Greptile PR #79): tv.css loads on EVERY platform, and the
+   background override below (--omp-color-bg) would repaint mobile/desktop
+   otherwise. The attribute lives on <html>, so the variables still cascade
+   to every TV descendant exactly as before. */
+[data-omp-platform="tv"] {
   /* TV typography scale (splash TZ section 2 matrix, TV row:
      "типографика TV-масштаба (--omp-tv-font-scale)"; TV TZ 5.3).
      1.75x for 10-foot viewing (assistant decision; owner may adjust). */
@@ -129,6 +134,11 @@
   align-items: stretch;
   flex: 0 0 var(--omp-tv-nav-w);
   min-width: var(--omp-tv-nav-min);
+  /* Greptile PR #79: styles.css pins .omp-nav to the mobile 56px bottom
+     bar height; without this override the column keeps 56px instead of
+     stretching to the viewport (background/border stopped after 56px and
+     the status footer could not sit at the bottom). */
+  height: auto;
   box-sizing: border-box;
   padding: 28px 20px 24px;
   background: linear-gradient(180deg, #1b1f28 0%, #15171e 60%, #12141a 100%);
@@ -277,13 +287,15 @@
 
 /*
  * Design B: the catalog's fixed bands (header + tabs, position: fixed
- * full-bleed at left:0) would paint OVER the left nav column — offset
- * them by the nav width. The fixed bands cannot read the flex-basis;
- * on the 1080p TV baseline 16% = 307px > min-width 240px, so the
- * offset agrees with the actual column width.
+ * full-bleed at left:0) would paint OVER the left nav column - offset
+ * them by the nav width. Greptile PR #79: the nav column is
+ * max(16%, 240px), so a bare 16% offset overlaps it below 1500px (16% of
+ * 1280 = 204.8px < 240px). Base offset is the 240px floor - the column
+ * can never be narrower - and the 1080p-baseline 16% kicks in via media
+ * query where 16% >= 240px. No CSS max()/clamp(): Chromium 53 baseline.
  */
 [data-omp-platform="tv"] .omp-catalog__header {
-  left: var(--omp-tv-nav-w);
+  left: var(--omp-tv-nav-min);
   /* Production: taller band with a hairline bottom edge (backdrop-filter
      is outside the Chromium 53 baseline, so separation is a border). */
   box-sizing: border-box;
@@ -331,12 +343,21 @@
 }
 
 [data-omp-platform="tv"] .omp-catalog__tabs {
-  left: var(--omp-tv-nav-w);
+  left: var(--omp-tv-nav-min);
   top: 84px;
   height: 64px;
   padding: 0 40px;
   border-bottom: 1px solid #262a33;
   background: var(--omp-tv-bg);
+}
+
+/* 16% offset once it is >= the 240px floor (viewport >= 1500px), so the
+   bands clear the column exactly at every width (Greptile PR #79). */
+@media (min-width: 1500px) {
+  [data-omp-platform="tv"] .omp-catalog__header,
+  [data-omp-platform="tv"] .omp-catalog__tabs {
+    left: var(--omp-tv-nav-w);
+  }
 }
 
 /*
@@ -903,25 +924,25 @@
  * The data-omp-nav attribute lives on .omp-shell itself.
  * ============================================================================
  */
-.omp-shell[data-omp-nav='collapsed'] .omp-nav {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav {
   flex: 0 0 84px;
   min-width: 84px;
   padding: 28px 12px 24px;
   align-items: center;
 }
 
-.omp-shell[data-omp-nav='collapsed'] .omp-nav__brand {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__brand {
   justify-content: center;
   gap: 0;
 }
 
 /* Collapsed: the wordmark hides, the logo mark alone identifies the app. */
-.omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-name,
-.omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-accent {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-name,
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-accent {
   display: none;
 }
 
-.omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-logo {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-logo {
   width: 30px;
   height: 30px;
 }
@@ -931,23 +952,23 @@
    (omp-nav__logo-icon) is a normal icon here — without this it renders
    as an EMPTY tile in the collapsed rail. Icons bumped to 26px for
    icon-only readability (base 24px is mobile-bar sized). */
-.omp-shell[data-omp-nav='collapsed'] .omp-nav__icon {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__icon {
   display: inline-flex;
   width: 26px;
   height: 26px;
 }
 
-.omp-shell[data-omp-nav='collapsed'] .omp-nav__logo-icon {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__logo-icon {
   display: inline-flex;
   width: 26px;
   height: 26px;
 }
 
-.omp-shell[data-omp-nav='collapsed'] .omp-nav__label {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__label {
   display: none;
 }
 
-.omp-shell[data-omp-nav='collapsed'] .omp-nav__item {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__item {
   /* ONE shape for every nav button (owner: «у кнопок в меню нет общего
      стиля»): 48x48 rounded icon tile; active/inactive differ ONLY in
      color/background (same geometry). */
@@ -962,12 +983,12 @@
 }
 
 /* Collapsed: the status footer hides entirely (no room for text). */
-.omp-shell[data-omp-nav='collapsed'] .omp-nav__status {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__status {
   display: none;
 }
 
 /* Fixed catalog bands follow the collapsed offset (84px). */
-.omp-shell[data-omp-nav='collapsed'] .omp-catalog__header,
-.omp-shell[data-omp-nav='collapsed'] .omp-catalog__tabs {
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-catalog__header,
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-catalog__tabs {
   left: 84px;
 }

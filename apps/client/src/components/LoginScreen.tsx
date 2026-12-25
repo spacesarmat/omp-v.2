@@ -215,12 +215,15 @@ export function LoginScreen(props: LoginScreenProps) {
             }
             if (loop.outcome === 'approved') {
               // The device token acts as the TV session (ADR-031
-              // authority): userdata + sync run under it. The device row
-              // was created by approve; registration of the LOCAL device
-              // id happens through the shell's startup path.
+              // authority): userdata + sync run under it. tokenKind marks
+              // it so the startup path skips session-only registration
+              // (POST /v1/devices/register rejects device tokens with 403
+              // - Greptile PR #79); the device row itself was created by
+              // approve, so nothing else is owed.
               props.services.session.set({
                 token: loop.token,
                 accountId: loop.accountId,
+                tokenKind: 'device',
               });
               props.onLoggedIn();
               return;

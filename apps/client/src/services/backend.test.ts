@@ -166,6 +166,29 @@ describe('createBackendServices', () => {
     await expect(services.waitForLoginRegistration()).resolves.toBeUndefined();
   });
 
+  it('device-token sessions (QR pairing) skip session-only registration', async () => {
+    // Greptile PR #79: a QR-paired session carries a DEVICE token; the
+    // startup registration route rejects device tokens with 403, so
+    // ensureDeviceRegistered must resolve without a round-trip (the
+    // device row was created by approve) - otherwise registrationError
+    // blocks sync.start() after every restart.
+    const port = makePort();
+    const services = createBackendServices({
+      storage: makeStorage(),
+      platform: 'tv',
+      port,
+      uuid: () => 'dev-qr-1',
+    });
+    services.session.set({
+      token: 'device-tok',
+      accountId: 'a-qr',
+      tokenKind: 'device',
+    });
+    await expect(services.ensureDeviceRegistered()).resolves.toBeUndefined();
+    expect(port.calls).toHaveLength(0);
+    expect(services.getRegistrationError()).toBeNull();
+  });
+
   it('verify failure throws AuthError and starts neither session nor registration', async () => {
     const port = makePort();
     const services = createBackendServices({
