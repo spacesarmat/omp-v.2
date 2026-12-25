@@ -129,8 +129,13 @@
   box-shadow: 4px 0 32px rgba(0, 0, 0, 0.35);
 }
 
-/* Brand header: "OMP ▶" (logo + logoAccent tokens, same as splash). */
+/* Brand header: real app logo (owner asset) + "OMP" wordmark + accent
+   glyph. The logo participates in the flex row; collapsed mode centers
+   it alone (see [data-omp-nav="collapsed"] below). */
 [data-omp-platform="tv"] .omp-nav__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--omp-spacing-3);
   font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 0.9);
   font-weight: 700;
   letter-spacing: 0.06em;
@@ -138,6 +143,12 @@
   padding-bottom: var(--omp-spacing-5);
   margin-bottom: var(--omp-spacing-6);
   border-bottom: 1px solid #262a33;
+}
+
+[data-omp-platform="tv"] .omp-nav__brand-logo {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
 }
 
 [data-omp-platform="tv"] .omp-nav__brand-accent {
@@ -683,4 +694,61 @@
 [data-omp-platform="tv"] .omp-main::-webkit-scrollbar {
   width: 0;
   height: 0;
+}
+
+/*
+ * ============================================================================
+ * Collapsed rail (design B, owner request 2026-12-25): icon-only column.
+ * Toggled by d-pad Left on the first nav item; persisted per install.
+ * The data-omp-nav attribute lives on .omp-shell itself.
+ * ============================================================================
+ */
+.omp-shell[data-omp-nav='collapsed'] .omp-nav {
+  flex: 0 0 84px;
+  min-width: 84px;
+  padding: 28px 12px 24px;
+  align-items: center;
+}
+
+.omp-shell[data-omp-nav='collapsed'] .omp-nav__brand {
+  justify-content: center;
+  gap: 0;
+}
+
+/* Collapsed: the wordmark hides, the logo mark alone identifies the app. */
+.omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-name,
+.omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-accent {
+  display: none;
+}
+
+.omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-logo {
+  width: 30px;
+  height: 30px;
+}
+
+/* Collapsed items: icons visible (they are hidden in the expanded TV
+   column), labels hidden, everything centered. */
+.omp-shell[data-omp-nav='collapsed'] .omp-nav__icon {
+  display: inline-flex;
+}
+
+.omp-shell[data-omp-nav='collapsed'] .omp-nav__label {
+  display: none;
+}
+
+.omp-shell[data-omp-nav='collapsed'] .omp-nav__item {
+  text-align: center;
+  justify-content: center;
+  padding: var(--omp-spacing-3) 0;
+}
+
+/* Collapsed: the status footer hides entirely (no room for text). */
+.omp-shell[data-omp-nav='collapsed'] .omp-nav__status {
+  display: none;
+}
+
+/* Fixed catalog bands follow the collapsed offset (84px). */
+.omp-shell[data-omp-nav='collapsed'] .omp-catalog__header,
+.omp-shell[data-omp-nav='collapsed'] .omp-catalog__tabs {
+  left: 84px;
 }

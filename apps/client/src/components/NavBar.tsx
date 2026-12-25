@@ -39,6 +39,11 @@ export interface NavBarProps {
   // in tv.css). Undefined on mobile/desktop — no markup change there.
   brand?: boolean;
   statusLines?: Array<string>;
+  // TV collapsed rail (owner request 2026-12-25): icon-only column; the
+  // labels/status hide through [data-omp-nav] CSS. Undefined elsewhere.
+  collapsed?: boolean;
+  // App logo asset (owner brand asset, same file as the splash).
+  logoUrl?: string;
 }
 
 // Icon per route (owner decision 2026-12-11). The "Моё" item shows the
@@ -82,8 +87,17 @@ export function NavBar(props: NavBarProps) {
   return (
     <nav class="omp-nav" aria-label={props.translate('nav.label')}>
       {props.brand ? (
-        <div class="omp-nav__brand" aria-hidden="true">
-          OMP <span class="omp-nav__brand-accent">▶</span>
+        <div class="omp-nav__brand">
+          {props.logoUrl ? (
+            <img
+              class="omp-nav__brand-logo"
+              src={props.logoUrl}
+              alt=""
+              aria-hidden="true"
+            />
+          ) : null}
+          <span class="omp-nav__brand-name">OMP</span>
+          <span class="omp-nav__brand-accent">▶</span>
         </div>
       ) : null}
       {ROUTE_IDS.map((id, index) => {

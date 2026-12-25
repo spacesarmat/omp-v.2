@@ -35,6 +35,14 @@ import { NavBar } from './NavBar';
 import { StubScreen } from './StubScreen';
 import { CatalogScreen } from './CatalogScreen';
 import { SettingsScreen, LANGUAGES } from './SettingsScreen';
+// Owner brand asset (same source of truth as the splash logo). The SVG
+// carries its colors as literals (accent/logo tokens' values), so an
+// <img> render is safe (no CSS-variable dependency — splash decision).
+import logoUrl from '../assets/logo.svg';
+
+// localStorage key for the TV nav collapse state (design B).
+const NAV_COLLAPSE_KEY = 'omp.tv.nav.v1';
+const LOGO_SVG_URL: string = logoUrl;
 
 // Structural subset of KeyboardEvent: avoids coupling to Preact's JSX
 // event type names (repo style: Splash.tsx uses inline handlers only).
@@ -69,6 +77,7 @@ function handleKeyDown(
   props: ShellProps,
   event: KeyLikeEvent,
   logoutFlowActiveRef?: { current: boolean },
+  navCollapse?: { collapsed: boolean; active: boolean; toggle(): void },
 ): void {
   // The splash overlay owns ALL input while it is mounted (initializing,
   // error, leaving). In the error state the retry button is focused, and
@@ -105,6 +114,22 @@ function handleKeyDown(
       return;
     }
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      // Nav collapse (design B, owner request 2026-12-25): Left on the
+      // FIRST nav item folds the rail to icons / unfolds it back — the
+      // standard Smart-TV sidebar gesture. Only while the nav ring is the
+      // active scope (showFocus mirrors it) and the logout flow is not
+      // holding input; the ref is read at event time (fresh state).
+      if (
+        event.key === 'ArrowLeft' &&
+        props.focus.current() === 0 &&
+        navCollapse &&
+        navCollapse.active &&
+        (logoutFlowActiveRef === undefined || !logoutFlowActiveRef.current)
+      ) {
+        event.preventDefault();
+        navCollapse.toggle();
+        return;
+      }
       event.preventDefault();
       props.focus.move(event.key === 'ArrowRight' ? 1 : -1);
     } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
@@ -182,6 +207,29 @@ export function Shell(props: ShellProps) {
   // True while the form focus scope owns the d-pad: the nav ring must not
   // show an identical ring on a control Enter no longer activates.
   const [formFocusEngaged, setFormFocusEngaged] = useState(false);
+
+  // TV nav collapse (design B, owner request 2026-12-25): the left rail
+  // folds to icon-only. Persisted in localStorage under omp.tv.nav.v1
+  // (Chromium 53-safe try/catch — corrupted values fall back to expanded).
+  const [navCollapsed, setNavCollapsed] = useState(function (): boolean {
+    try {
+      return localStorage.getItem(NAV_COLLAPSE_KEY) === 'collapsed';
+    } catch (error) {
+      void error;
+      return false;
+    }
+  });
+  function toggleNavCollapsed(): void {
+    setNavCollapsed(function (prev: boolean): boolean {
+      const next = !prev;
+      try {
+        localStorage.setItem(NAV_COLLAPSE_KEY, next ? 'collapsed' : 'expanded');
+      } catch (error) {
+        void error;
+      }
+      return next;
+    });
+  }
   // Logout-flow navigation gate (Greptile PR #69 finding): while
   // SettingsScreen runs the logout drain/unpushed-warning flow, ALL route
   // changes are held — leaving Settings mid-flow would unmount the flow
@@ -246,7 +294,17 @@ export function Shell(props: ShellProps) {
   // closure reads only these stable references. (review finding)
   useEffect(() => {
     function onWindowKeyDown(event: KeyboardEvent) {
-      handleKeyDown(props, event, logoutFlowActiveRef);
+      handleKeyDown(props, event, logoutFlowActiveRef, {
+        collapsed: navCollapseRef.current
+          ? navCollapseRef.current.collapsed
+          : false,
+        active: navCollapseRef.current ? navCollapseRef.current.active : false,
+        toggle: function (): void {
+          if (navCollapseRef.current) {
+            navCollapseRef.current.toggle();
+          }
+        },
+      });
     }
     window.addEventListener('keydown', onWindowKeyDown);
     return () => {
@@ -261,6 +319,20 @@ export function Shell(props: ShellProps) {
   const showFocus =
     props.adapter.input === 'd-pad' && !contentEngaged && !formFocusEngaged;
   const language: Language = props.settings.get().language;
+
+  // Nav-collapse controller for the attach-once window listener: the ref
+  // is read at event time, so the closure never goes stale (same pattern
+  // as logoutFlowActiveRef).
+  const navCollapseRef = useRef<{
+    collapsed: boolean;
+    active: boolean;
+    toggle(): void;
+  } | null>(null);
+  navCollapseRef.current = {
+    collapsed: navCollapsed,
+    active: showFocus,
+    toggle: toggleNavCollapsed,
+  };
 
   // TV nav status footer (design B, owner-approved 2026-12-25): server
   // URL, sync state and the short device id. Computed per render — the
@@ -288,13 +360,18 @@ export function Shell(props: ShellProps) {
   }
 
   return (
-    <div class="omp-shell">
+    <div
+      class="omp-shell"
+      data-omp-nav={navCollapsed ? 'collapsed' : 'expanded'}
+    >
       <NavBar
         route={route}
         focusIndex={focusIndex}
         showFocus={showFocus}
         translate={props.translate}
         brand={props.platform === 'tv'}
+        collapsed={props.platform === 'tv' && navCollapsed}
+        logoUrl={props.platform === 'tv' ? LOGO_SVG_URL : undefined}
         statusLines={navStatusLines}
         onSelect={(id: RouteId) => {
           // Navigation gate (Greptile PR #69 finding): hold route changes
