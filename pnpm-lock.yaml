@@ -213,6 +213,9 @@ importers:
 
   apps/client:
     dependencies:
+      '@omp/torrserver':
+        specifier: workspace:*
+        version: link:../../modules/torrserver
       '@omp/userdata':
         specifier: workspace:*
         version: link:../../modules/userdata
