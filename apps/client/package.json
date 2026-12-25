@@ -10,6 +10,7 @@
     "typecheck": "pnpm --filter \"@omp/client...\" --filter \"!@omp/client\" build && tsc --noEmit"
   },
   "dependencies": {
+    "@omp/torrserver": "workspace:*",
     "@omp/userdata": "workspace:*",
     "@omp/userdata-transport": "workspace:*",
     "preact": "^11.3.0"

@@ -1007,7 +1007,10 @@ identity и reconciliation); фаза 2 реализована в backend (се�
 - `GET /v1/pairing/{pairingId}` (TV polling; TV предъявляет `pollSecret`
   заголовком `X-Pairing-Secret` - механизм гейта CWE-287; rate limit
   5/мин на IP; при превышении 429 `rate_limited` + `Retry-After`)
-  response: `{ status: pending|approved|expired|cancelled, deviceToken?, accountId?, profileId?, sourceUrl? }`
+  response: `{ status: pending|approved|expired|cancelled, deviceToken?, deviceId?, accountId?, profileId?, sourceUrl? }`
+  (`deviceId` - серверный `devices.id` одобренной пары, CodeRabbit PR #79:
+  TV принимает его как identity sync и отзывает при sign-out через
+  `DELETE /v1/devices/{deviceId}`; присутствует только при `approved`.)
   Без секрета / с неверным секретом / после grace - 404 `pairing_not_found`
   БЕЗ раскрытия существования пейринга (CWE-287). Grace после approved =
   60 секунд (секрет ещё валиден для доставки токена); device token

@@ -8,7 +8,10 @@
  */
 
 export interface HttpPortRequest {
-  method: 'GET' | 'POST';
+  // DELETE added for QR device-token self-revocation (CodeRabbit PR #79:
+  // DELETE /v1/devices/{deviceId}); XHR passes the method through, so no
+  // adapter change is needed for Chromium 53.
+  method: 'GET' | 'POST' | 'DELETE';
   /** Path with query, e.g. '/v1/sync/pull?cursor=0&limit=200&generation=3'. */
   path: string;
   /** JSON-serializable body object (adapters serialize it); absent for GET. */

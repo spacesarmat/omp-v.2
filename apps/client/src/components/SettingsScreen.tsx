@@ -21,6 +21,8 @@ import { listActiveProfiles } from '../services/profilesList';
 import type { Platform } from '../platform/platform';
 import type { FormFocusModel } from '../navigation/form-focus';
 import { TmdbSettingsSection } from './TmdbSettings';
+import { TorrServerSection } from './TorrServerSection';
+import type { TorrServerDiscovery } from '../services/torrserverDiscovery';
 
 // Language options (ru/en). Exported: Shell's d-pad key handling cycles
 // these on the Settings screen (CodeRabbit finding, PR #14), so the list
@@ -45,6 +47,9 @@ export interface SettingsScreenProps {
   platform: Platform;
   onLoggedOut: () => void;
   formFocus: FormFocusModel;
+  // TorrServer discovery wiring (ADR-033 slice): threaded from App like
+  // sync; the settings section renders it.
+  torrserver: TorrServerDiscovery;
 }
 
 export function SettingsScreen(props: SettingsScreenProps) {
@@ -120,6 +125,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const companionProfileRef = useRef<HTMLSelectElement | null>(null);
   const companionApproveRef = useRef<HTMLButtonElement | null>(null);
   const companionRejectRef = useRef<HTMLButtonElement | null>(null);
+  // TorrServer section's d-pad control collector (review MAJOR-2): the
+  // section registers a live-DOM collector here; formControls() folds it in.
+  const torrserverControlsRef = useRef<(() => HTMLElement[]) | null>(null);
 
   function handleCompanionCheck(): void {
     const code = companionUserCode.replace(/\D/g, '');
@@ -213,7 +221,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
       return out;
     }
     const out: HTMLElement[] = [];
-    const push = (el: HTMLElement | null) => {
+    const push = (el: HTMLElement | null | undefined) => {
       if (el !== null && el !== undefined) {
         out.push(el);
       }
@@ -236,6 +244,14 @@ export function SettingsScreen(props: SettingsScreenProps) {
     push(companionProfileRef.current);
     push(companionApproveRef.current);
     push(companionRejectRef.current);
+    // TorrServer section controls (registered by the section component).
+    const torrserverCollect = torrserverControlsRef.current;
+    if (torrserverCollect !== null) {
+      const els = torrserverCollect();
+      for (let i = 0; i < els.length; i += 1) {
+        push(els[i]);
+      }
+    }
     return out;
   }
 
@@ -1015,6 +1031,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
           <button
             ref={saveRef}
             type="button"
+            class="omp-settings__button"
             disabled={saveBusy}
             onClick={saveBackendUrl}
           >
@@ -1042,6 +1059,14 @@ export function SettingsScreen(props: SettingsScreenProps) {
               <TmdbSettingsSection
                 settings={props.settings}
                 translate={props.translate}
+              />
+            ) : module.id === 'torrserver' ? (
+              <TorrServerSection
+                discovery={props.torrserver}
+                translate={props.translate}
+                registerControls={(collect) => {
+                  torrserverControlsRef.current = collect;
+                }}
               />
             ) : null}
           </div>

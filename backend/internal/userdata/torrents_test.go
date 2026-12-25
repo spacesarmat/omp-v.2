@@ -748,8 +748,20 @@ func TestConcurrentTorrentSameInfohashPush(t *testing.T) {
 // is an OMP-library action only (ADR-019 decision 11). Production Go sources
 // (non-test) are scanned for any case-insensitive mention; test files may
 // name it in comments.
+//
+// ADR-033 (owner-approved 2026-12-25) adds the sanctioned exception: the
+// opt-in LAN discovery bridge (metadata only, no client/engine). Its files
+// are allowlisted below; the gate still forbids any TorrServer mention
+// anywhere else in backend production code.
 func TestBackendProductionCodeHasNoTorrServerClient(t *testing.T) {
 	backendRoot := filepath.Clean(filepath.Join("..", ".."))
+	// ADR-033 bridge surface: the bridge package, its endpoint file and the
+	// composition root that wires them (TORRSERVER_MDNS env, adapter, main).
+	allowedByADR033 := func(rel string) bool {
+		return strings.HasPrefix(rel, filepath.Join("internal", "mdnsbridge")+string(filepath.Separator)) ||
+			rel == filepath.Join("internal", "userdata", "torrserver_instances.go") ||
+			strings.HasPrefix(rel, filepath.Join("cmd", "omp-server")+string(filepath.Separator))
+	}
 	var hits []string
 	err := filepath.WalkDir(backendRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -764,15 +776,18 @@ func TestBackendProductionCodeHasNoTorrServerClient(t *testing.T) {
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
+		rel, relErr := filepath.Rel(backendRoot, path)
+		if relErr != nil {
+			rel = path
+		}
+		if allowedByADR033(rel) {
+			return nil
+		}
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
 		if strings.Contains(strings.ToLower(string(content)), "torrserver") {
-			rel, relErr := filepath.Rel(backendRoot, path)
-			if relErr != nil {
-				rel = path
-			}
 			hits = append(hits, rel)
 		}
 		return nil

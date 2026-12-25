@@ -11,6 +11,21 @@ import type { StorageLike } from '../settings/settings';
 export interface Session {
   token: string;
   accountId: string;
+  // Token kind (Greptile PR #79): a QR-paired session carries a DEVICE
+  // token (ADR-031 authority), not an email-login session token. The
+  // session-only routes (POST /v1/devices/register) reject device tokens
+  // with 403, so backend.performRegistration skips registration for
+  // tokenKind === 'device' - the device row already exists (created by
+  // approve). Optional and unvalidated: the store persists the whole
+  // object, so the field survives the JSON round-trip; absent = a plain
+  // email-login session.
+  tokenKind?: 'session' | 'device';
+  // Server-assigned devices.id of the QR-approved device (CodeRabbit PR
+  // #79): the self-revocation target for device-token sign-out
+  // (DELETE /v1/devices/{deviceId}) and the sync identity the TV runs
+  // under. Absent for email sessions and for device sessions paired
+  // before this field existed.
+  deviceId?: string;
 }
 
 export const SESSION_STORAGE_KEY = 'omp.session.v1';

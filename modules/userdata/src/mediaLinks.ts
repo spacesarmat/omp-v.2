@@ -16,6 +16,7 @@ import { putOpWithQueueOrder, type UserDataStore } from './store.js';
 import { compositeKey } from './types.js';
 import type { OutboxOp, TorrentMediaLink } from './types.js';
 import type { TorrentMediaRef } from './torrents.js';
+import { createUuid4, resolveCsprngSource } from './uuid.js';
 
 export interface LinkTorrentInput {
   /** hex (40) or base32 (32, magnet form); normalized to canonical hex. */
@@ -39,14 +40,17 @@ function txDone(tx: IDBTransaction): Promise<void> {
   });
 }
 
+let cachedOpId: (() => string) | undefined;
+
 function randomId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
+  // ADR-030 Q4: outbox operation ids are v4. Reuse the shared Chromium-53-
+  // safe CSPRNG generator instead of the platform UUID API (Chrome 92+,
+  // absent on webOS 4.0 - live finding, ADR-033 slice task 5). Fail-closed
+  // semantics unchanged: no CSPRNG -> UserDataError('INVALID_INPUT').
+  if (cachedOpId === undefined) {
+    cachedOpId = createUuid4({ randomSource: resolveCsprngSource() });
   }
-  throw new UserDataError(
-    'INVALID_INPUT',
-    'crypto.randomUUID is unavailable in this runtime',
-  );
+  return cachedOpId();
 }
 
 function assertValidMedia(media: TorrentMediaRef): void {

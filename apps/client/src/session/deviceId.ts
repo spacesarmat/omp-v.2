@@ -17,6 +17,11 @@ export const DEVICE_ID_STORAGE_KEY = 'omp.device.v1';
 
 export interface DeviceIdStore {
   get(): string;
+  // Adopt an externally assigned id (CodeRabbit PR #79: QR pairing hands
+  // the TV a server-assigned devices.id; sync must run under the SAME
+  // approved identity). Invalid values are ignored; a valid adoption
+  // persists like a fresh generation.
+  set(value: string): void;
 }
 
 export interface CreateDeviceIdStoreOptions {
@@ -75,6 +80,19 @@ export function createDeviceIdStore(
         }
       }
       return cached;
+    },
+    set(value: string): void {
+      if (!isValidDeviceId(value)) {
+        return;
+      }
+      cached = value;
+      if (storage) {
+        try {
+          storage.setItem(key, value);
+        } catch (error) {
+          void error;
+        }
+      }
     },
   };
 }

@@ -1,3 +1,7 @@
 # Docker
 
-Планируемое место для локальных development profiles и backend container definitions. Compose-файлы появятся после фиксации runnable компонентов и их конфигураций.
+`docker-compose.yml` — dev/production-стек серверной части: `omp-server`
+(образ из `backend/Dockerfile`) + pgrust (`malisper/pgrust:v0.4-beta`).
+Конфиг — только через env: `cp .env.example .env` и заполнить секреты
+(`POSTGRES_PASSWORD`, `PAIRING_TOKEN_KEY`); `.env` gitignored. Секретов в
+compose-файле нет. Решение — ADR-034.

@@ -28,6 +28,10 @@ import { createTranslator } from './i18n/i18n';
 import { APP_VERSION } from './version';
 import { createBackendServices } from './services/backend';
 import {
+  createTorrServerDiscovery,
+  type TorrServerDiscovery,
+} from './services/torrserverDiscovery';
+import {
   createUserDataSync,
   type UserDataSyncServices,
 } from './services/userDataSync';
@@ -85,8 +89,15 @@ export function App(props: AppProps) {
       scrollNavIntoView,
     ),
   );
+  // Form focus scroll hook (CodeRabbit PR #79 SettingsScreen finding): the
+  // settings list can extend below the TV viewport, and without a scroll
+  // callback applyRing only changes data-tv-focus while the Shell
+  // preventDefaults the arrows - a Remove button could be activated unseen.
+  // scrollContentButtonIntoView reveals the ringed control in the actual
+  // scroll container (TV: .omp-main pane; mobile/desktop: window) and is
+  // Chromium-53-safe (scrollTop/scrollLeft, no Element.scrollBy).
   const [formFocus] = useState(() =>
-    createFormFocusModel(() => []),
+    createFormFocusModel(() => [], scrollContentButtonIntoView),
   );
   const [init] = useState(createAppInit);
   const [services] = useState(() =>
@@ -101,6 +112,15 @@ export function App(props: AppProps) {
   // happens lazily at the first start() (userDataSync.ts).
   const [sync] = useState<UserDataSyncServices>(() =>
     createUserDataSync({ services }),
+  );
+  // TorrServer discovery wiring (ADR-033 slice): created once per mount
+  // next to sync; the settings section renders it (task-4 pattern).
+  const [torrserver] = useState<TorrServerDiscovery>(() =>
+    createTorrServerDiscovery({
+      services,
+      storage: createBrowserStorage() || undefined,
+      platform: props.platform,
+    }),
   );
   const [loggedIn, setLoggedIn] = useState(
     () => services.session.get() !== null,
@@ -188,6 +208,7 @@ export function App(props: AppProps) {
           services={services}
           formFocus={formFocus}
           sync={sync}
+          torrserver={torrserver}
           onLoggedOut={() => setLoggedIn(false)}
         />
       ) : (

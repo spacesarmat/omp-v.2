@@ -42,6 +42,23 @@ export interface TorrServerSource {
   label?: string;
 }
 
+/**
+ * Chromium 53 runtime gaps in this module (live TV findings, ADR-033 slice
+ * task 5): structuredClone is Chrome 98+ and crypto.randomUUID is Chrome
+ * 92+, both absent on webOS 4.0. TorrServerSource is a flat record
+ * of primitives, so a shallow copy IS a full clone; source ids only need
+ * uniqueness within one device's source list.
+ */
+export function cloneSource(record: TorrServerSource): TorrServerSource {
+  return Object.assign({}, record);
+}
+
+export function fallbackSourceId(): string {
+  return (
+    'src-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
+  );
+}
+
 /** Platform OS secret store (Keychain/Keystore/DPAPI/...); see apps/* tasks. */
 export interface SecretStore {
   put(ref: string, secret: string): Promise<void>;
@@ -150,18 +167,18 @@ export class TorrServerSourceStore {
     this.#secrets = opts.secrets;
     this.#logger = opts.logger ?? NOOP_LOGGER;
     this.#now = opts.now ?? Date.now;
-    this.#newSourceId = opts.newSourceId ?? (() => crypto.randomUUID());
+    this.#newSourceId = opts.newSourceId ?? fallbackSourceId;
   }
 
   async list(): Promise<TorrServerSource[]> {
     const all = await this.#persistence.getAll();
-    return all.map((source) => structuredClone(source));
+    return all.map((source) => cloneSource(source));
   }
 
   async get(sourceId: string): Promise<TorrServerSource | undefined> {
     const all = await this.#persistence.getAll();
     const found = all.find((source) => source.sourceId === sourceId);
-    return found === undefined ? undefined : structuredClone(found);
+    return found === undefined ? undefined : cloneSource(found);
   }
 
   async addManual(input: AddManualSourceInput): Promise<TorrServerSource> {
@@ -200,10 +217,10 @@ export class TorrServerSourceStore {
         kind: record.kind,
         discovery: record.discovery,
       });
-      return structuredClone(record);
+      return cloneSource(record);
     }
 
-    const record = structuredClone(existing);
+    const record = cloneSource(existing);
     if (existing.discovery !== 'manual') {
       // Explicit manual add wins over a discovered record at the same address.
       record.discovery = 'manual';
@@ -240,7 +257,7 @@ export class TorrServerSourceStore {
       kind: record.kind,
       discovery: record.discovery,
     });
-    return structuredClone(record);
+    return cloneSource(record);
   }
 
   async upsertDiscovered(candidate: SourceCandidateInput): Promise<TorrServerSource> {
@@ -264,7 +281,7 @@ export class TorrServerSourceStore {
     const existing = all.find((source) => addressOf(source) === key);
 
     if (existing !== undefined) {
-      const record = structuredClone(existing);
+      const record = cloneSource(existing);
       // Manual sources keep discovery/credentials/labels; only freshness and
       // the announced version are refreshed (plan task 1.4).
       if (candidate.version !== undefined) {
@@ -278,7 +295,7 @@ export class TorrServerSourceStore {
         port: candidate.port,
         discovery: record.discovery,
       });
-      return structuredClone(record);
+      return cloneSource(record);
     }
 
     const record: TorrServerSource = {
@@ -301,7 +318,7 @@ export class TorrServerSourceStore {
       kind: record.kind,
       discovery: record.discovery,
     });
-    return structuredClone(record);
+    return cloneSource(record);
   }
 
   async remove(sourceId: string): Promise<void> {
@@ -367,7 +384,8 @@ export class TorrServerSourceStore {
     const oldRef = record.secretRef;
     // Fresh ref per credential change: removing the old secret must never
     // target the same key as the new one.
-    const ref = `torrserver-source/${record.sourceId}/password/${crypto.randomUUID()}`;
+    const ref =
+      'torrserver-source/' + record.sourceId + '/password/' + fallbackSourceId();
     await this.#secrets.put(ref, password);
     record.basicUser = user;
     record.secretRef = ref;

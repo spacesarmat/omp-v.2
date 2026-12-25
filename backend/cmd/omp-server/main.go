@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spacesarmat/omp-v.2/backend/internal/auth"
 	"github.com/spacesarmat/omp-v.2/backend/internal/db"
+	"github.com/spacesarmat/omp-v.2/backend/internal/mdnsbridge"
 	"github.com/spacesarmat/omp-v.2/backend/internal/userdata"
 	"github.com/spacesarmat/omp-v.2/backend/migrations"
 )
@@ -117,6 +118,17 @@ func run() error {
 		userdata.NewIPLimiter(userdata.DefaultPollLimitPerIP, time.Minute),
 		userdata.NewIPLimiter(userdata.DefaultCancelLimitPerIP, time.Minute),
 		devices)
+
+	// ADR-033: opt-in backend mDNS discovery bridge (TORRSERVER_MDNS). Off
+	// by default; when on, instances (metadata only) are served via
+	// GET /v1/torrserver/instances. The bridge goroutine ends with ctx.
+	if cfg.TorrServerMDNS {
+		bridge := mdnsbridge.NewBridge()
+		udHandler.SetMDNS(bridge,
+			userdata.NewPushLimiter(10, time.Minute)) // instances: 10/min per account
+		go bridge.Run(ctx, mdnsBrowse, mdnsbridge.DefaultProber())
+		slog.Info("torrserver mDNS bridge enabled", "service", mdnsbridge.ServiceType)
+	}
 
 	// Root mux: auth owns /v1/auth/*, userdata owns everything else. The two
 	// route sets do not overlap (auth 404s its own unknowns).

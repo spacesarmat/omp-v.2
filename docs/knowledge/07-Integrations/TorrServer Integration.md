@@ -45,8 +45,11 @@ tags: [torrserver, integration]
 - Обновление списка: при старте, смене сети, ручном refresh; без постоянного
   сканирования.
 - TV: нативный mDNS/SSDP-мост (Android TV `NsdManager`, Tizen DNSSD, webOS
-  Luna/SSDP - если доступен на прошивке), иначе QR-пейринг, список URL из
-  аккаунта (без секретов), ручной URL.
+  Luna/SSDP - если доступен на прошивке), иначе backend-мост
+  (`GET /v1/torrserver/instances`, ADR-033 - opt-in `TORRSERVER_MDNS` на
+  self-hosted бэкенде в той же LAN), иначе QR-пейринг, список URL из
+  аккаунта (без секретов), ручной URL. Контракт моста:
+  `06-Backend/TorrServer LAN Discovery.md`.
 - Subnet probe: opt-in, только desktop/mobile и Android TV, порт 8090,
   таймаут, не по умолчанию.
 
@@ -105,8 +108,8 @@ tags: [torrserver, integration]
 | Android Phone | только при engine (spike) | LAN/Cloud | NsdManager + ручной URL | сканирует QR с ТВ |
 | Android TV | нет | LAN/Cloud | NsdManager + ручной URL + QR/cloud | показывает QR |
 | iOS | XCFramework, только после решения | LAN/Cloud | NWBrowser + ручной URL | сканирует QR с ТВ |
-| Tizen 4+ | нет | LAN/Cloud | native DNSSD-мост, иначе QR/cloud/manual | показывает QR |
-| webOS 4+ | нет | LAN/Cloud | Luna/SSDP-мост, иначе QR/cloud/manual | показывает QR |
+| Tizen 4+ | нет | LAN/Cloud | native DNSSD-мост / backend-мост (ADR-033), иначе QR/cloud/manual | показывает QR |
+| webOS 4+ | нет | LAN/Cloud | Luna/SSDP-мост / backend-мост (ADR-033), иначе QR/cloud/manual | показывает QR |
 
 Не поддерживается в v1: установка TorrServer на любом TV; фоновый сервер в
 mobile-приложении без разрешения ОС; mDNS напрямую из браузерного контекста

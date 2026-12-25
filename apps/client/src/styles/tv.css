@@ -4,9 +4,21 @@
  * outside the token set); every value carries its justification.
  * Loaded after styles.css and desktop.css from main.tsx; active only
  * when <html data-omp-platform="tv"> is set by the ?platform= gate.
+ *
+ * PRODUCTION DESIGN — direction B «Библиотека» (owner-approved
+ * 2026-12-25, brainstorm session 1816-1798172997; live iteration on
+ * the webOS 4 TV through the hosted app + CDP). Colors come ONLY from
+ * the Penpot tokens; every constant below is a derived layout value
+ * with its justification inline. Chromium 53 baseline: no flex gap,
+ * no backdrop-filter, no :focus-visible (d-pad focus is data-driven).
  */
 
-:root {
+/* TV-only custom properties. Scoped to the TV platform attribute (not
+   bare :root - Greptile PR #79): tv.css loads on EVERY platform, and the
+   background override below (--omp-color-bg) would repaint mobile/desktop
+   otherwise. The attribute lives on <html>, so the variables still cascade
+   to every TV descendant exactly as before. */
+[data-omp-platform="tv"] {
   /* TV typography scale (splash TZ section 2 matrix, TV row:
      "типографика TV-масштаба (--omp-tv-font-scale)"; TV TZ 5.3).
      1.75x for 10-foot viewing (assistant decision; owner may adjust). */
@@ -14,7 +26,32 @@
   /* Safe zone (TV TZ 5.3; acceptance criterion 10): 5% inset on every
      side of the splash content. */
   --omp-tv-safe: 5%;
+  /* Nav column width (design B proportions: 16% of 1920 = 307px).
+     min-width guards 720p TVs; the fixed catalog bands use the same
+     16% offset (see below). */
+  --omp-tv-nav-w: 16%;
+  --omp-tv-nav-min: 240px;
+  /* App background (owner decision 2026-12-25): #0D1117. The ambient
+     gradient is built around this value; --omp-color-bg is overridden
+     for the TV platform so every consumer of the token (inputs, active
+     nav item, empty states) matches the documented background. The
+     Penpot token itself stays #101115 for mobile/desktop. */
+  --omp-tv-bg: #0d1117;
+  --omp-color-bg: var(--omp-tv-bg);
+  /* Focus glow (derived): the ring is 3px active-green; the soft halo
+     separates the focused card from neighbours on a dark wall. */
+  --omp-tv-focus-glow: 0 0 0 7px rgba(58, 221, 131, 0.16);
+  /* Elevation shadow (derived): one soft deep shadow reused by cards
+     and the FAB so the surface reads as raised on a dark wall. */
+  --omp-tv-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
 }
+
+/*
+ * ============================================================================
+ * Splash (unchanged from the approved splash TZ): logo size, safe zone,
+ * version placement, TV typography.
+ * ============================================================================
+ */
 
 /*
  * Logo size (splash TZ section 3): TV 144x144 CSS px for 10-foot
@@ -70,41 +107,118 @@
 }
 
 /*
- * App shell TV overrides (app shell plan Task 7, TV TZ 5.1-5.3):
- * top-rail nav, 3px focus ring on the d-pad focused item, NO hover
- * rules anywhere (TV TZ: no hover).
+ * ============================================================================
+ * Shell + left navigation column (design B «Библиотека»).
+ * ============================================================================
  */
 [data-omp-platform="tv"] .omp-shell {
-  /* Safe zone 5% on every side (TV TZ 5.3, --omp-tv-safe). */
-  padding: var(--omp-tv-safe);
-}
-
-[data-omp-platform="tv"] .omp-nav {
-  position: static;
-  /* Derived: 64px top-rail height (TV TZ 5.1; assistant decision, plan
-     Task 7). */
-  height: 64px;
-  align-items: center;
-  background: none;
-}
-
-/* Rail spacing without flex gap (Chromium 84+, splash precedent). */
-[data-omp-platform="tv"] .omp-nav__item {
-  flex: 0 0 auto;
-  margin-right: var(--omp-spacing-6);
-  /* TV typography scale (TV TZ 5.3, 10-foot viewing). */
-  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale));
+  /* Full-bleed flex row: nav column flush left, content beside it.
+     Replaces the former 5% shell inset (design has no outer margin). */
+  display: flex;
+  padding: 0;
+  height: 100vh;
+  min-height: 100vh;
+  box-sizing: border-box;
+  -webkit-font-smoothing: antialiased;
 }
 
 /*
- * Icon nav is mobile-only (owner decision 2026-12-11): the TV top rail
- * keeps text labels (TV TZ) - hide the icons/logo, restore the label
- * span. justify-content: flex-start undoes the mobile icon centering.
+ * Left nav column: elevated gradient surface, hairline right border.
+ * min-width guards narrow 720p TVs; the column spans the full viewport
+ * height (flex stretch by default).
  */
-[data-omp-platform="tv"] .omp-nav__item {
-  justify-content: flex-start;
+[data-omp-platform="tv"] .omp-nav {
+  position: static;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  flex: 0 0 var(--omp-tv-nav-w);
+  min-width: var(--omp-tv-nav-min);
+  /* Greptile PR #79: styles.css pins .omp-nav to the mobile 56px bottom
+     bar height; without this override the column keeps 56px instead of
+     stretching to the viewport (background/border stopped after 56px and
+     the status footer could not sit at the bottom). */
+  height: auto;
+  box-sizing: border-box;
+  padding: 28px 20px 24px;
+  background: linear-gradient(180deg, #1b1f28 0%, #15171e 60%, #12141a 100%);
+  border-right: 1px solid #262a33;
+  box-shadow: 4px 0 32px rgba(0, 0, 0, 0.35);
 }
 
+/* Brand header: real app logo (owner asset) + "OMP" wordmark + accent
+   glyph. The logo participates in the flex row; collapsed mode centers
+   it alone (see [data-omp-nav="collapsed"] below). */
+[data-omp-platform="tv"] .omp-nav__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--omp-spacing-3);
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 0.9);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--omp-color-logo);
+  padding-bottom: var(--omp-spacing-5);
+  margin-bottom: var(--omp-spacing-6);
+  border-bottom: 1px solid #262a33;
+}
+
+[data-omp-platform="tv"] .omp-nav__brand-logo {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+}
+
+[data-omp-platform="tv"] .omp-nav__brand-accent {
+  color: var(--omp-color-logoAccent);
+}
+
+[data-omp-platform="tv"] .omp-nav__item {
+  /* Left-aligned full-width item; text nav (icon nav is mobile-only,
+     owner decision 2026-12-11 — labels restored, icons hidden below). */
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  justify-content: flex-start;
+  text-align: left;
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.92);
+  color: var(--omp-color-muted);
+  border: 0;
+  border-radius: var(--omp-radius-xl);
+  padding: var(--omp-spacing-3) var(--omp-spacing-5);
+  margin-right: 0;
+  background: transparent;
+  /* Focus transition: a subtle 2px slide + fade reads as "the ring
+     moved"; TV TZ forbids hover, transitions are input-driven. */
+  transition: transform 140ms ease, color 140ms ease, background 140ms ease;
+}
+
+[data-omp-platform="tv"] .omp-nav__item[data-focused="true"] {
+  transform: translateX(2px);
+  background: rgba(238, 238, 238, 0.05);
+}
+
+[data-omp-platform="tv"] .omp-nav__item--active {
+  color: var(--omp-color-active);
+  background: rgba(58, 221, 131, 0.08);
+  font-weight: var(--omp-weight-semibold);
+}
+
+/*
+ * Focus ring (TV TZ 5.2): 3px --omp-color-active + soft glow on the
+ * item the focus model marks (NavBar data-focused). DOM :focus is not
+ * styled here: the remote has no focus-visible semantics and the ring
+ * must be visible on the d-pad-focused item only.
+ */
+[data-omp-platform="tv"] .omp-nav__item[data-focused="true"] {
+  outline: 0;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
+}
+
+/*
+ * Icon nav is mobile-only (owner decision 2026-12-11): the TV column
+ * keeps text labels — hide the icons/logo mark inside the items.
+ */
 [data-omp-platform="tv"] .omp-nav__icon,
 [data-omp-platform="tv"] .omp-nav__logo-icon {
   display: none;
@@ -115,74 +229,777 @@
 }
 
 /*
- * Focus ring (TV TZ 5.2): 3px --omp-color-active on the item the focus
- * model marks (NavBar data-focused). DOM :focus is not styled here: the
- * remote has no focus-visible semantics and the ring must be visible on
- * the d-pad-focused item only. outline-offset 2px: derived (no token;
- * keeps the ring off the label).
+ * Nav status footer (design B): server URL, sync state, device id —
+ * pinned to the column bottom above a hairline divider. Hidden on
+ * other platforms (the markup exists only when the Shell passes it).
  */
-[data-omp-platform="tv"] .omp-nav__item[data-focused="true"] {
-  outline: 3px solid var(--omp-color-active);
-  outline-offset: 2px;
-}
-
-/*
- * Catalog content focus ring (CodeRabbit finding, PR #18): the d-pad
- * content scope (navigation/content-focus.ts) marks the focused catalog
- * button with data-tv-focus. Visual ring only, same pattern and 3px
- * active outline as the nav ring above - DOM :focus stays unstyled on TV.
- */
-[data-omp-platform="tv"] .omp-catalog [data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
-  outline-offset: 2px;
-}
-
-/*
- * Form-scope focus ring (CodeRabbit finding, PR #68): the form focus scope
- * (navigation/form-focus.ts) marks LoginScreen/SettingsScreen controls with
- * data-tv-focus, but the catalog rule above only reaches .omp-catalog - the
- * login/settings forms had no visible ring, so remote users could not see
- * which control Enter activates. Same 3px active outline, scoped to the
- * focus-scope marker; DOM :focus stays unstyled on TV.
- */
-[data-omp-platform="tv"] .omp-tv-focus-scope [data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
-  outline-offset: 2px;
-}
-
-/*
- * Catalog fixed-menu clearance on TV (CodeRabbit finding, PR #18
- * fifth-round): the catalog header/tab strip are position:fixed bands
- * (z-index 25, opaque) anchored to the viewport top, while the TV nav
- * rail is a static child of the 5% safe-zone shell and rests at
- * y = 5vw .. 5vw+64. The base top:56px tab strip painted over the
- * rail's labels, and scroll restoration could not fix it: the browser
- * clamps at the document top, so the rail can never scroll above its
- * resting position. Reserve the collision space instead - tab strip
- * below the nav rail, catalog top padding extended by the same amount.
- * Derived: top = safe zone 5vw (vw mirrors the --omp-tv-safe 5%
- * horizontal inset; a fixed element's % top resolves against the
- * viewport HEIGHT, hence vw) + 64px rail + 8px gap. Catalog content
- * starts at 5vw - 16 (safe zone + .omp-main padding 0 + .omp-catalog
- * margin -16), so padding-top 142px (= 72 + 46 + 16 + 8) puts the
- * first rail 8px below the tab strip at ANY width. The header (0..56)
- * stays above the rail for TV widths >= 1120px (5vw >= 56); narrower
- * viewports would tuck the safe zone under the header - the TV
- * baseline is >= 720p (the finding's 1280px reference). calc() and vw
- * are Chromium 26+ features, inside the 53 baseline.
- */
-[data-omp-platform="tv"] .omp-catalog__tabs {
-  top: calc(5vw + 72px);
-}
-
-[data-omp-platform="tv"] .omp-catalog {
-  padding-top: 142px;
+[data-omp-platform="tv"] .omp-nav__status {
+  margin-top: auto;
+  padding-top: var(--omp-spacing-4);
+  border-top: 1px solid #262a33;
+  font-size: calc(var(--omp-font-xs) * var(--omp-tv-font-scale));
+  color: var(--omp-color-muted);
+  line-height: 1.8;
+  overflow-wrap: anywhere;
 }
 
 [data-omp-platform="tv"] .omp-main {
+  /* Content beside the nav column. */
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  overflow-y: auto;
+  position: relative;
+}
+
+/*
+ * Catalog content above the ambient layer. A positioned ::before with
+ * z-index 0 paints over STATIC siblings — without position:relative +
+ * z-index:1 on .omp-catalog the opaque ambient gradient covered every
+ * static element in it (card titles, card backgrounds, rail headers
+ * vanished; posters survived only because their wrapper is
+ * position:relative). Found by live device diagnosis. (The ambient now
+ * paints on BODY — kept the layering anyway: cheap and future-proof.)
+ */
+[data-omp-platform="tv"] .omp-catalog {
+  position: relative;
+  z-index: 1;
+}
+
+/*
+ * App background (owner decision 2026-12-25, уточнение: плоскость ПОД
+ * формой входа — ровно #0D1117, без тонировок): the TV canvas is a
+ * FLAT #0D1117 — the ambient radials tinted it away from the
+ * documented value and were removed by the owner. The Penpot token
+ * stays #101115 for mobile/desktop; tv.css overrides --omp-color-bg so
+ * every token consumer matches.
+ */
+[data-omp-platform="tv"] body {
+  background: var(--omp-tv-bg);
+  background-color: var(--omp-tv-bg);
+}
+
+/*
+ * ============================================================================
+ * Catalog: fixed header + tab strip (offset by the nav width), content.
+ * ============================================================================
+ */
+
+/*
+ * Design B: the catalog's fixed bands (header + tabs, position: fixed
+ * full-bleed at left:0) would paint OVER the left nav column - offset
+ * them by the nav width. Greptile PR #79: the nav column is
+ * max(16%, 240px), so a bare 16% offset overlaps it below 1500px (16% of
+ * 1280 = 204.8px < 240px). Base offset is the 240px floor - the column
+ * can never be narrower - and the 1080p-baseline 16% kicks in via media
+ * query where 16% >= 240px. No CSS max()/clamp(): Chromium 53 baseline.
+ */
+[data-omp-platform="tv"] .omp-catalog__header {
+  left: var(--omp-tv-nav-min);
+  /* Production: taller band with a hairline bottom edge (backdrop-filter
+     is outside the Chromium 53 baseline, so separation is a border). */
+  box-sizing: border-box;
+  height: 84px;
+  padding: 0 40px;
+  border-bottom: 1px solid #262a33;
+  background: var(--omp-tv-bg);
+}
+
+[data-omp-platform="tv"] .omp-catalog__title {
+  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale) * 1.05);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+[data-omp-platform="tv"] .omp-catalog__account {
+  top: 16px;
+  width: 56px;
+  height: 56px;
+  border: 1px solid #262a33;
+  background: linear-gradient(180deg, #1b1f28, #15171e);
+  box-shadow: var(--omp-tv-shadow);
+  transition: box-shadow 140ms ease;
+}
+
+[data-omp-platform="tv"] .omp-catalog__account[data-tv-focus="true"] {
+  outline: 0;
+  box-shadow:
+    0 0 0 3px var(--omp-color-active),
+    var(--omp-tv-focus-glow),
+    var(--omp-tv-shadow);
+}
+
+[data-omp-platform="tv"] .omp-catalog__account-head {
+  top: 16px;
+  left: 22px;
+  width: 13px;
+  height: 13px;
+}
+
+[data-omp-platform="tv"] .omp-catalog__account-body {
+  top: 30px;
+  left: 16px;
+  width: 26px;
+}
+
+[data-omp-platform="tv"] .omp-catalog__tabs {
+  left: var(--omp-tv-nav-min);
+  top: 84px;
+  height: 64px;
+  padding: 0 40px;
+  border-bottom: 1px solid #262a33;
+  background: var(--omp-tv-bg);
+}
+
+/* 16% offset once it is >= the 240px floor (viewport >= 1500px), so the
+   bands clear the column exactly at every width (Greptile PR #79). */
+@media (min-width: 1500px) {
+  [data-omp-platform="tv"] .omp-catalog__header,
+  [data-omp-platform="tv"] .omp-catalog__tabs {
+    left: var(--omp-tv-nav-w);
+  }
+}
+
+/*
+ * Tab pills (production): active = filled --omp-color-important with
+ * button-text + accent shadow; inactive = transparent with muted text
+ * (cleaner than boxed chips at TV distance). Icon buttons match the
+ * pill height and read as round secondary controls.
+ */
+[data-omp-platform="tv"] .omp-catalog__tab {
+  height: 44px;
+  border: 0;
+  border-radius: 22px;
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.85);
+  padding: 0 24px;
+  /* Inactive pills are text-only on the dark band (production look);
+     the ACTIVE state carries the fill (see --active below). */
+  background: transparent;
+  color: var(--omp-color-muted);
+  margin-right: 14px;
+  transition: transform 140ms ease, box-shadow 140ms ease, color 140ms ease;
+}
+
+/* Active tab keeps the accent fill (important token + button-text). */
+[data-omp-platform="tv"] .omp-catalog__tab--active {
+  background: var(--omp-color-important);
+  color: var(--omp-color-button-text);
+  font-weight: var(--omp-weight-semibold);
+  box-shadow: 0 4px 16px rgba(245, 183, 0, 0.28);
+}
+
+[data-omp-platform="tv"] .omp-catalog__tab[data-focused="true"],
+[data-omp-platform="tv"] .omp-catalog [data-tv-focus="true"] {
+  outline: 0;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
+  transform: translateY(-1px);
+}
+
+[data-omp-platform="tv"] .omp-catalog__icon-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: transparent;
+  margin-left: 6px;
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+/*
+ * Content clearance under the two fixed bands: 84 + 64 + 28 gap.
+ * (The base clearance was 110px for 56+46+8; TV bands are taller.)
+ */
+[data-omp-platform="tv"] .omp-catalog {
+  margin: 0;
+  padding: 176px 40px 48px;
+}
+
+/*
+ * Content focus ring (CodeRabbit finding, PR #18): the d-pad content
+ * scope marks the focused catalog button with data-tv-focus.
+ */
+[data-omp-platform="tv"] .omp-catalog [data-tv-focus="true"] {
+  outline: 0;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
+}
+
+/*
+ * Empty catalog state (no TMDB key): a centered elevated card with a
+ * big play badge (pure CSS, brand colors), strong title hierarchy and
+ * a pill CTA. The card sits above the ambient layer (z-index 1).
+ */
+[data-omp-platform="tv"] .omp-catalog__nokey {
+  box-sizing: border-box;
+  max-width: 820px;
+  margin: 12vh auto 0;
+  padding: 56px 64px 52px;
+  position: relative;
+  z-index: 1;
+  text-align: center;
+  background: linear-gradient(180deg, #191d25 0%, #14161d 100%);
+  border: 1px solid #262a33;
+  border-radius: 24px;
+  box-shadow: var(--omp-tv-shadow);
+}
+
+/* Play badge above the title: rounded yellow tile with a dark glyph
+   (logo-accent tokens; geometry derived). */
+[data-omp-platform="tv"] .omp-catalog__nokey::before {
+  content: '▶';
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 72px;
+  height: 56px;
+  margin-bottom: var(--omp-spacing-5);
+  border-radius: 14px;
+  background: var(--omp-color-logoAccent);
+  color: var(--omp-color-button-text);
+  font-size: 26px;
+}
+
+[data-omp-platform="tv"] .omp-catalog__nokey-title {
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 0.95);
+  font-weight: 700;
+  margin: 0 0 var(--omp-spacing-4);
+}
+
+[data-omp-platform="tv"] .omp-catalog__nokey-hint {
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.8);
+  color: var(--omp-color-muted);
+  margin: 0 auto var(--omp-spacing-6);
+  max-width: 600px;
+  line-height: 1.55;
+}
+
+[data-omp-platform="tv"] .omp-catalog__nokey-btn {
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.85);
+  padding: 14px 36px;
+  border-radius: 26px;
+  background: var(--omp-color-logoAccent);
+  color: var(--omp-color-button-text);
+  font-weight: var(--omp-weight-semibold);
+  border: 0;
+  box-shadow: 0 6px 24px rgba(245, 183, 0, 0.28);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+[data-omp-platform="tv"] .omp-catalog__nokey-btn[data-tv-focus="true"] {
+  outline: 0;
+  box-shadow:
+    0 0 0 3px var(--omp-color-active),
+    var(--omp-tv-focus-glow),
+    0 6px 24px rgba(245, 183, 0, 0.28);
+  transform: translateY(-2px);
+}
+
+/*
+ * Content rails (when the catalog fills): the base geometry is mobile
+ * (poster 104x156, title 12px) — unreadable at 10-foot distance, which
+ * read as «нет надписей / масштаб не работает» on the device. TV scale:
+ * posters 184x276 (2:3), titles 20px two-line, rail headers 22px,
+ * badges 30px. Focused card scales up (1.08 — visible against
+ * neighbours at this size) with ring + glow + elevation.
+ */
+[data-omp-platform="tv"] .omp-catalog__chip {
+  width: 184px;
+  margin-right: var(--omp-spacing-4);
+  border-radius: var(--omp-radius-lg);
+  overflow: hidden;
+  background: linear-gradient(180deg, #1b1f28, #14161d);
+  border: 1px solid #262a33;
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+[data-omp-platform="tv"] .omp-catalog__poster {
+  width: 100%;
+  height: 276px;
+  border-radius: 0;
+}
+
+[data-omp-platform="tv"] .omp-catalog__chip[data-tv-focus="true"] {
+  outline: 0;
+  box-shadow:
+    0 0 0 3px var(--omp-color-active),
+    var(--omp-tv-focus-glow),
+    var(--omp-tv-shadow);
+  transform: scale(1.08);
+}
+
+/* CodeRabbit PR #79: the focused card scales to 1.08, i.e. beyond its
+   layout height, and the rail clips with overflow-y: hidden (styles.css) -
+   the card edges and the top/bottom of the focus ring were cut. Reserve
+   vertical clearance inside the TV rail so the scaled card and ring fit;
+   scrolling .omp-main cannot remove clipping imposed by this inner
+   container. Chromium 53: plain padding, no clamp()/max(). */
+[data-omp-platform="tv"] .omp-catalog__rail-scroll {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
+[data-omp-platform="tv"] .omp-catalog__chip-title {
+  height: auto;
+  max-height: 56px;
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.82);
+  line-height: 1.35;
+  margin: var(--omp-spacing-3) var(--omp-spacing-3) 0;
+}
+
+[data-omp-platform="tv"] .omp-catalog__chip-meta {
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.8);
+  margin: 0 var(--omp-spacing-3) var(--omp-spacing-3);
+}
+
+[data-omp-platform="tv"] .omp-catalog__badge {
+  top: 10px;
+  right: 10px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--omp-radius-lg);
+  font-size: calc(var(--omp-font-sm) * var(--omp-tv-font-scale) * 0.9);
+}
+
+[data-omp-platform="tv"] .omp-catalog__rail-header {
+  margin-bottom: var(--omp-spacing-4);
+}
+
+[data-omp-platform="tv"] .omp-catalog__rail-title {
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.88);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--omp-color-muted);
+}
+
+[data-omp-platform="tv"] .omp-catalog__rail-more {
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.85);
+}
+
+[data-omp-platform="tv"] .omp-catalog__live-dot {
+  width: 12px;
+  height: 12px;
+  margin-right: 8px;
+}
+
+[data-omp-platform="tv"] .omp-catalog__rail + .omp-catalog__rail {
+  margin-top: 40px;
+}
+
+[data-omp-platform="tv"] .omp-catalog__state {
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.85);
+  color: var(--omp-color-muted);
+}
+
+[data-omp-platform="tv"] .omp-catalog__retry {
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.85);
+  border-radius: var(--omp-radius-lg);
+}
+
+/*
+ * Search FAB (production): 72px accent circle with a warm shadow —
+ * the single strongest color block on the screen, per design B.
+ */
+[data-omp-platform="tv"] .omp-catalog__fab {
+  width: 72px;
+  height: 72px;
+  background: linear-gradient(180deg, #ffc531 0%, var(--omp-color-logoAccent) 100%);
+  border: 0;
+  border-radius: 50%;
+  box-shadow: 0 10px 32px rgba(245, 183, 0, 0.32);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+[data-omp-platform="tv"] .omp-catalog__fab[data-tv-focus="true"] {
+  outline: 0;
+  box-shadow:
+    0 0 0 3px var(--omp-color-active),
+    var(--omp-tv-focus-glow),
+    0 10px 32px rgba(245, 183, 0, 0.32);
+  transform: scale(1.08);
+}
+
+/*
+ * ============================================================================
+ * Form focus scope (login + settings): ring + glow on data-tv-focus.
+ * ============================================================================
+ */
+[data-omp-platform="tv"] .omp-tv-focus-scope [data-tv-focus="true"] {
+  outline: 0;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
+}
+
+/*
+ * ============================================================================
+ * Login screen (design B): centered card, brand, scaled fields.
+ * ============================================================================
+ */
+/*
+ * ============================================================================
+ * Login screen (design B): centered elevated card with the app brand.
+ * ============================================================================
+ */
+[data-omp-platform="tv"] .omp-screen {
+  box-sizing: border-box;
+  min-height: 100vh;
+  padding: 8vh 56px 40px;
+  position: relative;
+  z-index: 1;
+}
+
+[data-omp-platform="tv"] .omp-login {
+  /* The LoginScreen wraps everything in .omp-login__card; the screen
+     centers the card (TV reading distance). */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
   padding: 0;
 }
 
+[data-omp-platform="tv"] .omp-login__card {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 780px;
+  padding: 44px 56px 48px;
+  background: linear-gradient(180deg, #191d25 0%, #14161d 100%);
+  border: 1px solid #262a33;
+  border-radius: 24px;
+  box-shadow:
+    var(--omp-tv-shadow),
+    inset 0 1px 0 rgba(238, 238, 238, 0.06);
+}
+
+[data-omp-platform="tv"] .omp-login__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--omp-spacing-4);
+  margin-bottom: var(--omp-spacing-6);
+  padding-bottom: var(--omp-spacing-5);
+  border-bottom: 1px solid #262a33;
+}
+
+[data-omp-platform="tv"] .omp-login__brand-logo {
+  width: 40px;
+  height: 40px;
+}
+
+[data-omp-platform="tv"] .omp-login__brand-name {
+  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale));
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--omp-color-logo);
+}
+
+[data-omp-platform="tv"] .omp-screen--stub {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+[data-omp-platform="tv"] .omp-settings {
+  max-width: 980px;
+  margin: 0 auto;
+}
+
+[data-omp-platform="tv"] .omp-settings__section {
+  margin-bottom: var(--omp-spacing-6);
+}
+
 [data-omp-platform="tv"] .omp-screen__title {
-  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale));
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 1.3);
+  margin-bottom: var(--omp-spacing-5);
+}
+
+/* Inside the login card the title returns to the card scale (the stub
+   scale above is for standalone placeholder screens). */
+[data-omp-platform="tv"] .omp-login .omp-screen__title {
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 0.9);
+  margin-bottom: var(--omp-spacing-6);
+}
+
+/* Field rhythm inside the card: labels uppercase, inputs full-width,
+   20px between blocks. */
+[data-omp-platform="tv"] .omp-login .omp-field {
+  margin-bottom: var(--omp-spacing-6);
+}
+
+[data-omp-platform="tv"] .omp-login .omp-field input {
+  width: 100%;
+}
+
+/* Primary action = light fill with dark text (design B mockup);
+   secondary actions keep the surface fill. Double-class selector: the
+   base TV button rule below has equal specificity and must NOT win. */
+[data-omp-platform="tv"] .omp-login__button.omp-login__button--primary {
+  background: var(--omp-color-text);
+  color: var(--omp-color-button-text);
+  font-weight: var(--omp-weight-semibold);
+  box-shadow: 0 6px 24px rgba(238, 238, 238, 0.12);
+}
+
+[data-omp-platform="tv"] .omp-login .omp-error {
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.9);
+}
+
+/*
+ * QR login step (owner request 2026-12-25): the QR matrix on a LIGHT
+ * quiet zone (scanner rule, PR #75), the user code large, status text
+ * muted; the cancel button below. Secondary button styling inherited.
+ */
+[data-omp-platform="tv"] .omp-login__qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--omp-spacing-4);
+}
+
+[data-omp-platform="tv"] .omp-login__qr-matrix {
+  border-radius: var(--omp-radius-xl);
+}
+
+[data-omp-platform="tv"] .omp-login__qr-code {
+  margin: 0;
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 0.9);
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  color: var(--omp-color-text);
+}
+
+[data-omp-platform="tv"] .omp-login__qr-hint {
+  margin: 0;
+  max-width: 560px;
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.8);
+  line-height: 1.5;
+  color: var(--omp-color-muted);
+  text-align: center;
+}
+
+[data-omp-platform="tv"] .omp-login__qr-status {
+  margin: 0;
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.85);
+  color: var(--omp-color-muted);
+}
+
+[data-omp-platform="tv"] .omp-login__qr-status--error {
+  color: var(--omp-color-important);
+}
+
+[data-omp-platform="tv"] .omp-screen__body {
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.9);
+  color: var(--omp-color-muted);
+  margin: 0;
+  line-height: 1.6;
+}
+
+[data-omp-platform="tv"] .omp-field label {
+  font-size: calc(var(--omp-font-sm) * var(--omp-tv-font-scale));
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--omp-color-muted);
+}
+
+[data-omp-platform="tv"] .omp-field input,
+[data-omp-platform="tv"] .omp-settings__input {
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.9);
+  padding: var(--omp-spacing-4) var(--omp-spacing-5);
+  min-height: 0;
+  background: var(--omp-color-bg);
+  border: 1px solid #262a33;
+  border-radius: var(--omp-radius-lg);
+  color: var(--omp-color-text);
+  box-sizing: border-box;
+}
+
+[data-omp-platform="tv"] .omp-login__button,
+[data-omp-platform="tv"] .omp-settings__button {
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.9);
+  padding: var(--omp-spacing-4) var(--omp-spacing-6);
+  min-height: 0;
+  border-radius: var(--omp-radius-lg);
+  background: var(--omp-color-surface);
+  color: var(--omp-color-text);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+/*
+ * Language chips (.omp-settings__option) are buttons too — normalized
+ * to the same control rhythm as the other buttons (they were tiny at
+ * the base 12px scale; owner live-feedback on the settings screen).
+ */
+[data-omp-platform="tv"] .omp-settings__option {
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.9);
+  padding: var(--omp-spacing-3) var(--omp-spacing-5);
+  min-height: 0;
+  background: var(--omp-color-bg);
+  border: 1px solid #262a33;
+  border-radius: var(--omp-radius-lg);
+  color: var(--omp-color-muted);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+[data-omp-platform="tv"] .omp-settings__option--active {
+  background: var(--omp-color-active);
+  border-color: var(--omp-color-active);
+  color: var(--omp-color-button-text);
+}
+
+[data-omp-platform="tv"] .omp-settings__option[data-tv-focus="true"],
+[data-omp-platform="tv"] .omp-settings__button[data-tv-focus="true"],
+[data-omp-platform="tv"] .omp-login__button[data-tv-focus="true"] {
+  outline: 0;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
+  transform: translateY(-1px);
+}
+
+[data-omp-platform="tv"] .omp-settings__hint,
+[data-omp-platform="tv"] .omp-hint {
+  font-size: calc(var(--omp-font-sm) * var(--omp-tv-font-scale) * 0.8);
+  color: var(--omp-color-muted);
+}
+
+[data-omp-platform="tv"] .omp-feedback {
+  font-size: calc(var(--omp-font-base) * var(--omp-tv-font-scale) * 0.9);
+}
+
+/*
+ * ============================================================================
+ * Settings (design B): rows as elevated cards, section rhythm.
+ * ============================================================================
+ */
+[data-omp-platform="tv"] .omp-settings {
+  max-width: 980px;
+}
+
+[data-omp-platform="tv"] .omp-settings__label {
+  font-size: calc(var(--omp-font-sm) * var(--omp-tv-font-scale));
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--omp-color-muted);
+  border-bottom: 1px solid #262a33;
+  padding-bottom: var(--omp-spacing-3);
+  margin-bottom: var(--omp-spacing-4);
+}
+
+[data-omp-platform="tv"] .omp-settings__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--omp-spacing-4);
+  background: linear-gradient(180deg, #181b22 0%, #14161d 100%);
+  border: 1px solid #262a33;
+  border-radius: var(--omp-radius-3xl);
+  padding: var(--omp-spacing-4) var(--omp-spacing-5);
+  margin-bottom: var(--omp-spacing-3);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+}
+
+[data-omp-platform="tv"] .omp-settings__text {
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.85);
+  line-height: 1.5;
+}
+
+[data-omp-platform="tv"] .omp-pairing__qr {
+  /* Production: the light quiet zone (scanner rule, PR #75) inside a
+     rounded card; the QR block stays self-contained. */
+  border-radius: var(--omp-radius-xl);
+}
+
+[data-omp-platform="tv"] .omp-pairing__code {
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 0.8);
+  letter-spacing: 0.25em;
+  font-weight: 700;
+}
+
+/*
+ * ============================================================================
+ * Scrollbars (production): hidden where strips scroll.
+ * ============================================================================
+ */
+[data-omp-platform="tv"] .omp-catalog__tabs {
+  scrollbar-width: none;
+}
+
+[data-omp-platform="tv"] .omp-main::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+/*
+ * ============================================================================
+ * Collapsed rail (design B, owner request 2026-12-25): icon-only column.
+ * Toggled by d-pad Left on the first nav item; persisted per install.
+ * The data-omp-nav attribute lives on .omp-shell itself.
+ * ============================================================================
+ */
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav {
+  flex: 0 0 84px;
+  min-width: 84px;
+  padding: 28px 12px 24px;
+  align-items: center;
+}
+
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__brand {
+  justify-content: center;
+  gap: 0;
+}
+
+/* Collapsed: the wordmark hides, the logo mark alone identifies the app. */
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-name,
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-accent {
+  display: none;
+}
+
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__brand-logo {
+  width: 30px;
+  height: 30px;
+}
+
+/* Collapsed items: icons visible (they are hidden in the expanded TV
+   column), labels hidden, everything centered. The Моё item's logo mark
+   (omp-nav__logo-icon) is a normal icon here — without this it renders
+   as an EMPTY tile in the collapsed rail. Icons bumped to 26px for
+   icon-only readability (base 24px is mobile-bar sized). */
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__icon {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+}
+
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__logo-icon {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+}
+
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__label {
+  display: none;
+}
+
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__item {
+  /* ONE shape for every nav button (owner: «у кнопок в меню нет общего
+     стиля»): 48x48 rounded icon tile; active/inactive differ ONLY in
+     color/background (same geometry). */
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  box-sizing: border-box;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  border-radius: var(--omp-radius-xl);
+}
+
+/* Collapsed: the status footer hides entirely (no room for text). */
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__status {
+  display: none;
+}
+
+/* Fixed catalog bands follow the collapsed offset (84px). */
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-catalog__header,
+[data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-catalog__tabs {
+  left: 84px;
 }

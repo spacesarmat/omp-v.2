@@ -12,4 +12,5 @@ export interface SettingsModule {
 
 export const SETTINGS_MODULES: SettingsModule[] = [
   { id: 'tmdb', titleKey: 'settings.module.tmdb' },
+  { id: 'torrserver', titleKey: 'settings.module.torrserver' },
 ];

@@ -309,9 +309,14 @@ type PollResult struct {
 	// cancelled poll does not serialise empty strings. Phase 4 wire is not
 	// frozen yet; status-first clients are unaffected either way.
 	DeviceToken string `json:"deviceToken,omitempty"`
-	AccountID   string `json:"accountId,omitempty"`
-	ProfileID   string `json:"profileId,omitempty"`
-	SourceURL   string `json:"sourceUrl,omitempty"`
+	// DeviceID is the server-assigned devices.id of the approved pairing
+	// (CodeRabbit PR #79 architecture): the TV needs the EXACT approved
+	// identity to self-revoke it on sign-out (DELETE /v1/devices/{deviceId})
+	// and to run sync under it, instead of an independent local id.
+	DeviceID  string `json:"deviceId,omitempty"`
+	AccountID string `json:"accountId,omitempty"`
+	ProfileID string `json:"profileId,omitempty"`
+	SourceURL string `json:"sourceUrl,omitempty"`
 }
 
 // errPairingNotFound is the SINGLE "not found" sentinel: an unknown pairing,
@@ -449,19 +454,21 @@ type pollRow struct {
 	profileID  *uuid.UUID
 	sourceURL  *string
 	approvedAt *time.Time
-	tokenEnc   []byte // NULL for non-approved pairings (LEFT JOIN)
+	tokenEnc   []byte     // NULL for non-approved pairings (LEFT JOIN)
+	deviceID   *uuid.UUID // device_tokens.device_id of the sealed token (LEFT JOIN)
 }
 
 func (s *PairingService) loadPollRow(ctx context.Context, pairingID string) (pollRow, error) {
 	var r pollRow
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.status, p.expires_at, p.poll_secret_hash, p.user_code,
-		       p.account_id, p.profile_id, p.source_url, p.approved_at, dt.token_enc
+		       p.account_id, p.profile_id, p.source_url, p.approved_at, dt.token_enc,
+		       dt.device_id
 		FROM device_pairings p
 		LEFT JOIN device_tokens dt ON dt.id = p.device_token_id
 		WHERE p.pairing_id = $1`, pairingID).
 		Scan(&r.status, &r.expiresAt, &r.hashStored, &r.code, &r.accountID, &r.profileID,
-			&r.sourceURL, &r.approvedAt, &r.tokenEnc)
+			&r.sourceURL, &r.approvedAt, &r.tokenEnc, &r.deviceID)
 	return r, err
 }
 
@@ -552,6 +559,7 @@ func (s *PairingService) approvedPollResult(r pollRow, now time.Time) (PollResul
 	return PollResult{
 		Status:      "approved",
 		DeviceToken: string(token),
+		DeviceID:    uuidStringOrEmpty(r.deviceID),
 		AccountID:   uuidStringOrEmpty(r.accountID),
 		ProfileID:   uuidStringOrEmpty(r.profileID),
 		SourceURL:   stringOrEmpty(r.sourceURL),

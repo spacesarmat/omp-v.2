@@ -394,5 +394,103 @@ describe('createPairingClient', () => {
           expect(requests.length).toBe(2);
         });
     });
+
+    // Live finding 2026-12-25: the E2E server restart rejected the in-flight
+    // poll and the OLD loop ended on it — the TV sat on a dead QR. Transient
+    // transport failures must retry within a bounded budget.
+    function transientClient(failures: number): {
+      client: ReturnType<typeof createPairingClient>;
+      calls: () => number;
+    } {
+      let calls = 0;
+      const port: HttpPort = {
+        request(): Promise<HttpPortResponse> {
+          calls += 1;
+          if (calls <= failures) {
+            return Promise.reject(new Error('xhr: network error'));
+          }
+          return Promise.resolve({
+            status: 200,
+            bodyText: JSON.stringify(APPROVED_POLL),
+            headers: {},
+          });
+        },
+      };
+      return {
+        client: createPairingClient({
+          port,
+          getToken: () => null,
+          now: () => nowMs,
+          scheduleTimeout: (fn: () => void, ms: number) => {
+            timers.push({ at: nowMs + ms, fn: fn });
+          },
+          clearScheduled: (handle: unknown) => {
+            const at = timers.findIndex((t) => t.fn === handle);
+            if (at > -1) {
+              timers.splice(at, 1);
+            }
+          },
+        }),
+        calls: () => calls,
+      };
+    }
+
+    it('retries transient transport failures and reaches approved', () => {
+      const made = transientClient(2);
+      const loopPromise = made.client.pollLoop('p-1', 'sec-1', {
+        intervalMs: 1500,
+        timeoutMs: 300000,
+      });
+      return flush()
+        .then(() => {
+          advance(1000 + 1500);
+          return flush();
+        })
+        .then(() => {
+          advance(1000 + 3000);
+          return flush();
+        })
+        .then(() => {
+          advance(1000 + 4500);
+          return loopPromise;
+        })
+        .then((res) => {
+          if (res.outcome !== 'approved') {
+            throw new Error('expected approved, got ' + res.outcome);
+          }
+          expect(res.token).toBe('dt-1');
+          expect(made.calls()).toBe(3);
+        });
+    });
+
+    it('rejects after the transient retry budget is exhausted', () => {
+      const made = transientClient(99);
+      const loopPromise = made.client
+        .pollLoop('p-1', 'sec-1', { intervalMs: 1500, timeoutMs: 300000 })
+        .then(
+          () => {
+            throw new Error('expected rejection');
+          },
+          (e: Error) => {
+            expect(String(e.message)).toContain('network unavailable');
+            // Budget = 5 retries after the initial round => 6 attempts.
+            expect(made.calls()).toBe(6);
+          },
+        );
+      // Each round's scheduleNext lands in a microtask AFTER the catch:
+      // flush between advances so the next timer exists when fired.
+      return flush()
+        .then(() => advance(1000 + 1500))
+        .then(() => flush())
+        .then(() => advance(1000 + 3000))
+        .then(() => flush())
+        .then(() => advance(1000 + 4500))
+        .then(() => flush())
+        .then(() => advance(1000 + 6000))
+        .then(() => flush())
+        .then(() => advance(1000 + 7500))
+        .then(() => flush())
+        .then(() => loopPromise);
+    });
   });
 });

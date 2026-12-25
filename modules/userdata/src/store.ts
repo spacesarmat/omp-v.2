@@ -14,12 +14,26 @@
 import { openUserDataDatabase, type UserDataDatabase } from './database.js';
 import { compareDecimalStrings } from './decimal.js';
 import { UserDataError } from './errors.js';
-import { defaultUuid7 } from './uuid.js';
+import { createUuid4, defaultUuid7, resolveCsprngSource } from './uuid.js';
 import {
   exportAll as exportAllFn,
   importAll as importAllFn,
 } from './export.js';
 import { idbKeyFor } from './sync/conflicts.js';
+
+let cachedStoreRandomId: (() => string) | undefined;
+
+/**
+ * Memoized default op-id generator (review TRIVIAL-1: same caching pattern
+ * as mediaLinks/profiles/torrents). ADR-030 D4.1/F3: shared Chromium-53-safe
+ * CSPRNG generator; fail-closed without it (UserDataError INVALID_INPUT).
+ */
+function defaultStoreRandomId(): string {
+  if (cachedStoreRandomId === undefined) {
+    cachedStoreRandomId = createUuid4({ randomSource: resolveCsprngSource() });
+  }
+  return cachedStoreRandomId();
+}
 import {
   FAMILY_PROFILE_ID,
   progressKey,
@@ -542,17 +556,7 @@ export class UserDataStore {
     this.#now = opts.now ?? (() => Date.now());
     this.#historyMaxEvents =
       opts.historyMaxEvents ?? DEFAULT_HISTORY_MAX_EVENTS;
-    this.#randomId =
-      opts.randomId ??
-      (() => {
-        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-          return crypto.randomUUID();
-        }
-        throw new UserDataError(
-          'INVALID_INPUT',
-          'crypto.randomUUID is unavailable; pass randomId explicitly',
-        );
-      });
+    this.#randomId = opts.randomId ?? defaultStoreRandomId;
     // Lazy default (ADR-030 D4.1/F3): throws on the first nextEntityId() call,
     // not at construction — same pattern as the #randomId default above.
     this.#uuidProvider = opts.uuidProvider ?? (() => defaultUuid7()());
