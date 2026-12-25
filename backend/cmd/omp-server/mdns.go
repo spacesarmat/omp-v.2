@@ -44,8 +44,11 @@ var browseFn = zeroconf.Browse
 func mdnsBrowse(ctx context.Context, service string, entries chan<- mdnsbridge.Entry) error {
 	raw := make(chan *zeroconf.ServiceEntry, 16)
 	browseErr := make(chan error, 1)
+	// Capture browseFn BEFORE the goroutine starts (CodeRabbit PR #80): the
+	// goroutine must never read the package var after a test restores it.
+	fn := browseFn
 	go func() {
-		err := browseFn(ctx, service, "", raw)
+		err := fn(ctx, service, "", raw)
 		browseErr <- err
 	}()
 	// Select on raw, browseErr AND ctx.Done (CodeRabbit PR #79): zeroconf's
