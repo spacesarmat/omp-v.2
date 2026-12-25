@@ -36,8 +36,10 @@ function parseHeaders(raw: string): Record<string, string> {
 export function createTorrServerHttpTransport(
   options: TorrServerHttpTransportOptions,
 ): HttpTransport {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-  const factory = options.xhrFactory ?? (() => new XMLHttpRequest());
+  const timeoutMs =
+    options.timeoutMs === undefined ? DEFAULT_PROBE_TIMEOUT_MS : options.timeoutMs;
+  const factory =
+    options.xhrFactory === undefined ? () => new XMLHttpRequest() : options.xhrFactory;
 
   return {
     request(req: TransportRequest): Promise<TransportResponse> {

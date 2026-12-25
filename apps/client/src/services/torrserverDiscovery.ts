@@ -53,7 +53,8 @@ export function createTorrServerDiscovery(
     persistence,
     secrets: createMemorySecretStore(),
   });
-  const transport = options.transport ?? createTorrServerHttpTransport({});
+  const transport =
+    options.transport === undefined ? createTorrServerHttpTransport({}) : options.transport;
   const prober = new HttpCandidateProber({ transport });
   const provider = new BackendInstancesProvider({
     baseUrl: services.config.get().baseUrl,

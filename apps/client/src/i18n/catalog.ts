@@ -143,6 +143,7 @@ export const catalogs: Record<Language, Catalog> = {
     'settings.torrserver.url': 'Адрес экземпляра',
     'settings.torrserver.add': 'Добавить',
     'settings.torrserver.invalid': 'Некорректный адрес',
+    'settings.torrserver.error': 'Не удалось обновить список. Повторите позже.',
     'settings.torrserver.remove': 'Удалить',
     'settings.torrserver.empty': 'Экземпляры не найдены',
     'settings.torrserver.warning':
@@ -277,6 +278,7 @@ export const catalogs: Record<Language, Catalog> = {
     'settings.torrserver.url': 'Instance address',
     'settings.torrserver.add': 'Add',
     'settings.torrserver.invalid': 'Invalid address',
+    'settings.torrserver.error': 'Could not update the list. Try again later.',
     'settings.torrserver.remove': 'Remove',
     'settings.torrserver.empty': 'No instances found',
     'settings.torrserver.warning':

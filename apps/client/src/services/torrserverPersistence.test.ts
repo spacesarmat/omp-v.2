@@ -101,6 +101,36 @@ describe('createTorrServerSourcePersistence', () => {
     await persistence.delete('nope');
     expect(await persistence.getAll()).toHaveLength(1);
   });
+
+  it('put overwrites an existing sourceId (upsert semantics)', async () => {
+    const persistence = createTorrServerSourcePersistence({});
+    await persistence.put(source({ version: '3.20' }));
+    await persistence.put(source({ version: 'MatriX.152', instanceName: 'Renamed' }));
+
+    const all = await persistence.getAll();
+    expect(all).toHaveLength(1);
+    expect(all[0]?.version).toBe('MatriX.152');
+    expect(all[0]?.instanceName).toBe('Renamed');
+  });
+
+  it('drops items with junk lastSeenAt/discovery/kind (review MINOR-4)', async () => {
+    const storage = memoryStorage();
+    const junk = (over: Record<string, unknown>): Record<string, unknown> => ({
+      ...source(),
+      ...over,
+    });
+    storage.setItem(
+      TORRSERVER_SOURCES_STORAGE_KEY,
+      JSON.stringify([
+        junk({ lastSeenAt: 'not-a-number' }),
+        junk({ sourceId: 'id-2', discovery: 'bogus' }),
+        junk({ sourceId: 'id-3', kind: 'bogus' }),
+      ]),
+    );
+    const persistence = createTorrServerSourcePersistence({ storage });
+
+    expect(await persistence.getAll()).toEqual([]);
+  });
 });
 
 describe('createMemorySecretStore', () => {

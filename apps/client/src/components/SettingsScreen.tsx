@@ -125,6 +125,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const companionProfileRef = useRef<HTMLSelectElement | null>(null);
   const companionApproveRef = useRef<HTMLButtonElement | null>(null);
   const companionRejectRef = useRef<HTMLButtonElement | null>(null);
+  // TorrServer section's d-pad control collector (review MAJOR-2): the
+  // section registers a live-DOM collector here; formControls() folds it in.
+  const torrserverControlsRef = useRef<(() => HTMLElement[]) | null>(null);
 
   function handleCompanionCheck(): void {
     const code = companionUserCode.replace(/\D/g, '');
@@ -218,7 +221,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
       return out;
     }
     const out: HTMLElement[] = [];
-    const push = (el: HTMLElement | null) => {
+    const push = (el: HTMLElement | null | undefined) => {
       if (el !== null && el !== undefined) {
         out.push(el);
       }
@@ -241,6 +244,14 @@ export function SettingsScreen(props: SettingsScreenProps) {
     push(companionProfileRef.current);
     push(companionApproveRef.current);
     push(companionRejectRef.current);
+    // TorrServer section controls (registered by the section component).
+    const torrserverCollect = torrserverControlsRef.current;
+    if (torrserverCollect !== null) {
+      const els = torrserverCollect();
+      for (let i = 0; i < els.length; i += 1) {
+        push(els[i]);
+      }
+    }
     return out;
   }
 
@@ -1053,6 +1064,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
               <TorrServerSection
                 discovery={props.torrserver}
                 translate={props.translate}
+                registerControls={(collect) => {
+                  torrserverControlsRef.current = collect;
+                }}
               />
             ) : null}
           </div>

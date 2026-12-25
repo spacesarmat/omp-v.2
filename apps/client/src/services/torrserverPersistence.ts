@@ -18,15 +18,36 @@ export interface CreateTorrServerSourcePersistenceOptions {
   key?: string;
 }
 
+const DISCOVERY_KINDS = ['manual', 'mdns', 'loopback'];
+const SOURCE_KINDS = ['local', 'lan', 'cloud'];
+
 function isSource(value: unknown): value is TorrServerSource {
   if (typeof value !== 'object' || value === null) return false;
   const record = value as Record<string, unknown>;
-  return (
-    typeof record.sourceId === 'string' &&
-    record.sourceId !== '' &&
-    typeof record.baseUrl === 'string' &&
-    record.baseUrl !== ''
-  );
+  if (
+    typeof record.sourceId !== 'string' ||
+    record.sourceId === '' ||
+    typeof record.baseUrl !== 'string' ||
+    record.baseUrl === ''
+  ) {
+    return false;
+  }
+  // Review MINOR-4: junk that passes a shallow guard survives TTL pruning
+  // forever (NaN lastSeenAt never compares stale) or renders raw i18n keys
+  // (unknown discovery value) - validate the enum/number fields too.
+  if (typeof record.lastSeenAt !== 'number' || !isFinite(record.lastSeenAt)) {
+    return false;
+  }
+  if (
+    typeof record.discovery !== 'string' ||
+    DISCOVERY_KINDS.indexOf(record.discovery) === -1
+  ) {
+    return false;
+  }
+  if (typeof record.kind !== 'string' || SOURCE_KINDS.indexOf(record.kind) === -1) {
+    return false;
+  }
+  return true;
 }
 
 function readArray(storage: StorageLike | undefined, key: string): TorrServerSource[] {
@@ -74,7 +95,8 @@ export function createTorrServerSourcePersistence(
   options: CreateTorrServerSourcePersistenceOptions,
 ): SourcePersistence {
   const storage = options.storage;
-  const key = options.key ?? TORRSERVER_SOURCES_STORAGE_KEY;
+  const key =
+    options.key === undefined ? TORRSERVER_SOURCES_STORAGE_KEY : options.key;
   let memory: TorrServerSource[] | null = null;
 
   function current(): TorrServerSource[] {

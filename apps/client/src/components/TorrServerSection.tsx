@@ -6,7 +6,7 @@
 // Chromium 53 baseline: no optional chaining, no nullish coalescing (repo
 // rule).
 
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Translate } from '../i18n/i18n';
 import type { TorrServerDiscovery } from '../services/torrserverDiscovery';
 import { buildRows, isValidSourceUrl, type SectionRow } from '../services/torrserverSectionModel';
@@ -15,6 +15,13 @@ export interface TorrServerSectionProps {
   discovery: TorrServerDiscovery;
   translate: Translate;
   onError?: (e: Error) => void;
+  /**
+   * Form-focus registration (review MAJOR-2): SettingsScreen folds the
+   * collector into its d-pad scope so the TV remote can reach the section's
+   * controls (Greptile P1 precedent). The collector resolves live DOM at
+   * key time - no stored element references (form-focus design).
+   */
+  registerControls?: (collect: () => HTMLElement[]) => void;
 }
 
 export function TorrServerSection(props: TorrServerSectionProps) {
@@ -22,6 +29,17 @@ export function TorrServerSection(props: TorrServerSectionProps) {
   const [busy, setBusy] = useState(false);
   const [manualUrl, setManualUrl] = useState('');
   const [invalid, setInvalid] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  function fail(error: unknown): void {
+    // Review MINOR-3: unexpected faults must be visible, including
+    // non-Error rejections.
+    setFailed(true);
+    if (props.onError !== undefined) {
+      props.onError(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
 
   function refresh(): void {
     setBusy(true);
@@ -29,18 +47,37 @@ export function TorrServerSection(props: TorrServerSectionProps) {
       .refresh()
       .then((sources) => {
         setRows(buildRows(sources));
+        setFailed(false);
       })
-      .catch((error: unknown) => {
-        if (props.onError && error instanceof Error) props.onError(error);
-      })
+      .catch(fail)
       .then(() => {
         setBusy(false);
       });
   }
 
-  // Initial load on mount (best-effort; failures surface via onError).
+  // Initial load on mount (best-effort; failures surface in-section).
   useEffect(() => {
     refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Form-focus registration (MAJOR-2): collect the section's live controls
+  // (enabled only - disabled buttons would be dead stops in the d-pad ring).
+  useEffect(() => {
+    if (props.registerControls === undefined) return;
+    props.registerControls(() => {
+      const root = rootRef.current;
+      if (root === null) return [];
+      const found = root.querySelectorAll('input, button');
+      const out: HTMLElement[] = [];
+      for (let i = 0; i < found.length; i += 1) {
+        const el = found[i];
+        if (el === undefined) continue;
+        if ((el as HTMLButtonElement).disabled === true) continue;
+        out.push(el as HTMLElement);
+      }
+      return out;
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -59,16 +96,19 @@ export function TorrServerSection(props: TorrServerSectionProps) {
       })
       .then((sources) => {
         setRows(buildRows(sources));
+        setFailed(false);
       })
-      .catch((error: unknown) => {
-        if (props.onError && error instanceof Error) props.onError(error);
-      })
+      .catch(fail)
       .then(() => {
         setBusy(false);
       });
   }
 
   function remove(sourceId: string): void {
+    // Review MINOR-2: busy around remove like the other actions - the
+    // Remove buttons stay disabled while remove+refresh run, so a parallel
+    // Refresh cannot interleave a stale list.
+    setBusy(true);
     props.discovery
       .remove(sourceId)
       .then(() => {
@@ -76,16 +116,18 @@ export function TorrServerSection(props: TorrServerSectionProps) {
       })
       .then((sources) => {
         setRows(buildRows(sources));
+        setFailed(false);
       })
-      .catch((error: unknown) => {
-        if (props.onError && error instanceof Error) props.onError(error);
+      .catch(fail)
+      .then(() => {
+        setBusy(false);
       });
   }
 
   const hasRemote = rows.some((row) => !row.loopback);
 
   return (
-    <div class="omp-settings__section omp-torrserver">
+    <div class="omp-settings__section omp-torrserver" ref={rootRef}>
       <ul class="omp-torrserver__list">
         {rows.map((row) => (
           <li class="omp-torrserver__item" key={row.sourceId}>
@@ -142,6 +184,11 @@ export function TorrServerSection(props: TorrServerSectionProps) {
       {invalid && (
         <div class="omp-feedback omp-feedback--invalid">
           {props.translate('settings.torrserver.invalid')}
+        </div>
+      )}
+      {failed && (
+        <div class="omp-feedback omp-feedback--invalid">
+          {props.translate('settings.torrserver.error')}
         </div>
       )}
     </div>

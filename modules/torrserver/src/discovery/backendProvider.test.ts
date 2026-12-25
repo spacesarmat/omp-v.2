@@ -173,4 +173,33 @@ describe('BackendInstancesProvider', () => {
 
     expect(captured?.aborted).toBe(true);
   });
+
+  it('default fetcher never forwards the abort handle to native fetch', async () => {
+    // Review MAJOR-1: modern engines WebIDL-validate RequestInit.signal and
+    // throw TypeError for a non-AbortSignal value; the default fetcher must
+    // pass headers only (the flag-based handle stays internal).
+    const calls: Array<{ url: string; init?: { signal?: unknown } }> = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = ((url: string, init?: { signal?: unknown }) => {
+      calls.push({ url, init });
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ instances: [] }),
+      });
+    }) as typeof globalThis.fetch;
+    try {
+      const provider = new BackendInstancesProvider({
+        baseUrl: 'http://backend:8080',
+        token: () => 'tok',
+      });
+      await provider.start(() => {});
+    } finally {
+      globalThis.fetch = original;
+    }
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.init?.signal).toBeUndefined();
+    expect(calls[0]?.url).toBe('http://backend:8080/v1/torrserver/instances');
+  });
 });

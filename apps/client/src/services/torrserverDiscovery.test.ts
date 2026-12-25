@@ -145,4 +145,49 @@ describe('createTorrServerDiscovery', () => {
 
     expect(await discovery.getActive()).toBeUndefined();
   });
+
+  it('double refresh re-fetches the endpoint (review MINOR-2 cycle)', async () => {
+    let calls = 0;
+    const discovery = createTorrServerDiscovery({
+      services: fakeServices('tok'),
+      platform: 'tv',
+      fetcher: () => {
+        calls += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              instances: [
+                { instanceName: 'TorrServer', host: '192.168.1.5', port: 8090, version: 'MatriX.152', status: 'ok' },
+              ],
+            }),
+        });
+      },
+      transport: okTransport(),
+    });
+
+    await discovery.refresh();
+    await discovery.refresh();
+
+    expect(calls).toBe(2);
+  });
+
+  it('remove clears the active selection when it points at the removed source', async () => {
+    const storage = memoryStorage();
+    const discovery = createTorrServerDiscovery({
+      services: fakeServices('tok'),
+      storage,
+      platform: 'tv',
+      fetcher: instancesFetcher([]),
+      transport: okTransport(),
+    });
+
+    const added = await discovery.addManual({ baseUrl: 'http://192.168.1.9:8090' });
+    await discovery.select(added.sourceId);
+    await discovery.remove(added.sourceId);
+
+    expect(await discovery.getActive()).toBeUndefined();
+    expect(storage.getItem(TORRSERVER_ACTIVE_STORAGE_KEY)).toBe('');
+  });
 });

@@ -80,11 +80,22 @@ export class BackendInstancesProvider implements DiscoveryProvider {
     this.#token = options.token;
     this.#fetcher =
       options.fetcher ??
-      ((url, init) => fetch(url, init) as Promise<{
-        ok: boolean;
-        status: number;
-        json: () => Promise<unknown>;
-      }>);
+      ((url, init) =>
+        // Never forward the flag-based abort handle to native fetch: modern
+        // engines WebIDL-validate RequestInit.signal and throw a TypeError
+        // for a non-AbortSignal value (review MAJOR-1); Chromium 53 ignores
+        // the member entirely (abort support is Chrome 66+). stop()
+        // semantics live in the flag (controller.signal.aborted, checked in
+        // the catch path below); an in-flight default-fetch call simply runs
+        // to completion and its announcements land in the next refresh
+        // drain. Real abort on modern platforms would require the platform
+        // controller global (Chrome 66+), which the Chromium 53 guard pins
+        // out of shipped module code - accepted degradation, documented.
+        fetch(url, { headers: init && init.headers }) as Promise<{
+          ok: boolean;
+          status: number;
+          json: () => Promise<unknown>;
+        }>);
     this.#logger = options.logger ?? NOOP_LOGGER;
   }
 
