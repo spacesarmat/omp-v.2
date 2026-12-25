@@ -1010,7 +1010,12 @@ identity и reconciliation); фаза 2 реализована в backend (се�
   response: `{ status: pending|approved|expired|cancelled, deviceToken?, deviceId?, accountId?, profileId?, sourceUrl? }`
   (`deviceId` - серверный `devices.id` одобренной пары, CodeRabbit PR #79:
   TV принимает его как identity sync и отзывает при sign-out через
-  `DELETE /v1/devices/{deviceId}`; присутствует только при `approved`.)
+  `DELETE /v1/devices/{deviceId}`; присутствует только при `approved`.
+  Клиент (PR #80, CodeRabbit post-merge): approved-ответ БЕЗ `deviceId`
+  отклоняется с error-состоянием - сессия без deviceId не способна
+  self-revoke (logout отвергает device-токены, у device_tokens нет TTL);
+  backend всегда отдаёт `deviceId` при approved, пустой случай =
+  нарушение контракта старым/некорректным backend).
   Без секрета / с неверным секретом / после grace - 404 `pairing_not_found`
   БЕЗ раскрытия существования пейринга (CWE-287). Grace после approved =
   60 секунд (секрет ещё валиден для доставки токена); device token

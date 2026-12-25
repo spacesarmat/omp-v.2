@@ -214,6 +214,19 @@ export function LoginScreen(props: LoginScreenProps) {
               return;
             }
             if (loop.outcome === 'approved') {
+              // CodeRabbit PR #79 (post-merge): an approved response MUST
+              // carry the server-assigned deviceId (approve creates the
+              // device row and poll joins dt.device_id, so the current
+              // backend always returns it). An empty deviceId means a
+              // contract violation (older/misconfigured backend): signing
+              // in would create a device session that CANNOT self-revoke at
+              // sign-out (POST /v1/auth/logout rejects device tokens and
+              // device_tokens have no TTL), so refuse the login and surface
+              // the error instead of pairing into an unrevocable session.
+              if (loop.deviceId === '') {
+                setQrState('error');
+                return;
+              }
               // The device token acts as the TV session (ADR-031
               // authority): userdata + sync run under it. tokenKind marks
               // it so the startup path skips session-only registration
@@ -223,14 +236,12 @@ export function LoginScreen(props: LoginScreenProps) {
               // CodeRabbit PR #79 (architecture): adopt the server-assigned
               // device id - sync runs under the SAME approved identity, and
               // sign-out self-revokes it (DELETE /v1/devices/{deviceId}).
-              if (loop.deviceId !== '') {
-                props.services.deviceId.set(loop.deviceId);
-              }
+              props.services.deviceId.set(loop.deviceId);
               props.services.session.set({
                 token: loop.token,
                 accountId: loop.accountId,
                 tokenKind: 'device',
-                deviceId: loop.deviceId === '' ? undefined : loop.deviceId,
+                deviceId: loop.deviceId,
               });
               // Device-token registration is a clean no-op (the device row
               // already exists), so awaiting it before onLoggedIn keeps the

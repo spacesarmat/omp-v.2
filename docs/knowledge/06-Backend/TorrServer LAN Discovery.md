@@ -37,6 +37,12 @@ cloud-деплой поверхности не получает.
   здоровье с хоста бэкенда, НЕ reachability клиента: клиент пробует сам
   (ADR-018: экземпляры недоверенные).
 - Ошибка browse - ретрай через 500ms с логом; отмена ctx останавливает мост.
+- Zeroconf-адаптер (`backend/cmd/omp-server/mdns.go`, PR #79/#80): zeroconf
+  закрывает entries-канал при завершении mainloop, поэтому оба receive
+  используют two-value форму (`e, ok`); закрытый канал никогда не передаёт
+  nil в `translateEntries` (nil-deref panic). Возврат: ошибка browse или
+  `ctx.Err()`. Регрессионные тесты в `mdns_test.go` (замена `browseFn`:
+  закрытие до результата, буферизованные записи + закрытие, ошибка browse).
 
 ## Эндпоинт GET /v1/torrserver/instances
 

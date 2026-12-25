@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net"
 	"testing"
 
 	zeroconf "github.com/libp2p/zeroconf/v2"
+
+	"github.com/spacesarmat/omp-v.2/backend/internal/mdnsbridge"
 )
 
 func TestTranslateEntriesTakesAllIPv4AndPassesTXT(t *testing.T) {
@@ -34,5 +38,76 @@ func TestTranslateEntriesWithoutIPv4IsEmpty(t *testing.T) {
 	e := &zeroconf.ServiceEntry{Port: 8090, AddrIPv4: nil}
 	if got := translateEntries(e); len(got) != 0 {
 		t.Errorf("entries = %d, want none when no IPv4 resolved", len(got))
+	}
+}
+
+// Regression tests for the post-merge CodeRabbit fix (PR #79/#80): zeroconf
+// CLOSES the entries channel when its mainloop ends, so mdnsBrowse must never
+// feed a closed receive into translateEntries (nil dereference panic).
+// Greptile PR #80: the closed-channel handling had no test coverage.
+
+func TestMDNSBrowseClosedChannelBeforeResultDoesNotPanic(t *testing.T) {
+	restore := browseFn
+	t.Cleanup(func() { browseFn = restore })
+
+	// CodeRabbit PR #80: with Background() ctx.Done never fires, and the fake
+	// closes entries then reports context.Canceled - whichever branch the main
+	// select picks (closed raw or browseErr/drain), the closed receive is
+	// exercised deterministically. Cancelling instead would let the select
+	// take ctx.Done() before ever receiving from the closed channel.
+	browseFn = func(ctx context.Context, service, domain string, entries chan<- *zeroconf.ServiceEntry, _ ...zeroconf.ClientOption) error {
+		close(entries) // closed before any result is reported
+		return context.Canceled
+	}
+
+	if err := mdnsBrowse(context.Background(), "_test._tcp", make(chan mdnsbridge.Entry, 4)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mdnsBrowse err = %v, want context.Canceled", err)
+	}
+}
+
+func TestMDNSBrowseDeliversBufferedEntriesThenClosedChannel(t *testing.T) {
+	restore := browseFn
+	t.Cleanup(func() { browseFn = restore })
+
+	browseFn = func(ctx context.Context, service, domain string, entries chan<- *zeroconf.ServiceEntry, _ ...zeroconf.ClientOption) error {
+		entries <- &zeroconf.ServiceEntry{
+			ServiceRecord: zeroconf.ServiceRecord{Instance: "a"},
+			Port:          8090,
+			AddrIPv4:      []net.IP{net.ParseIP("192.168.1.10")},
+		}
+		close(entries) // completed browse: buffered entries then closure
+		return nil
+	}
+
+	out := make(chan mdnsbridge.Entry, 4)
+	err := mdnsBrowse(context.Background(), "_test._tcp", out)
+	// CodeRabbit PR #80: Background() is never cancelled and the fake returns
+	// nil, so every path here must return exactly nil - do not accept
+	// context.Canceled, which would mask a regression.
+	if err != nil {
+		t.Fatalf("mdnsBrowse err = %v, want nil", err)
+	}
+	close(out)
+	var got []mdnsbridge.Entry
+	for e := range out {
+		got = append(got, e)
+	}
+	if len(got) != 1 || got[0].Host != "192.168.1.10" {
+		t.Fatalf("entries = %+v, want the buffered announcement delivered", got)
+	}
+}
+
+func TestMDNSBrowseReturnsBrowseError(t *testing.T) {
+	restore := browseFn
+	t.Cleanup(func() { browseFn = restore })
+
+	want := errors.New("browse failed")
+	browseFn = func(ctx context.Context, service, domain string, entries chan<- *zeroconf.ServiceEntry, _ ...zeroconf.ClientOption) error {
+		close(entries)
+		return want
+	}
+
+	if err := mdnsBrowse(context.Background(), "_test._tcp", make(chan mdnsbridge.Entry, 4)); err != want {
+		t.Fatalf("mdnsBrowse err = %v, want %v", err, want)
 	}
 }
