@@ -139,6 +139,33 @@ func TestLoadConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "TORRSERVER_MDNS enables the discovery bridge",
+			env: map[string]string{
+				"DATABASE_URL":       "postgres://omp:dummy@localhost:5432/omp",
+				"PAIRING_TOKEN_KEY":  validKey,
+				"TORRSERVER_MDNS":    "1",
+			},
+			check: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if !cfg.TorrServerMDNS {
+					t.Error("TorrServerMDNS = false, want true for \"1\"")
+				}
+			},
+		},
+		{
+			name: "TORRSERVER_MDNS stays off by default",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://omp:dummy@localhost:5432/omp",
+				"PAIRING_TOKEN_KEY": validKey,
+			},
+			check: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if cfg.TorrServerMDNS {
+					t.Error("TorrServerMDNS = true, want false by default (opt-in per ADR-033)")
+				}
+			},
+		},
+		{
 			name: "DEV_EMAIL_PROVIDER true variants",
 			env: map[string]string{
 				"DATABASE_URL":       "postgres://omp:dummy@localhost:5432/omp",

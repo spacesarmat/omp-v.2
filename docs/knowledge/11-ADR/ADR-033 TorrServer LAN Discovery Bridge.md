@@ -1,9 +1,9 @@
 ---
 type: adr
 id: ADR-033
-status: proposed
+status: approved
 date: 2026-12-25
-decision_owner: spacesarmat (repository owner) — approval pending
+decision_owner: spacesarmat (repository owner)
 tags: [adr, torrserver, discovery, mdns, backend]
 ---
 
@@ -11,9 +11,9 @@ tags: [adr, torrserver, discovery, mdns, backend]
 
 ## Status
 
-Proposed 2026-12-25. Владелец одобрил подготовку ADR (вопрос-решение
-2026-12-25); реализация — только после одобрения этого ADR. ADR дополняет
-утверждённый ADR-018, не меняет его решение.
+Approved 2026-12-25 (владелец выбрал вариант C в вопросе-решении; реализация
+backend-моста и spike выполнены в тот же день). ADR дополняет утверждённый
+ADR-018, не меняет его решение.
 
 ## Context
 
@@ -58,21 +58,26 @@ Proposed 2026-12-25. Владелец одобрил подготовку ADR (�
   A — opt-in флаг для self-hosted-деплоев; TV при доступном мосте использует
   его список, иначе fallback-цепочка ADR-018 (QR → cloud/manual).
 
-## Decision (proposed)
+## Decision (approved)
 
-**Вариант C**, мост по умолчанию off.
+**Вариант C**, мост по умолчанию off (`TORRSERVER_MDNS`).
 
-Библиотека моста: `github.com/enbility/zeroconf` (MIT; активный форк
-grandcat/zeroconf; browse + TXT API; последний коммит 2026-11-30 по состоянию
-опроса 2026-12-25). Альтернатива — `github.com/pion/mdns` (MIT, активная
-экосистема). `hashicorp/mdns` — не поддерживается (issue #51, закрыт
-2026-06-11). Транзитивные зависимости и license-файлы проверить на этапе
-реализации (`go mod graph`, Dependency Control).
+Библиотека моста (итог Dependency Control на этапе реализации):
+`github.com/libp2p/zeroconf/v2 v2.2.0` (MIT) — канонический импорт для линии
+grandcat/zeroconf: `enbility/zeroconf` объявляет в своём go.mod путь
+`libp2p/zeroconf/v2`, поэтому прямой импорт невозможен; upstream TorrServer
+сам использует grandcat/zeroconf. Транзитивные: `miekg/dns`, `golang.org/x/net`
+(уже в дереве). `hashicorp/mdns` — не поддерживается (issue #51).
 
-Контракт эндпоинта (спецификация в `06-Backend` и `09-API` после одобрения):
-Bearer-сессия; rate limit по аккаунту; только метаданные, без creds и токенов;
-выбор экземпляра пользователем, SSRF-валидация и правило «creds не
-автоматически» — по ADR-018/спеке TorrServer Integration.
+Контракт эндпоинта (реализовано): `GET /v1/torrserver/instances`; auth —
+session или device token (TV после QR-пейринга держит device token);
+rate limit 10/min/аккаунт (429 + Retry-After); ответ
+`{"instances":[{instanceName, host, port, httpsPort?, version?, path?,
+status}]}`, где status — результат /echo-пробы с хоста бэкенда (`ok` /
+`unverified`); один экземпляр на каждый анонсированный IPv4 (хост бэкенда не
+знает, какой адрес Reachable для клиента — клиент пробует сам); только
+метаданные, без creds и токенов; выбор экземпляра пользователем, SSRF-валидация
+и правило «creds не автоматически» — по ADR-018/спеке TorrServer Integration.
 
 ## Security
 
@@ -93,6 +98,30 @@ Bearer-сессия; rate limit по аккаунту; только метада
 3. webOS 4+: CDP-чекал `GET /v1/torrserver/instances` на живом TV (staging
    192.168.1.121), рендер в discovery-UI клиента.
 4. Негатив: мост off → эндпоинт недоступен, fallback-цепочка не меняется.
+
+## Spike Results (2026-12-25, выполнено)
+
+- TorrServer MatriX.152 (Windows amd64 binary, release-ассет; data dir +
+  `EnableBonjour` через `POST /settings`) анонсировал `_torrserver._tcp`
+  (лог upstream: «Bonjour: advertising TorrServer as _torrserver._tcp»).
+  Docker-путь для spike не использован: мDNS-анонс из контейнера
+  (WSL2/NAT) анонсирует контейнерный IP, недостижимый из LAN.
+- Мост обнаружил все анонсированные IPv4 хоста; endpoint отдал их с
+  TXT-метаданными (version=MatriX.152, path=/) и /echo-статусами
+  (`ok` для достижимых адресов, `unverified` для VPN/HNS-адаптеров и
+  192.168.1.101 — ещё одного адреса tego же хоста, где /echo-проба
+  не прошла, вероятно иной профиль firewall интерфейса).
+- Endpoint проверен из этого же ПК (session token, 200) и с живого webOS 4
+  TV через CDP (fetch из iframe-рантайма приложения, 200 + полный список).
+  Рендер в discovery-UI клиента не выполнен: TorrServer-UI в клиенте ещё не
+  подключён (отдельная задача плана).
+- avahi/`dns-sd` на Windows недоступны — кросс-проверка двумя независимыми
+  сигналами: лог анонса upstream + результаты browse моста (совпали).
+- Firewall: системное правило «mDNS (UDP-In)» (Inbound Allow, Enabled) уже
+  покрывает inbound UDP 5353; outbound разрешён по умолчанию; spike прошёл
+  без кастомных правил.
+- Негатив: без `TORRSERVER_MDNS` endpoint отвечает 404, мост-горутин не
+  стартует (лог без «bridge enabled»).
 
 ## Consequences
 

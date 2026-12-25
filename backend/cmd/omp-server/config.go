@@ -23,6 +23,11 @@ type Config struct {
 	DevEmailExposeCodes bool
 	// PairingTokenKey is the 32-byte symmetric key for pairing-token HMAC.
 	PairingTokenKey []byte
+	// TorrServerMDNS opts into the backend mDNS discovery bridge (ADR-033):
+	// omp-server browses _torrserver._tcp on its own LAN and serves the
+	// found instances (metadata only) via GET /v1/torrserver/instances.
+	// Off by default: cloud deploys get no surface and no network noise.
+	TorrServerMDNS bool
 }
 
 // LoadConfig reads configuration via getenv (os.Getenv in production;
@@ -39,6 +44,8 @@ type Config struct {
 //	                      plaintext login code via the dev provider; local
 //	                      debugging only, no effect without DEV_EMAIL_PROVIDER)
 //	PAIRING_TOKEN_KEY     (required) exactly 64 hex chars = 32 raw bytes
+//	TORRSERVER_MDNS       (optional; "1"/"true" enable the mDNS discovery
+//	                      bridge per ADR-033; off by default)
 //
 // Secret hygiene: no error ever contains a value read from the environment.
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -64,6 +71,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	switch strings.ToLower(strings.TrimSpace(getenv("DEV_EMAIL_EXPOSE_CODES"))) {
 	case "1", "true":
 		cfg.DevEmailExposeCodes = true
+	}
+
+	switch strings.ToLower(strings.TrimSpace(getenv("TORRSERVER_MDNS"))) {
+	case "1", "true":
+		cfg.TorrServerMDNS = true
 	}
 
 	keyHex := strings.TrimSpace(getenv("PAIRING_TOKEN_KEY"))

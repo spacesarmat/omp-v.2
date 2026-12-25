@@ -26,6 +26,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+
+	"github.com/spacesarmat/omp-v.2/backend/internal/mdnsbridge"
 )
 
 // ---- WS event contract ----
@@ -456,6 +458,13 @@ type Handler struct {
 	// 3 extends it with POST /v1/devices/register (session-only, throttled
 	// by registerLimiter).
 	devices *DeviceRegistry
+	// mdns/mdnsLimiter back the ADR-033 discovery instances endpoint (the
+	// handler lives in its own file, allowlisted by the plan-4.6 grep gate):
+	// a nil bridge means the opt-in backend mDNS bridge is off and the
+	// endpoint answers 404. Set via SetMDNS; the field-not-param posture
+	// mirrors wsKeepaliveInterval.
+	mdns        *mdnsbridge.Bridge
+	mdnsLimiter *PushLimiter
 	// wsKeepaliveInterval / wsPongTimeout drive the /v1/events keepalive:
 	// one ping per interval, and a peer that misses the pong window (dead or
 	// silently gone) has its socket closed (Greptile PR #43 P2: without an
@@ -508,6 +517,9 @@ func NewHandler(svc *Service, sessions Sessions, pushLimiter *PushLimiter, boots
 	// wins over the {deviceId} wildcard by Go 1.22+ ServeMux precedence;
 	// a device-token principal is rejected with 403 BEFORE the body read.
 	mux.HandleFunc("POST /v1/devices/register", h.handleDeviceRegister)
+	// ADR-033 discovery endpoint: always registered; a nil bridge (default,
+	// bridge flag off) answers 404 - the endpoint is simply unavailable.
+	h.registerInstancesRoute(mux)
 	h.mux = mux
 	return h
 }
