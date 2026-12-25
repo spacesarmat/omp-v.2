@@ -111,6 +111,10 @@ web-UI для управления подпиской. Модуль — новы
 
 - `GET /v1/billing/plans` — тарифы;
 - `GET /v1/billing/subscription` — статус подписки аккаунта (Bearer);
+- `GET /v1/billing/payments` — история платежей аккаунта (Bearer;
+  `{ payments: [{ orderId, createdAt, amount, currency, status,
+  planInterval }] }`, сортировка desc по `createdAt`; источник для
+  страницы «Подписка» — UI ТЗ §6);
 - `POST /v1/billing/checkout` — создать сессию оплаты → URL провайдера;
 - `POST /v1/billing/webhook/{provider}` — callbacks (HMAC, идемпотентно);
 - `POST /v1/billing/cancel` — отмена подписки;
