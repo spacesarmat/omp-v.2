@@ -28,7 +28,10 @@
   --omp-tv-nav-min: 240px;
   /* Focus glow (derived): the ring is 3px active-green; the soft halo
      separates the focused card from neighbours on a dark wall. */
-  --omp-tv-focus-glow: 0 0 0 4px rgba(58, 221, 131, 0.18);
+  --omp-tv-focus-glow: 0 0 0 7px rgba(58, 221, 131, 0.16);
+  /* Elevation shadow (derived): one soft deep shadow reused by cards
+     and the FAB so the surface reads as raised on a dark wall. */
+  --omp-tv-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
 }
 
 /*
@@ -104,12 +107,13 @@
   height: 100vh;
   min-height: 100vh;
   box-sizing: border-box;
+  -webkit-font-smoothing: antialiased;
 }
 
 /*
- * Left nav column: 16% width (design B proportions), surface background,
- * hairline right border. min-width guards narrow 720p TVs. The column
- * spans the full viewport height (flex stretch by default).
+ * Left nav column: elevated gradient surface, hairline right border.
+ * min-width guards narrow 720p TVs; the column spans the full viewport
+ * height (flex stretch by default).
  */
 [data-omp-platform="tv"] .omp-nav {
   position: static;
@@ -119,19 +123,20 @@
   flex: 0 0 var(--omp-tv-nav-w);
   min-width: var(--omp-tv-nav-min);
   box-sizing: border-box;
-  padding: var(--omp-spacing-6) var(--omp-spacing-5);
-  background: var(--omp-color-surface);
+  padding: 28px 20px 24px;
+  background: linear-gradient(180deg, #1b1f28 0%, #15171e 60%, #12141a 100%);
   border-right: 1px solid #262a33;
+  box-shadow: 4px 0 32px rgba(0, 0, 0, 0.35);
 }
 
 /* Brand header: "OMP ▶" (logo + logoAccent tokens, same as splash). */
 [data-omp-platform="tv"] .omp-nav__brand {
-  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale));
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 0.9);
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
   color: var(--omp-color-logo);
   padding-bottom: var(--omp-spacing-5);
-  margin-bottom: var(--omp-spacing-5);
+  margin-bottom: var(--omp-spacing-6);
   border-bottom: 1px solid #262a33;
 }
 
@@ -147,26 +152,27 @@
   box-sizing: border-box;
   justify-content: flex-start;
   text-align: left;
-  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale));
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.92);
   color: var(--omp-color-muted);
-  /* Left accent bar reserved for the ACTIVE item (design B). */
-  border-left: 3px solid transparent;
-  border-radius: 0 var(--omp-radius-md) var(--omp-radius-md) 0;
-  padding: var(--omp-spacing-3) var(--omp-spacing-4);
+  border: 0;
+  border-radius: var(--omp-radius-xl);
+  padding: var(--omp-spacing-3) var(--omp-spacing-5);
   margin-right: 0;
-  /* Focus transition: a subtle 2px slide + 120ms fade reads as "the
-     ring moved"; TV TZ forbids hover, transitions are input-driven. */
-  transition: transform 120ms ease, color 120ms ease;
+  background: transparent;
+  /* Focus transition: a subtle 2px slide + fade reads as "the ring
+     moved"; TV TZ forbids hover, transitions are input-driven. */
+  transition: transform 140ms ease, color 140ms ease, background 140ms ease;
 }
 
 [data-omp-platform="tv"] .omp-nav__item[data-focused="true"] {
   transform: translateX(2px);
+  background: rgba(238, 238, 238, 0.05);
 }
 
 [data-omp-platform="tv"] .omp-nav__item--active {
   color: var(--omp-color-active);
-  background: var(--omp-color-bg);
-  border-left-color: var(--omp-color-active);
+  background: rgba(58, 221, 131, 0.08);
+  font-weight: var(--omp-weight-semibold);
 }
 
 /*
@@ -176,9 +182,9 @@
  * must be visible on the d-pad-focused item only.
  */
 [data-omp-platform="tv"] .omp-nav__item[data-focused="true"] {
-  outline: 3px solid var(--omp-color-active);
+  outline: 0;
   outline-offset: 2px;
-  box-shadow: var(--omp-tv-focus-glow);
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
 }
 
 /*
@@ -205,16 +211,39 @@
   border-top: 1px solid #262a33;
   font-size: calc(var(--omp-font-xs) * var(--omp-tv-font-scale));
   color: var(--omp-color-muted);
-  line-height: 1.7;
+  line-height: 1.8;
   overflow-wrap: anywhere;
 }
 
 [data-omp-platform="tv"] .omp-main {
-  /* Content beside the nav column; the catalog keeps its own padding. */
+  /* Content beside the nav column. */
   flex: 1 1 auto;
   min-width: 0;
   padding: 0;
   overflow-y: auto;
+  position: relative;
+}
+
+/*
+ * Ambient light (production): a soft fixed glow behind the content —
+ * warm yellow wash from the top-left (brand accent) and a green lift
+ * in the far corner, over a slightly graded base. Pure gradients;
+ * sits BEHIND everything (pointer-events none, content children layer
+ * above via z-index on the screen blocks).
+ */
+[data-omp-platform="tv"] .omp-main::before {
+  content: '';
+  position: fixed;
+  left: var(--omp-tv-nav-w);
+  right: 0;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(900px 420px at 24% -8%, rgba(245, 183, 0, 0.07), transparent 60%),
+    radial-gradient(1200px 620px at 85% 115%, rgba(58, 221, 131, 0.05), transparent 65%),
+    linear-gradient(180deg, #14171e 0%, #101115 55%, #0d0e12 100%);
 }
 
 /*
@@ -224,100 +253,119 @@
  */
 
 /*
- * Design B: the catalog's fixed bands (header 56 + tabs 46, position:
- * fixed full-bleed at left:0) would paint OVER the left nav column —
- * offset them by the nav width and clip content to the remaining
- * width. The account avatar stays at the viewport right edge (it is
- * right-anchored inside the offset header). The fixed bands cannot
- * read the flex-basis; on the 1080p TV baseline 16% = 307px > min-width
- * 240px, so the offset agrees with the actual column width.
+ * Design B: the catalog's fixed bands (header + tabs, position: fixed
+ * full-bleed at left:0) would paint OVER the left nav column — offset
+ * them by the nav width. The fixed bands cannot read the flex-basis;
+ * on the 1080p TV baseline 16% = 307px > min-width 240px, so the
+ * offset agrees with the actual column width.
  */
 [data-omp-platform="tv"] .omp-catalog__header {
   left: var(--omp-tv-nav-w);
-  /* Production: keep the strip opaque, add a hairline bottom edge so
-     scrolling content separates from the header without a blur
-     (backdrop-filter is outside the Chromium 53 baseline). */
+  /* Production: taller band with a hairline bottom edge (backdrop-filter
+     is outside the Chromium 53 baseline, so separation is a border). */
   box-sizing: border-box;
-  height: 72px;
-  padding: 0 32px;
+  height: 84px;
+  padding: 0 40px;
   border-bottom: 1px solid #262a33;
+  background: linear-gradient(180deg, #14171e 0%, #101115 100%);
 }
 
 [data-omp-platform="tv"] .omp-catalog__title {
-  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale));
-  letter-spacing: 0.02em;
+  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale) * 1.05);
+  font-weight: 700;
+  letter-spacing: 0.03em;
 }
 
 [data-omp-platform="tv"] .omp-catalog__account {
-  top: 12px;
-  width: 52px;
-  height: 52px;
+  top: 16px;
+  width: 56px;
+  height: 56px;
   border: 1px solid #262a33;
-  transition: box-shadow 120ms ease;
+  background: linear-gradient(180deg, #1b1f28, #15171e);
+  box-shadow: var(--omp-tv-shadow);
+  transition: box-shadow 140ms ease;
 }
 
 [data-omp-platform="tv"] .omp-catalog__account[data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
+  outline: 0;
   outline-offset: 2px;
-  box-shadow: var(--omp-tv-focus-glow);
+  box-shadow: var(--omp-tv-focus-glow), var(--omp-tv-shadow);
 }
 
 [data-omp-platform="tv"] .omp-catalog__account-head {
-  top: 14px;
-  left: 20px;
-  width: 12px;
-  height: 12px;
+  top: 16px;
+  left: 22px;
+  width: 13px;
+  height: 13px;
 }
 
 [data-omp-platform="tv"] .omp-catalog__account-body {
-  top: 27px;
-  left: 14px;
-  width: 24px;
+  top: 30px;
+  left: 16px;
+  width: 26px;
 }
 
 [data-omp-platform="tv"] .omp-catalog__tabs {
   left: var(--omp-tv-nav-w);
-  top: 72px;
-  height: 56px;
-  padding: 0 32px;
+  top: 84px;
+  height: 64px;
+  padding: 0 40px;
   border-bottom: 1px solid #262a33;
-  background: var(--omp-color-bg);
-}
-
-/*
- * Content clearance under the two fixed bands: 72 + 56 + 24 gap.
- * (The base clearance was 110px for 56+46+8; TV bands are taller.)
- */
-[data-omp-platform="tv"] .omp-catalog {
-  margin: 0;
-  padding: 154px 32px var(--omp-spacing-6);
+  background: linear-gradient(180deg, #101115 0%, #0e1014 100%);
 }
 
 /*
  * Tab pills (production): active = filled --omp-color-important with
- * button text; inactive = surface + muted text + hairline border. The
- * icon buttons match the pill height.
+ * button-text + accent shadow; inactive = transparent with muted text
+ * (cleaner than boxed chips at TV distance). Icon buttons match the
+ * pill height and read as round secondary controls.
  */
 [data-omp-platform="tv"] .omp-catalog__tab {
-  height: 40px;
-  border-radius: var(--omp-radius-lg);
+  height: 44px;
+  border: 0;
+  border-radius: 22px;
   font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.85);
-  transition: transform 120ms ease;
+  padding: 0 24px;
+  /* Inactive pills are text-only on the dark band (production look);
+     the ACTIVE state carries the fill (see --active below). */
+  background: transparent;
+  color: var(--omp-color-muted);
+  margin-right: 14px;
+  transition: transform 140ms ease, box-shadow 140ms ease, color 140ms ease;
+}
+
+/* Active tab keeps the accent fill (important token + button-text). */
+[data-omp-platform="tv"] .omp-catalog__tab--active {
+  background: var(--omp-color-important);
+  color: var(--omp-color-button-text);
+  font-weight: var(--omp-weight-semibold);
+  box-shadow: 0 4px 16px rgba(245, 183, 0, 0.28);
 }
 
 [data-omp-platform="tv"] .omp-catalog__tab[data-focused="true"],
 [data-omp-platform="tv"] .omp-catalog [data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
+  outline: 0;
   outline-offset: 2px;
-  box-shadow: var(--omp-tv-focus-glow);
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
   transform: translateY(-1px);
 }
 
 [data-omp-platform="tv"] .omp-catalog__icon-btn {
-  width: 40px;
-  height: 40px;
-  border-radius: var(--omp-radius-lg);
-  transition: transform 120ms ease;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: transparent;
+  margin-left: 6px;
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+/*
+ * Content clearance under the two fixed bands: 84 + 64 + 28 gap.
+ * (The base clearance was 110px for 56+46+8; TV bands are taller.)
+ */
+[data-omp-platform="tv"] .omp-catalog {
+  margin: 0;
+  padding: 176px 40px 48px;
 }
 
 /*
@@ -325,50 +373,77 @@
  * scope marks the focused catalog button with data-tv-focus.
  */
 [data-omp-platform="tv"] .omp-catalog [data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
+  outline: 0;
   outline-offset: 2px;
-  box-shadow: var(--omp-tv-focus-glow);
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
 }
 
 /*
- * Empty catalog state (no TMDB key): a centered surface card with a
- * hairline border instead of floating text.
+ * Empty catalog state (no TMDB key): a centered elevated card with a
+ * big play badge (pure CSS, brand colors), strong title hierarchy and
+ * a pill CTA. The card sits above the ambient layer (z-index 1).
  */
 [data-omp-platform="tv"] .omp-catalog__nokey {
   box-sizing: border-box;
-  max-width: 760px;
-  margin: 15vh auto 0;
-  padding: 40px 48px;
-  background: var(--omp-color-surface);
-  border: 1px solid #262a33;
-  border-radius: var(--omp-radius-4xl);
+  max-width: 820px;
+  margin: 12vh auto 0;
+  padding: 56px 64px 52px;
+  position: relative;
+  z-index: 1;
   text-align: center;
+  background: linear-gradient(180deg, #191d25 0%, #14161d 100%);
+  border: 1px solid #262a33;
+  border-radius: 24px;
+  box-shadow: var(--omp-tv-shadow);
+}
+
+/* Play badge above the title: rounded yellow tile with a dark glyph
+   (logo-accent tokens; geometry derived). */
+[data-omp-platform="tv"] .omp-catalog__nokey::before {
+  content: '▶';
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 72px;
+  height: 56px;
+  margin-bottom: var(--omp-spacing-5);
+  border-radius: 14px;
+  background: var(--omp-color-logoAccent);
+  color: var(--omp-color-button-text);
+  font-size: 26px;
 }
 
 [data-omp-platform="tv"] .omp-catalog__nokey-title {
-  font-size: calc(var(--omp-font-xl) * var(--omp-tv-font-scale));
+  font-size: calc(var(--omp-font-2xl) * var(--omp-tv-font-scale) * 0.95);
+  font-weight: 700;
   margin: 0 0 var(--omp-spacing-4);
 }
 
 [data-omp-platform="tv"] .omp-catalog__nokey-hint {
-  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.85);
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.8);
   color: var(--omp-color-muted);
   margin: 0 auto var(--omp-spacing-6);
-  max-width: 560px;
-  line-height: 1.5;
+  max-width: 600px;
+  line-height: 1.55;
 }
 
 [data-omp-platform="tv"] .omp-catalog__nokey-btn {
-  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.9);
-  border-radius: var(--omp-radius-lg);
-  transition: transform 120ms ease, box-shadow 120ms ease;
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.85);
+  padding: 14px 36px;
+  border-radius: 26px;
+  background: var(--omp-color-logoAccent);
+  color: var(--omp-color-button-text);
+  font-weight: var(--omp-weight-semibold);
+  border: 0;
+  box-shadow: 0 6px 24px rgba(245, 183, 0, 0.28);
+  transition: transform 140ms ease, box-shadow 140ms ease;
 }
 
 [data-omp-platform="tv"] .omp-catalog__nokey-btn[data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
-  outline-offset: 2px;
-  box-shadow: var(--omp-tv-focus-glow);
-  transform: translateY(-1px);
+  outline: 0;
+  outline-offset: 3px;
+  box-shadow: var(--omp-tv-focus-glow), 0 6px 24px rgba(245, 183, 0, 0.28);
+  transform: translateY(-2px);
 }
 
 /*
@@ -380,8 +455,8 @@
 }
 
 [data-omp-platform="tv"] .omp-catalog__rail-title {
-  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.9);
-  letter-spacing: 0.03em;
+  font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.88);
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--omp-color-muted);
 }
@@ -389,15 +464,15 @@
 [data-omp-platform="tv"] .omp-catalog__chip {
   border-radius: var(--omp-radius-lg);
   overflow: hidden;
-  background: var(--omp-color-surface);
+  background: linear-gradient(180deg, #1b1f28, #14161d);
   border: 1px solid #262a33;
-  transition: transform 120ms ease;
+  transition: transform 140ms ease, box-shadow 140ms ease;
 }
 
 [data-omp-platform="tv"] .omp-catalog__chip[data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
+  outline: 0;
   outline-offset: 2px;
-  box-shadow: var(--omp-tv-focus-glow);
+  box-shadow: var(--omp-tv-focus-glow), var(--omp-tv-shadow);
   transform: scale(1.06);
 }
 
@@ -416,24 +491,23 @@
 }
 
 /*
- * Search FAB (production): 64px circle, surface, hairline border,
- * soft shadow; focus ring + glow.
+ * Search FAB (production): 72px accent circle with a warm shadow —
+ * the single strongest color block on the screen, per design B.
  */
 [data-omp-platform="tv"] .omp-catalog__fab {
-  width: 64px;
-  height: 64px;
-  /* Accent action (design B mockup): the search FAB keeps the important
-     yellow with dark glyph (button-text token). */
-  background: var(--omp-color-important);
+  width: 72px;
+  height: 72px;
+  background: linear-gradient(180deg, #ffc531 0%, var(--omp-color-logoAccent) 100%);
   border: 0;
   border-radius: 50%;
-  transition: transform 120ms ease, box-shadow 120ms ease;
+  box-shadow: 0 10px 32px rgba(245, 183, 0, 0.32);
+  transition: transform 140ms ease, box-shadow 140ms ease;
 }
 
 [data-omp-platform="tv"] .omp-catalog__fab[data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
-  outline-offset: 2px;
-  box-shadow: var(--omp-tv-focus-glow);
+  outline: 0;
+  outline-offset: 3px;
+  box-shadow: var(--omp-tv-focus-glow), 0 10px 32px rgba(245, 183, 0, 0.32);
   transform: scale(1.08);
 }
 
@@ -443,9 +517,9 @@
  * ============================================================================
  */
 [data-omp-platform="tv"] .omp-tv-focus-scope [data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
+  outline: 0;
   outline-offset: 2px;
-  box-shadow: var(--omp-tv-focus-glow);
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
 }
 
 /*
@@ -457,6 +531,8 @@
   box-sizing: border-box;
   min-height: 100vh;
   padding: 8vh 56px 40px;
+  position: relative;
+  z-index: 1;
 }
 
 [data-omp-platform="tv"] .omp-login {
@@ -497,13 +573,13 @@
   border-radius: var(--omp-radius-lg);
   background: var(--omp-color-surface);
   color: var(--omp-color-text);
-  transition: transform 120ms ease, box-shadow 120ms ease;
+  transition: transform 140ms ease, box-shadow 140ms ease;
 }
 
 /*
- * Language chips (.omp-settings__option) are buttons too — normalize to
- * the same control rhythm as the other buttons (they were tiny at the
- * base 12px scale; owner live-feedback on the settings screen).
+ * Language chips (.omp-settings__option) are buttons too — normalized
+ * to the same control rhythm as the other buttons (they were tiny at
+ * the base 12px scale; owner live-feedback on the settings screen).
  */
 [data-omp-platform="tv"] .omp-settings__option {
   font-size: calc(var(--omp-font-lg) * var(--omp-tv-font-scale) * 0.9);
@@ -513,7 +589,7 @@
   border: 1px solid #262a33;
   border-radius: var(--omp-radius-lg);
   color: var(--omp-color-muted);
-  transition: transform 120ms ease, box-shadow 120ms ease;
+  transition: transform 140ms ease, box-shadow 140ms ease;
 }
 
 [data-omp-platform="tv"] .omp-settings__option--active {
@@ -525,9 +601,9 @@
 [data-omp-platform="tv"] .omp-settings__option[data-tv-focus="true"],
 [data-omp-platform="tv"] .omp-settings__button[data-tv-focus="true"],
 [data-omp-platform="tv"] .omp-login__button[data-tv-focus="true"] {
-  outline: 3px solid var(--omp-color-active);
+  outline: 0;
   outline-offset: 2px;
-  box-shadow: var(--omp-tv-focus-glow);
+  box-shadow: 0 0 0 3px var(--omp-color-active), var(--omp-tv-focus-glow);
   transform: translateY(-1px);
 }
 
@@ -543,7 +619,7 @@
 
 /*
  * ============================================================================
- * Settings (design B): rows as cards, label/value rhythm, danger accent.
+ * Settings (design B): rows as elevated cards, section rhythm.
  * ============================================================================
  */
 [data-omp-platform="tv"] .omp-settings {
@@ -556,7 +632,7 @@
 
 [data-omp-platform="tv"] .omp-settings__label {
   font-size: calc(var(--omp-font-sm) * var(--omp-tv-font-scale));
-  letter-spacing: 0.1em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--omp-color-muted);
   border-bottom: 1px solid #262a33;
@@ -569,11 +645,12 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--omp-spacing-4);
-  background: var(--omp-color-surface);
+  background: linear-gradient(180deg, #181b22 0%, #14161d 100%);
   border: 1px solid #262a33;
-  border-radius: var(--omp-radius-2xl);
+  border-radius: var(--omp-radius-3xl);
   padding: var(--omp-spacing-4) var(--omp-spacing-5);
   margin-bottom: var(--omp-spacing-3);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
 }
 
 [data-omp-platform="tv"] .omp-settings__text {
@@ -595,8 +672,7 @@
 
 /*
  * ============================================================================
- * Scrollbars and misc (production): hide the catalog strip scrollbar,
- * smooth (but reduced-motion-safe) transitions.
+ * Scrollbars (production): hidden where strips scroll.
  * ============================================================================
  */
 [data-omp-platform="tv"] .omp-catalog__tabs {
