@@ -33,6 +33,11 @@ func translateEntries(e *zeroconf.ServiceEntry) []mdnsbridge.Entry {
 	return out
 }
 
+// browseFn has the shape of zeroconf.Browse; a package var so tests can
+// substitute the browse producer and exercise the closed-channel handling
+// (Greptile PR #80: regression coverage for the post-merge nil-receive fix).
+var browseFn = zeroconf.Browse
+
 // mdnsBrowse adapts zeroconf.Browse (chan of *ServiceEntry, domain defaults
 // to "local") to the bridge's BrowseFunc. Returns the browse error when
 // browsing ends early; ctx cancellation ends it with ctx.Err().
@@ -40,7 +45,7 @@ func mdnsBrowse(ctx context.Context, service string, entries chan<- mdnsbridge.E
 	raw := make(chan *zeroconf.ServiceEntry, 16)
 	browseErr := make(chan error, 1)
 	go func() {
-		err := zeroconf.Browse(ctx, service, "", raw)
+		err := browseFn(ctx, service, "", raw)
 		browseErr <- err
 	}()
 	// Select on raw, browseErr AND ctx.Done (CodeRabbit PR #79): zeroconf's
