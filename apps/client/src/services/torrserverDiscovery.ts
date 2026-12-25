@@ -83,7 +83,16 @@ export function createTorrServerDiscovery(
     return raw;
   }
 
+  // In-memory active source id (CodeRabbit PR #79): the source store already
+  // has a memory fallback, the active selection did not - without storage or
+  // on a failed write, select() resolved but getActive() returned undefined.
+  // The id is seeded from storage at creation and updated on every
+  // select/remove BEFORE attempting persistence, so the selection survives
+  // storage failures; persistence remains best-effort as before.
+  let activeId: string | null = readActiveId();
+
   function writeActiveId(sourceId: string | null): void {
+    activeId = sourceId;
     if (options.storage === undefined) return;
     try {
       if (sourceId === null) {
@@ -111,7 +120,7 @@ export function createTorrServerDiscovery(
     addManual: (input: AddManualSourceInput) => store.addManual(input),
     remove: (sourceId: string) =>
       store.remove(sourceId).then(() => {
-        if (readActiveId() === sourceId) writeActiveId(null);
+        if (activeId === sourceId) writeActiveId(null);
       }),
     select: (sourceId: string) =>
       store.list().then((sources) => {
@@ -122,7 +131,7 @@ export function createTorrServerDiscovery(
         writeActiveId(sourceId);
       }),
     getActive: () => {
-      const id = readActiveId();
+      const id = activeId;
       if (id === null) return Promise.resolve(undefined);
       return store.get(id);
     },

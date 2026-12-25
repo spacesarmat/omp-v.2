@@ -71,6 +71,30 @@ func waitForInstances(t *testing.T, b *Bridge, n int) []Instance {
 	return nil
 }
 
+// waitForProbedInstances additionally waits for the /echo probe result: an
+// entry is published unverified BEFORE the probe runs (CodeRabbit PR #79), so
+// callers asserting status/version must not return on presence alone.
+func waitForProbedInstances(t *testing.T, b *Bridge, n int) []Instance {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	var got []Instance
+	for time.Now().Before(deadline) {
+		got = b.Instances()
+		probed := 0
+		for _, inst := range got {
+			if inst.Status == StatusOK {
+				probed++
+			}
+		}
+		if len(got) >= n && probed >= n {
+			return got
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("Instances() = %+v, want >= %d entries with a completed (ok) probe", got, n)
+	return nil
+}
+
 func TestBridgeCollectsAnnouncementsWithTXT(t *testing.T) {
 	b, _ := runBridge(t, fakeBrowse(
 		Entry{
@@ -81,7 +105,7 @@ func TestBridgeCollectsAnnouncementsWithTXT(t *testing.T) {
 		},
 	), okProbe)
 
-	got := waitForInstances(t, b, 1)
+	got := waitForProbedInstances(t, b, 1)
 	if len(got) != 1 {
 		t.Fatalf("Instances() = %+v, want exactly 1", got)
 	}
@@ -156,7 +180,7 @@ func TestBridgeEchoVersionFillsMissingTXTVersion(t *testing.T) {
 		Entry{InstanceName: "NoTXT", Host: "192.168.1.61", Port: 8090},
 	), okProbe)
 
-	got := waitForInstances(t, b, 1)
+	got := waitForProbedInstances(t, b, 1)
 	if got[0].Version != "3.20" {
 		t.Errorf("Version = %q, want the /echo token %q", got[0].Version, "3.20")
 	}
@@ -240,13 +264,16 @@ func TestDefaultProberRejectsForeignBody(t *testing.T) {
 func TestEvictLockedExpiresStaleAndCapsTable(t *testing.T) {
 	now := time.Now()
 	b := NewBridge()
-	b.byKey["a:1"] = &tableEntry{inst: Instance{Host: "a", Port: 1}, lastSeen: now.Add(-2 * entryTTL)}
-	b.byKey["stale:4"] = &tableEntry{inst: Instance{Host: "stale", Port: 4}, lastSeen: now.Add(-2 * entryTTL)}
-	b.byKey["b:2"] = &tableEntry{inst: Instance{Host: "b", Port: 2}, lastSeen: now.Add(-time.Second)}
+	// expiresAt is the eviction deadline (CodeRabbit PR #79 TTL finding):
+	// past values expire, future values survive the TTL sweep and compete
+	// only in the least-recently-seen cap eviction.
+	b.byKey["a:1"] = &tableEntry{inst: Instance{Host: "a", Port: 1}, lastSeen: now.Add(-2 * entryTTL), expiresAt: now.Add(-time.Second)}
+	b.byKey["stale:4"] = &tableEntry{inst: Instance{Host: "stale", Port: 4}, lastSeen: now.Add(-2 * entryTTL), expiresAt: now.Add(-time.Second)}
+	b.byKey["b:2"] = &tableEntry{inst: Instance{Host: "b", Port: 2}, lastSeen: now.Add(-time.Second), expiresAt: now.Add(entryTTL)}
 	for i := 0; i < maxInstances-1; i++ {
-		b.byKey[strconv.Itoa(i)+":3"] = &tableEntry{inst: Instance{Port: 3}, lastSeen: now}
+		b.byKey[strconv.Itoa(i)+":3"] = &tableEntry{inst: Instance{Port: 3}, lastSeen: now, expiresAt: now.Add(entryTTL)}
 	}
-	b.byKey["fresh:5"] = &tableEntry{inst: Instance{Host: "fresh", Port: 5}, lastSeen: now}
+	b.byKey["fresh:5"] = &tableEntry{inst: Instance{Host: "fresh", Port: 5}, lastSeen: now, expiresAt: now.Add(entryTTL)}
 
 	b.evictLocked(now)
 
@@ -382,6 +409,7 @@ func TestBridgeEvictsStaleEntryOnRead(t *testing.T) {
 		inst:       Instance{Host: "192.168.1.50", Port: 8090, Status: StatusOK},
 		lastSeen:   time.Now(),
 		lastProbed: time.Now(),
+		expiresAt:  time.Now().Add(entryTTL),
 	}
 	if got := b.Instances(); len(got) != 1 {
 		t.Fatalf("Instances() = %d entries before TTL, want 1", len(got))

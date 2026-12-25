@@ -27,6 +27,7 @@ func translateEntries(e *zeroconf.ServiceEntry) []mdnsbridge.Entry {
 			Host:         ip.String(),
 			Port:         e.Port,
 			Text:         e.Text,
+			Expiry:       e.Expiry,
 		})
 	}
 	return out
@@ -42,14 +43,40 @@ func mdnsBrowse(ctx context.Context, service string, entries chan<- mdnsbridge.E
 		err := zeroconf.Browse(ctx, service, "", raw)
 		browseErr <- err
 	}()
-	for e := range raw {
-		for _, entry := range translateEntries(e) {
-			select {
-			case entries <- entry:
-			case <-ctx.Done():
-				return ctx.Err()
+	// Select on raw, browseErr AND ctx.Done (CodeRabbit PR #79): zeroconf's
+	// Browse can return immediately when newClient fails WITHOUT closing
+	// raw, so a range-only loop would block forever on a socket/multicast
+	// failure and ignore cancellation. Buffered announcements are drained
+	// when browsing finishes normally, so deliveries are not lost.
+	for {
+		select {
+		case e := <-raw:
+			for _, entry := range translateEntries(e) {
+				select {
+				case entries <- entry:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
+		case err := <-browseErr:
+		drain:
+			for {
+				select {
+				case e := <-raw:
+					for _, entry := range translateEntries(e) {
+						select {
+						case entries <- entry:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+				default:
+					break drain
+				}
+			}
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-	return <-browseErr
 }

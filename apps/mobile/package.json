@@ -3,12 +3,13 @@
   "version": "0.0.1",
   "private": true,
   "scripts": {
-    "android": "pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && react-native run-android",
-    "ios": "pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && react-native run-ios",
+    "ensure-tmdb-key": "node scripts/ensure-tmdb-key-local.mjs",
+    "android": "node scripts/ensure-tmdb-key-local.mjs && pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && react-native run-android",
+    "ios": "node scripts/ensure-tmdb-key-local.mjs && pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && react-native run-ios",
     "ios:clear-prebuild-caches": "rm -rf $HOME/Library/Caches/ReactNative",
-    "start": "pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && react-native start",
-    "typecheck": "pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && tsc --noEmit",
-    "build": "pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && tsc --noEmit"
+    "start": "node scripts/ensure-tmdb-key-local.mjs && pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && react-native start",
+    "typecheck": "node scripts/ensure-tmdb-key-local.mjs && pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && tsc --noEmit",
+    "build": "node scripts/ensure-tmdb-key-local.mjs && pnpm --filter \"@omp/mobile...\" --filter \"!@omp/mobile\" build && tsc --noEmit"
   },
   "codegenConfig": {
     "name": "OmpMobile",

@@ -76,7 +76,14 @@ export function isNewerRelease(latest: string, current: string): boolean {
 }
 
 export async function loadSeenVersion(): Promise<string | null> {
-  const value = await AsyncStorage.getItem(SEEN_VERSION_KEY);
+  // CodeRabbit PR #79: a rejected optional read must not stop the startup
+  // release check - degrade to "nothing seen yet".
+  let value: string | null;
+  try {
+    value = await AsyncStorage.getItem(SEEN_VERSION_KEY);
+  } catch {
+    return null;
+  }
   return value === null || value.trim() === '' ? null : value.trim();
 }
 

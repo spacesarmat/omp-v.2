@@ -4,7 +4,15 @@
  * decision). Two fields (логин/пароль), Подключить + Отмена.
  */
 import { useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton, OmpInput } from './components';
 
@@ -19,31 +27,53 @@ export function AuthModal({ serverLabel, onConnected, onCancel }: Props) {
   const [password, setPassword] = useState('');
 
   return (
-    <View style={styles.overlay}>
-      <View style={styles.card}>
-        <Text style={styles.title}>Требуется авторизация</Text>
-        <Text style={styles.subtitle}>{serverLabel}</Text>
-        <OmpInput placeholder="логин" value={login} onChangeText={setLogin} />
-        <OmpInput placeholder="пароль" value={password} onChangeText={setPassword} secure />
-        <OmpButton label="Подключить" onPress={onConnected} />
-        <Pressable onPress={onCancel} style={styles.cancel}>
-          <Text style={styles.cancelText}>Отмена</Text>
-        </Pressable>
+    // CodeRabbit PR #79: the fixed-height card hid the password field and
+    // actions behind the keyboard (edge-to-edge window, adjustResize does
+    // not resize it). KAV + a scrollable card keep every control reachable.
+    <KeyboardAvoidingView
+      style={styles.fill}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <View style={styles.overlay}>
+        <ScrollView
+          style={styles.scroll}
+          contentContainerStyle={styles.scrollInner}
+          keyboardShouldPersistTaps="handled"
+        >
+          <View style={styles.card}>
+            <Text style={styles.title}>Требуется авторизация</Text>
+            <Text style={styles.subtitle}>{serverLabel}</Text>
+            <OmpInput placeholder="логин" value={login} onChangeText={setLogin} />
+            <OmpInput placeholder="пароль" value={password} onChangeText={setPassword} secure />
+            <OmpButton label="Подключить" onPress={onConnected} />
+            <Pressable onPress={onCancel} style={styles.cancel}>
+              <Text style={styles.cancelText}>Отмена</Text>
+            </Pressable>
+          </View>
+        </ScrollView>
       </View>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  overlay: {
+  fill: {
     ...StyleSheet.absoluteFill,
+  },
+  overlay: {
+    flex: 1,
     backgroundColor: colors.overlay,
+  },
+  scroll: {
+    flex: 1,
+  },
+  scrollInner: {
+    flexGrow: 1,
     justifyContent: 'flex-start',
   },
   card: {
     marginTop: 248,
     marginHorizontal: 16,
-    height: 304,
     backgroundColor: colors.surface,
     borderRadius: radius.lg,
     padding: 16,

@@ -34,6 +34,9 @@ const DEMO_SERVER_VERSION = 'MatriX.151';
 export function TorrServerScreen({ onConnected, onRequireAuth }: Props) {
   const [manualUrl, setManualUrl] = useState('');
   const [update, setUpdate] = useState<TorrServerRelease | null>(null);
+  // CodeRabbit PR #79: a failed release-page handoff must stay visible and
+  // retryable instead of closing the prompt.
+  const [updateError, setUpdateError] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -54,8 +57,10 @@ export function TorrServerScreen({ onConnected, onRequireAuth }: Props) {
   }, []);
 
   function dismissUpdate() {
+    setUpdateError(false);
     if (update !== null) {
-      void saveSeenVersion(update.tag);
+      // CodeRabbit PR #79: a rejected save must not interrupt navigation.
+      void saveSeenVersion(update.tag).catch(() => undefined);
     }
     setUpdate(null);
   }
@@ -118,11 +123,25 @@ export function TorrServerScreen({ onConnected, onRequireAuth }: Props) {
             <OmpButton
               label="Обновить"
               onPress={() => {
-                void saveSeenVersion(update.tag);
-                setUpdate(null);
-                Linking.openURL(update.url).catch(() => undefined);
+                void (async () => {
+                  setUpdateError(false);
+                  try {
+                    // CodeRabbit PR #79: the seen-version tag is saved only
+                    // after a successful handoff, so a failed open stays
+                    // retryable instead of silently consuming this release.
+                    await Linking.openURL(update.url);
+                  } catch {
+                    setUpdateError(true);
+                    return;
+                  }
+                  await saveSeenVersion(update.tag).catch(() => undefined);
+                  setUpdate(null);
+                })();
               }}
             />
+            {updateError ? (
+              <Text style={styles.modalError}>Не удалось открыть страницу релиза</Text>
+            ) : null}
             <Pressable style={styles.modalCancel} onPress={dismissUpdate}>
               <Text style={styles.modalCancelText}>Пропустить</Text>
             </Pressable>
@@ -232,6 +251,11 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  modalError: {
+    color: colors.accent,
+    fontSize: fontSize.base,
+    lineHeight: 14,
   },
   modalCancelText: {
     color: colors.muted,

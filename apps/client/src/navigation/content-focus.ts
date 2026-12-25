@@ -80,8 +80,11 @@ export function catalogContentButtons(): HTMLElement[] {
 // window.scrollBy() is a no-op and focus moves offscreen; poster rails
 // are horizontal strips (.omp-catalog__rail-scroll), so the focused item
 // is also scrolled horizontally inside its nearest overflow-x container.
-// Chromium 53 baseline: querySelectorAll, getBoundingClientRect,
-// getComputedStyle and Element/window scrollBy (positional form) exist there.
+// Chromium 53 baseline: querySelectorAll, getBoundingClientRect and
+// getComputedStyle exist there, but Element.scrollBy does NOT (CodeRabbit
+// PR #79: it is missing, not flag-gated, and the repo polyfills do not add
+// it) - element scrolling uses the scrollTop/scrollLeft properties, which
+// every baseline engine supports; window.scrollBy (line below) does exist.
 export function scrollContentButtonIntoView(el: HTMLElement): void {
   const platform = document.documentElement.getAttribute('data-omp-platform');
   let top = 0;
@@ -129,7 +132,9 @@ export function scrollContentButtonIntoView(el: HTMLElement): void {
   }
   if (delta !== 0) {
     if (pane !== null) {
-      pane.scrollBy(0, delta);
+      // Element.scrollBy is absent on the Chromium 53 TV baseline (throws),
+      // so scroll the pane via its scrollTop property (CodeRabbit PR #79).
+      pane.scrollTop += delta;
     } else {
       window.scrollBy(0, delta);
     }
@@ -155,7 +160,9 @@ export function scrollContentButtonIntoView(el: HTMLElement): void {
       hdelta = itemRect.right - (stripRect.right - 8);
     }
     if (hdelta !== 0) {
-      strip.scrollBy(hdelta, 0);
+      // Element.scrollBy is absent on the Chromium 53 TV baseline; use the
+      // scrollLeft property (CodeRabbit PR #79).
+      strip.scrollLeft += hdelta;
     }
   }
 }

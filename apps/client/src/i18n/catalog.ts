@@ -145,6 +145,8 @@ export const catalogs: Record<Language, Catalog> = {
     'settings.torrserver.invalid': 'Некорректный адрес',
     'settings.torrserver.error': 'Не удалось обновить список. Повторите позже.',
     'settings.torrserver.remove': 'Удалить',
+    'settings.torrserver.select': 'Выбрать',
+    'settings.torrserver.active': 'Активный',
     'settings.torrserver.empty': 'Экземпляры не найдены',
     'settings.torrserver.warning':
       'Экземпляр из локальной сети. Подключайтесь, только если доверяете машине; креды не отправляются автоматически.',
@@ -280,6 +282,8 @@ export const catalogs: Record<Language, Catalog> = {
     'settings.torrserver.invalid': 'Invalid address',
     'settings.torrserver.error': 'Could not update the list. Try again later.',
     'settings.torrserver.remove': 'Remove',
+    'settings.torrserver.select': 'Select',
+    'settings.torrserver.active': 'Active',
     'settings.torrserver.empty': 'No instances found',
     'settings.torrserver.warning':
       'Instance from the local network. Connect only if you trust the machine; credentials are never sent automatically.',

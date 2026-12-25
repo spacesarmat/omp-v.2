@@ -8,32 +8,58 @@
 // version mapped cache ENTRY keys and wrapped the blob, so getItem for the
 // blob key returned null and the persisted cache never hit). Parse/read
 // failures degrade to memory-only (null), never throw.
+// SHARED STATE (CodeRabbit PR #79): every adapter instance reads/writes ONE
+// module-level hydrated blob, so a late response from an older Catalog
+// instance merges with the entries a newer instance already persisted
+// instead of overwriting them with its own stale snapshot; write-backs are
+// serialized through a promise chain so persisted order matches setItem
+// order (serializing writes alone would not fix the stale snapshots).
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { TMDB_CACHE_KEY } from '../../../client/src/tmdb/client';
 import type { StorageLike } from '../../../client/src/settings/settings';
 
+let hydratedBlob: string | null = null;
+let hydrationFailed = false;
+let hydration: Promise<void> | null = null;
+let writeChain: Promise<void> = Promise.resolve();
+
+function hydrate(): Promise<void> {
+  if (hydration === null) {
+    hydration = AsyncStorage.getItem(TMDB_CACHE_KEY)
+      .then((blob) => {
+        hydratedBlob = blob;
+      })
+      .catch(() => {
+        hydratedBlob = null;
+        hydrationFailed = true;
+      });
+  }
+  return hydration;
+}
+
 export async function loadTmdbCacheStorage(): Promise<StorageLike | null> {
-  let blob: string | null;
-  try {
-    blob = await AsyncStorage.getItem(TMDB_CACHE_KEY);
-  } catch (error) {
-    void error;
+  await hydrate();
+  if (hydrationFailed) {
     return null;
   }
 
   return {
     getItem(key: string): string | null {
       // The client only reads/writes its own blob key; any other key is
-      // out of scope for this adapter.
-      return key === TMDB_CACHE_KEY ? blob : null;
+      // out of scope for this adapter. Shared across instances: returns the
+      // latest merged blob, never a per-instance snapshot.
+      return key === TMDB_CACHE_KEY ? hydratedBlob : null;
     },
     setItem(key: string, value: string): void {
       if (key !== TMDB_CACHE_KEY) {
         return;
       }
-      blob = value;
-      // Fire-and-forget write-back; failures keep the memory layer working.
-      void AsyncStorage.setItem(TMDB_CACHE_KEY, value).catch(() => undefined);
+      hydratedBlob = value;
+      // Ordered write-back: chained onto the previous write so persisted
+      // order matches setItem order; failures keep the memory layer working.
+      writeChain = writeChain
+        .then(() => AsyncStorage.setItem(TMDB_CACHE_KEY, value))
+        .catch(() => undefined);
     },
   };
 }

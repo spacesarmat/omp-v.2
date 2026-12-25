@@ -20,6 +20,12 @@ export interface Session {
   // object, so the field survives the JSON round-trip; absent = a plain
   // email-login session.
   tokenKind?: 'session' | 'device';
+  // Server-assigned devices.id of the QR-approved device (CodeRabbit PR
+  // #79): the self-revocation target for device-token sign-out
+  // (DELETE /v1/devices/{deviceId}) and the sync identity the TV runs
+  // under. Absent for email sessions and for device sessions paired
+  // before this field existed.
+  deviceId?: string;
 }
 
 export const SESSION_STORAGE_KEY = 'omp.session.v1';

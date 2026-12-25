@@ -35,12 +35,21 @@ func startFakeBridge(t *testing.T) (*mdnsbridge.Bridge, context.CancelFunc) {
 			return ctx.Err()
 		},
 		func(context.Context, string, string) (string, bool) { return "3.20", true })
+	// Wait for the announcement AND its /echo probe result: the bridge
+	// publishes entries unverified before probing (CodeRabbit PR #79), so a
+	// presence-only wait can hand the handler an unverified entry.
 	deadline := time.Now().Add(2 * time.Second)
-	for len(bridge.Instances()) == 0 && time.Now().Before(deadline) {
+	probed := false
+	for !probed && time.Now().Before(deadline) {
+		for _, inst := range bridge.Instances() {
+			if inst.Status == mdnsbridge.StatusOK {
+				probed = true
+			}
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if len(bridge.Instances()) == 0 {
-		t.Fatal("fake bridge produced no instances")
+	if !probed {
+		t.Fatal("fake bridge produced no probed instance")
 	}
 	return bridge, cancel
 }

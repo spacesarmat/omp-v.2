@@ -17,7 +17,7 @@ Windows, macOS, Android Phone, Android TV, iOS/iPhone, Samsung Tizen 4+, LG webO
 - Серверная часть — Rust.
 - Web-часть — React + Vite.
 - Mobile — React Native (ADR-022).
-- База данных — pgrust (https://github.com/malisper/pgrust, Postgres-18-совместимая БД на Rust) в приложении и в серверной части.
+- База данных — pgrust (https://github.com/malisper/pgrust, Postgres-18-совместимая БД на Rust) в серверной части; в мобильном приложении — только wasm-сборка и только если синхронизация с сервером работает (условие ADR-034, отдельная проверка/ADR до реализации).
 - Серверная часть разворачивается в Docker с возможностью переноса на реальный сервер.
 
 ## Продуктовые области

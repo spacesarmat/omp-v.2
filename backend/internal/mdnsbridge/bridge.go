@@ -51,6 +51,12 @@ type Entry struct {
 	Host         string // resolved IPv4 address of the announcer
 	Port         int
 	Text         []string // DNS-SD TXT records: version=, path=, https=<port>
+	// Expiry is the announced record expiry (zeroconf ServiceEntry.Expiry);
+	// zero means unknown. CodeRabbit PR #79: the bridge evicts by the
+	// announced TTL - TorrServer announces with a 3200 s default, so the
+	// pinned browser suppresses re-delivery until then and a 10-minute
+	// lastSeen sweep would hide live servers for most of each cycle.
+	Expiry time.Time
 }
 
 // BrowseFunc has the shape of zeroconf.Browse: it pushes announcements onto
@@ -87,6 +93,13 @@ type tableEntry struct {
 	inst       Instance
 	lastSeen   time.Time
 	lastProbed time.Time
+	// expiresAt is the eviction deadline: the announced record expiry when
+	// present, else lastSeen + entryTTL (CodeRabbit PR #79 TTL finding).
+	expiresAt time.Time
+	// versionFromTXT records whether inst.Version came from an announced
+	// TXT record: TXT values keep precedence, probe-derived values may be
+	// refreshed by later probes (CodeRabbit PR #79 version-source finding).
+	versionFromTXT bool
 }
 
 // Bridge collects mDNS announcements into a deduplicated instance table.
@@ -172,15 +185,22 @@ func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 		if fresh.InstanceName != "" {
 			existing.inst.InstanceName = fresh.InstanceName
 		}
+		// TXT fields are REPLACED from the supplied record set, including
+		// removal when the announcement omits them (CodeRabbit PR #79: a
+		// server that drops https= must not keep advertising HTTPS).
+		existing.inst.HTTPSPort = fresh.HTTPSPort
+		existing.inst.Path = fresh.Path
+		// Version: an announced TXT value wins; when the announcement omits
+		// it, keep a probe-derived version but drop a stale TXT-derived one
+		// (the announcement changed).
 		if fresh.Version != "" {
 			existing.inst.Version = fresh.Version
+			existing.versionFromTXT = true
+		} else if existing.versionFromTXT {
+			existing.inst.Version = ""
+			existing.versionFromTXT = false
 		}
-		if fresh.HTTPSPort != "" {
-			existing.inst.HTTPSPort = fresh.HTTPSPort
-		}
-		if fresh.Path != "" {
-			existing.inst.Path = fresh.Path
-		}
+		existing.expiresAt = expiryFor(e, now)
 		reprobe = now.Sub(existing.lastProbed) > reprobeInterval
 		if reprobe {
 			existing.lastProbed = now
@@ -191,7 +211,13 @@ func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 		}
 	} else {
 		inst := parseEntry(e, host)
-		b.byKey[key] = &tableEntry{inst: inst, lastSeen: now, lastProbed: now}
+		b.byKey[key] = &tableEntry{
+			inst:           inst,
+			lastSeen:       now,
+			lastProbed:     now,
+			expiresAt:      expiryFor(e, now),
+			versionFromTXT: inst.Version != "",
+		}
 		b.evictLocked(now)
 		b.mu.Unlock()
 	}
@@ -205,12 +231,25 @@ func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 	}
 	if ok {
 		cur.inst.Status = StatusOK
-		if cur.inst.Version == "" {
+		// A successful probe fills an empty version and REFRESHES an earlier
+		// probe-derived version (server upgraded in place), while an
+		// announced TXT version keeps precedence (CodeRabbit PR #79).
+		if !cur.versionFromTXT && version != "" {
 			cur.inst.Version = version
 		}
 	} else {
 		cur.inst.Status = StatusUnverified
 	}
+}
+
+// expiryFor is the eviction deadline for one announcement: the announced
+// record expiry when it lies in the future, else lastSeen + entryTTL as the
+// bound for entries that never carry a usable TTL (CodeRabbit PR #79).
+func expiryFor(e Entry, now time.Time) time.Time {
+	if e.Expiry.After(now) {
+		return e.Expiry
+	}
+	return now.Add(entryTTL)
 }
 
 // evictLocked drops entries not re-announced within entryTTL, then enforces
@@ -219,7 +258,7 @@ func (b *Bridge) ingest(ctx context.Context, e Entry, probe Prober) {
 // Callers hold mu.
 func (b *Bridge) evictLocked(now time.Time) {
 	for key, entry := range b.byKey {
-		if now.Sub(entry.lastSeen) > entryTTL {
+		if now.After(entry.expiresAt) {
 			delete(b.byKey, key)
 		}
 	}
@@ -281,16 +320,22 @@ func parseEntry(e Entry, host string) Instance {
 	return inst
 }
 
-// usableHost lowercases and validates an announced host: empty, "localhost"
-// and loopback addresses are dropped - a loopback announcer is only reachable
-// from the backend host itself, where the client's own loopback probe covers
-// it (ADR-018; upstream also excludes loopback from announcements).
+// usableHost lowercases and validates an announced host: empty, "localhost",
+// loopback and link-local addresses are dropped - a loopback announcer is only
+// reachable from the backend host itself, where the client's own loopback
+// probe covers it (ADR-018; upstream also excludes loopback from
+// announcements). IP literals outside the private LAN scope (RFC1918 / IPv6
+// ULA) are rejected too: the bridge must enforce its destination boundary
+// BEFORE issuing the /echo probe (CodeRabbit PR #79 SSRF CWE-918 +
+// destination-boundary findings; repo security rules forbid link-local
+// access). Hostnames are not resolved here - the same caveat the finding
+// states; the probe itself carries no credentials and refuses redirects.
 func usableHost(host string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "" || h == "localhost" {
 		return ""
 	}
-	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+	if ip := net.ParseIP(h); ip != nil && !ip.IsPrivate() {
 		return ""
 	}
 	return h

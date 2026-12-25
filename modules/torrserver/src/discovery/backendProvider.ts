@@ -160,6 +160,15 @@ export class BackendInstancesProvider implements DiscoveryProvider {
         this.#timeoutMs,
         'backend instances body timed out',
       )) as InstancesResponse;
+      // Late success responses are discarded too, not just failed ones
+      // (CodeRabbit PR #79): stop() sets the flag while the body wait is in
+      // flight, and a stale-but-reachable instance must not enter the next
+      // refresh drain. This meets the ProviderAbortController contract
+      // ("its results are discarded") on the success path as well.
+      if (controller.signal.aborted) {
+        this.#logger.debug(SCOPE, 'backend instances: late response discarded');
+        return;
+      }
       for (const item of body.instances ?? []) {
         const candidate = toCandidate(item);
         if (candidate) onFound(candidate);

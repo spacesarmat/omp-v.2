@@ -8,7 +8,7 @@
 // Chromium 53 baseline: no optional chaining, no nullish coalescing, no
 // spread (repo rule, sessionStore.ts precedent).
 
-import type { SecretStore, SourcePersistence, TorrServerSource } from '@omp/torrserver';
+import { parseBaseUrl, type SecretStore, type SourcePersistence, type TorrServerSource } from '@omp/torrserver';
 import type { StorageLike } from '../settings/settings';
 
 export const TORRSERVER_SOURCES_STORAGE_KEY = 'omp.torrserver.sources.v1';
@@ -45,6 +45,18 @@ function isSource(value: unknown): value is TorrServerSource {
     return false;
   }
   if (typeof record.kind !== 'string' || SOURCE_KINDS.indexOf(record.kind) === -1) {
+    return false;
+  }
+  // CodeRabbit PR #79: a record with baseUrl "not-a-url" passes the shallow
+  // guard above, and the NEXT valid manual addition then throws inside
+  // addressOf() (store.ts new URL(source.baseUrl)) - the user is locked out
+  // of adding sources until the corrupt record is removed. Validate the URL
+  // with the existing parseBaseUrl() validator and discard invalid records
+  // during loading, as the persistence fallback promises.
+  try {
+    parseBaseUrl(record.baseUrl);
+  } catch (error) {
+    void error;
     return false;
   }
   return true;

@@ -527,6 +527,17 @@
   transform: scale(1.08);
 }
 
+/* CodeRabbit PR #79: the focused card scales to 1.08, i.e. beyond its
+   layout height, and the rail clips with overflow-y: hidden (styles.css) -
+   the card edges and the top/bottom of the focus ring were cut. Reserve
+   vertical clearance inside the TV rail so the scaled card and ring fit;
+   scrolling .omp-main cannot remove clipping imposed by this inner
+   container. Chromium 53: plain padding, no clamp()/max(). */
+[data-omp-platform="tv"] .omp-catalog__rail-scroll {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
 [data-omp-platform="tv"] .omp-catalog__chip-title {
   height: auto;
   max-height: 56px;

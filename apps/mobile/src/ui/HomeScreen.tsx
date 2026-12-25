@@ -266,7 +266,9 @@ const styles = StyleSheet.create({
     marginTop: 10,
   },
   scrollBottomSpacer: {
-    height: 12,
+    // CodeRabbit PR #79: the bottom bar overlays 64px; reserve the same
+    // 76px inset the catalog list uses so the last card clears the bar.
+    height: 76,
   },
   section: {
     marginBottom: 10,

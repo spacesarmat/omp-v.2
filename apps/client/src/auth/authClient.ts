@@ -104,6 +104,11 @@ export interface AuthClient {
   requestEmailCode(email: string): Promise<void>;
   verifyEmailCode(email: string, code: string): Promise<Session>;
   logout(): Promise<void>;
+  /** Self-revoke the caller's own device (CodeRabbit PR #79: QR sessions
+   *  carry a DEVICE token; POST /v1/auth/logout is session-only and answers
+   *  401 for device tokens - auth/handler.go:315-317). The backend actor
+   *  rule allows a device token to revoke only its own row (devices.go). */
+  logoutDevice(deviceId: string): Promise<void>;
 }
 
 function copyHeaders(
@@ -226,6 +231,23 @@ export function createAuthClient(
             return undefined;
           });
         });
+    },
+
+    logoutDevice(deviceId: string): Promise<void> {
+      // QR device-token sign-out (CodeRabbit PR #79): DELETE
+      // /v1/devices/{deviceId} with the device token as bearer - the
+      // backend actor rule lets a device token revoke only its own row,
+      // and revocation is idempotent (devices.go:139-147).
+      return request({
+        method: 'DELETE',
+        path: '/v1/devices/' + encodeURIComponent(deviceId),
+        headers: { 'Content-Type': 'application/json' },
+      }).then((res) => {
+        if (res.status < 200 || res.status >= 300) {
+          throw mapErrorResponse(res);
+        }
+        return undefined;
+      });
     },
   };
 }

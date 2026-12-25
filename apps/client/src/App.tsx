@@ -89,8 +89,15 @@ export function App(props: AppProps) {
       scrollNavIntoView,
     ),
   );
+  // Form focus scroll hook (CodeRabbit PR #79 SettingsScreen finding): the
+  // settings list can extend below the TV viewport, and without a scroll
+  // callback applyRing only changes data-tv-focus while the Shell
+  // preventDefaults the arrows - a Remove button could be activated unseen.
+  // scrollContentButtonIntoView reveals the ringed control in the actual
+  // scroll container (TV: .omp-main pane; mobile/desktop: window) and is
+  // Chromium-53-safe (scrollTop/scrollLeft, no Element.scrollBy).
   const [formFocus] = useState(() =>
-    createFormFocusModel(() => []),
+    createFormFocusModel(() => [], scrollContentButtonIntoView),
   );
   const [init] = useState(createAppInit);
   const [services] = useState(() =>

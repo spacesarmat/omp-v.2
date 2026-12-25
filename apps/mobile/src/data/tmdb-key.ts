@@ -8,18 +8,26 @@ export const TMDB_KEY_STORAGE_KEY = 'omp.tmdb.key.v1';
 const TMDB_KEY_MAX_LEN = 1024;
 
 // Built-in key lives in the gitignored tmdb-key.local.ts (test-build-only,
-// owner 2026-12-25: must not leak into the repo); fresh clones get undefined
-// from tmdb-key.local.example.ts copied over, so storage stays the source.
+// owner 2026-12-25: must not leak into the repo); fresh clones get a
+// placeholder via `pnpm ensure-tmdb-key` (scripts/ensure-tmdb-key-local.mjs,
+// copied from tmdb-key.local.example.ts, EMBEDDED_KEY = undefined), so
+// storage stays the source. CI performs the same copy (ci.yml).
 import { EMBEDDED_KEY } from './tmdb-key.local';
 
 export { EMBEDDED_KEY };
 
 export async function resolveTmdbKey(): Promise<string | undefined> {
+  // Owner-entered device key wins over the built-in test key (CodeRabbit PR
+  // #79): storage is the source of truth; EMBEDDED_KEY is a test-build-only
+  // fallback for fresh installs without an owner key.
+  const stored = (await AsyncStorage.getItem(TMDB_KEY_STORAGE_KEY))?.trim() ?? '';
+  if (stored !== '') {
+    return stored;
+  }
   if (EMBEDDED_KEY !== undefined && EMBEDDED_KEY.trim() !== '') {
     return EMBEDDED_KEY.trim();
   }
-  const stored = (await AsyncStorage.getItem(TMDB_KEY_STORAGE_KEY))?.trim() ?? '';
-  return stored === '' ? undefined : stored;
+  return undefined;
 }
 
 // Returns false for empty (removes the stored key) or over-cap input.

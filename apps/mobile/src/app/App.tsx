@@ -12,7 +12,12 @@ import { HomeScreen } from '../ui/HomeScreen';
 import { SplashScreen } from '../ui/SplashScreen';
 import { TorrServerScreen } from '../ui/TorrServerScreen';
 import { colors } from '../ui/tokens';
-import { runLifecycleSmoke, type SmokeReport } from './device-smoke';
+import {
+  runLifecycleSmoke,
+  runRestoreSmoke,
+  runSustainedSmoke,
+  type SmokeReport,
+} from './device-smoke';
 
 type Screen = 'splash' | 'torr' | 'home';
 
@@ -54,6 +59,9 @@ export function App() {
 
       {__DEV__ ? (
         <View style={styles.devRow}>
+          {/* All three device smokes stay reachable behind __DEV__ (CodeRabbit
+              PR #79): lifecycle, fastresume-after-relaunch restore, and the
+              sustained-load window. */}
           <Pressable
             onPress={() => {
               if (smokeRunning) return;
@@ -68,6 +76,32 @@ export function App() {
             <Text style={styles.devLink}>
               {smokeRunning ? 'smoke: running...' : 'smoke'}
             </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              if (smokeRunning) return;
+              setSmokeRunning(true);
+              void runRestoreSmoke().then((report) => {
+                setReport(report);
+                setSmokeRunning(false);
+              });
+            }}
+            hitSlop={8}
+          >
+            <Text style={styles.devLink}>restore</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              if (smokeRunning) return;
+              setSmokeRunning(true);
+              void runSustainedSmoke().then((report) => {
+                setReport(report);
+                setSmokeRunning(false);
+              });
+            }}
+            hitSlop={8}
+          >
+            <Text style={styles.devLink}>sustained</Text>
           </Pressable>
           {report !== null ? (
             <Text style={styles.devStatus}>{report.ok ? 'smoke ok' : 'smoke FAIL'}</Text>

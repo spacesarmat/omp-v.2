@@ -19,6 +19,9 @@ export interface PairingStartResult {
 export interface PairingPollResult {
   status: string;
   deviceToken?: string;
+  // Server-assigned devices.id of the approved pairing (CodeRabbit PR #79):
+  // the TV adopts it for sync identity and self-revocation on sign-out.
+  deviceId?: string;
   accountId?: string;
   profileId?: string;
   sourceUrl?: string;
@@ -45,7 +48,15 @@ export interface PairingApproveResult {
 }
 
 export type PairingLoopOutcome =
-  | { outcome: 'approved'; token: string; accountId: string; profileId: string }
+  | {
+      outcome: 'approved';
+      token: string;
+      accountId: string;
+      profileId: string;
+      // Server-assigned device id (empty when the backend did not deliver
+      // it): sync identity + self-revocation target for the TV session.
+      deviceId: string;
+    }
   | { outcome: 'expired' }
   | { outcome: 'cancelledByUser' }
   | { outcome: 'timeout' };
@@ -240,6 +251,8 @@ export function createPairingClient(deps: PairingClientDeps): PairingClient {
         status: parsed.status,
         deviceToken:
           typeof parsed.deviceToken === 'string' ? parsed.deviceToken : undefined,
+        deviceId:
+          typeof parsed.deviceId === 'string' ? parsed.deviceId : undefined,
         accountId:
           typeof parsed.accountId === 'string' ? parsed.accountId : undefined,
         profileId:
@@ -446,6 +459,8 @@ export function createPairingClient(deps: PairingClientDeps): PairingClient {
                     typeof res.accountId === 'string' ? res.accountId : '',
                   profileId:
                     typeof res.profileId === 'string' ? res.profileId : '',
+                  deviceId:
+                    typeof res.deviceId === 'string' ? res.deviceId : '',
                 });
                 return;
               }

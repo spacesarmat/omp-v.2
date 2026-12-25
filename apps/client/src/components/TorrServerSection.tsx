@@ -30,6 +30,12 @@ export function TorrServerSection(props: TorrServerSectionProps) {
   const [manualUrl, setManualUrl] = useState('');
   const [invalid, setInvalid] = useState(false);
   const [failed, setFailed] = useState(false);
+  // CodeRabbit PR #79: the slice promises an EXPLICITLY selected source
+  // persisted for future playback; rows previously offered only Remove, so
+  // a fresh user could populate the list but never set the active source.
+  // Selection stays user-initiated via discovery.select(); the active id is
+  // read from discovery.getActive() and shown as an indicator.
+  const [activeId, setActiveId] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   function fail(error: unknown): void {
@@ -39,6 +45,15 @@ export function TorrServerSection(props: TorrServerSectionProps) {
     if (props.onError !== undefined) {
       props.onError(error instanceof Error ? error : new Error(String(error)));
     }
+  }
+
+  function readActive(): void {
+    props.discovery
+      .getActive()
+      .then((source) => {
+        setActiveId(source === undefined ? null : source.sourceId);
+      })
+      .catch(fail);
   }
 
   function refresh(): void {
@@ -58,6 +73,7 @@ export function TorrServerSection(props: TorrServerSectionProps) {
   // Initial load on mount (best-effort; failures surface in-section).
   useEffect(() => {
     refresh();
+    readActive();
   }, []);
 
   // Form-focus registration (MAJOR-2): collect the section's live controls
@@ -94,6 +110,25 @@ export function TorrServerSection(props: TorrServerSectionProps) {
       })
       .then((sources) => {
         setRows(buildRows(sources));
+        setFailed(false);
+        // The removed source may have been the active one (discovery clears
+        // the persisted id); refresh the indicator too (CodeRabbit PR #79).
+        readActive();
+      })
+      .catch(fail)
+      .then(() => {
+        setBusy(false);
+      });
+  }
+
+  function select(sourceId: string): void {
+    // Explicit user-initiated selection (CodeRabbit PR #79): never
+    // auto-select discovered or added sources.
+    setBusy(true);
+    props.discovery
+      .select(sourceId)
+      .then(() => {
+        setActiveId(sourceId);
         setFailed(false);
       })
       .catch(fail)
@@ -134,6 +169,18 @@ export function TorrServerSection(props: TorrServerSectionProps) {
               <span class="omp-torrserver__subtitle">{row.subtitle}</span>
               <span class="omp-torrserver__kind">{props.translate(row.kindLabelKey)}</span>
             </div>
+            <button
+              type="button"
+              class="omp-settings__button omp-torrserver__select"
+              disabled={busy || row.sourceId === activeId}
+              onClick={() => {
+                select(row.sourceId);
+              }}
+            >
+              {row.sourceId === activeId
+                ? props.translate('settings.torrserver.active')
+                : props.translate('settings.torrserver.select')}
+            </button>
             <button
               type="button"
               class="omp-settings__button omp-torrserver__remove"

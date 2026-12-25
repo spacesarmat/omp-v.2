@@ -190,23 +190,33 @@ export function createBackendServices(
       // recorded; a failed storage clear is recorded too (shared-TV hazard —
       // the token would otherwise remain on disk).
       logoutError = null;
-      return auth
-        .logout()
-        .then(
-          () => {
-            clearSessionAndRecord();
-          },
-          (error) => {
-            // auth.logout() always rejects with an AuthError (an Error); the
-            // defensive conversion keeps the recorded value type-safe for any
-            // rejection cause.
-            logoutError =
-              error instanceof Error
-                ? error
-                : new Error('logout: server revoke failed');
-            clearSessionAndRecord();
-          },
-        );
+      // CodeRabbit PR #79: QR-paired sessions carry a DEVICE token
+      // (ADR-031). POST /v1/auth/logout is session-only and answers 401
+      // for device tokens (auth/handler.go:315-317), so a device session
+      // must self-revoke via DELETE /v1/devices/{deviceId} (devices.go
+      // actor rule: a device token may revoke only its own row). Sessions
+      // paired before deviceId existed fall back to auth.logout() - the
+      // fail-safe path records the 401 and still clears local storage.
+      const current = session.get();
+      const revoke =
+        current !== null && current.tokenKind === 'device' && current.deviceId
+          ? auth.logoutDevice(current.deviceId)
+          : auth.logout();
+      return revoke.then(
+        () => {
+          clearSessionAndRecord();
+        },
+        (error) => {
+          // revoke always rejects with an AuthError (an Error); the
+          // defensive conversion keeps the recorded value type-safe for any
+          // rejection cause.
+          logoutError =
+            error instanceof Error
+              ? error
+              : new Error('logout: server revoke failed');
+          clearSessionAndRecord();
+        },
+      );
     },
     getLogoutError(): Error | null {
       return logoutError;

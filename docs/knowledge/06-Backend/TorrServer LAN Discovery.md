@@ -84,7 +84,10 @@ cloud-деплой поверхности не получает.
 (`modules/torrserver/src/discovery/service.ts`, rank `mdns`); fallback-цепочка
 ADR-018 (QR → cloud → ручной URL) не меняется. Клиентские нативные mDNS-
 провайдеры (desktop/mobile) - отдельная задача ADR-018. TorrServer-UI в
-`apps/client` ещё не подключён - обвязка endpoint'а часть этой задачи.
+`apps/client` подключён к endpoint'а моста: `createTorrServerDiscovery`
+(App.tsx) строит `BackendInstancesProvider` по baseUrl сессии и токену
+(services/torrserverDiscovery.ts), список источников и выбор активного
+отрисовывает `TorrServerSection` в настройках (SettingsScreen.tsx).
 
 ## Верификация (spike 2026-12-25, ADR-033)
 

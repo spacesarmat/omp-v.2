@@ -137,6 +137,17 @@ export function CatalogScreen() {
   // once a newer feed began, so a pending films response can never
   // append into the series feed or overwrite its page state.
   const genRef = useRef(0);
+  // CodeRabbit PR #79: boot() is called from the mount effect, whose
+  // closure captures the FIRST render's mode; a mode selected before the
+  // client was ready would be lost. modeRef always carries the latest
+  // selection so the startup request matches what the user picked.
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  // Genre request identity (CodeRabbit PR #79): each fetchGenres call gets
+  // an id; its response applies only while it still owns the genre state,
+  // so a films response landing after a series switch cannot populate the
+  // series panel with movie genres.
+  const genreReqRef = useRef(0);
 
   // Layout metrics per grid mode (owner grid task 2026-12-25).
   const columns = gridMode === 'cols2' ? 2 : gridMode === 'cols3' ? 3 : 1;
@@ -209,23 +220,37 @@ export function CatalogScreen() {
   }
 
   async function boot(apiKey: string) {
+    // CodeRabbit PR #79: capture the feed generation this boot belongs to;
+    // once a newer feed began (mode switch during boot), a superseded boot
+    // must not replace the current screen with an error state.
+    const gen = genRef.current;
     try {
       const client = await createMobileTmdbClient(apiKey);
       clientRef.current = client;
       // Mode-aware (Greptile PR #79): boot/retry reload the SELECTED feed
       // with the current sort/filters, not a hardcoded trending reset.
-      if (mode === 'people') {
+      // modeRef carries the LATEST selection (CodeRabbit PR #79): a mode
+      // picked before the client was ready must win over the value captured
+      // by the mount effect's boot closure.
+      if (modeRef.current === 'people') {
         setPhase({ name: 'loading' });
         const ok = await loadPeople(1);
+        if (gen !== genRef.current) {
+          return;
+        }
         setPhase(ok ? { name: 'ready' } : { name: 'error' });
       } else {
-        const feed = mode === 'trending' ? 'trending' : kindForMode(mode);
+        const currentMode = modeRef.current;
+        const feed = currentMode === 'trending' ? 'trending' : kindForMode(currentMode);
         if (feed !== null) {
           await loadFeed(feed);
         }
       }
     } catch (error) {
       void error;
+      if (gen !== genRef.current) {
+        return;
+      }
       setPhase({ name: 'error' });
     }
   }
@@ -343,14 +368,34 @@ export function CatalogScreen() {
         setSelectedGenre(null);
         setGenres([]);
         genresKindRef.current = null;
+        // CodeRabbit PR #79: an OPEN filter panel must show the new kind's
+        // genres immediately; the toggle-only fetch in onFilterToggle would
+        // leave the visible panel empty until close+reopen.
+        if (filterOpen && clientRef.current !== null) {
+          genresKindRef.current = kind;
+          requestGenres(clientRef.current, kind);
+        }
       }
       void loadFeed(kind, sortId, genresKindRef.current === kind ? selectedGenre : null, decade);
-    } else if (people.length === 0) {
-      if (clientRef.current !== null) {
+    } else {
+      // CodeRabbit PR #79: entering People establishes its OWN phase (the
+      // global error branch renders before the people states and would hide
+      // already-loaded people) and invalidates pending requests from the
+      // previous feed so a late media response cannot overwrite the phase.
+      const gen = (genRef.current += 1);
+      if (people.length > 0) {
+        setPhase({ name: 'ready' });
+      } else if (clientRef.current !== null) {
         // Initial people load: dedicated loading state (no rows -> no
         // FlatList footer yet), with a visible error+retry on failure.
         setPeopleLoading(true);
-        void loadPeople(1).finally(() => setPeopleLoading(false));
+        void loadPeople(1)
+          .then(() => {
+            if (gen === genRef.current) {
+              setPhase({ name: 'ready' });
+            }
+          })
+          .finally(() => setPeopleLoading(false));
       } else {
         // People need the same key; without one show the key form.
         setPhase({ name: 'noKey' });
@@ -375,6 +420,27 @@ export function CatalogScreen() {
     }
   }
 
+  function requestGenres(client: TmdbClient, kind: MediaKind) {
+    const req = (genreReqRef.current += 1);
+    void fetchGenres(client, kind)
+      .then((list) => {
+        // CodeRabbit PR #79: apply only while this request still owns the
+        // genre state - a films response landing after a series switch must
+        // not populate the series panel with movie genre ids.
+        if (genreReqRef.current !== req || genresKindRef.current !== kind) {
+          return;
+        }
+        setGenres(list);
+      })
+      .catch(() => {
+        if (genreReqRef.current !== req) {
+          return;
+        }
+        // Reset the marker so the next open retries the fetch.
+        genresKindRef.current = null;
+      });
+  }
+
   function onFilterToggle() {
     const next = !filterOpen;
     setFilterOpen(next);
@@ -384,12 +450,7 @@ export function CatalogScreen() {
     // onModePress), so it must be refetched for the current kind.
     if (next && kind !== null && genresKindRef.current !== kind && clientRef.current !== null) {
       genresKindRef.current = kind;
-      void fetchGenres(clientRef.current, kind)
-        .then(setGenres)
-        .catch(() => {
-          // Reset the marker so the next open retries the fetch.
-          genresKindRef.current = null;
-        });
+      requestGenres(clientRef.current, kind);
     }
   }
 
@@ -441,11 +502,18 @@ export function CatalogScreen() {
   }, []);
 
   async function retry() {
-    const key = await resolveTmdbKey();
-    if (key === undefined) {
+    try {
+      const key = await resolveTmdbKey();
+      if (key === undefined) {
+        setPhase({ name: 'noKey' });
+      } else {
+        await boot(key);
+      }
+    } catch {
+      // CodeRabbit PR #79: a rejected key read must give visible feedback
+      // instead of leaving an unhandled rejection.
+      setFormError('Не удалось прочитать ключ из хранилища');
       setPhase({ name: 'noKey' });
-    } else {
-      await boot(key);
     }
   }
 
@@ -478,7 +546,15 @@ export function CatalogScreen() {
         setFormError('Ключ не принят');
         return;
       }
-      const saved = await saveTmdbKey(trimmed);
+      // CodeRabbit PR #79: a rejected save must surface a storage-specific
+      // error instead of an unhandled rejection.
+      let saved: boolean;
+      try {
+        saved = await saveTmdbKey(trimmed);
+      } catch {
+        setFormError('Не удалось сохранить ключ');
+        return;
+      }
       if (!saved) {
         setFormError('Ключ слишком длинный');
         return;
