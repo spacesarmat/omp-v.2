@@ -97,6 +97,7 @@ describe('catalogs', () => {
       'torrserver.edit.save',
       'torrserver.edit.cancel',
       'torrserver.edit.invalid',
+      'torrserver.edit.required',
     ];
     for (const locale of ['ru', 'en'] as const) {
       for (const key of required) {

@@ -120,6 +120,7 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.edit.save': 'Сохранить',
     'torrserver.edit.cancel': 'Отмена',
     'torrserver.edit.invalid': 'Некорректные данные источника',
+    'torrserver.edit.required': 'Укажите название и адрес сервера',
   },
   en: {
     'torrserver.search': 'Find on network',
@@ -220,5 +221,6 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.edit.save': 'Save',
     'torrserver.edit.cancel': 'Cancel',
     'torrserver.edit.invalid': 'Invalid source data',
+    'torrserver.edit.required': 'Enter a name and server address',
   },
 };

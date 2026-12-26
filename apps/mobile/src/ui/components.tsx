@@ -48,9 +48,12 @@ interface InputProps {
   onChangeText: (text: string) => void;
   secure?: boolean;
   onClear?: () => void;
+  /** Screen-reader label; used to carry validation feedback on inputs
+   * (CodeRabbit PR #86 — native readers don't consume accessibilityState.invalid). */
+  accessibilityLabel?: string;
 }
 
-export function OmpInput({ placeholder, value, onChangeText, secure, onClear }: InputProps) {
+export function OmpInput({ placeholder, value, onChangeText, secure, onClear, accessibilityLabel }: InputProps) {
   return (
     <View style={styles.inputRow}>
       <TextInput
@@ -62,6 +65,7 @@ export function OmpInput({ placeholder, value, onChangeText, secure, onClear }: 
         style={styles.input}
         autoCapitalize="none"
         autoCorrect={false}
+        accessibilityLabel={accessibilityLabel}
       />
       {onClear !== undefined && value.length > 0 ? (
         <Pressable onPress={onClear} hitSlop={8} style={styles.clear}>

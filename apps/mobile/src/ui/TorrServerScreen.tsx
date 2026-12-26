@@ -221,6 +221,10 @@ export function TorrServerScreen({
     baseUrl: string;
   } | null>(null);
   const [editError, setEditError] = useState(false);
+  // CodeRabbit PR #86: Save with an EMPTY required field used to return
+  // silently (the form looked dead). This flag makes the omission visible;
+  // cleared as soon as both fields are corrected (see the input handlers).
+  const [editMissing, setEditMissing] = useState(false);
 
   // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic — the
   // session is only loaded on mount via init() and the login flow is
@@ -676,6 +680,7 @@ export function TorrServerScreen({
           return;
         }
         setEditError(false);
+        setEditMissing(false);
         setEditing({
           sourceId: source.sourceId,
           instanceName: source.instanceName,
@@ -695,12 +700,18 @@ export function TorrServerScreen({
     const target = editing;
     const instanceName = target.instanceName.trim();
     const baseUrl = target.baseUrl.trim();
-    if (instanceName === '' || baseUrl === '') return;
+    if (instanceName === '' || baseUrl === '') {
+      // Visible feedback instead of a silent no-op (CodeRabbit PR #86);
+      // the message clears when both fields are corrected.
+      setEditMissing(true);
+      return;
+    }
     void (async () => {
       try {
         await discovery.renameSource(target.sourceId, { instanceName, baseUrl });
         setEditing(null);
         setEditError(false);
+        setEditMissing(false);
         await loadAll();
       } catch {
         setEditError(true);
@@ -711,7 +722,18 @@ export function TorrServerScreen({
   function onCancelEdit() {
     setEditing(null);
     setEditError(false);
+    setEditMissing(false);
   }
+
+  // CodeRabbit PR #86: the edit-form validation feedback is tied to the
+  // inputs themselves — accessibilityLabel carries the error text (native
+  // screen readers do not consume accessibilityState.invalid reliably),
+  // while the visible Text below keeps sighted users informed.
+  const editProblemLabel = editError
+    ? t('torrserver.edit.invalid')
+    : editMissing
+      ? t('torrserver.edit.required')
+      : undefined;
 
   // Task 16 (spec §5): TorrServe APK handoff - open the official releases
   // page via Linking (no hardcoded version; OMP never downloads the APK).
@@ -891,11 +913,16 @@ export function TorrServerScreen({
                   <OmpInput
                     placeholder={t('torrserver.edit.name')}
                     value={editing.instanceName}
-                    onChangeText={(instanceName) =>
+                    accessibilityLabel={editProblemLabel}
+                    onChangeText={(instanceName) => {
                       setEditing((current) =>
                         current === null ? current : { ...current, instanceName },
-                      )
-                    }
+                      );
+                      // Clear the missing-field feedback once corrected.
+                      if (instanceName.trim() !== '' && editing.baseUrl.trim() !== '') {
+                        setEditMissing(false);
+                      }
+                    }}
                     onClear={() =>
                       setEditing((current) =>
                         current === null ? current : { ...current, instanceName: '' },
@@ -909,11 +936,15 @@ export function TorrServerScreen({
                   <OmpInput
                     placeholder={t('torrserver.edit.url')}
                     value={editing.baseUrl}
-                    onChangeText={(baseUrl) =>
+                    accessibilityLabel={editProblemLabel}
+                    onChangeText={(baseUrl) => {
                       setEditing((current) =>
                         current === null ? current : { ...current, baseUrl },
-                      )
-                    }
+                      );
+                      if (baseUrl.trim() !== '' && editing.instanceName.trim() !== '') {
+                        setEditMissing(false);
+                      }
+                    }}
                     onClear={() =>
                       setEditing((current) =>
                         current === null ? current : { ...current, baseUrl: '' },
@@ -941,8 +972,8 @@ export function TorrServerScreen({
                   />
                 </View>
               </View>
-              {editError ? (
-                <Text style={styles.errorText}>{t('torrserver.edit.invalid')}</Text>
+              {editProblemLabel !== undefined ? (
+                <Text style={styles.errorText}>{editProblemLabel}</Text>
               ) : null}
             </View>
           ) : (

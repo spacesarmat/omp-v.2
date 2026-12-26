@@ -90,13 +90,21 @@ export function createBillingClient(
         return null;
       }
       const body: unknown = await res.json();
-      if (!isRecord(body) || !Array.isArray(body.parsers)) return null;
+      if (!isRecord(body) || !Array.isArray(body.parsers)) {
+        // Fixed tag only - never the response body (CodeRabbit PR #86:
+        // a 200 with a malformed shape must not vanish silently).
+        console.warn('[omp] billing parsers unavailable: BAD_RESPONSE');
+        return null;
+      }
       const parsers: ParserEntry[] = [];
       for (const item of body.parsers) {
         const entry = parseParser(item);
         // Strict shape: one malformed entry fails the whole read (the crate
         // validates kinds/ids on write, so a bad entry is a contract break).
-        if (entry === null) return null;
+        if (entry === null) {
+          console.warn('[omp] billing parsers unavailable: BAD_RESPONSE');
+          return null;
+        }
         parsers.push(entry);
       }
       return parsers;

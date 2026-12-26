@@ -136,6 +136,27 @@ describe('createBillingClient', () => {
     }
   });
 
+  // CodeRabbit PR #86: a 200 with a malformed shape must stay observable —
+  // fixed BAD_RESPONSE tag on both exits, response body NEVER logged.
+  it('malformed 200 shapes log the fixed BAD_RESPONSE tag without the body', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const bodies = [
+      { parsers: 'DO-NOT-LOG' }, // parsers-check exit
+      { parsers: [{ ...ULVOV, enabled: 'DO-NOT-LOG' }] }, // malformed-entry exit
+    ];
+    try {
+      for (const body of bodies) {
+        const { fetchFn } = createFetchSpy([jsonResponse(200, body)]);
+        await expect(createBillingClient(fetchFn).getParsers()).resolves.toBeNull();
+        const logged = warn.mock.calls.map((call) => call.join(' ')).join('\n');
+        expect(logged).toContain('BAD_RESPONSE');
+        expect(logged).not.toContain('DO-NOT-LOG');
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('malformed timestamps are dropped, the entry stays usable', async () => {
     const { fetchFn } = createFetchSpy([
       jsonResponse(200, { parsers: [{ ...ULVOV, createdAt: 'yesterday' }] }),
