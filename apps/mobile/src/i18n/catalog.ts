@@ -79,6 +79,15 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.trust.error':
       'Не удалось подключиться с доверенным сертификатом.',
     'torrserver.trust.cancel': 'Отмена',
+    // Task 14: WiFi binding section («Привязать к текущей сети» for the
+    // active source; SSID -> source list with unbind; hint when the SSID is
+    // unavailable - permission denied / iOS / no native module).
+    'torrserver.bind.title': 'Привязка к сети',
+    'torrserver.bind.action': 'Привязать к текущей сети',
+    'torrserver.bind.empty': 'Привязок нет',
+    'torrserver.bind.unbind': 'Отвязать',
+    'torrserver.bind.ssid_unavailable':
+      'SSID недоступен: разрешите nearby-устройства или подключитесь к Wi-Fi - привязки выключены.',
   },
   en: {
     'torrserver.search': 'Find on network',
@@ -139,5 +148,14 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.trust.confirm': 'Trust',
     'torrserver.trust.error': 'Could not connect with the trusted certificate.',
     'torrserver.trust.cancel': 'Cancel',
+    // Task 14: WiFi binding section (bind the active source to the current
+    // SSID; SSID -> source list with unbind; hint when the SSID is
+    // unavailable - permission denied / iOS / no native module).
+    'torrserver.bind.title': 'Network binding',
+    'torrserver.bind.action': 'Bind to current network',
+    'torrserver.bind.empty': 'No bindings yet',
+    'torrserver.bind.unbind': 'Unbind',
+    'torrserver.bind.ssid_unavailable':
+      'SSID unavailable: allow nearby devices or join Wi-Fi - bindings are off.',
   },
 };

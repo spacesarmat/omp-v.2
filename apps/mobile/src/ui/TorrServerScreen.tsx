@@ -19,6 +19,10 @@
  * transport); auth_required rows hand sourceId+label to the App-level
  * AuthModal, whose submit stores credentials through the platform
  * SecretStore (secretRef only in persistence) and retries the connection.
+ * Task 14: the «Привязка к сети» section binds the active source to the
+ * current WiFi SSID (NetworkBindings, task 2) and lists SSID -> source with
+ * unbind; the App-level SSID listener feeds the debounced auto-switch
+ * (task 7 resolveNetworkSwitch) - this screen only renders the bindings.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -36,6 +40,7 @@ import { DEFAULT_LANGUAGE, createTranslator } from '../i18n/i18n';
 import { ensureNsdPermission } from '../platform/nsd';
 import type { StorageLike } from '../services/backendAuth';
 import { AuthError, type BackendAuth } from '../services/backendAuth';
+import type { NetworkBinding, NetworkBindings } from '../services/networkBindings';
 import {
   probePeerFingerprint,
   trustFingerprintAndRetry,
@@ -63,6 +68,18 @@ interface Props {
    * Until then the section renders and its actions stay inert.
    */
   auth?: BackendAuth;
+  /**
+   * Task 14 WiFi-binding wiring; the App composition root injects the same
+   * NetworkBindings instance the auto-switch resolver uses. Until then the
+   * binding section stays hidden.
+   */
+  bindings?: NetworkBindings;
+  /**
+   * Task 14 current WiFi SSID from the App-level listener (platform/wifi.ts);
+   * null means unavailable (permission denied / iOS / no native module) -
+   * the section then shows the hint and the bind action stays hidden.
+   */
+  currentSsid?: string | null;
 }
 
 const t = createTranslator(DEFAULT_LANGUAGE);
@@ -119,6 +136,8 @@ export function TorrServerScreen({
   ensureSecrets,
   discovery,
   auth,
+  bindings,
+  currentSsid,
 }: Props) {
   const [rows, setRows] = useState<TorrServerRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -151,6 +170,10 @@ export function TorrServerScreen({
   const [authed, setAuthed] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+
+  // Task 14 «Привязка к сети»: persisted SSID -> source bindings (task 2);
+  // the list reloads after every bind/unbind so the section mirrors storage.
+  const [bindingList, setBindingList] = useState<NetworkBinding[]>([]);
 
   // Mount: seed the baseUrl field from storage and load any persisted
   // session into memory (init() is fail-safe); the section then reflects
@@ -263,10 +286,17 @@ export function TorrServerScreen({
     void (async () => {
       if (discovery !== undefined) {
         // Task 9: denial makes the mDNS provider a no-op — surface the hint
-        // (Android only; iOS has no native module in this slice).
-        const granted = await ensureNsdPermission();
-        if (!cancelled && Platform.OS === 'android' && !granted) {
-          setNsdDenied(true);
+        // (Android only; iOS has no native module in this slice). Task 11
+        // carry: a throwing permission gate must not skip the data load.
+        try {
+          const granted = await ensureNsdPermission();
+          if (!cancelled && Platform.OS === 'android' && !granted) {
+            setNsdDenied(true);
+          }
+        } catch {
+          if (!cancelled && Platform.OS === 'android') {
+            setNsdDenied(true);
+          }
         }
       }
       await loadAll();
@@ -275,6 +305,55 @@ export function TorrServerScreen({
       cancelled = true;
     };
   }, [discovery, loadAll]);
+
+  // Task 14: load the persisted SSID -> source bindings whenever the wiring
+  // lands; createNetworkBindings is fail-safe, the catch keeps the section
+  // empty instead of unhandled.
+  useEffect(() => {
+    if (bindings === undefined) return;
+    let cancelled = false;
+    void bindings
+      .list()
+      .then((list) => {
+        if (!cancelled) setBindingList(list);
+      })
+      .catch(() => {
+        if (!cancelled) setBindingList([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bindings]);
+
+  // Task 14: bind the ACTIVE source to the current SSID («Привязать к
+  // текущей сети»); hidden without an SSID or an active row (ADR-018: the
+  // tap is the only binding-writing action).
+  function onBindCurrentNetwork() {
+    if (bindings === undefined || currentSsid === null || currentSsid === undefined) return;
+    const activeRow = rows.find((row) => row.isActive);
+    if (activeRow === undefined) return;
+    void bindings
+      .bind(currentSsid, activeRow.sourceId)
+      .then(() => bindings.list())
+      .then((list) => setBindingList(list))
+      .catch(() => undefined);
+  }
+
+  function onUnbind(ssid: string) {
+    if (bindings === undefined) return;
+    void bindings
+      .unbind(ssid)
+      .then(() => bindings.list())
+      .then((list) => setBindingList(list))
+      .catch(() => undefined);
+  }
+
+  // Binding row label: SSID -> source title (rows model), falling back to
+  // the raw sourceId when the source was removed since the binding landed.
+  function bindingLabel(binding: NetworkBinding): string {
+    const title = rows.find((row) => row.sourceId === binding.sourceId)?.title;
+    return `${binding.ssid} -> ${title ?? binding.sourceId}`;
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -483,6 +562,41 @@ export function TorrServerScreen({
           </View>
         </View>
       ))}
+
+      {bindings !== undefined ? (
+        <View style={styles.bindBlock}>
+          <Text style={styles.label}>{t('torrserver.bind.title')}</Text>
+          {currentSsid === null || currentSsid === undefined ? (
+            <Text style={styles.hint}>{t('torrserver.bind.ssid_unavailable')}</Text>
+          ) : rows.some((row) => row.isActive) ? (
+            <OmpButton
+              label={t('torrserver.bind.action')}
+              onPress={onBindCurrentNetwork}
+              variant="ghost"
+              radiusOverride={radius.sm}
+              padHorizontal={8}
+            />
+          ) : null}
+          {bindingList.length === 0 ? (
+            <Text style={styles.hint}>{t('torrserver.bind.empty')}</Text>
+          ) : (
+            bindingList.map((binding) => (
+              <View key={binding.ssid} style={styles.bindingRow}>
+                <Text style={styles.bindingText} numberOfLines={1}>
+                  {bindingLabel(binding)}
+                </Text>
+                <OmpButton
+                  label={t('torrserver.bind.unbind')}
+                  variant="ghost"
+                  onPress={() => onUnbind(binding.ssid)}
+                  radiusOverride={radius.sm}
+                  padHorizontal={8}
+                />
+              </View>
+            ))
+          )}
+        </View>
+      ) : null}
 
       <Text style={styles.warning}>{t('torrserver.warning')}</Text>
 
@@ -722,6 +836,26 @@ const styles = StyleSheet.create({
   },
   authBlock: {
     gap: 8,
+  },
+  // Task 14 «Привязка к сети»: same surface-row pattern as sourceRow,
+  // tighter (label + ghost unbind per binding).
+  bindBlock: {
+    gap: 8,
+  },
+  bindingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  bindingText: {
+    flex: 1,
+    color: colors.text,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
   },
   accountText: {
     color: colors.muted,

@@ -51,21 +51,35 @@ export async function resolveNetworkSwitch(
   }
 }
 
+/** Debounced runner; `dispose` clears a pending scheduled run (teardown). */
+export interface DebouncedRun {
+  (run: () => Promise<void>): void;
+  dispose(): void;
+}
+
 /**
  * Trailing-edge debounce for SSID flapping (plan task 7): N calls within the
  * window collapse into ONE execution of the LAST call. The scheduled run is
  * fire-and-forget (contract returns void); resolveNetworkSwitch is
- * fail-closed, so a late failure cannot corrupt the decision.
+ * fail-closed, so a late failure cannot corrupt the decision. Task 14 carry
+ * (task 7 review): the fire-and-forget run gets a `.catch` so a rejected run
+ * never surfaces as an unhandled rejection, and `dispose()` clears a pending
+ * timer so app teardown leaves no scheduled switch behind.
  */
-export function createSwitchDebouncer(
-  ms: number,
-): (run: () => Promise<void>) => void {
+export function createSwitchDebouncer(ms: number): DebouncedRun {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  return (run: () => Promise<void>): void => {
+  const debounce: DebouncedRun = (run: () => Promise<void>): void => {
     if (timer !== undefined) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = undefined;
-      void run();
+      void run().catch(() => undefined);
     }, ms);
   };
+  debounce.dispose = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  return debounce;
 }

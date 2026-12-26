@@ -26,6 +26,9 @@ class MainApplication : Application(), ReactApplication {
           // Manual TurboModule registration (plan Task 10): same pattern for
           // the native TLS fingerprint/transport module (OmpTlsPackage).
           add(OmpTlsPackage())
+          // Manual TurboModule registration (plan task 14): same pattern for
+          // the WiFi SSID provider (OmpWifiPackage lives in this package).
+          add(OmpWifiPackage())
         },
     )
   }

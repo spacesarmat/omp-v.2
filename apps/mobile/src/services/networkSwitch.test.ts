@@ -233,4 +233,29 @@ describe('createSwitchDebouncer', () => {
 
     expect(calls).toEqual(['only']);
   });
+
+  it('dispose clears a pending run (task 14 carry: teardown leaves no timer)', async () => {
+    const calls: string[] = [];
+    const debounced = createSwitchDebouncer(30);
+    debounced(() => {
+      calls.push('pending');
+      return Promise.resolve();
+    });
+    debounced.dispose();
+
+    await sleep(120);
+
+    expect(calls).toEqual([]);
+  });
+
+  it('a rejected run is swallowed, not an unhandled rejection (task 14 carry)', async () => {
+    // vitest fails the run on unhandled rejections; if the debouncer did not
+    // catch, this test would surface the error.
+    const debounced = createSwitchDebouncer(30);
+    debounced(() => Promise.reject(new Error('switch boom')));
+
+    await sleep(120);
+
+    expect(true).toBe(true);
+  });
 });

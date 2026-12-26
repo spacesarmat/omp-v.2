@@ -7,6 +7,15 @@
     <uses-permission
       android:name="android.permission.NEARBY_WIFI_DEVICES"
       android:usesPermissionFlags="neverForLocation" />
+    <!-- WifiManager SSID read (plan task 14): ACCESS_WIFI_STATE is a normal
+         permission; below API 33 the SSID is location-sensitive, so
+         ACCESS_FINE_LOCATION is required there (maxSdkVersion=32 - on 33+
+         NEARBY_WIFI_DEVICES covers it). Runtime requests live in
+         src/platform/wifi.ts (ensureWifiPermission). -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission
+      android:name="android.permission.ACCESS_FINE_LOCATION"
+      android:maxSdkVersion="32" />
 
     <application
       android:name=".MainApplication"
