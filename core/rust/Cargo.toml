@@ -3,7 +3,7 @@
 # already covered by ALLOWED_TOP_DIRS in tools/ci/architecture-checks.mjs.
 [workspace]
 resolver = "3"
-members = ["crates/omp-engine", "crates/omp-ffi"]
+members = ["crates/omp-engine", "crates/omp-ffi", "crates/omp-billing"]
 
 [workspace.package]
 version = "0.1.0"
