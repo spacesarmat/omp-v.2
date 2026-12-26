@@ -29,6 +29,11 @@ import java.nio.charset.StandardCharsets
  */
 class OmpNsdModule(reactContext: ReactApplicationContext) : NativeOmpNsdSpec(reactContext) {
 
+    // Constructor parameters are only in scope in property initializers; keep
+    // the context as a property so member functions can hop events onto the
+    // React UI queue thread.
+    private val reactContext = reactContext
+
     private val nsdManager: NsdManager =
         reactContext.getSystemService(Context.NSD_SERVICE) as NsdManager
 
@@ -51,12 +56,14 @@ class OmpNsdModule(reactContext: ReactApplicationContext) : NativeOmpNsdSpec(rea
                     nsdManager.resolveService(
                         service,
                         object : NsdManager.ResolveListener {
-                            override fun onResolve(resolved: NsdServiceInfo) {
+                            // API names verified against android.jar: ResolveListener
+                            // declares onServiceResolved/onResolveFailed (not onResolve/onFailure).
+                            override fun onServiceResolved(resolved: NsdServiceInfo) {
                                 if (session != generation) return // stale session
                                 emitAnnouncement(resolved)
                             }
 
-                            override fun onFailure(serviceType: String, errorCode: Int) = Unit
+                            override fun onResolveFailed(resolved: NsdServiceInfo, errorCode: Int) = Unit
                         },
                     )
                 }

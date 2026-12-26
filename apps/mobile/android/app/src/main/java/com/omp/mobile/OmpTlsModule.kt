@@ -10,7 +10,7 @@ import com.omp.mobile.generated.NativeOmpTlsSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import okhttp3.toRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
@@ -100,11 +100,12 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
      * Opens one TLS connection to host:port and reports the peer certificate.
      * Rejects on handshake/connect failure (JS maps it to null / NETWORK).
      */
-    override fun getPeerFingerprint(host: String, port: Int, timeoutMs: Double, promise: Promise) {
+    override fun getPeerFingerprint(host: String, port: Double, timeoutMs: Double, promise: Promise) {
         // Probes are unauthenticated and must reach self-signed peers, so the
         // trust-all client is correct here; redirects disabled (fail-closed).
+        // Codegen passes the port as a JS number -> double; URLs need an int.
         val client = trustAllClient.newBuilder().timeouts(timeoutMs).build()
-        val request = Request.Builder().url("https://$host:$port/").get().build()
+        val request = Request.Builder().url("https://$host:${port.toInt()}/").get().build()
         client.newCall(request).enqueue(object : okhttp3.Callback {
             override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
                 promise.reject("TLS_PROBE_FAILED", "TLS probe failed: ${e.javaClass.simpleName}")
@@ -113,7 +114,7 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
             override fun onResponse(call: okhttp3.Call, response: Response) {
                 response.use {
                     val handshake = it.handshake
-                    val cert = handshake?.peerCertificate
+                    val cert = handshake?.peerCertificates?.firstOrNull() as? X509Certificate
                     if (handshake == null || cert == null) {
                         promise.reject("TLS_PROBE_FAILED", "no peer certificate")
                         return
@@ -183,7 +184,7 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
             override fun onResponse(call: okhttp3.Call, response: Response) {
                 response.use {
                     val handshake = it.handshake
-                    val cert = handshake?.peerCertificate
+                    val cert = handshake?.peerCertificates?.firstOrNull() as? X509Certificate
                     val map: WritableMap = Arguments.createMap()
                     map.putInt("status", it.code)
                     val headers = Arguments.createArray()
@@ -207,7 +208,8 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
         })
     }
 
-    private fun OkHttpClient.Builder.timeouts(timeoutMs: Double) {
+    // Returns the builder so callers can chain .build() (Unit would not chain).
+    private fun OkHttpClient.Builder.timeouts(timeoutMs: Double): OkHttpClient.Builder = apply {
         val millis = timeoutMs.toLong().coerceAtLeast(1L)
         connectTimeout(millis, TimeUnit.MILLISECONDS)
         readTimeout(millis, TimeUnit.MILLISECONDS)
@@ -216,7 +218,7 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
 
     companion object {
         /** Negotiated TLS details map (version, selfSigned, fingerprint). */
-        private fun tlsInfoMap(version: okhttp3.Handshake.TlsVersion, cert: X509Certificate): WritableMap {
+        private fun tlsInfoMap(version: okhttp3.TlsVersion, cert: X509Certificate): WritableMap {
             val map: WritableMap = Arguments.createMap()
             // OkHttp enum names are like "TLS_1_3"; the JS gate
             // (tlsVersionAtLeast) expects "TLS 1.3" and fails closed on

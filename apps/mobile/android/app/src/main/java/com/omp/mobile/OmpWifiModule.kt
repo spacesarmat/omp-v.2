@@ -31,6 +31,11 @@ import com.omp.mobile.generated.NativeOmpWifiSpec
  */
 class OmpWifiModule(reactContext: ReactApplicationContext) : NativeOmpWifiSpec(reactContext) {
 
+    // Constructor parameters are only in scope in property initializers; keep
+    // the context as a property so member functions can register/unregister
+    // the receiver and hop events onto the React UI queue thread.
+    private val reactContext = reactContext
+
     private val wifiManager: WifiManager =
         reactContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
 
