@@ -1,0 +1,82 @@
+# OMP public routes (design 2026-12-26 §5.1/§5.2).
+#
+# RENDERING MECHANISM: this file is a TEMPLATE. The official nginx image
+# entrypoint runs envsubst over /etc/nginx/templates/*.template at container
+# start, substituting ONLY environment variables (it builds the substitution
+# list from the container env), so:
+#   - ${JACKETT_API_KEY} is replaced here with the value from the nginx
+#     service env (.env -> JACKETT_API_KEY). This is the single injection
+#     point for the Jackett API key (senior decision: the key never appears
+#     in the billing registry or responses; nginx injects it into the query).
+#   - every other $var below is an NGINX runtime variable, not an env var,
+#     so envsubst leaves it untouched.
+# After rendering the result lands in /etc/nginx/conf.d/omp.conf.
+#
+# Rotation procedure: edit JACKETT_API_KEY in .env, then
+#   docker compose exec nginx nginx -s reload
+# (reload re-reads nothing from env — to pick up a NEW key, recreate the
+#  nginx container: docker compose up -d nginx; envsubst runs on start).
+
+# Fold the incoming query string so the injected apikey can be appended:
+#   no args -> empty; args present -> "&<args>".
+map $args $jackett_extra {
+    default "&$args";
+    ""      "";
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    # Common proxy headers. NOTE: the Go backend (omp-server) does NOT trust
+    # X-Forwarded-For (it reads the socket peer), and the parsers don't need
+    # client IP at all — these are forwarded for completeness/log fidelity
+    # only, never for auth decisions.
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # Billing admin routes are NOT proxied: admin writes are internal-network
+    # only (design §5.2: X-Billing-Admin-Key + internal network). nginx only
+    # sits on the frontend network, so a public 403 is the correct answer.
+    # (Longest-prefix match wins over /v1/billing/ below.)
+    location /v1/billing/admin/ {
+        return 403;
+    }
+    location = /v1/billing/admin {
+        return 403;
+    }
+
+    # Billing: prefix PRESERVED — omp-billing routes under /v1/billing/*
+    # itself, so proxy_pass carries no URI (the original request URI is
+    # passed through unchanged).
+    location /v1/billing/ {
+        proxy_pass http://omp-billing:8091;
+    }
+
+    # Ulov: prefix STRIPPED — the trailing "/" in proxy_pass replaces the
+    # matched location prefix: /v1/parsers/ulov/health -> ulov:9117/health.
+    # No apikey injection: Ulov runs with apikey "" (open access, owner
+    # decision, design §5.2).
+    location /v1/parsers/ulov/ {
+        proxy_pass http://ulov:9117/;
+    }
+
+    # Jackett: prefix STRIPPED and apikey INJECTED.
+    # Mechanism (documented per design §5.2):
+    #   1. ${JACKETT_API_KEY} was substituted into this template at container
+    #      start (envsubst, see header) — the literal key value is baked into
+    #      the rendered conf, never stored in the registry/responses.
+    #   2. `rewrite ... break` strips the /v1/parsers/jackett/ prefix and
+    #      attaches "?apikey=<key>" plus any original query ($jackett_extra:
+    #      "" when no args, "&<args>" otherwise, via the map above).
+    #   3. proxy_pass has no URI, so the rewritten URI + query is forwarded.
+    # The injection applies to every path under the prefix (including
+    # /health, which ignores the extra param) — search paths carry their own
+    # query (e.g. ?search=...), which is preserved after apikey.
+    location /v1/parsers/jackett/ {
+        rewrite ^/v1/parsers/jackett/(.*)$ /$1?apikey=${JACKETT_API_KEY}$jackett_extra break;
+        proxy_pass http://jackett:9117;
+    }
+}

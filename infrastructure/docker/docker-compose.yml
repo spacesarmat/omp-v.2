@@ -1,7 +1,18 @@
-# OMP backend dev stack: Go server (backend/omp-server) + pgrust DB.
-# Portable to a real server: all config via env (.env), state in a volume.
-# Secrets live in .env (gitignored); this file contains no secrets.
+# OMP backend stack: Go server (backend/omp-server) + pgrust DB + parsers stack
+# (omp-billing registry, Ulov, Jackett) behind a single nginx entrypoint.
+# Portable to a real server (ZimaOS): all config via env (.env), state in
+# volumes. Secrets live in .env (gitignored); this file contains no secrets.
 # Run: cp .env.example .env (fill secrets) && docker compose up --build
+#
+# Topology (design 2026-12-26 §5.1):
+#   frontend  — nginx <-> omp-server / omp-billing / ulov / jackett
+#   internal  — omp-billing <-> db (and omp-server <-> db, unchanged)
+#   Published: ONLY omp-server (${OMP_SERVER_PORT:-8080}) and nginx
+#   (${OMP_PROXY_PORT:-8088}:80). db / billing / parsers: internal only.
+#
+# Interim (design §5.1, owner-approved): nginx fronts /v1/billing/* and
+# /v1/parsers/* only; omp-server keeps its own host port (two entrypoints
+# until omp-server moves behind the proxy — follow-up).
 services:
   db:
     image: malisper/pgrust:v0.4-beta
@@ -18,6 +29,8 @@ services:
       retries: 12
       start_period: 10s
     restart: unless-stopped
+    networks:
+      - internal
 
   omp-server:
     build:
@@ -46,6 +59,140 @@ services:
       db:
         condition: service_healthy
     restart: unless-stopped
+    networks:
+      - internal
+      - frontend
+
+  omp-billing:
+    # Parsers registry + billing skeleton (crate omp-billing). Build context
+    # is the rust workspace ROOT (cargo needs every workspace member); the
+    # Dockerfile itself lives in the crate dir (see its header).
+    build:
+      context: ../../core/rust
+      dockerfile: crates/omp-billing/Dockerfile
+    environment:
+      # Same pattern as omp-server: embedded form from POSTGRES_*, with an
+      # operator-supplied URL-encoded DATABASE_URL override (Greptile PR #79).
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-omp}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-omp}?sslmode=disable}
+      ADDR: ":8091"
+      # Guards the admin endpoints (X-Billing-Admin-Key). Required — without
+      # it the service fails closed (503) on admin writes.
+      BILLING_ADMIN_KEY: ${BILLING_ADMIN_KEY:?set BILLING_ADMIN_KEY (64 hex) in .env}
+      # Registry seed (first start, empty registry only): public base URLs as
+      # seen through nginx — they depend on the proxy topology (OMP_PROXY_PORT
+      # / host), so they come from .env, not from hardcoded defaults.
+      ULOV_PUBLIC_BASE_URL: ${ULOV_PUBLIC_BASE_URL:-}
+      JACKETT_PUBLIC_BASE_URL: ${JACKETT_PUBLIC_BASE_URL:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      # Runtime image is debian:bookworm-slim — it ships NO wget/curl, and
+      # CMD-SHELL runs under dash (no /dev/tcp), so the check uses bash's
+      # /dev/tcp: minimal HTTP/1.0 GET, require a 2xx status line.
+      # Follow-up (outside infra scope): install curl in the billing
+      # Dockerfile and simplify this to a curl check.
+      test:
+        - CMD
+        - bash
+        - -c
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/8091 || exit 1
+          printf 'GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 || exit 1
+          IFS= read -r -t 3 line <&3 || exit 1
+          case "$line" in HTTP/*" "2*) exit 0 ;; *) exit 1 ;; esac
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - internal
+      - frontend
+
+  ulov:
+    # Pinned release (multi-arch; flaresolverr-rust + Xvfb + Chromium libs are
+    # inside the image — no separate flaresolverr container, design §5.3).
+    image: ghcr.io/trinity-aml/ulov:1.0.1
+    environment:
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      # init.yaml + crontab + Data/ (torrent DB, cookies, logs). The image
+      # runs as uid 1000: on the host, ./ulov-data must be writable by uid
+      # 1000 (e.g. sudo chown -R 1000:1000 ulov-data) or Ulov fails to write.
+      - ./ulov-data:/data
+    # Browser (CF solves) needs time to shut down cleanly (design §3).
+    stop_grace_period: 120s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9117/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - frontend
+
+  jackett:
+    # Pinned linuxserver tag (checked 2026-12-26: current 0.25.x is
+    # v0.25.282 / -ls78). /config persists ServerConfig.json — the API key is
+    # generated on first start and MUST survive restarts (bootstrap: copy the
+    # key into .env JACKETT_API_KEY, see README).
+    image: lscr.io/linuxserver/jackett:v0.25.282-ls78
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - ./jackett-config:/config
+    healthcheck:
+      # busybox wget is guaranteed in the alpine-based linuxserver image.
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:9117/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - frontend
+
+  nginx:
+    # Single public entrypoint (interim: billing + parsers only; omp-server
+    # keeps its own host port). Only this service and omp-server publish
+    # ports. The conf.d server block is rendered from templates/
+    # omp.conf.template by the image entrypoint (envsubst injects
+    # JACKETT_API_KEY — the key lives only in .env + rendered conf, never in
+    # the registry or responses; design §5.2). conf.d is NOT mounted read-
+    # only: the entrypoint writes the rendered conf into it.
+    image: nginx:1.28-alpine
+    ports:
+      - "${OMP_PROXY_PORT:-8088}:80"
+    environment:
+      JACKETT_API_KEY: ${JACKETT_API_KEY:-}
+    volumes:
+      - ./nginx/nginx.conf:ro
+      - ./nginx/templates:/etc/nginx/templates:ro
+    depends_on:
+      omp-billing:
+        condition: service_started
+      ulov:
+        condition: service_started
+      jackett:
+        condition: service_started
+      omp-server:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - frontend
 
 volumes:
   pgrust-data:
+
+networks:
+  frontend:
+    driver: bridge
+  internal:
+    driver: bridge
+    # internal: true — no gateway/outbound from this network alone; db is
+    # reachable only from omp-server/omp-billing (both dual-homed).
+    internal: true
