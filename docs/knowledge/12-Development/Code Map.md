@@ -34,8 +34,10 @@ tags: [omp, development, search]
 
 ## Mobile-клиент — `apps/mobile`
 
-- `src/app/` — composition/вход; `src/ui/CatalogScreen.tsx` — каталог (режимы, сетки, фильтры); `src/data/tmdb-cache-storage.ts` — pass-through кеш TMDB (ключ `omp.tmdb.key.v1` в AsyncStorage).
-- `src/platform/` — платформенные адаптеры; `src/smoke/` — smoke-тесты.
+- `src/app/` — composition/вход; `src/app/engine.ts` — движковый стек (EngineManager + EventBus + rust-local adapter; `LocalEngineControl`/`readLocalEngineState` для экрана и gate); `src/ui/CatalogScreen.tsx` — каталог (режимы, сетки, фильтры); `src/data/tmdb-cache-storage.ts` — pass-through кеш TMDB (ключ `omp.tmdb.key.v1` в AsyncStorage).
+- TorrServer-срез: `src/ui/TorrServerScreen.tsx` + `src/ui/AuthModal.tsx`; `src/services/` — `torrserverDiscovery.ts` (backend-мост ADR-033 + native mDNS, дедуп, probe), `torrserverListModel.ts`, `torrserverGate.ts` (решение home/screen), `backendAuth.ts` (email-логин), `torrserverCredentials.ts` (креды), `torrserverTrustFlow.ts` (подтверждение fingerprint), `networkBindings.ts`/`networkSwitch.ts` (SSID→источник, авто-switch); строки — `src/i18n/`.
+- `src/platform/` — платформенные адаптеры: `secureStore.ts` (Keystore SecretStore), `nsd.ts` + `torrent-engine/NativeOmpNsd.ts` (NsdManager mDNS), `tlsFingerprint.ts` + `torrent-engine/NativeOmpTls.ts` (SHA-256 SPKI, OkHttp без redirects), `wifi.ts` + `torrent-engine/NativeOmpWifi.ts` (SSID), `trustFlowPlatform.ts`, `uuid.ts` (Hermes uuidV4); `src/smoke/` — smoke-тесты.
+- Android native (TurboModules): `android/app/src/main/java/com/omp/mobile/` — `OmpNsdModule.kt`, `OmpTlsModule.kt`, `OmpWifiModule.kt` (+ packages, регистрация в `MainApplication.kt`); permissions — `AndroidManifest.xml`.
 - Портрет-only, edge-to-edge; splash `max(128px, 35.56vmin)`; кнопки `#F5B700` + текст `#101115`.
 
 ## Backend — `backend/` (Go)

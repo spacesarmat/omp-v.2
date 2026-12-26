@@ -115,6 +115,29 @@ tags: [torrserver, integration]
 mobile-приложении без разрешения ОС; mDNS напрямую из браузерного контекста
 Tizen/webOS.
 
+## Mobile-срез (Android, реализовано)
+
+Ветка `feat/mobile-torrserver` (spec §5/§6, ADR-018/023/033):
+
+- Discovery: backend-мост `GET /v1/torrserver/instances` (ADR-033) + native
+  mDNS `NsdManager` (TurboModule `OmpNsd`, `_torrserver._tcp`); дедуп по
+  `(host, port)`; probe `ok`/`auth_required`/`self_signed`/`unreachable`;
+  ручной URL всегда доступен.
+- TLS-доверие: fingerprint = SHA-256 публичного ключа (SPKI DER);
+  self-signed только после явного подтверждения (`torrserverTrustFlow`);
+  native OkHttp-клиент без redirects (credentials не пересылаются на
+  downgrade, CWE-319).
+- Креды: только secure storage (`src/platform/secureStore.ts`, Android
+  Keystore); никогда не авто-отправляются (ADR-018).
+- Привязка сети: SSID→источник (`networkBindings`); авто-switch только при
+  probe `ok`; `auth_required`/`self_signed`/`unreachable` — показ экрана
+  (`networkSwitch`).
+- Локальный движок (форма A): entry `src/app/engine.ts` (rust-local);
+  enable/select — только явные действия пользователя, автозапуск запрещён.
+- Backend auth: email-логин (`src/services/backendAuth.ts`).
+- UI: `TorrServerScreen` + `AuthModal`; startup gate `torrserverGate`
+  (home iff активный источник reachable ИЛИ локальный движок enabled+healthy).
+
 ## Лицензия
 
 - TorrServer - GPL-3.0. Распространение бинарника (sidecar, в комплекте,
