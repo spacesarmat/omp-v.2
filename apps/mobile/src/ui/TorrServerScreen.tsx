@@ -23,12 +23,18 @@
  * current WiFi SSID (NetworkBindings, task 2) and lists SSID -> source with
  * unbind; the App-level SSID listener feeds the debounced auto-switch
  * (task 7 resolveNetworkSwitch) - this screen only renders the bindings.
+ * Task 15: the special «Локальный движок» source entry (spec §5): a toggle
+ * (enable/disable, explicit user action per ADR-018 §9) plus the row with
+ * EngineManager health status (NOT an HTTP /echo), select -> the rust-local
+ * playback path, and the ADR-018 §12 resource warning. The TorrServer
+ * protocol is NOT emulated for it (spec Non-Goal).
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton, OmpInput } from './components';
+import type { LocalEngineControl } from '../app/engine';
 import {
   fetchLatestTorrServerRelease,
   isNewerRelease,
@@ -80,6 +86,13 @@ interface Props {
    * the section then shows the hint and the bind action stays hidden.
    */
   currentSsid?: string | null;
+  /**
+   * Task 15 local-engine wiring (spec §5): the composition root injects the
+   * AppEngine-backed control (EngineManager health + explicit
+   * enable/disable/select). Until then the special «Локальный движок» row
+   * stays hidden (same pattern as discovery/auth/bindings).
+   */
+  localEngine?: LocalEngineControl;
 }
 
 const t = createTranslator(DEFAULT_LANGUAGE);
@@ -123,6 +136,14 @@ const STATUS_COLOR: Record<string, string> = {
   'torrserver.status.probing': colors.muted,
 };
 
+// Task 15: the special row's status colors, keyed by the EngineManager
+// health status (contract EngineHealthStatus: healthy/degraded/unavailable).
+const LOCAL_HEALTH_COLOR: Record<string, string> = {
+  healthy: colors.ok,
+  degraded: colors.accent,
+  unavailable: colors.muted,
+};
+
 // Demo instance version behind the «нужен ключ» row. The real instance
 // version comes from TorrServer GET /version once the mDNS bridge (ADR-033)
 // lands; the placeholder is older than the current GitHub release so the
@@ -138,6 +159,7 @@ export function TorrServerScreen({
   auth,
   bindings,
   currentSsid,
+  localEngine,
 }: Props) {
   const [rows, setRows] = useState<TorrServerRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -174,6 +196,75 @@ export function TorrServerScreen({
   // Task 14 «Привязка к сети»: persisted SSID -> source bindings (task 2);
   // the list reloads after every bind/unbind so the section mirrors storage.
   const [bindingList, setBindingList] = useState<NetworkBinding[]>([]);
+
+  // Task 15 «Локальный движок» (spec §5): EngineManager health status for
+  // the rust-local engine ('healthy' | 'degraded' | 'unavailable'; a failed
+  // probe reads as 'unavailable' — worst case, same rule as select()), plus
+  // the busy/error flags for the explicit toggle/select actions (ADR-018:
+  // the engine is never started automatically).
+  const [localHealth, setLocalHealth] = useState<
+    'healthy' | 'degraded' | 'unavailable' | null
+  >(null);
+  const [localBusy, setLocalBusy] = useState(false);
+  const [localError, setLocalError] = useState(false);
+
+  const refreshLocalHealth = useCallback(async () => {
+    if (localEngine === undefined) return;
+    try {
+      const health = await localEngine.health();
+      setLocalHealth(health.status);
+    } catch {
+      setLocalHealth('unavailable');
+    }
+  }, [localEngine]);
+
+  // Mount/wiring: show the current EngineManager health (cached probe).
+  useEffect(() => {
+    void refreshLocalHealth();
+  }, [refreshLocalHealth]);
+
+  // Toggle ON/OFF (explicit user action, ADR-018 §9): enable = initialize +
+  // start, disable = stop; the health cache is refreshed by the control, so
+  // the status line re-probes after every switch.
+  function onToggleLocalEngine() {
+    if (localEngine === undefined || localBusy || localHealth === null) return;
+    const on = localHealth === 'healthy' || localHealth === 'degraded';
+    setLocalBusy(true);
+    setLocalError(false);
+    void (async () => {
+      try {
+        if (on) {
+          await localEngine.disable();
+        } else {
+          await localEngine.enable();
+        }
+      } catch {
+        setLocalError(true);
+      } finally {
+        await refreshLocalHealth();
+        setLocalBusy(false);
+      }
+    })();
+  }
+
+  // Select: EngineManager.select() (fresh probe under the local-only
+  // policy) -> the rust-local playback path (onConnected); a rejected
+  // selection (engine not healthy) surfaces the error instead of navigating.
+  function onSelectLocalEngine() {
+    if (localEngine === undefined || localBusy) return;
+    setLocalBusy(true);
+    setLocalError(false);
+    void (async () => {
+      try {
+        await localEngine.select();
+        onConnected('rust-local');
+      } catch {
+        setLocalError(true);
+      } finally {
+        setLocalBusy(false);
+      }
+    })();
+  }
 
   // Mount: seed the baseUrl field from storage and load any persisted
   // session into memory (init() is fail-safe); the section then reflects
@@ -511,6 +602,73 @@ export function TorrServerScreen({
 
       {!loading && !loadError && rows.length === 0 ? (
         <Text style={styles.hint}>{t('torrserver.empty')}</Text>
+      ) : null}
+
+      {localEngine !== undefined ? (
+        // Task 15 special source entry (spec §5, rank `local`): status from
+        // EngineManager health, explicit toggle + select, ADR-018 §12
+        // resource warning. Rendered above the discovery rows (built-in
+        // engine = production-v1 preferred engine).
+        <View style={styles.sourceRow}>
+          <View style={styles.sourceHead}>
+            <View
+              style={[
+                styles.dot,
+                localHealth === 'healthy'
+                  ? { backgroundColor: colors.ok }
+                  : styles.dotOutline,
+              ]}
+            />
+            <Text style={styles.rowTitle} numberOfLines={1}>
+              {t('torrserver.local.title')}
+            </Text>
+            {localEngine.isActive() ? (
+              <Text style={[styles.rowStatus, { color: colors.ok }]}>
+                {t('torrserver.row.active')}
+              </Text>
+            ) : null}
+          </View>
+          <Text style={styles.rowSubtitle} numberOfLines={1}>
+            {t('torrserver.local.subtitle')}
+          </Text>
+          <Text
+            style={[
+              styles.rowStatus,
+              { color: LOCAL_HEALTH_COLOR[localHealth ?? 'unavailable'] ?? colors.muted },
+            ]}
+          >
+            {t(`torrserver.local.status.${localHealth ?? 'unavailable'}`)}
+          </Text>
+          <Text style={styles.warning}>{t('torrserver.local.resource')}</Text>
+          <View style={styles.rowActions}>
+            <View style={styles.rowAction}>
+              <OmpButton
+                label={t('torrserver.select')}
+                onPress={onSelectLocalEngine}
+                radiusOverride={radius.sm}
+                padHorizontal={8}
+              />
+            </View>
+            <View style={styles.rowAction}>
+              <OmpButton
+                label={
+                  localBusy
+                    ? t('torrserver.local.pending')
+                    : localHealth === 'healthy' || localHealth === 'degraded'
+                      ? t('torrserver.local.disable')
+                      : t('torrserver.local.enable')
+                }
+                variant="ghost"
+                onPress={onToggleLocalEngine}
+                radiusOverride={radius.sm}
+                padHorizontal={8}
+              />
+            </View>
+          </View>
+          {localError ? (
+            <Text style={styles.errorText}>{t('torrserver.local.error')}</Text>
+          ) : null}
+        </View>
       ) : null}
 
       {rows.map((row) => (

@@ -88,6 +88,19 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.bind.unbind': 'Отвязать',
     'torrserver.bind.ssid_unavailable':
       'SSID недоступен: разрешите nearby-устройства или подключитесь к Wi-Fi - привязки выключены.',
+    // Task 15: the special «Локальный движок» source entry (spec §5):
+    // EngineManager health statuses + the ADR-018 §12 resource warning.
+    'torrserver.local.title': 'Локальный движок',
+    'torrserver.local.subtitle': 'Встроенный движок OMP (rust-local)',
+    'torrserver.local.enable': 'Включить',
+    'torrserver.local.disable': 'Выключить',
+    'torrserver.local.pending': 'Подождите…',
+    'torrserver.local.error': 'Не удалось переключить движок',
+    'torrserver.local.status.healthy': 'Работает',
+    'torrserver.local.status.degraded': 'Запускается…',
+    'torrserver.local.status.unavailable': 'Выключен',
+    'torrserver.local.resource':
+      '⚠ Локальный движок нагружает CPU, RAM и батарею - следите за трафиком раздач.',
   },
   en: {
     'torrserver.search': 'Find on network',
@@ -157,5 +170,18 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.bind.unbind': 'Unbind',
     'torrserver.bind.ssid_unavailable':
       'SSID unavailable: allow nearby devices or join Wi-Fi - bindings are off.',
+    // Task 15: the special «Локальный движок» source entry (spec §5):
+    // EngineManager health statuses + the ADR-018 §12 resource warning.
+    'torrserver.local.title': 'Local engine',
+    'torrserver.local.subtitle': 'Built-in OMP engine (rust-local)',
+    'torrserver.local.enable': 'Enable',
+    'torrserver.local.disable': 'Disable',
+    'torrserver.local.pending': 'Please wait…',
+    'torrserver.local.error': 'Could not switch the engine',
+    'torrserver.local.status.healthy': 'Running',
+    'torrserver.local.status.degraded': 'Starting…',
+    'torrserver.local.status.unavailable': 'Off',
+    'torrserver.local.resource':
+      '⚠ The local engine uses CPU, RAM and battery - watch your torrent traffic.',
   },
 };
