@@ -128,10 +128,10 @@ describe('resolveNetworkSwitch', () => {
   });
 
   it.each([
-    ['auth_required', 'creds are never auto-connected (ADR-018 security)'],
-    ['self_signed', 'self-signed needs explicit fingerprint confirmation'],
-    ['unreachable', 'probe failure fails closed'],
-  ] as const)('binding with %s probe returns show-screen (%s)', async (kind, _note) => {
+    { kind: 'auth_required', note: 'creds are never auto-connected (ADR-018 security)' },
+    { kind: 'self_signed', note: 'self-signed needs explicit fingerprint confirmation' },
+    { kind: 'unreachable', note: 'probe failure fails closed' },
+  ] as const)('binding with $kind probe returns show-screen ($note)', async ({ kind }) => {
     const bindings = createNetworkBindings(createMemoryStorage());
     await bindings.bind('home-wifi', 'src-1');
     const discovery = createFakeDiscovery({ probes: { 'src-1': kind } });

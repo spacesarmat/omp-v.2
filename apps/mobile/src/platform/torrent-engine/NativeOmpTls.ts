@@ -35,7 +35,7 @@
  * SHA-256 hex of the peer public key (SPKI DER), matching
  * `assertTransportSecurity`'s input.
  */
-import type { CodegenTypes, TurboModule } from 'react-native';
+import type { TurboModule } from 'react-native';
 import { TurboModuleRegistry } from 'react-native';
 
 /** Negotiated TLS details for one peer (native handshake -> JS). */
