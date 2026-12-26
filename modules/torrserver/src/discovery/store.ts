@@ -333,10 +333,12 @@ export class TorrServerSourceStore {
    * a new base URL. Only the fields present in `input` change; every other
    * record field (version, credentials, fingerprint, labels) is preserved.
    * `baseUrl` goes through the same validation/normalization as an add
-   * (parseBaseUrl -> TorrServerUrlError on invalid input, nothing persisted).
-   * An unknown sourceId is a BAD_REQUEST (unlike the idempotent `remove`);
-   * the message never echoes the input (secret hygiene). `lastSeenAt` is
-   * touched like every other mutation.
+   * (parseBaseUrl -> TorrServerUrlError on invalid input, nothing persisted)
+   * and the same (host, port) deduplication: repointing onto ANOTHER
+   * source's address is a BAD_REQUEST (renaming to the source's own current
+   * address is allowed). An unknown sourceId is a BAD_REQUEST (unlike the
+   * idempotent `remove`); the message never echoes the input (secret
+   * hygiene). `lastSeenAt` is touched like every other mutation.
    */
   async renameSource(
     sourceId: string,
@@ -350,8 +352,21 @@ export class TorrServerSourceStore {
     let baseUrl: string | undefined;
     if (input.baseUrl !== undefined) {
       // Validate BEFORE cloning: an invalid URL must not touch persistence.
-      parseBaseUrl(input.baseUrl);
+      const url = parseBaseUrl(input.baseUrl);
       baseUrl = normalizeBaseUrl(input.baseUrl);
+      // Same dedup key as addManual: repointing onto another source's
+      // (host, port) would leave two records for one address (a later
+      // addManual would then merge into the first).
+      const key = addressKey(url.hostname, portFromUrl(url));
+      const collision = all.find(
+        (source) => source.sourceId !== sourceId && addressOf(source) === key,
+      );
+      if (collision !== undefined) {
+        throw new TorrServerError(
+          'BAD_REQUEST',
+          'address already belongs to another source',
+        );
+      }
     }
     const record = cloneSource(existing);
     if (input.instanceName !== undefined) {

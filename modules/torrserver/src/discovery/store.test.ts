@@ -381,6 +381,53 @@ describe('renameSource', () => {
     expect(stored?.baseUrl).toBe('http://192.168.1.50:8090');
   });
 
+  it('repointing onto another source\'s address is BAD_REQUEST and persists nothing', async () => {
+    const { store, persistence } = makeStore();
+    const first = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    await store.addManual({ baseUrl: 'http://192.168.1.77:8090' });
+    const error: unknown = await store
+      .renameSource(first.sourceId, { baseUrl: 'http://192.168.1.77:8090/' })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(TorrServerError);
+    expect((error as TorrServerError).code).toBe('BAD_REQUEST');
+    expect(persistence.writes).toHaveLength(2); // both adds, no edit
+    const stored = await store.get(first.sourceId);
+    expect(stored?.baseUrl).toBe('http://192.168.1.50:8090'); // untouched
+  });
+
+  it('collision check is host-case-insensitive (same dedup key)', async () => {
+    const { store } = makeStore();
+    const first = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    await store.addManual({ baseUrl: 'http://tv.example:8090' });
+    await expect(
+      store.renameSource(first.sourceId, { baseUrl: 'http://TV.EXAMPLE:8090' }),
+    ).rejects.toThrow(TorrServerError);
+    expect(await store.list()).toHaveLength(2);
+  });
+
+  it('renaming to the source\'s OWN address is allowed (no-op touch)', async () => {
+    const { store, advance, persistence } = makeStore();
+    const source = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    advance(1000);
+    const touched = await store.renameSource(source.sourceId, {
+      baseUrl: 'http://192.168.1.50:8090/',
+    });
+    expect(touched.sourceId).toBe(source.sourceId);
+    expect(touched.baseUrl).toBe('http://192.168.1.50:8090');
+    expect(touched.lastSeenAt).toBe(2000); // touched like every mutation
+    expect(persistence.writes).toHaveLength(2);
+  });
+
+  it('same host with a different port is a different address (allowed)', async () => {
+    const { store } = makeStore();
+    const first = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    await store.addManual({ baseUrl: 'http://192.168.1.50:8091' });
+    const moved = await store.renameSource(first.sourceId, {
+      baseUrl: 'http://192.168.1.50:9090',
+    });
+    expect(moved.baseUrl).toBe('http://192.168.1.50:9090');
+  });
+
   it('unknown sourceId throws TorrServerError BAD_REQUEST', async () => {
     const { store, persistence } = makeStore();
     const error: unknown = await store
