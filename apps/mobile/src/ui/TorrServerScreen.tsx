@@ -10,7 +10,10 @@
  * (YouROK/TorrServer) is compared with the connected instance version; when
  * it is newer, an update modal asks the owner to update (once per release,
  * dismissals persisted in AsyncStorage). Spec §7: the update modal stays
- * untouched.
+ * untouched. Task 12: the «Сервер OMP» section (baseUrl config + email
+ * login, ADR-005) lives on this screen per owner ruling R2-Q5=b (no
+ * Settings shell); the «не аутентифицирован» state stays visible until
+ * verify succeeds (ADR-018: login is explicitly user-initiated).
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -25,6 +28,7 @@ import {
 } from '../data/torrserver-update';
 import { DEFAULT_LANGUAGE, createTranslator } from '../i18n/i18n';
 import { ensureNsdPermission } from '../platform/nsd';
+import { AuthError, type BackendAuth } from '../services/backendAuth';
 import type { MobileDiscovery } from '../services/torrserverDiscovery';
 import { buildTorrServerRows, type TorrServerRow } from '../services/torrserverListModel';
 
@@ -36,9 +40,43 @@ interface Props {
    * Until then the list renders empty and manual add stays inert.
    */
   discovery?: MobileDiscovery;
+  /**
+   * Task 12 backend-auth wiring; the composition root (task 16) injects it.
+   * Until then the section renders and its actions stay inert.
+   */
+  auth?: BackendAuth;
 }
 
 const t = createTranslator(DEFAULT_LANGUAGE);
+
+// Task 12: typed error -> i18n key. AuthError codes come from the wire
+// contract (task 5); plain Errors carry 'invalid_url' (setBaseUrl) and
+// 'no_base_url' (request before the address is saved).
+function authErrorKey(error: unknown): string {
+  if (error instanceof AuthError) {
+    switch (error.code) {
+      case 'invalid_email':
+        return 'omp.backend.error.invalid_email';
+      case 'invalid_code':
+        return 'omp.backend.error.invalid_code';
+      case 'code_expired':
+        return 'omp.backend.error.code_expired';
+      case 'rate_limited':
+        return 'omp.backend.error.rate_limited';
+      case 'NETWORK_ERROR':
+        return 'omp.backend.error.network';
+      case 'BAD_RESPONSE':
+        return 'omp.backend.error.bad_response';
+      case 'HTTP':
+        return 'omp.backend.error.http';
+    }
+  }
+  if (error instanceof Error) {
+    if (error.message === 'invalid_url') return 'omp.backend.error.invalid_url';
+    if (error.message === 'no_base_url') return 'omp.backend.error.no_url';
+  }
+  return 'omp.backend.error.unknown';
+}
 
 // Status label color per model status key (task 3 keys); unknown keys fall
 // back to muted.
@@ -56,7 +94,7 @@ const STATUS_COLOR: Record<string, string> = {
 // update modal is exercisable on device.
 const DEMO_SERVER_VERSION = 'MatriX.151';
 
-export function TorrServerScreen({ onConnected, onRequireAuth, discovery }: Props) {
+export function TorrServerScreen({ onConnected, onRequireAuth, discovery, auth }: Props) {
   const [rows, setRows] = useState<TorrServerRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -67,6 +105,104 @@ export function TorrServerScreen({ onConnected, onRequireAuth, discovery }: Prop
   // CodeRabbit PR #79: a failed release-page handoff must stay visible and
   // retryable instead of closing the prompt.
   const [updateError, setUpdateError] = useState(false);
+
+  // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic — the
+  // session is only loaded on mount via init() and the login flow is
+  // explicitly user-initiated).
+  const [ompUrl, setOmpUrl] = useState('');
+  const [email, setEmail] = useState('');
+  const [code, setCode] = useState('');
+  const [authed, setAuthed] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Mount: seed the baseUrl field from storage and load any persisted
+  // session into memory (init() is fail-safe); the section then reflects
+  // getSession() presence (authenticated vs «не аутентифицирован»).
+  useEffect(() => {
+    if (auth === undefined) return;
+    setOmpUrl(auth.getBaseUrl() ?? '');
+    let cancelled = false;
+    void (async () => {
+      try {
+        await auth.init();
+      } catch {
+        // fail-safe: stay unauthenticated if the store errors
+      }
+      if (!cancelled) setAuthed(auth.getSession() !== null);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [auth]);
+
+  function onSaveOmpUrl() {
+    if (auth === undefined) return;
+    const url = ompUrl.trim();
+    if (url === '') return;
+    void (async () => {
+      try {
+        await auth.setBaseUrl(url);
+        // Show the normalized URL the service persisted.
+        setOmpUrl(auth.getBaseUrl() ?? url);
+        setAuthError(null);
+      } catch (error) {
+        setAuthError(authErrorKey(error));
+      }
+    })();
+  }
+
+  function onSendCode() {
+    if (auth === undefined || authBusy) return;
+    const mail = email.trim();
+    if (mail === '') return;
+    setAuthBusy(true);
+    setAuthError(null);
+    void (async () => {
+      try {
+        await auth.requestEmailCode(mail);
+      } catch (error) {
+        setAuthError(authErrorKey(error));
+      } finally {
+        setAuthBusy(false);
+      }
+    })();
+  }
+
+  function onVerifyCode() {
+    if (auth === undefined || authBusy) return;
+    const mail = email.trim();
+    const verifyCode = code.trim();
+    if (mail === '' || verifyCode === '') return;
+    setAuthBusy(true);
+    setAuthError(null);
+    void (async () => {
+      try {
+        await auth.verifyEmailCode(mail, verifyCode);
+        setCode('');
+        setAuthed(true);
+      } catch (error) {
+        setAuthError(authErrorKey(error));
+      } finally {
+        setAuthBusy(false);
+      }
+    })();
+  }
+
+  function onLogout() {
+    if (auth === undefined) return;
+    void (async () => {
+      try {
+        await auth.logout();
+      } catch {
+        // Memory is cleared before the ref delete; still show the logged-out
+        // state (baseUrl survives logout).
+      }
+      setAuthed(false);
+      setCode('');
+      setAuthError(null);
+    })();
+  }
 
   // Refresh = restart providers (backend endpoint re-fetched) + re-probe
   // every stored source; statuses feed the task 3 row model.
@@ -260,6 +396,59 @@ export function TorrServerScreen({ onConnected, onRequireAuth, discovery }: Prop
         <Text style={styles.errorText}>{t('torrserver.manual.invalid')}</Text>
       ) : null}
 
+      <Text style={styles.label}>{t('omp.backend.title')}</Text>
+      {authed ? (
+        <View style={styles.authBlock}>
+          <Text style={styles.hint}>{t('omp.backend.authed')}</Text>
+          <OmpButton
+            label={t('omp.backend.logout')}
+            variant="ghost"
+            onPress={onLogout}
+            radiusOverride={radius.sm}
+          />
+        </View>
+      ) : (
+        <View style={styles.authBlock}>
+          <Text style={styles.hint}>{t('omp.backend.not_authed')}</Text>
+          <View style={styles.inputRow}>
+            <View style={styles.inputFlex}>
+              <OmpInput
+                placeholder={t('omp.backend.url.placeholder')}
+                value={ompUrl}
+                onChangeText={setOmpUrl}
+                onClear={() => setOmpUrl('')}
+              />
+            </View>
+            <OmpButton label={t('omp.backend.save')} onPress={onSaveOmpUrl} padHorizontal={8} />
+          </View>
+          <View style={styles.inputRow}>
+            <View style={styles.inputFlex}>
+              <OmpInput
+                placeholder={t('omp.backend.email.placeholder')}
+                value={email}
+                onChangeText={setEmail}
+                onClear={() => setEmail('')}
+              />
+            </View>
+            <OmpButton label={t('omp.backend.send_code')} onPress={onSendCode} padHorizontal={8} />
+          </View>
+          <View style={styles.inputRow}>
+            <View style={styles.inputFlex}>
+              <OmpInput
+                placeholder={t('omp.backend.code.placeholder')}
+                value={code}
+                onChangeText={setCode}
+                onClear={() => setCode('')}
+              />
+            </View>
+            <OmpButton label={t('omp.backend.verify')} onPress={onVerifyCode} padHorizontal={8} />
+          </View>
+        </View>
+      )}
+      {authError !== null ? (
+        <Text style={styles.errorText}>{t(authError)}</Text>
+      ) : null}
+
       <OmpButton label="Установить на устройство" onPress={onConnected} radiusOverride={radius.sm} />
 
       <Text style={styles.label}>Аккаунт</Text>
@@ -393,6 +582,9 @@ const styles = StyleSheet.create({
   },
   addButton: {
     width: 96,
+  },
+  authBlock: {
+    gap: 8,
   },
   accountText: {
     color: colors.muted,

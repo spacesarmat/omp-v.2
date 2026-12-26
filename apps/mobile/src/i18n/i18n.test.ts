@@ -55,6 +55,27 @@ describe('catalogs', () => {
       'torrserver.status.self_signed',
       'torrserver.status.unreachable',
       'torrserver.status.probing',
+      // Backend-auth section keys (task 12).
+      'omp.backend.title',
+      'omp.backend.not_authed',
+      'omp.backend.authed',
+      'omp.backend.logout',
+      'omp.backend.url.placeholder',
+      'omp.backend.save',
+      'omp.backend.email.placeholder',
+      'omp.backend.send_code',
+      'omp.backend.code.placeholder',
+      'omp.backend.verify',
+      'omp.backend.error.invalid_url',
+      'omp.backend.error.no_url',
+      'omp.backend.error.invalid_email',
+      'omp.backend.error.invalid_code',
+      'omp.backend.error.code_expired',
+      'omp.backend.error.rate_limited',
+      'omp.backend.error.network',
+      'omp.backend.error.bad_response',
+      'omp.backend.error.http',
+      'omp.backend.error.unknown',
     ];
     for (const locale of ['ru', 'en'] as const) {
       for (const key of required) {
