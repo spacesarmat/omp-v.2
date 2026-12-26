@@ -18,7 +18,13 @@ Postgres-18-совместимая БД на Rust, docker-образ `malisper/p
 Серверная часть разворачивается в Docker (включая образ pgrust) и
 проектируется с возможностью переноса на реальный сервер (решение
 владельца 2026-12-25): `infrastructure/docker/docker-compose.yml` +
-`backend/Dockerfile` — ADR-034.
+`backend/Dockerfile` — ADR-034. Стек деплоя (сервисы, сети, .env,
+bootstrap, ZimaOS) — [[06-Backend/Deployment Stack|Deployment Stack]].
+
+omp-billing — standalone Rust-сервис (ADR-037): реестр парсеров Ulov/Jackett
++ health-статусы + скелет платёжных таблиц `billing_*` (без кода платежей —
+гейт ADR-009): [[06-Backend/OMP Billing Service|OMP Billing Service]];
+парсеры — [[07-Integrations/Parsers Ulov and Jackett|Parsers Ulov and Jackett]].
 
 На старте — модульный монолит с доменными границами. Выделять отдельные сервисы при доказанной необходимости масштабирования, отказоустойчивости или независимых релизов.
 

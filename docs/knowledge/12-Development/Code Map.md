@@ -35,7 +35,8 @@ tags: [omp, development, search]
 ## Mobile-клиент — `apps/mobile`
 
 - `src/app/` — composition/вход; `src/app/engine.ts` — движковый стек (EngineManager + EventBus + rust-local adapter; `LocalEngineControl`/`readLocalEngineState` для экрана и gate); `src/ui/CatalogScreen.tsx` — каталог (режимы, сетки, фильтры); `src/data/tmdb-cache-storage.ts` — pass-through кеш TMDB (ключ `omp.tmdb.key.v1` в AsyncStorage).
-- TorrServer-срез: `src/ui/TorrServerScreen.tsx` + `src/ui/AuthModal.tsx`; `src/services/` — `torrserverDiscovery.ts` (backend-мост ADR-033 + native mDNS, дедуп, probe), `torrserverListModel.ts`, `torrserverGate.ts` (решение home/screen), `backendAuth.ts` (email-логин), `torrserverCredentials.ts` (креды), `torrserverTrustFlow.ts` (подтверждение fingerprint), `networkBindings.ts`/`networkSwitch.ts` (SSID→источник, авто-switch); строки — `src/i18n/`.
+- TorrServer-срез: `src/ui/TorrServerScreen.tsx` + `src/ui/AuthModal.tsx`; `src/services/` — `torrserverDiscovery.ts` (backend-мост ADR-033 + native mDNS, дедуп, probe; passthrough `renameSource` в store), `torrserverListModel.ts`, `torrserverGate.ts` (решение home/screen), `backendAuth.ts` (email-логин), `torrserverCredentials.ts` (креды), `torrserverTrustFlow.ts` (подтверждение fingerprint), `networkBindings.ts`/`networkSwitch.ts` (SSID→источник, авто-switch); строки — `src/i18n/`.
+- omp-billing client: `src/services/billing.ts` — `BILLING_BASE_URL = 'http://192.168.1.191:8088'` (жёстко заданный адрес ZimaOS/nginx — решение владельца 2026-12-26; прецедент hardcoded URL — `data/torrserver-update.ts`); `createBillingClient(fetchFn)` → `getParsers(): Promise<ParserEntry[] | null>` (fail-safe: любой сбой → null, никогда не бросает; открытый реестр — без keys и без storage/secrets-контура); wiring в `Wiring` (`ensureWiring`, `src/app/App.tsx`) + one-shot preload (`getParsers()` результат пока отбрасывается — UI-секции парсеров нет; поиск по парсерам = отдельное ТЗ, не реализован).
 - `src/platform/` — платформенные адаптеры: `secureStore.ts` (Keystore SecretStore), `nsd.ts` + `torrent-engine/NativeOmpNsd.ts` (NsdManager mDNS), `tlsFingerprint.ts` + `torrent-engine/NativeOmpTls.ts` (SHA-256 SPKI, OkHttp без redirects), `wifi.ts` + `torrent-engine/NativeOmpWifi.ts` (SSID), `trustFlowPlatform.ts`, `uuid.ts` (Hermes uuidV4); `src/smoke/` — smoke-тесты.
 - Android native (TurboModules): `android/app/src/main/java/com/omp/mobile/` — `OmpNsdModule.kt`, `OmpTlsModule.kt`, `OmpWifiModule.kt` (+ packages, регистрация в `MainApplication.kt`); permissions — `AndroidManifest.xml`.
 - Портрет-only, edge-to-edge; splash `max(128px, 35.56vmin)`; кнопки `#F5B700` + текст `#101115`.
@@ -46,9 +47,31 @@ tags: [omp, development, search]
 - Домены: `internal/auth/` (email-MVP: `/v1/auth/email/code`, `/v1/auth/email/verify`, `/v1/devices`), `internal/userdata/` (sync), `internal/mdnsbridge/` (LAN-discovery TorrServer: re-announcement refresh, bounded re-probe, eviction на reads; `/v1/torrserver/instances` — 404 при выключенном `TORRSERVER_MDNS` — ожидаемо).
 - `api/`, `configs/`, `Dockerfile`; тесты — Go-тесты в пакете каждого `internal/*`.
 
+## Rust-ядро — `core/rust/`
+
+Cargo workspace (ADR-025: edition 2024, toolchain 1.100.1): крейты `omp-engine`
+(контракт `TorrentEngine` + librqbit), `omp-ffi` (UniFFI, ADR-026),
+`omp-billing` (сервис реестра парсеров; CI-джоб `rust` покрывает все).
+
+- `crates/omp-billing` — standalone compose-сервис (ADR-037; дизайн
+  `docs/superpowers/specs/2026-12-26-parsers-billing-design.md` §5.2). Entry:
+  `src/main.rs` (env-конфиг, boot: connect pgrust → embedded migrations →
+  first-boot seed → health poller → serve; graceful SIGINT/SIGTERM). Модули:
+  `src/domain/` (реестр `billing_parsers` + `HealthPoller`/`HealthCache`:
+  15 s / TTL 30 s / timeout 5 s), `src/http/` (axum routes: `GET /healthz`,
+  открытый `GET /v1/billing/parsers`, admin `POST/PATCH/DELETE
+  /v1/billing/admin/parsers[/{id}]` через `X-Billing-Admin-Key`, constant-time;
+  unset key → 503), `src/store/` (tokio-postgres 0.7.19 — НЕ sqlx; runner
+  миграций, bookkeeping `billing_schema_migrations`). Миграции `migrations/`
+  (embedded `include_str!`): `0001_billing_schema.sql` — платёжный скелет
+  `billing_*` TABLES ONLY (гейт ADR-009, без кода платежей);
+  `0002_billing_parsers.sql` — реестр (БЕЗ колонки api_key). `Dockerfile`
+  (build context = корень workspace `core/rust/`). Подробности —
+  [[06-Backend/OMP Billing Service|OMP Billing Service]].
+
 ## Модули — `modules/`
 
-- `torrserver/` — discovery (`src/discovery/backendProvider.ts` — deadline на endpoint fetch и body wait), probe (`src/discovery/probe.ts`), backend-мост; тесты `*.test.ts`.
+- `torrserver/` — discovery (`src/discovery/backendProvider.ts` — deadline на endpoint fetch и body wait; `src/discovery/store.ts` — `renameSource(sourceId, { instanceName?, baseUrl? })` для inline-edit), probe (`src/discovery/probe.ts`), backend-мост; тесты `*.test.ts`.
 - `userdata/`, `userdata-transport/` — пользовательские данные и транспорт синхронизации.
 - Шаблон нового модуля: `modules/README_MODULE_STARTER.md`.
 
@@ -58,7 +81,21 @@ tags: [omp, development, search]
 
 ## Инфраструктура — `infrastructure/docker/`
 
-- `docker-compose.yml` (backend + pgrust `malisper/pgrust:v0.4-beta`; `DATABASE_URL` override), `.env.example` (секреты только в gitignored `.env`).
+- `docker-compose.yml` — стек: `db` (pgrust `malisper/pgrust:v0.4-beta`) +
+  `omp-server` (Go) + `omp-billing` (build из `core/rust`, реестр парсеров) +
+  `ulov` (`ghcr.io/trinity-aml/ulov:1.0.1`) + `jackett`
+  (`lscr.io/linuxserver/jackett:v0.25.282-ls78`) + `nginx` (единая публичная
+  точка `${OMP_PROXY_PORT:-8088}:80`). Сети: `frontend` (nginx ↔ серверы/
+  парсеры/billing) и `internal` (`internal: true`; billing/db ↔ БД).
+  Host-порты публикуют только `omp-server` и `nginx` (interim — ADR-037 §6
+  follow-up).
+- `nginx/nginx.conf` + `nginx/templates/omp.conf.template` (envsubst
+  `${JACKETT_API_KEY}` при старте; маршруты `/v1/billing/*`,
+  `/v1/parsers/ulov|jackett/*`, admin → 403).
+- `ulov-data/` (init.yaml, crontab; uid 1000), `.env.example` (секреты только
+  в gitignored `.env`), `README.md` (bootstrap Jackett apikey, ZimaOS).
+  Подробности — [[06-Backend/Deployment Stack|Deployment Stack]],
+  [[07-Integrations/Parsers Ulov and Jackett|Parsers Ulov and Jackett]].
 
 ## Стек поиска (порядок применения)
 

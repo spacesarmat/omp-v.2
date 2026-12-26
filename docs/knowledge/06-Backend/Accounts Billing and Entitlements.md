@@ -14,6 +14,17 @@ Backend — источник истины для entitlement. Клиентски
 
 Платёжные провайдеры подключаются через adapters, не встраиваются в доменную логику подписок.
 
+## omp-billing: скелет платёжной схемы (реализовано 2026-12-26, ветка feat/parsers-billing)
+
+Платёжные таблицы `billing_*` (plans/subscriptions/payment_orders/
+entitlements/billing_audit) созданы миграцией `0001_billing_schema.sql`
+standalone-сервиса `omp-billing` в pgrust (ADR-037 решение 1: `billing_*` в
+pgrust, schema_migrations отдельная у сервиса). Код провайдеров и
+payment-endpoints отсутствуют — юр-гейты ADR-009 не пройдены (таблицы —
+скелет; цены задаются в БД позже — ADR-037 решение 7). Интеграция
+backend↔billing entitlement — гейт ADR-037 §5 (config-флаг, отдельный шаг).
+Подробности — [[06-Backend/OMP Billing Service|OMP Billing Service]].
+
 ## Email-логин: реализовано (ADR-005 MVP, 2026-12-21)
 
 Backend-реализация: пакет `backend/internal/auth` (миграция
