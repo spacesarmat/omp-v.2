@@ -77,6 +77,13 @@ export interface NativeRequestOptions {
   pinFingerprint?: string;
   /** Socket timeout in ms; 0/absent -> OkHttp default. */
   timeoutMs?: number;
+  /**
+   * CodeRabbit PR #85: explicit opt-in for plain-HTTP dispatches (LAN http
+   * sources). Only an http URL may use it; the native side skips the
+   * peer-cert requirement and returns no `tls` map. Absent -> false (https
+   * stays fail-closed without a certificate).
+   */
+  allowPlainHttp?: boolean;
 }
 
 /** Raw HTTP response for JS (headers as pairs: OkHttp has no map). */
@@ -84,7 +91,8 @@ export interface NativeResponse {
   status: number;
   headers: NativeHeader[];
   body: string;
-  tls: NativeTlsInfo;
+  /** Absent for plain-HTTP dispatches (no handshake -> no TLS info). */
+  tls?: NativeTlsInfo;
 }
 
 export interface Spec extends TurboModule {

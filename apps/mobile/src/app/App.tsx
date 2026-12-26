@@ -108,10 +108,18 @@ export function App() {
   // silently. Task 14 adds the bindings key to the storage preload.
   const storageRef = useRef<StorageLike | null>(null);
   const secretsRef = useRef<SecretStore | null>(null);
+  // CodeRabbit PR #85: in-flight promise memoization - the construction
+  // promise is cached BEFORE the first await, so concurrent callers (screen
+  // props, wiring preload, startup gate) share ONE construction instead of
+  // double-building the storage adapter / secure store. The slot is cleared
+  // when the promise settles, so a failed attempt stays retryable.
+  const storagePromiseRef = useRef<Promise<StorageLike> | null>(null);
+  const secretsPromiseRef = useRef<Promise<SecretStore> | null>(null);
 
-  const ensureStorage = useCallback(async (): Promise<StorageLike> => {
-    if (storageRef.current !== null) return storageRef.current;
-    const storage = await createAppStorage([
+  const ensureStorage = useCallback((): Promise<StorageLike> => {
+    if (storageRef.current !== null) return Promise.resolve(storageRef.current);
+    if (storagePromiseRef.current !== null) return storagePromiseRef.current;
+    const promise = createAppStorage([
       TORRSERVER_SOURCES_STORAGE_KEY,
       TORRSERVER_ACTIVE_STORAGE_KEY,
       NETWORK_BINDINGS_KEY,
@@ -119,17 +127,31 @@ export function App() {
       // synchronous adapter reads it as "nothing stored" on first access and
       // the auth flow loses a previously saved URL.
       BACKEND_BASE_URL_KEY,
-    ]);
-    storageRef.current = storage;
-    return storage;
+    ])
+      .then((storage) => {
+        storageRef.current = storage;
+        return storage;
+      })
+      .finally(() => {
+        storagePromiseRef.current = null;
+      });
+    storagePromiseRef.current = promise;
+    return promise;
   }, []);
 
-  const ensureSecrets = useCallback(async (): Promise<SecretStore> => {
-    if (secretsRef.current !== null) return secretsRef.current;
-    const { createSecureSecretStore } = await import('../platform/secureStore');
-    const secrets = await createSecureSecretStore();
-    secretsRef.current = secrets;
-    return secrets;
+  const ensureSecrets = useCallback((): Promise<SecretStore> => {
+    if (secretsRef.current !== null) return Promise.resolve(secretsRef.current);
+    if (secretsPromiseRef.current !== null) return secretsPromiseRef.current;
+    const promise = (async () => {
+      const { createSecureSecretStore } = await import('../platform/secureStore');
+      const secrets = await createSecureSecretStore();
+      secretsRef.current = secrets;
+      return secrets;
+    })().finally(() => {
+      secretsPromiseRef.current = null;
+    });
+    secretsPromiseRef.current = promise;
+    return promise;
   }, []);
 
   // Task 14 composition: one lazily-built bundle shared by the screen props
@@ -138,32 +160,43 @@ export function App() {
   // react-native-keychain out of the load path until first use.
   const wiringRef = useRef<Wiring | null>(null);
   const [wiring, setWiring] = useState<Wiring | null>(null);
+  // CodeRabbit PR #85: same in-flight memoization as the storage/secrets
+  // seams - the screen props, the preload effect and the startup gate can
+  // all call ensureWiring concurrently on first render.
+  const wiringPromiseRef = useRef<Promise<Wiring> | null>(null);
 
-  const ensureWiring = useCallback(async (): Promise<Wiring> => {
-    if (wiringRef.current !== null) return wiringRef.current;
-    const [storage, secrets] = await Promise.all([ensureStorage(), ensureSecrets()]);
-    // Task 16 carry (task 8 review): the Keystore SecretStore is injected
-    // NON-OPTIONALLY; the defensive assert keeps the discovery factory's
-    // in-memory fallback (tests / unwired slices only) from ever activating
-    // in the composition root - a missing secure store fails the wiring
-    // (fail-closed TorrServer screen) instead of downgrading silently.
-    if (!secrets) throw new Error('secure secret store unavailable');
-    const auth = createBackendAuth(storage, secrets);
-    const bindings = createNetworkBindings(storage);
-    const { createNsdProvider } = await import('../platform/nsd');
-    const discovery = await createWiredMobileDiscovery({
-      auth,
-      storage,
-      secrets,
-      extraProviders: [createNsdProvider()],
-      // Greptile PR #85 F3/F13: bounded 2 s announcement window per manual
-      // refresh (ADR-018) - late mDNS/NsdManager announcements are polled,
-      // and the service stops the providers when the window ends.
-      announcementWindowMs: 2000,
+  const ensureWiring = useCallback((): Promise<Wiring> => {
+    if (wiringRef.current !== null) return Promise.resolve(wiringRef.current);
+    if (wiringPromiseRef.current !== null) return wiringPromiseRef.current;
+    const promise = (async (): Promise<Wiring> => {
+      const [storage, secrets] = await Promise.all([ensureStorage(), ensureSecrets()]);
+      // Task 16 carry (task 8 review): the Keystore SecretStore is injected
+      // NON-OPTIONALLY; the defensive assert keeps the discovery factory's
+      // in-memory fallback (tests / unwired slices only) from ever activating
+      // in the composition root - a missing secure store fails the wiring
+      // (fail-closed TorrServer screen) instead of downgrading silently.
+      if (!secrets) throw new Error('secure secret store unavailable');
+      const auth = createBackendAuth(storage, secrets);
+      const bindings = createNetworkBindings(storage);
+      const { createNsdProvider } = await import('../platform/nsd');
+      const discovery = await createWiredMobileDiscovery({
+        auth,
+        storage,
+        secrets,
+        extraProviders: [createNsdProvider()],
+        // Greptile PR #85 F3/F13: bounded 2 s announcement window per manual
+        // refresh (ADR-018) - late mDNS/NsdManager announcements are polled,
+        // and the service stops the providers when the window ends.
+        announcementWindowMs: 2000,
+      });
+      const wired: Wiring = { auth, bindings, discovery };
+      wiringRef.current = wired;
+      return wired;
+    })().finally(() => {
+      wiringPromiseRef.current = null;
     });
-    const wired: Wiring = { auth, bindings, discovery };
-    wiringRef.current = wired;
-    return wired;
+    wiringPromiseRef.current = promise;
+    return promise;
   }, [ensureStorage, ensureSecrets]);
 
   // Preload the wiring so the screen sections activate; a failure (e.g. the
@@ -190,6 +223,30 @@ export function App() {
     };
   }, [ensureWiring]);
 
+  // Task 16 carry (task 14 review (2)): overlapping resolver runs (a second
+  // SSID change landing while the first resolveNetworkSwitch cycle is still
+  // awaiting) must not both navigate - every run carries a generation number;
+  // only the newest run may touch the screen. Swallowed failures are logged
+  // as a code/name only (carry, task 13 review (6)).
+  // CodeRabbit PR #85: declared above the SSID effect - the generation is
+  // advanced by the RAW watcher callback (event time), not by the debounced
+  // run (fire time).
+  const switchGenRef = useRef(0);
+  // CodeRabbit PR #85: user-selection generation - every explicit user select
+  // (screen onSelect -> onUserSelect prop) advances it. The SSID resolver
+  // captures it at start and re-checks before committing its source selection
+  // and before navigating, so a resolver probing a bound source cannot
+  // overwrite a newer explicit selection.
+  const selectionGenRef = useRef(0);
+  function onUserSelect(): void {
+    selectionGenRef.current += 1;
+  }
+  // CodeRabbit PR #85: auth-attempt generation - Cancel and target
+  // replacement advance it; a successful submit re-checks it before clearing
+  // authTarget or navigating Home, so a late success for a cancelled/replaced
+  // target cannot close the newer modal or open Home for the wrong source.
+  const authGenRef = useRef(0);
+
   // Task 14: SSID listener -> debounced auto-switch (task 7 truth table).
   // `auto-switch` selects the bound source and opens Home; `show-screen`
   // opens the TorrServer screen; `keep` is a no-op. The debouncer swallows a
@@ -208,31 +265,37 @@ export function App() {
       watcher = watchSsid((next) => {
         if (cancelled) return;
         setCurrentSsid(next);
-        debounced(() => onSsidChange(next));
+        // CodeRabbit PR #85: advance the switch generation as soon as the
+        // event arrives - during the 1500 ms debounce the previous resolver
+        // must already be stale (a disconnect landing mid-probe must not
+        // select the old source); the delayed run carries the captured
+        // generation.
+        const generation = ++switchGenRef.current;
+        debounced(() => onSsidChange(next, generation));
       });
     })();
     return () => {
       cancelled = true;
+      // CodeRabbit PR #85: invalidate any pending debounced run at teardown.
+      switchGenRef.current += 1;
       watcher?.stop();
       debounced.dispose();
     };
   }, []);
 
-  // Task 16 carry (task 14 review (2)): overlapping resolver runs (a second
-  // SSID change landing while the first resolveNetworkSwitch cycle is still
-  // awaiting) must not both navigate - every run carries a generation number;
-  // only the newest run may touch the screen. Swallowed failures are logged
-  // as a code/name only (carry, task 13 review (6)).
-  const switchGenRef = useRef(0);
-
-  async function onSsidChange(ssid: string | null): Promise<void> {
-    const generation = ++switchGenRef.current;
+  async function onSsidChange(ssid: string | null, generation: number): Promise<void> {
+    const selectionGen = selectionGenRef.current;
     try {
       const { bindings, discovery } = await ensureWiring();
       const action = await resolveNetworkSwitch({ ssid, bindings, discovery });
       if (generation !== switchGenRef.current) return;
       if (action.kind === 'auto-switch') {
+        // CodeRabbit PR #85: a user selection landing after the resolver
+        // started supersedes this run - do not overwrite it with the bound
+        // source (the check after select() cannot undo the write).
+        if (selectionGenRef.current !== selectionGen) return;
         await discovery.select(action.sourceId);
+        if (selectionGenRef.current !== selectionGen) return;
         if (generation !== switchGenRef.current) return;
         navigate('home');
       } else if (action.kind === 'show-screen') {
@@ -253,6 +316,9 @@ export function App() {
   // closes only on success (ADR-018: explicit user action).
   async function onAuthSubmit(username: string, password: string): Promise<boolean> {
     if (authTarget === null) return false;
+    // CodeRabbit PR #85: capture the attempt generation - Cancel or a target
+    // replacement during the pending submit supersedes this run.
+    const generation = authGenRef.current;
     try {
       const [storage, secrets] = await Promise.all([ensureStorage(), ensureSecrets()]);
       const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
@@ -263,6 +329,9 @@ export function App() {
         password,
       );
       if (outcome.status !== 'connected') return false;
+      // Stale attempt (cancelled / replaced): the newer modal owns the target -
+      // do not clear it and do not open Home for this source.
+      if (generation !== authGenRef.current) return false;
       setAuthTarget(null);
       // Greptile PR #85 F6: navigate() bumps the generation so a late SSID-
       // resolver verdict cannot clobber this screen with a stale gate result.
@@ -351,7 +420,13 @@ export function App() {
       {screen === 'torr' ? (
         <TorrServerScreen
           onConnected={() => navigate('home')}
-          onRequireAuth={(sourceId, label) => setAuthTarget({ sourceId, label })}
+          onRequireAuth={(sourceId, label) => {
+            // CodeRabbit PR #85: target replacement supersedes any pending
+            // auth attempt for the previous target.
+            authGenRef.current += 1;
+            setAuthTarget({ sourceId, label });
+          }}
+          onUserSelect={onUserSelect}
           ensureStorage={ensureStorage}
           ensureSecrets={ensureSecrets}
           discovery={wiring?.discovery}
@@ -370,7 +445,11 @@ export function App() {
         <AuthModal
           serverLabel={authTarget.label}
           onSubmit={onAuthSubmit}
-          onCancel={() => setAuthTarget(null)}
+          onCancel={() => {
+            // CodeRabbit PR #85: cancel supersedes the pending submit attempt.
+            authGenRef.current += 1;
+            setAuthTarget(null);
+          }}
         />
       ) : null}
 

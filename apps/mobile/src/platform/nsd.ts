@@ -46,11 +46,22 @@ export async function ensureNsdPermission(): Promise<boolean> {
 export function createNsdProvider(): DiscoveryProvider {
   let subscription: EventSubscription | null = null;
   let browsing = false;
+  // CodeRabbit PR #85: generation counter - stop() supersedes any start still
+  // awaiting the runtime permission prompt (the prompt can resolve AFTER
+  // stop, which would otherwise leave browsing active with no owner). A
+  // concurrent start collapsing on the `browsing` flag keeps the
+  // subscribe/startBrowse pair single.
+  let generation = 0;
 
   return {
     async start(onFound: (c: DiscoveredInstance) => void): Promise<void> {
       if (browsing) return;
+      const startGen = generation;
       if (!(await ensureNsdPermission())) return; // denied -> no-op (task 11 hint)
+      // Re-check after the permission await: a stop() during the prompt
+      // bumped the generation (this start is superseded), or a concurrent
+      // start already began browsing (subscribe once only).
+      if (startGen !== generation || browsing) return;
       // Subscribe before browsing so early announcements are not missed.
       subscription = NativeOmpNsd.onInstanceFound?.((payload) => {
         const instance = toInstance(payload);
@@ -60,6 +71,7 @@ export function createNsdProvider(): DiscoveryProvider {
       browsing = true;
     },
     async stop(): Promise<void> {
+      generation += 1;
       subscription?.remove();
       subscription = null;
       if (browsing) {

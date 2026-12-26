@@ -304,6 +304,42 @@ describe('task 16 carries: write-failure handling and serialization', () => {
       password: PASSWORD,
     });
   });
+
+  // CodeRabbit PR #85: the secrets.put await gap must not resurrect a source
+  // removed mid-save (a cross-module write landing between read and write).
+  it('a source removed mid-save is not resurrected and the fresh secret is dropped (PR #85)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    seedSource(storage, 'src-1', 'https://192.168.1.50:5665');
+
+    // Hold the credential persist open until the test releases it.
+    // Array-of-resolvers: TS control-flow keeps closure-assigned holders
+    // narrowed to null; indexed access stays honestly optional.
+    const putReleases: Array<() => void> = [];
+    const realPut = secrets.put.bind(secrets);
+    secrets.put = (ref: string, secret: string) => {
+      realPut(ref, secret);
+      return new Promise<void>((resolve) => {
+        putReleases.push(resolve);
+      });
+    };
+
+    const save = saveBasicCredentials(secrets, storage, 'src-1', 'admin', PASSWORD);
+    // Flush microtasks so the save reaches the held secrets.put.
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    expect(putReleases.length).toBe(1);
+
+    // A cross-module removal lands while the save is mid-flight.
+    storage.setItem(TORRSERVER_SOURCES_STORAGE_KEY, JSON.stringify([]));
+
+    putReleases[0]?.();
+    await save;
+
+    // The record stays removed; the fresh secret is dropped (no orphan);
+    // the stale write never resurrects the source.
+    expect(findSource(storage, 'src-1')).toBeNull();
+    expect(secrets.dump().size).toBe(0);
+  });
 });
 
 describe('saveTlsFingerprint / getTlsFingerprint', () => {

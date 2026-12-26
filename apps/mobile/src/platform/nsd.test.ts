@@ -18,11 +18,15 @@ const fake = vi.hoisted(() => {
     version: 34,
     granted: true,
     requestStatus: 'granted' as 'granted' | 'denied' | 'never_ask_again',
+    /** PR #85 tests: hold the permission prompt pending until released. */
+    holdRequest: false,
   };
   let handler: ((payload: Record<string, unknown>) => void) | null = null;
+  const releases: Array<() => void> = [];
   return {
     calls,
     state,
+    releases,
     register: (h: (payload: Record<string, unknown>) => void) => {
       handler = h;
       calls.push('subscribe');
@@ -33,11 +37,20 @@ const fake = vi.hoisted(() => {
     },
     /** Mirrors the native emit: delivers only while subscribed. */
     emit: (payload: Record<string, unknown>) => handler?.(payload),
+    /** Resolves every held permission prompt (PR #85 race tests). */
+    releaseAllRequests: () => {
+      const pending = releases.splice(0, releases.length);
+      for (const release of pending) release();
+    },
+    /** Drops held prompts without resolving (beforeEach reset). */
+    dropHeldRequests: () => {
+      releases.length = 0;
+    },
   };
 });
 
 vi.mock('react-native', () => {
-  const { calls, state } = fake;
+  const { calls, state, releases } = fake;
   return {
     Platform: {
       get OS() {
@@ -56,6 +69,11 @@ vi.mock('react-native', () => {
       },
       request: (permission: string) => {
         calls.push(`request:${permission}`);
+        if (state.holdRequest) {
+          return new Promise((resolve) => {
+            releases.push(() => resolve(state.requestStatus));
+          });
+        }
         return Promise.resolve(state.requestStatus);
       },
     },
@@ -85,6 +103,8 @@ describe('ensureNsdPermission', () => {
     fake.state.version = 34;
     fake.state.granted = true;
     fake.state.requestStatus = 'granted';
+    fake.state.holdRequest = false;
+    fake.dropHeldRequests();
   });
 
   it('returns true without a prompt when the permission is already granted', async () => {
@@ -124,6 +144,8 @@ describe('createNsdProvider', () => {
     fake.state.version = 34;
     fake.state.granted = true;
     fake.state.requestStatus = 'granted';
+    fake.state.holdRequest = false;
+    fake.dropHeldRequests();
   });
 
   it('start subscribes and browses; announcements map to DiscoveredInstance', async () => {
@@ -195,5 +217,41 @@ describe('createNsdProvider', () => {
     expect(fake.calls).not.toContain('subscribe');
     fake.emit({ instanceName: 'TorrServer', host: '192.168.1.50', port: 8090 });
     expect(found).toEqual([]);
+  });
+
+  // CodeRabbit PR #85: the permission prompt is awaitable - a stop() landing
+  // while the prompt is pending must supersede the start, and concurrent
+  // starts must collapse into a single subscribe/startBrowse pair.
+  // Flush the pending permission microtasks (no Node globals: tsconfig
+  // "types": [] - a bounded await loop drains the check/request chain).
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+
+  it('stop during the permission prompt supersedes the start', async () => {
+    fake.state.granted = false;
+    fake.state.holdRequest = true;
+    const provider = createNsdProvider();
+    const start = provider.start(() => undefined);
+    await flush();
+    expect(fake.calls.some((call) => call.startsWith('request:'))).toBe(true);
+    await provider.stop();
+    fake.releaseAllRequests();
+    await start;
+    expect(fake.calls).not.toContain('subscribe');
+    expect(fake.calls).not.toContain('startBrowse');
+  });
+
+  it('concurrent starts subscribe and browse exactly once', async () => {
+    fake.state.granted = false;
+    fake.state.holdRequest = true;
+    const provider = createNsdProvider();
+    const first = provider.start(() => undefined);
+    const second = provider.start(() => undefined);
+    await flush();
+    fake.releaseAllRequests();
+    await Promise.all([first, second]);
+    expect(fake.calls.filter((call) => call === 'subscribe')).toHaveLength(1);
+    expect(fake.calls.filter((call) => call === 'startBrowse')).toHaveLength(1);
   });
 });

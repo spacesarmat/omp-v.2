@@ -200,6 +200,10 @@ export function createBackendAuth(
   fetchFn: typeof fetch = globalThis.fetch,
 ): BackendAuth {
   let memorySession: Session | null = null;
+  // CodeRabbit PR #85: base-URL generation - every accepted setBaseUrl bumps
+  // it, so a verifyEmailCode started against an older URL can never persist a
+  // token issued by that (old) URL after the user switched endpoints.
+  let baseUrlGeneration = 0;
 
   function getBaseUrl(): string | null {
     let raw: string | null;
@@ -255,6 +259,9 @@ export function createBackendAuth(
       }
       const normalized = trimmed.replace(/\/+$/, '');
       storage.setItem(BACKEND_BASE_URL_KEY, normalized);
+      // Invalidate in-flight verifications: their token belongs to the OLD
+      // endpoint and must not land in the shared session slot.
+      baseUrlGeneration += 1;
     },
 
     async requestEmailCode(email: string): Promise<void> {
@@ -267,7 +274,13 @@ export function createBackendAuth(
     },
 
     async verifyEmailCode(email: string, code: string): Promise<Session> {
+      // CodeRabbit PR #85: capture the base-URL generation BEFORE the request;
+      // every await point re-checks it, so a setBaseUrl landing mid-verify
+      // supersedes this run (the token would belong to the old endpoint).
+      const generation = baseUrlGeneration;
+      const stale = () => new Error('stale_verification');
       const res = await post('/v1/auth/email/verify', { email, code });
+      if (generation !== baseUrlGeneration) throw stale();
       if (res.status < 200 || res.status >= 300) {
         throw mapErrorResponse(res.status, await readText(res), res.headers);
       }
@@ -309,7 +322,22 @@ export function createBackendAuth(
           ? { token: parsed.token }
           : { token: parsed.token, accountId: rawAccountId };
       // Token goes ONLY into the SecretStore (ADR-023 §4) + memory.
+      if (generation !== baseUrlGeneration) throw stale();
       await secrets.put(SESSION_SECRET_REF, session.token);
+      if (generation !== baseUrlGeneration) {
+        // The URL changed while the token was persisting: drop it ONLY if it
+        // is still ours (a newer verify may have replaced the slot), then
+        // fail closed - the old endpoint's token must not become the session.
+        try {
+          const current = await secrets.get(SESSION_SECRET_REF);
+          if (current === session.token) {
+            await secrets.delete(SESSION_SECRET_REF);
+          }
+        } catch {
+          // best-effort cleanup; the throw below is the authoritative outcome
+        }
+        throw stale();
+      }
       memorySession = session;
       return session;
     },

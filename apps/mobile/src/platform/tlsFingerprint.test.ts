@@ -33,7 +33,8 @@ const fake = vi.hoisted(() => {
             status: number;
             headers: Array<{ name: string; value: string }>;
             body: string;
-            tls: PeerInfo;
+            /** Absent for plain-HTTP dispatches (no handshake). */
+            tls?: PeerInfo;
           }
         | Error
         | null,
@@ -294,16 +295,12 @@ describe('createMobileHttpTransport', () => {
     expect(nativeRequestCalls().length).toBe(0);
   });
 
-  it('plaintext http passes through fetch without TLS info', async () => {
-    const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
-    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
-      fetchCalls.push({ url, init });
-      return Promise.resolve({
-        status: 200,
-        headers: new Headers({ 'Content-Type': 'text/plain' }),
-        text: () => Promise.resolve('8.2'),
-      });
-    });
+  it('plaintext http routes through the native request with allowPlainHttp, no TLS info', async () => {
+    fake.state.request = {
+      status: 200,
+      headers: [{ name: 'Content-Type', value: 'text/plain' }],
+      body: '8.2',
+    };
     const transport = createMobileHttpTransport(memorySecretStore(), trustStore());
     const res = await transport.request({
       method: 'GET',
@@ -314,10 +311,16 @@ describe('createMobileHttpTransport', () => {
     expect(res.body).toBe('8.2');
     expect(res.tls).toBeUndefined();
     expect(res.headers['content-type']).toBe('text/plain');
-    expect(fetchCalls.length).toBe(1);
-    expect(fetchCalls[0]?.init.method).toBe('GET');
-    // No native TLS module involved for plaintext.
-    expect(fake.calls.length).toBe(0);
+    // CodeRabbit PR #85: plaintext no longer goes through global fetch (RN
+    // fetch has no redirect option); it is dispatched via OkHttp with
+    // followRedirects(false) - the native call must carry allowPlainHttp, and
+    // no probe happens (there is no TLS handshake to probe).
+    const requestCalls = nativeRequestCalls();
+    expect(requestCalls.length).toBe(1);
+    expect(requestCalls[0]?.allowPlainHttp).toBe(true);
+    expect(requestCalls[0]?.method).toBe('GET');
+    expect(String(requestCalls[0]?.url)).toContain('127.0.0.1:8090/echo');
+    expect(fake.calls.filter((call) => call.method === 'getPeerFingerprint').length).toBe(0);
   });
 
   it('native request failure rejects as a network error (no credentials leak in message)', async () => {
@@ -364,5 +367,26 @@ describe('createMobileHttpTransport', () => {
     const res = await transport.request({ method: 'GET', url: 'https://torrserver.lan/echo' });
     expect(res.headers['content-type']).toBe('text/plain');
     expect(res.headers['x-torrserver-version']).toBe('8.2');
+  });
+
+  it('response tls reflects the dispatch response, not the probe (PR #85)', async () => {
+    // Probe (self-signed, trusted) and dispatch response carry DIFFERENT
+    // certificates: the reported tls must be the response's, so a peer that
+    // swaps its certificate between probe and dispatch cannot report the
+    // stale probe fingerprint.
+    fake.state.probe = SELF_SIGNED;
+    fake.state.request = {
+      status: 200,
+      headers: [],
+      body: '8.2',
+      tls: CA_VALID,
+    };
+    const transport = createMobileHttpTransport(
+      memorySecretStore(),
+      trustStore([['torrserver.lan', SELF_SIGNED.fingerprint]]),
+    );
+    const res = await transport.request({ method: 'GET', url: 'https://torrserver.lan/echo' });
+    expect(res.tls?.fingerprint).toBe(CA_VALID.fingerprint);
+    expect(res.tls?.selfSigned).toBe(false);
   });
 });

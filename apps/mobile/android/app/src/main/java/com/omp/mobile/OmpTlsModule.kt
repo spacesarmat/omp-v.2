@@ -105,6 +105,13 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
         // Probes are unauthenticated and must reach self-signed peers, so the
         // trust-all client is correct here; redirects disabled (fail-closed).
         // Codegen passes the port as a JS number -> double; URLs need an int.
+        // CodeRabbit PR #85: validate before toInt() - NaN/fractional/
+        // out-of-range ports would silently truncate and then throw
+        // IllegalArgumentException inside OkHttp's URL parser; reject instead.
+        if (!port.isFinite() || port % 1.0 != 0.0 || port < 1.0 || port > 65535.0) {
+            promise.reject("TLS_PROBE_FAILED", "invalid port")
+            return
+        }
         val client = trustAllClient.newBuilder().timeouts(timeoutMs).build()
         val request = Request.Builder().url("https://$host:${port.toInt()}/").get().build()
         client.newCall(request).enqueue(object : okhttp3.Callback {
@@ -145,6 +152,18 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
         }
         val timeoutMs = if (options.hasKey("timeoutMs")) options.getDouble("timeoutMs") else 0.0
         val trustMode = if (options.hasKey("trustMode")) options.getString("trustMode") else null
+        // CodeRabbit PR #85: explicit opt-in plain-HTTP mode for LAN http
+        // sources (JS fetchPlain). Only the http scheme skips the peer-cert
+        // requirement; https stays fail-closed. Cleartext policy is the
+        // platform's own (android:usesCleartextTraffic placeholder, set by the
+        // RN gradle plugin: debug=true / release=false) - same policy the RN
+        // fetch path inherits, so no manifest change.
+        val allowPlainHttp =
+            options.hasKey("allowPlainHttp") && options.getBoolean("allowPlainHttp")
+        val plainHttp =
+            allowPlainHttp &&
+                runCatching { Request.Builder().url(url).build().url.scheme }.getOrNull() ==
+                    "http"
         val base = if (trustMode == "trustAll") trustAllClient else validatedClient
         val client = base.newBuilder().apply {
             if (timeoutMs > 0.0) timeouts(timeoutMs)
@@ -194,34 +213,48 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
 
             override fun onResponse(call: okhttp3.Call, response: Response) {
                 response.use {
-                    val handshake = it.handshake
-                    val cert = handshake?.peerCertificates?.firstOrNull() as? X509Certificate
-                    val map: WritableMap = Arguments.createMap()
-                    map.putInt("status", it.code)
-                    val headers = Arguments.createArray()
-                    for (name in it.headers.names()) {
-                        val header = Arguments.createMap()
-                        header.putString("name", name)
-                        header.putString("value", it.headers.values(name).joinToString(", "))
-                        headers.pushMap(header)
+                    // CodeRabbit PR #85: any processing failure (body read,
+                    // bridge map building) must reject the promise instead of
+                    // throwing on the OkHttp dispatcher thread (which would
+                    // leave the JS promise pending forever).
+                    try {
+                        val handshake = it.handshake
+                        val cert = handshake?.peerCertificates?.firstOrNull() as? X509Certificate
+                        val map: WritableMap = Arguments.createMap()
+                        map.putInt("status", it.code)
+                        val headers = Arguments.createArray()
+                        for (name in it.headers.names()) {
+                            val header = Arguments.createMap()
+                            header.putString("name", name)
+                            header.putString("value", it.headers.values(name).joinToString(", "))
+                            headers.pushMap(header)
+                        }
+                        map.putArray("headers", headers)
+                        // Greptile PR #85 F15: ~2 MiB body cap - read cap+1 bytes
+                        // and refuse when the extra byte proves the body is larger
+                        // (a hostile/broken peer must not OOM the bridge).
+                        val bodyText = readBodyCapped(it.body)
+                        if (bodyText === null) {
+                            promise.reject("TLS_REQUEST_FAILED", "response body too large")
+                            return
+                        }
+                        map.putString("body", bodyText)
+                        if (handshake != null && cert != null) {
+                            map.putMap("tls", tlsInfoMap(handshake.tlsVersion, cert))
+                        } else if (!plainHttp) {
+                            // No peer certificate: only the explicit plain-HTTP
+                            // opt-in may proceed without one (TLS maps stay
+                            // absent -> JS TransportResponse.tls undefined).
+                            promise.reject("TLS_REQUEST_FAILED", "no peer certificate")
+                            return
+                        }
+                        promise.resolve(map)
+                    } catch (e: Exception) {
+                        promise.reject(
+                            "TLS_REQUEST_FAILED",
+                            "response processing failed: ${e.javaClass.simpleName}",
+                        )
                     }
-                    map.putArray("headers", headers)
-                    // Greptile PR #85 F15: ~2 MiB body cap - read cap+1 bytes
-                    // and refuse when the extra byte proves the body is larger
-                    // (a hostile/broken peer must not OOM the bridge).
-                    val bodyText = readBodyCapped(it.body)
-                    if (bodyText === null) {
-                        promise.reject("TLS_REQUEST_FAILED", "response body too large")
-                        return
-                    }
-                    map.putString("body", bodyText)
-                    if (handshake != null && cert != null) {
-                        map.putMap("tls", tlsInfoMap(handshake.tlsVersion, cert))
-                    } else {
-                        promise.reject("TLS_REQUEST_FAILED", "no peer certificate")
-                        return
-                    }
-                    promise.resolve(map)
                 }
             }
         })

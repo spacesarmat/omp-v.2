@@ -287,4 +287,76 @@ describe('createBackendAuth', () => {
     // baseUrl (non-secret) survives logout.
     expect(auth.getBaseUrl()).toBe('https://backend.example.com');
   });
+
+  // CodeRabbit PR #85: setBaseUrl advances a generation - a verify started
+  // against the old URL must never persist (or keep) its token.
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+
+  it('setBaseUrl during the verify request supersedes the stale token', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    // Array-of-resolvers: TS control-flow keeps closure-assigned holders
+    // narrowed to null; indexed access stays honestly optional.
+    const verifyResolvers: Array<(res: Response) => void> = [];
+    const { fetchFn } = createFetchSpy([
+      () =>
+        new Promise<Response>((resolve) => {
+          verifyResolvers.push(resolve);
+        }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+    const verify = auth.verifyEmailCode('user@example.com', '123456');
+    await flush(); // verify reaches the held fetch
+    await auth.setBaseUrl('https://new.example.com');
+    verifyResolvers[0]?.(jsonResponse(200, { token: 'tok-old' }));
+    await expect(verify).rejects.toThrow('stale_verification');
+    // Nothing persisted: the old endpoint's token never reached the store.
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
+    expect(auth.getSession()).toBeNull();
+  });
+
+  it('setBaseUrl mid-persist drops the stale token but keeps a newer one', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const realPut = secrets.put.bind(secrets);
+    let putCount = 0;
+    // Array-of-resolvers: TS control-flow keeps closure-assigned holders
+    // narrowed to null; indexed access stays honestly optional.
+    const putReleases: Array<() => void> = [];
+    secrets.put = async (ref: string, secret: string) => {
+      await realPut(ref, secret);
+      putCount += 1;
+      if (putCount === 1) {
+        // Hold the FIRST (stale) persist open until the test releases it.
+        await new Promise<void>((resolve) => {
+          putReleases.push(resolve);
+        });
+      }
+    };
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-old' }),
+      jsonResponse(200, { token: 'tok-new' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+    const staleVerify = auth.verifyEmailCode('user@example.com', '111111');
+    await flush(); // stale verify is inside the held secrets.put
+    expect(putReleases.length).toBe(1);
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-old');
+
+    // User switches endpoint; a NEW verify completes fully (gen 1).
+    await auth.setBaseUrl('https://new.example.com');
+    const fresh = await auth.verifyEmailCode('user@example.com', '222222');
+    expect(fresh.token).toBe('tok-new');
+
+    // Release the stale put: it must throw and must NOT delete the newer
+    // token (the slot no longer holds the stale value).
+    putReleases[0]?.();
+    await expect(staleVerify).rejects.toThrow('stale_verification');
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
+    expect(auth.getSession()).toEqual({ token: 'tok-new' });
+  });
 });

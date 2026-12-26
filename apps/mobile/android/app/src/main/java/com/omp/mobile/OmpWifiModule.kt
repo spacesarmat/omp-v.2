@@ -120,13 +120,22 @@ class OmpWifiModule(reactContext: ReactApplicationContext) : NativeOmpWifiSpec(r
     }
 
     companion object {
-        /** JS-side mirror (src/services/ssid.ts): strip quotes, map the
-         * Android "<unknown ssid>" sentinel and blanks to null. */
+        /** JS-side mirror (src/services/ssid.ts): strip exactly ONE wrapper
+         * quote pair, map the Android "<unknown ssid>" sentinel and blanks to
+         * null. CodeRabbit PR #85: trim('"') removed EVERY leading/trailing
+         * quote and could corrupt legitimate SSIDs; WifiManager wraps the
+         * value in a single pair, so one pair is all that may go. */
         internal fun normalizeSsid(raw: String?): String? {
             if (raw == null) return null
-            val trimmed = raw.trim().trim('"')
-            if (trimmed.isEmpty() || trimmed == "<unknown ssid>") return null
-            return trimmed
+            val trimmed = raw.trim()
+            val unquoted =
+                if (trimmed.length >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+                    trimmed.substring(1, trimmed.length - 1)
+                } else {
+                    trimmed
+                }
+            if (unquoted.isEmpty() || unquoted == "<unknown ssid>") return null
+            return unquoted
         }
     }
 }

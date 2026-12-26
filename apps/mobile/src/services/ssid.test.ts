@@ -5,9 +5,12 @@ import { describe, expect, it } from 'vitest';
 import { normalizeSsid } from './ssid';
 
 describe('normalizeSsid', () => {
-  it('trims and strips the WifiManager double quotes', () => {
-    expect(normalizeSsid('"HomeNet"')).toBe('HomeNet');
-    expect(normalizeSsid('  "Guest"  ')).toBe('Guest');
+  it('keeps quotes untouched - the native module strips the wrapper pair (PR #85)', () => {
+    // OmpWifiModule.normalizeSsid removes exactly ONE wrapper quote pair
+    // before the bridge; a JS-side strip would double-strip and corrupt
+    // legitimate SSIDs, so the mirror must not touch quotes at all.
+    expect(normalizeSsid('"HomeNet"')).toBe('"HomeNet"');
+    expect(normalizeSsid('  "Guest"  ')).toBe('"Guest"');
   });
 
   it('maps the Android unknown-SSID sentinel and blanks to null', () => {

@@ -59,6 +59,13 @@ interface Props {
   onConnected: (sourceId: string) => void;
   onRequireAuth: (sourceId: string, label: string) => void;
   /**
+   * CodeRabbit PR #85: explicit user-selection hook - called BEFORE
+   * discovery.select so the App composition root can advance its
+   * user-selection generation (a stale SSID resolver must not overwrite this
+   * selection). Optional; the screen behaves identically without it.
+   */
+  onUserSelect?: () => void;
+  /**
    * Task 13 wiring seams; the composition root (task 16) injects the wired
    * instances. Lazy + cached in App (AsyncStorage adapter / platform secure
    * store), so the flows never dead-end silently.
@@ -161,6 +168,7 @@ const TORRSERVER_HANDOFF_URL = 'https://github.com/youROK/TorrServe/releases/lat
 export function TorrServerScreen({
   onConnected,
   onRequireAuth,
+  onUserSelect,
   ensureStorage,
   ensureSecrets,
   discovery,
@@ -376,24 +384,38 @@ export function TorrServerScreen({
   // «Найти в сети», or a trigger landing while a cycle is in flight) must not
   // start an overlapping refresh - probeAll would re-probe every source twice
   // and the slower cycle could clobber the newer rows.
+  // CodeRabbit PR #85: keep the overlap guard, but a trigger landing mid-cycle
+  // (e.g. a source add/remove invalidating the in-flight snapshot) queues
+  // exactly ONE follow-up refresh instead of being dropped - the completed
+  // action must update the display without another user action.
   const loadInFlight = useRef(false);
+  const refreshQueued = useRef(false);
   const loadAll = useCallback(async () => {
     if (discovery === undefined) return;
-    if (loadInFlight.current) return;
+    if (loadInFlight.current) {
+      refreshQueued.current = true;
+      return;
+    }
     loadInFlight.current = true;
-    setLoading(true);
-    setLoadError(false);
     try {
-      const sources = await discovery.refresh();
-      const active = await discovery.getActive();
-      const statuses = await discovery.probeAll();
-      setRows(buildTorrServerRows(sources, active?.sourceId ?? null, statuses));
-      setProbeFailed(false);
-    } catch {
-      setLoadError(true);
+      do {
+        refreshQueued.current = false;
+        setLoading(true);
+        setLoadError(false);
+        try {
+          const sources = await discovery.refresh();
+          const active = await discovery.getActive();
+          const statuses = await discovery.probeAll();
+          setRows(buildTorrServerRows(sources, active?.sourceId ?? null, statuses));
+          setProbeFailed(false);
+        } catch {
+          setLoadError(true);
+        } finally {
+          setLoading(false);
+        }
+      } while (refreshQueued.current);
     } finally {
       loadInFlight.current = false;
-      setLoading(false);
     }
   }, [discovery]);
 
@@ -445,13 +467,21 @@ export function TorrServerScreen({
   // текущей сети»); hidden without an SSID or an active row (ADR-018: the
   // tap is the only binding-writing action).
   function onBindCurrentNetwork() {
-    if (bindings === undefined || currentSsid === null || currentSsid === undefined) return;
-    const activeRow = rows.find((row) => row.isActive);
-    if (activeRow === undefined) return;
-    void bindings
-      .bind(currentSsid, activeRow.sourceId)
-      .then(() => bindings.list())
-      .then((list) => setBindingList(list))
+    if (bindings === undefined || discovery === undefined) return;
+    if (currentSsid === null || currentSsid === undefined) return;
+    // CodeRabbit PR #85: bind the CURRENT discovery selection, not the
+    // rendered rows' cached active row - a selection landing after the last
+    // load (e.g. an auth-required source whose modal was cancelled) would
+    // otherwise bind the stale active source.
+    void discovery
+      .getActive()
+      .then((active) => {
+        if (active === undefined) return undefined;
+        return bindings
+          .bind(currentSsid, active.sourceId)
+          .then(() => bindings.list())
+          .then((list) => setBindingList(list));
+      })
       .catch(() => undefined);
   }
 
@@ -507,6 +537,9 @@ export function TorrServerScreen({
     if (discovery === undefined) return;
     void (async () => {
       try {
+        // CodeRabbit PR #85: advance the user-selection generation BEFORE the
+        // select lands, so an in-flight SSID resolver run is superseded.
+        onUserSelect?.();
         await discovery.select(row.sourceId);
       } catch {
         // Unknown source (removed since render): resync the list.

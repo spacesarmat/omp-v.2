@@ -152,10 +152,32 @@ async function applyBasicCredentials(
   const ref =
     'torrserver-source/' + sourceId + '/password/' + fallbackSourceId();
   await secrets.put(ref, password);
-  record.basicUser = user;
-  record.secretRef = ref;
-  sources[index] = record;
-  const wrote = writeSources(storage, sources);
+  // CodeRabbit PR #85: re-read the sources after the await gap - a source
+  // removal landing mid-save must NOT be resurrected by the stale write
+  // (it would orphan the fresh secret and bring back a deleted record).
+  const fresh = readSources(storage);
+  const freshIndex = fresh.findIndex((source) => source.sourceId === sourceId);
+  if (freshIndex === -1) {
+    try {
+      await secrets.delete(ref);
+    } catch (error) {
+      void error;
+    }
+    return;
+  }
+  const freshRecord = fresh[freshIndex];
+  if (freshRecord === undefined) {
+    try {
+      await secrets.delete(ref);
+    } catch (error) {
+      void error;
+    }
+    return;
+  }
+  freshRecord.basicUser = user;
+  freshRecord.secretRef = ref;
+  fresh[freshIndex] = freshRecord;
+  const wrote = writeSources(storage, fresh);
   // Task 16 carry: the old secret is deleted only when the record write
   // took effect - otherwise the stored record still references oldRef and
   // deleting it would orphan the working credentials (the new secret stays

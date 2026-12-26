@@ -26,26 +26,37 @@ export interface NetworkBindings {
 
 export const NETWORK_BINDINGS_KEY = 'omp.torrserver.network-bindings.v1';
 
+/**
+ * CodeRabbit PR #85: prototype-less dictionary for every binding map. A
+ * persisted key like "__proto__"/"constructor" must stay a plain data entry -
+ * on a normal object literal the assignment would hit the inherited setter
+ * (prototype pollution / corrupted lookups). Same for every empty/error
+ * return, so callers never observe a prototype-bearing map.
+ */
+function emptyBindings(): Record<string, string> {
+  return Object.create(null) as Record<string, string>;
+}
+
 function readBindings(storage: StorageLike, key: string): Record<string, string> {
   let raw: string | null;
   try {
     raw = storage.getItem(key);
   } catch (error) {
     void error;
-    return {};
+    return emptyBindings();
   }
-  if (raw === null || raw === '') return {};
+  if (raw === null || raw === '') return emptyBindings();
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
     void error;
-    return {};
+    return emptyBindings();
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return {};
+    return emptyBindings();
   }
-  const bindings: Record<string, string> = {};
+  const bindings = emptyBindings();
   for (const [ssid, sourceId] of Object.entries(parsed)) {
     if (ssid !== '' && typeof sourceId === 'string' && sourceId !== '') {
       bindings[ssid] = sourceId;

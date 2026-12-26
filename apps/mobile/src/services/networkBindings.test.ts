@@ -90,4 +90,29 @@ describe('createNetworkBindings', () => {
       JSON.stringify({ 'home-wifi': 'source-1' }),
     );
   });
+
+  it('prototype-named keys stay plain data (PR #85)', async () => {
+    const storage = createMemoryStorage();
+    // Hand-crafted persisted JSON with dangerous keys (JSON.parse creates own
+    // properties; an object literal would set the prototype instead). On a
+    // normal object literal map `bindings['__proto__'] = value` hits the
+    // inherited setter (reads then return Object.prototype, not the stored
+    // value); the null-prototype map keeps every key as a plain data entry.
+    storage.setItem(
+      NETWORK_BINDINGS_KEY,
+      '{"__proto__":"evil-1","constructor":"evil-2","home-wifi":"source-1"}',
+    );
+    const bindings = createNetworkBindings(storage);
+
+    expect(await bindings.getForSsid('__proto__')).toBe('evil-1');
+    expect(await bindings.getForSsid('home-wifi')).toBe('source-1');
+    // No prototype pollution: the stored values never leak onto
+    // Object.prototype (a polluted read would return them on any object).
+    expect(({} as Record<string, unknown>)['evil-1']).toBeUndefined();
+    expect(({} as Record<string, unknown>)['evil-2']).toBeUndefined();
+    const list = await bindings.list();
+    expect(
+      list.some((binding) => binding.ssid === '__proto__' && binding.sourceId === 'evil-1'),
+    ).toBe(true);
+  });
 });

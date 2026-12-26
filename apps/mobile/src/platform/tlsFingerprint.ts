@@ -192,65 +192,52 @@ async function dispatch(
     status: res.status,
     headers: Object.fromEntries(res.headers.map((h) => [h.name.toLowerCase(), h.value])),
     body: res.body,
-    tls: toTlsInfo(info),
+    // CodeRabbit PR #85: report the TLS info of the ACTUAL dispatch response,
+    // not the pre-dispatch probe (a peer that changes certificate between
+    // probe and dispatch must not report the stale probe fingerprint). The
+    // probe metadata stays authoritative for the trust decision above; the
+    // https dispatch always carries `tls` (native rejects without one).
+    tls: res.tls !== undefined ? toTlsInfo(res.tls) : undefined,
   };
 }
 
-/** Plaintext http: global fetch passthrough, no TLS info (parity task-6). */
-
-/** Greptile PR #85 F15: ~2 MiB response cap (TorrServer answers are small
- * JSON/text; a hostile or broken peer must not OOM the JS heap). */
-const MAX_BODY_BYTES = 2 * 1024 * 1024;
-
-/** Normalized href for the redirect comparison; null when unparseable. */
-function normalizedHref(value: string): string | null {
-  try {
-    return new URL(value).href;
-  } catch {
-    return null;
-  }
-}
-
+/**
+ * Plaintext http (CodeRabbit PR #85): routed through the native OmpTls
+ * request with the explicit `allowPlainHttp` opt-in instead of global fetch -
+ * OkHttp runs with followRedirects(false), so every 3xx hop surfaces to
+ * SecureTransport's redirect policy (RN fetch/whatwg-fetch has NO redirect
+ * option and would follow silently, potentially carrying the request to a
+ * different host), and the native bridge caps the response body (~2 MiB).
+ * The URL goes through parseBaseUrl like the https path (default-port and
+ * embedded-credentials gates apply). Cleartext policy stays the platform's
+ * own (android:usesCleartextTraffic placeholder set by the RN gradle plugin:
+ * debug=true / release=false). No handshake -> no `tls` map ->
+ * TransportResponse.tls stays undefined (parity task-6 plaintext).
+ */
 async function fetchPlain(req: TransportRequest): Promise<TransportResponse> {
-  let res: Response;
+  const url = parseBaseUrl(req.url);
+  const headers: NativeHeader[] = Object.entries(req.headers ?? {}).map(([name, value]) => ({
+    name,
+    value,
+  }));
+  const options: NativeRequestOptions = {
+    method: req.method,
+    url: url.toString(),
+    headers,
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    allowPlainHttp: true,
+  };
+  if (req.body !== undefined) options.body = req.body;
+  let res: NativeResponse;
   try {
-    res = await fetch(req.url, {
-      method: req.method,
-      headers: req.headers,
-      body: req.body,
-    });
+    res = await native().request(options);
   } catch {
     throw new TorrServerNetworkError('TorrServer request failed');
   }
-  // Greptile PR #85 F14: RN fetch (whatwg-fetch 3.6.20) has NO redirect
-  // option - a 3xx would be followed by the platform, potentially carrying
-  // the request to a different host. Fail-closed: when the platform reports
-  // the final URL (XHR responseURL) and it differs from the request URL, the
-  // response came from somewhere else - reject. An empty responseURL (some
-  // RN versions omit it) skips the check; documented degradation until the
-  // native plaintext path (OkHttp followRedirects=false) lands.
-  if (typeof res.url === 'string' && res.url !== '') {
-    const requested = normalizedHref(req.url);
-    const actual = normalizedHref(res.url);
-    if (requested !== null && actual !== null && actual !== requested) {
-      throw new TorrServerNetworkError('TorrServer request redirected');
-    }
-  }
-  // Greptile PR #85 F15 (JS side, best-effort): RN XHR buffers the whole body
-  // regardless of headers, so the cap is a pre-check on content-length plus a
-  // post-read length check; the native transport caps the read itself.
-  const declared = res.headers.get('content-length');
-  if (declared !== null && Number(declared) > MAX_BODY_BYTES) {
-    throw new TorrServerNetworkError('TorrServer response too large');
-  }
-  const body = await res.text();
-  if (body.length > MAX_BODY_BYTES) {
-    throw new TorrServerNetworkError('TorrServer response too large');
-  }
   return {
     status: res.status,
-    headers: Object.fromEntries(res.headers.entries()),
-    body,
+    headers: Object.fromEntries(res.headers.map((h) => [h.name.toLowerCase(), h.value])),
+    body: res.body,
   };
 }
 
