@@ -290,8 +290,15 @@ describe('createBackendAuth', () => {
 
   // CodeRabbit PR #85: setBaseUrl advances a generation - a verify started
   // against the old URL must never persist (or keep) its token.
-  const flush = async () => {
-    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  // Bounded wait for a predicate: microtask-count flush() is timing-fragile
+  // on slow CI runners (the held secrets.put path has a variable number of
+  // awaits); yield until the condition holds, with a hard iteration cap.
+  const waitFor = async (predicate: () => boolean): Promise<void> => {
+    for (let i = 0; i < 200; i += 1) {
+      if (predicate()) return;
+      await Promise.resolve();
+    }
+    throw new Error('waitFor: condition never held');
   };
 
   it('setBaseUrl during the verify request supersedes the stale token', async () => {
@@ -309,7 +316,9 @@ describe('createBackendAuth', () => {
     const auth = createBackendAuth(storage, secrets, fetchFn);
     await auth.setBaseUrl('https://old.example.com');
     const verify = auth.verifyEmailCode('user@example.com', '123456');
-    await flush(); // verify reaches the held fetch
+    // Wait until verify reaches the held fetch (bounded; fixed microtask
+    // counts are timing-fragile on slow CI runners).
+    await waitFor(() => verifyResolvers.length === 1);
     await auth.setBaseUrl('https://new.example.com');
     verifyResolvers[0]?.(jsonResponse(200, { token: 'tok-old' }));
     await expect(verify).rejects.toThrow('stale_verification');
@@ -343,8 +352,9 @@ describe('createBackendAuth', () => {
     const auth = createBackendAuth(storage, secrets, fetchFn);
     await auth.setBaseUrl('https://old.example.com');
     const staleVerify = auth.verifyEmailCode('user@example.com', '111111');
-    await flush(); // stale verify is inside the held secrets.put
-    expect(putReleases.length).toBe(1);
+    // Wait until the stale verify is inside the held secrets.put (bounded;
+    // a fixed microtask count is timing-fragile on slow CI runners).
+    await waitFor(() => putReleases.length === 1);
     expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-old');
 
     // User switches endpoint; a NEW verify completes fully (gen 1).
