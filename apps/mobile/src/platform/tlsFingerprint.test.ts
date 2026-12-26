@@ -195,6 +195,9 @@ describe('createMobileHttpTransport', () => {
     expect(headers).toContainEqual({ name: 'Authorization', value: 'Basic dXNlcjpwYXNz' });
     // The live fingerprint is pinned for the dispatch (TOCTOU-safe handshake check).
     expect(sent?.pinFingerprint).toBe('bb:cc');
+    // Self-signed dispatches keep the trust-all client (review fix: trust-all
+    // is reserved for self-signed peers).
+    expect(sent?.trustMode).toBe('trustAll');
     expect(trust.isTrustedCalls).toContainEqual(['192.168.1.50', 'bb:cc']);
   });
 
@@ -247,10 +250,11 @@ describe('createMobileHttpTransport', () => {
     expect(res.tls?.fingerprint).toBe('bb:cc');
     // Unauthenticated probes still pin the observed fingerprint.
     expect(nativeRequestCalls()[0]?.pinFingerprint).toBe('bb:cc');
+    expect(nativeRequestCalls()[0]?.trustMode).toBe('trustAll');
     expect(trust.isTrustedCalls.length).toBe(0);
   });
 
-  it('CA-valid certificate: no trust lookup, request dispatched normally', async () => {
+  it('CA-valid certificate: no trust lookup, request dispatched on the validated client', async () => {
     fake.state.probe = CA_VALID;
     fake.state.request = {
       status: 401,
@@ -268,6 +272,13 @@ describe('createMobileHttpTransport', () => {
     expect(res.status).toBe(401);
     expect(trust.isTrustedCalls.length).toBe(0);
     expect(res.tls).toEqual({ version: 'TLS 1.3', selfSigned: false, fingerprint: 'dd:ee' });
+    // Review fix: a CA-valid dispatch must request the platform-default
+    // (validated, real chain-validation) client — never the trust-all
+    // verifier — so a forged-issuer cert fails the handshake before
+    // credentials go out. No pin is set for validated dispatches.
+    const sent = nativeRequestCalls()[0];
+    expect(sent?.trustMode).toBe('validated');
+    expect(sent?.pinFingerprint).toBeUndefined();
   });
 
   it('credentials over TLS < 1.2 are rejected before dispatch (parity with assertTransportSecurity)', async () => {

@@ -24,11 +24,16 @@
  * performs the handshake against a trust-all verifier (the peer may be
  * self-signed; trust decisions happen in JS via FingerprintTrustStore, never
  * here) and returns the peer certificate data. `request` performs the actual
- * HTTP request on a client whose trust manager accepts every certificate
- * EXCEPT when `pinFingerprint` is set - then the OkHttp CertificatePinner
- * pins the fingerprint, so a mismatch fails the handshake before any request
- * bytes (including Authorization) go out. Fingerprint = SHA-256 hex of the
- * peer public key (SPKI DER), matching `assertTransportSecurity`'s input.
+ * HTTP request on the client selected by `trustMode`: 'trustAll' keeps the
+ * trust-all handshake and is paired with `pinFingerprint` (self-signed peers;
+ * the OkHttp CertificatePinner fails a mismatch before any request bytes,
+ * including Authorization, go out); 'validated' (the default when absent)
+ * uses the platform default SSLContext, so real certificate-chain validation
+ * rejects forged/unknown issuers before credentials are sent. Redirects are
+ * disabled on both native clients so every 3xx reaches SecureTransport's
+ * redirect policy (assertSafeRedirect, auth-strip, hop cap). Fingerprint =
+ * SHA-256 hex of the peer public key (SPKI DER), matching
+ * `assertTransportSecurity`'s input.
  */
 import type { CodegenTypes, TurboModule } from 'react-native';
 import { TurboModuleRegistry } from 'react-native';
@@ -55,6 +60,14 @@ export interface NativeRequestOptions {
   url: string;
   headers?: NativeHeader[];
   body?: string;
+  /**
+   * Peer trust mode for the dispatch. 'trustAll' keeps the trust-all
+   * handshake (self-signed LAN peers) and must be paired with
+   * `pinFingerprint` (fail-closed via CertificatePinner). 'validated' uses
+   * the platform default SSLContext (real certificate-chain validation) for
+   * CA-valid peers. Absent -> 'validated' (fail-closed default).
+   */
+  trustMode?: 'validated' | 'trustAll';
   /**
    * Pinned peer fingerprint (lowercase colon-separated SHA-256). When set, the
    * handshake MUST present this exact certificate or the request fails before

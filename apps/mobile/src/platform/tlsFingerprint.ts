@@ -36,16 +36,22 @@
 // нативный TLS/fingerprint-модуль; Android-only this slice, iOS future —
 // docs/superpowers/specs/2026-12-26-mobile-torrserver-design.md).
 //
-// Security model: the native handshake uses a trust-all verifier because LAN
-// peers are typically self-signed; the trust DECISION lives here in JS via
-// FingerprintTrustStore (assertTransportSecurity parity): credentials +
-// self-signed + untrusted fingerprint -> SelfSignedUntrustedError BEFORE any
-// bytes are dispatched. For dispatched self-signed requests the observed
-// fingerprint is pinned natively (OkHttp CertificatePinner), so a
-// fingerprint change between probe and request fails the handshake (TOCTOU-safe).
-// CA-valid connections are not pinned (legitimate certs rotate). Plaintext http
-// passes through global fetch (no TLS info); no deadline there — mirrors the
-// task-6 fetch default, SecureTransport/caller owns timeout policy for http.
+// Security model: self-signed LAN peers need a trust-all handshake verifier;
+// the trust DECISION lives here in JS via FingerprintTrustStore
+// (assertTransportSecurity parity): credentials + self-signed + untrusted
+// fingerprint -> SelfSignedUntrustedError BEFORE any bytes are dispatched.
+// Trust-all + CertificatePinner is reserved for self-signed dispatches: the
+// observed fingerprint is pinned natively, so a fingerprint change between
+// probe and request fails the handshake (TOCTOU-safe, fail-closed).
+// CA-valid dispatches ('validated' trust mode) use the platform default
+// SSLContext — real certificate-chain validation — so a forged-issuer cert
+// fails the handshake before any credentials go out (review fix: trust-all
+// must never carry a CA-valid dispatch). Both native clients disable
+// redirects, so every 3xx reaches SecureTransport's redirect policy
+// (assertSafeRedirect, auth-strip, hop cap) instead of OkHttp following it
+// with credentials attached. Plaintext http passes through global fetch
+// (no TLS info); no deadline there — mirrors the task-6 fetch default,
+// SecureTransport/caller owns timeout policy for http.
 //
 // `secrets` is intentionally not read here: credentials reach the transport as
 // an Authorization header from SecureTransport (which loads them from the
@@ -168,9 +174,13 @@ async function dispatch(
     timeoutMs: DEFAULT_TIMEOUT_MS,
   };
   if (req.body !== undefined) options.body = req.body;
-  // Pin the observed fingerprint for self-signed dispatches: the native
-  // CertificatePinner fails the handshake on any change before request bytes
-  // (including Authorization) go out. CA-valid certs are left unpinned.
+  // Trust mode: self-signed dispatches keep the trust-all handshake with the
+  // observed fingerprint pinned (OkHttp CertificatePinner fails the handshake
+  // on any change before request bytes, including Authorization, go out —
+  // TOCTOU-safe, fail-closed). CA-valid dispatches select the platform default
+  // SSLContext (real chain validation) so a forged certificate never reaches
+  // the credentials (review fix: trust-all is for self-signed only).
+  options.trustMode = info.selfSigned ? 'trustAll' : 'validated';
   if (info.selfSigned) options.pinFingerprint = info.fingerprint;
   let res: NativeResponse;
   try {

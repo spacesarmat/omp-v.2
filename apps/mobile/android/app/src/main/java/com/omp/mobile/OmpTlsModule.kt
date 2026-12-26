@@ -28,17 +28,26 @@ import javax.net.ssl.X509TrustManager
  * dependencies.
  *
  * Security model (mirrors modules/torrserver/src/auth.ts assertTransportSecurity):
- * - The handshake uses a trust-all [X509TrustManager] because LAN peers are
- *   typically self-signed; the trust DECISION lives in JS (FingerprintTrustStore),
- *   never here. A trust-all client alone would be a MITM hole, which is why the
- *   JS gate + [pinFingerprint] below close it: for self-signed dispatches the
- *   observed fingerprint is pinned via OkHttp [CertificatePinner], and a pin
- *   mismatch fails the handshake BEFORE any request bytes (including
- *   Authorization) are written.
+ * - Self-signed dispatches ([trustMode] == "trustAll"): the handshake uses a
+ *   trust-all [X509TrustManager] because LAN peers are typically self-signed,
+ *   and the observed fingerprint is pinned via OkHttp [CertificatePinner] —
+ *   a pin mismatch fails the handshake BEFORE any request bytes (including
+ *   Authorization) are written (fail-closed). The trust DECISION lives in JS
+ *   (FingerprintTrustStore), never here.
+ * - CA-valid dispatches ([trustMode] == "validated", the default when the
+ *   flag is absent): the platform default SSLContext performs real
+ *   certificate-chain validation, so a forged/unknown-issuer certificate
+ *   fails the handshake before any credentials are sent (review fix: the
+ *   trust-all client is reserved for self-signed dispatches).
+ * - Both clients disable redirects ([followRedirects]/[followSslRedirects]
+ *   false), so every 3xx response reaches SecureTransport's redirect policy
+ *   (assertSafeRedirect, auth-strip, hop cap) instead of OkHttp following a
+ *   same-host HTTPS->HTTP downgrade with credentials attached (review fix).
  * - [getPeerFingerprint] opens one connection and reports the peer certificate
  *   (version, self-signed, SHA-256 hex fingerprint of the public key SPKI DER,
  *   colon-separated lowercase — the openssl `x509 -fingerprint -sha256` form
- *   shown to the user).
+ *   shown to the user). Probes are unauthenticated, so the trust-all client
+ *   is safe here; redirects disabled applies to the probe too (fail-closed).
  * - [request] performs the HTTP request and reports the negotiated TLS info
  *   back to JS (TlsInfo contract).
  *
@@ -60,13 +69,31 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 
-    private val sslContext: SSLContext = SSLContext.getInstance("TLS").apply {
+    private val trustAllSslContext: SSLContext = SSLContext.getInstance("TLS").apply {
         init(null, arrayOf<TrustManager>(trustAllManager), null)
     }
 
-    /** Shared client for unpinned dispatches and probes (connection pooling). */
-    private val baseClient: OkHttpClient = OkHttpClient.Builder()
-        .sslSocketFactory(sslContext.socketFactory, trustAllManager)
+    /**
+     * Client for self-signed peers (trust mode "trustAll"): trust-all handshake
+     * plus per-dispatch CertificatePinner (fail-closed). Redirects are disabled
+     * so SecureTransport's redirect policy sees every 3xx. Used for probes and
+     * trusted self-signed dispatches (connection pooling via newBuilder).
+     */
+    private val trustAllClient: OkHttpClient = OkHttpClient.Builder()
+        .sslSocketFactory(trustAllSslContext.socketFactory, trustAllManager)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    /**
+     * Client for CA-valid peers (trust mode "validated", the default): the
+     * platform default SSLContext performs real certificate-chain validation,
+     * so a forged/unknown-issuer certificate fails the handshake before any
+     * credentials are sent. Redirects disabled (same policy reason as above).
+     */
+    private val validatedClient: OkHttpClient = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     /**
@@ -74,7 +101,9 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
      * Rejects on handshake/connect failure (JS maps it to null / NETWORK).
      */
     override fun getPeerFingerprint(host: String, port: Int, timeoutMs: Double, promise: Promise) {
-        val client = baseClient.newBuilder().timeouts(timeoutMs).build()
+        // Probes are unauthenticated and must reach self-signed peers, so the
+        // trust-all client is correct here; redirects disabled (fail-closed).
+        val client = trustAllClient.newBuilder().timeouts(timeoutMs).build()
         val request = Request.Builder().url("https://$host:$port/").get().build()
         client.newCall(request).enqueue(object : okhttp3.Callback {
             override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
@@ -96,9 +125,14 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
     }
 
     /**
-     * Performs the HTTP request. When [options][ReadableMap] carries
-     * `pinFingerprint`, the peer certificate must match it (OkHttp
-     * CertificatePinner) or the call fails before any request bytes go out.
+     * Performs the HTTP request. `trustMode` selects the client: "trustAll"
+     * keeps the trust-all handshake (self-signed peers) — pair it with
+     * `pinFingerprint`, which the OkHttp CertificatePinner enforces so the
+     * call fails before any request bytes go out on a mismatch. Any other
+     * value (including absent) uses the platform-default validated client
+     * (real chain validation). Redirects are disabled on both clients, so a
+     * 3xx reaches SecureTransport's redirect policy instead of OkHttp
+     * following it with credentials attached.
      */
     override fun request(options: ReadableMap, promise: Promise) {
         val method = options.getString("method") ?: "GET"
@@ -108,7 +142,9 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
             return
         }
         val timeoutMs = if (options.hasKey("timeoutMs")) options.getDouble("timeoutMs") else 0.0
-        val client = baseClient.newBuilder().apply {
+        val trustMode = if (options.hasKey("trustMode")) options.getString("trustMode") else null
+        val base = if (trustMode == "trustAll") trustAllClient else validatedClient
+        val client = base.newBuilder().apply {
             if (timeoutMs > 0.0) timeouts(timeoutMs)
             val pin = if (options.hasKey("pinFingerprint")) options.getString("pinFingerprint") else null
             if (!pin.isNullOrEmpty()) {
