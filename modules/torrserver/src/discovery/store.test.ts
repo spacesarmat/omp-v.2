@@ -7,6 +7,7 @@ import {
   type SourcePersistence,
   type TorrServerSource,
 } from './store.js';
+import { isStaleSource, pruneStaleSources } from './candidates.js';
 import { TorrServerError } from '../errors.js';
 
 const PASSWORD = 'dummy-test-password';
@@ -475,6 +476,77 @@ describe('renameSource', () => {
     renamed.instanceName = 'hacked';
     const fresh = await store.get(source.sourceId);
     expect(fresh?.instanceName).toBe('B');
+  });
+
+  // Greptile/CodeRabbit PR #86: an explicitly edited DISCOVERED source must
+  // survive discovery TTL pruning — probes report reachability without
+  // refreshing lastSeenAt, so a stale `discovery: 'mdns'` would let the next
+  // refresh delete the edited record (and its credentials).
+  it('an address edit promotes a discovered source to manual (survives TTL pruning)', async () => {
+    const { store, advance } = makeStore();
+    const discoveredSource = await store.upsertDiscovered(
+      discovered({ host: '192.168.1.77', port: 8090 }),
+    );
+    expect(discoveredSource.discovery).toBe('mdns');
+    // User repoints it at an address that never announces itself.
+    const edited = await store.renameSource(discoveredSource.sourceId, {
+      baseUrl: 'http://192.168.1.99:8090',
+    });
+    expect(edited.discovery).toBe('manual');
+    // Advance past the discovery TTL: the edited record is NEVER stale
+    // (manual configuration), unlike its old mdns self.
+    advance(24 * 60 * 60 * 1000 + 1);
+    const now = 1000 + 24 * 60 * 60 * 1000 + 1;
+    const all = await store.list();
+    expect(isStaleSource(all[0]!, now)).toBe(false);
+    expect(pruneStaleSources(all, now)).toHaveLength(1);
+    expect(all[0]?.baseUrl).toBe('http://192.168.1.99:8090');
+  });
+
+  it('a same-address edit keeps the discovery kind (still announced)', async () => {
+    const { store } = makeStore();
+    const source = await store.upsertDiscovered(
+      discovered({ host: '192.168.1.77', port: 8090 }),
+    );
+    const touched = await store.renameSource(source.sourceId, {
+      baseUrl: 'http://192.168.1.77:8090/',
+    });
+    expect(touched.discovery).toBe('mdns');
+  });
+
+  it('an origin change clears credentials, fingerprint and the old secret', async () => {
+    const { store, secrets } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'https://tv.example:8091',
+      basicUser: 'andy',
+      password: PASSWORD,
+      tlsFingerprint: 'AA:BB',
+    });
+    const oldRef = source.secretRef as string;
+    const renamed = await store.renameSource(source.sourceId, {
+      baseUrl: 'https://other.example:8091',
+    });
+    expect(renamed.basicUser).toBeUndefined();
+    expect(renamed.secretRef).toBeUndefined();
+    expect(renamed.tlsFingerprint).toBeUndefined();
+    expect(renamed.discovery).toBe('manual'); // already manual
+    expect(secrets.deletes).toContain(oldRef);
+  });
+
+  it('a same-origin edit preserves credentials', async () => {
+    const { store, secrets } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'https://tv.example:8091',
+      basicUser: 'andy',
+      password: PASSWORD,
+    });
+    const renamed = await store.renameSource(source.sourceId, {
+      // Same origin (scheme+host+port), only normalized differently.
+      baseUrl: 'https://TV.EXAMPLE:8091/',
+    });
+    expect(renamed.basicUser).toBe('andy');
+    expect(renamed.secretRef).toBe(source.secretRef);
+    expect(secrets.deletes).toHaveLength(0);
   });
 });
 

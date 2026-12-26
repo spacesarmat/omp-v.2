@@ -52,15 +52,42 @@ pub struct ParserRecord {
     pub updated_at: i64,
 }
 
-/// API view: record + cached health status (design §5.2: open endpoint
-/// returns "registry + cached health status"). Field names are camelCase to
-/// mirror the mobile `ParserEntry` contract (design §5.4).
+/// API view: the PUBLIC fields of a record + cached health status (design
+/// §5.2: open endpoint returns "registry + cached health status"). Field
+/// names are camelCase to mirror the mobile `ParserEntry` contract
+/// (design §5.4). Explicit field list — NOT a flatten of ParserRecord:
+/// `internal_base_url` (compose service DNS names/ports) must never leak
+/// through the open, unauthenticated endpoint (Greptile PR #86); the mobile
+/// contract only consumes `publicBaseUrl`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParserView {
-    #[serde(flatten)]
-    pub record: ParserRecord,
+    pub id: String,
+    pub kind: ParserKind,
+    pub name: String,
+    pub public_base_url: String,
+    pub enabled: bool,
+    /// Unix epoch milliseconds.
+    pub created_at: i64,
+    /// Unix epoch milliseconds.
+    pub updated_at: i64,
     pub status: ParserStatus,
+}
+
+impl ParserView {
+    /// Build the public view from a persisted record + cached status.
+    pub fn from_record(record: &ParserRecord, status: ParserStatus) -> Self {
+        Self {
+            id: record.id.clone(),
+            kind: record.kind,
+            name: record.name.clone(),
+            public_base_url: record.public_base_url.clone(),
+            enabled: record.enabled,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+            status,
+        }
+    }
 }
 
 /// Admin create payload (`POST /v1/billing/admin/parsers`).

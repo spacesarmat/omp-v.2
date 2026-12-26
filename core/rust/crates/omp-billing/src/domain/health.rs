@@ -24,7 +24,18 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// Cached health status per parser id: `(status, updated_at_ms)`.
+/// Cache key: parser id + the target (`internal_base_url`) the status was
+/// probed against (CodeRabbit PR #86). Keying by id alone let a PATCH that
+/// changes `internal_base_url` (or a delete+recreate of the same id) report
+/// the OLD target's cached status for the new one; keying by identity makes
+/// a stale entry unreachable — including from an in-flight probe for the old
+/// target, which repopulates only its own (old) key. Trailing slashes are
+/// normalized so `/host:9117` and `/host:9117/` share one entry.
+fn cache_key(id: &str, target: &str) -> String {
+    format!("{id}\n{}", target.trim_end_matches('/'))
+}
+
+/// Cached health status per (parser id, target): `(status, updated_at_ms)`.
 /// `get` returns `Unknown` when the entry is missing or older than the TTL.
 pub struct HealthCache {
     entries: Mutex<HashMap<String, (ParserStatus, i64)>>,
@@ -44,20 +55,20 @@ impl HealthCache {
         }
     }
 
-    pub fn set(&self, id: &str, status: ParserStatus) {
+    pub fn set(&self, id: &str, target: &str, status: ParserStatus) {
         let at = (self.clock)();
         match self.entries.lock() {
             Ok(mut entries) => {
-                entries.insert(id.to_string(), (status, at));
+                entries.insert(cache_key(id, target), (status, at));
             }
             Err(err) => warn!(error = %err, "health cache lock poisoned"),
         }
     }
 
-    pub fn get(&self, id: &str) -> ParserStatus {
+    pub fn get(&self, id: &str, target: &str) -> ParserStatus {
         let now = (self.clock)();
         match self.entries.lock() {
-            Ok(entries) => match entries.get(id) {
+            Ok(entries) => match entries.get(&cache_key(id, target)) {
                 Some((status, at)) if now.saturating_sub(*at) <= CACHE_TTL_MS => *status,
                 _ => ParserStatus::Unknown,
             },
@@ -102,7 +113,12 @@ impl<S: ParserStore + 'static> HealthPoller<S> {
         })
     }
 
-    /// One poll pass over all enabled parsers. Public for tests.
+    /// One poll pass over all enabled parsers. Probes run CONCURRENTLY
+    /// (CodeRabbit PR #86): sequentially, seven parsers hitting the 5 s
+    /// timeout push a responsive parser's refresh ~35 s out — beyond the
+    /// 30 s cache TTL, so the registry would report `unknown` between
+    /// successful probes. Concurrently a pass takes ~REQUEST_TIMEOUT
+    /// regardless of parser count. Public for tests.
     pub async fn poll_once(&self) {
         let parsers = match self.store.list_parsers().await {
             Ok(parsers) => parsers,
@@ -111,27 +127,40 @@ impl<S: ParserStore + 'static> HealthPoller<S> {
                 return;
             }
         };
+        let mut probes = tokio::task::JoinSet::new();
         for parser in parsers {
             if !parser.enabled {
                 continue;
             }
-            let url = format!("{}/health", parser.internal_base_url.trim_end_matches('/'));
-            match self.http.get(&url).send().await {
-                Ok(response) if response.status().is_success() => {
-                    self.cache.set(&parser.id, ParserStatus::Healthy);
+            let http = self.http.clone();
+            let cache = Arc::clone(&self.cache);
+            probes.spawn(async move {
+                let target = parser.internal_base_url.trim_end_matches('/').to_string();
+                let url = format!("{target}/health");
+                match http.get(&url).send().await {
+                    Ok(response) if response.status().is_success() => {
+                        cache.set(&parser.id, &target, ParserStatus::Healthy);
+                    }
+                    Ok(response) => {
+                        warn!(
+                            parser_id = %parser.id,
+                            status = response.status().as_u16(),
+                            "health poll: non-success status"
+                        );
+                        cache.set(&parser.id, &target, ParserStatus::Unhealthy);
+                    }
+                    Err(err) => {
+                        warn!(parser_id = %parser.id, error = %err, "health poll failed");
+                        cache.set(&parser.id, &target, ParserStatus::Unhealthy);
+                    }
                 }
-                Ok(response) => {
-                    warn!(
-                        parser_id = %parser.id,
-                        status = response.status().as_u16(),
-                        "health poll: non-success status"
-                    );
-                    self.cache.set(&parser.id, ParserStatus::Unhealthy);
-                }
-                Err(err) => {
-                    warn!(parser_id = %parser.id, error = %err, "health poll failed");
-                    self.cache.set(&parser.id, ParserStatus::Unhealthy);
-                }
+            });
+        }
+        // Probe bodies never panic (all branches handled); a cancelled/failed
+        // task is logged so a silent status loss cannot go unnoticed.
+        while let Some(joined) = probes.join_next().await {
+            if let Err(err) = joined {
+                warn!(error = %err, "health probe task failed");
             }
         }
     }
@@ -152,18 +181,44 @@ mod tests {
             Arc::new(move || reader.load(Ordering::SeqCst))
         };
         let cache = HealthCache::with_clock(clock);
-        cache.set("ulov", ParserStatus::Healthy);
+        cache.set("ulov", "http://ulov:9117", ParserStatus::Healthy);
         // Missing id → Unknown.
-        assert_eq!(cache.get("missing"), ParserStatus::Unknown);
+        assert_eq!(
+            cache.get("missing", "http://ulov:9117"),
+            ParserStatus::Unknown
+        );
         // Within TTL → cached status.
         now.store(CACHE_TTL_MS, Ordering::SeqCst);
-        assert_eq!(cache.get("ulov"), ParserStatus::Healthy);
+        assert_eq!(cache.get("ulov", "http://ulov:9117"), ParserStatus::Healthy);
         // Beyond TTL → Unknown until the next poll refreshes it.
         now.store(CACHE_TTL_MS + 1, Ordering::SeqCst);
-        assert_eq!(cache.get("ulov"), ParserStatus::Unknown);
+        assert_eq!(cache.get("ulov", "http://ulov:9117"), ParserStatus::Unknown);
         // A refresh inside the TTL restores a fresh status.
-        cache.set("ulov", ParserStatus::Unhealthy);
-        assert_eq!(cache.get("ulov"), ParserStatus::Unhealthy);
+        cache.set("ulov", "http://ulov:9117", ParserStatus::Unhealthy);
+        assert_eq!(
+            cache.get("ulov", "http://ulov:9117"),
+            ParserStatus::Unhealthy
+        );
+    }
+
+    #[test]
+    fn cache_is_scoped_to_the_target_identity() {
+        // CodeRabbit PR #86: a status cached for one target must NOT be
+        // reported for another target of the same parser id (PATCH that
+        // changes internal_base_url, or delete+recreate of the same id).
+        let cache = HealthCache::new();
+        cache.set("ulov", "http://ulov:9117", ParserStatus::Healthy);
+        assert_eq!(cache.get("ulov", "http://ulov:9117"), ParserStatus::Healthy);
+        // New target for the same id → Unknown until probed.
+        assert_eq!(
+            cache.get("ulov", "http://other:9117"),
+            ParserStatus::Unknown
+        );
+        // Trailing slash is the same target (normalized key).
+        assert_eq!(
+            cache.get("ulov", "http://ulov:9117/"),
+            ParserStatus::Healthy
+        );
     }
 
     /// One-shot HTTP server on an ephemeral port: answers every request with
@@ -209,7 +264,7 @@ mod tests {
         let cache = Arc::new(HealthCache::new());
         let poller = HealthPoller::new(Arc::new(store), Arc::clone(&cache));
         poller.poll_once().await;
-        assert_eq!(cache.get("ulov"), ParserStatus::Healthy);
+        assert_eq!(cache.get("ulov", &base), ParserStatus::Healthy);
     }
 
     #[tokio::test]
@@ -230,7 +285,10 @@ mod tests {
         let cache = Arc::new(HealthCache::new());
         let poller = HealthPoller::new(Arc::new(store), Arc::clone(&cache));
         poller.poll_once().await;
-        assert_eq!(cache.get("jackett"), ParserStatus::Unhealthy);
+        assert_eq!(
+            cache.get("jackett", "http://127.0.0.1:1"),
+            ParserStatus::Unhealthy
+        );
     }
 
     #[tokio::test]
@@ -242,7 +300,7 @@ mod tests {
                 id: "ulov".to_string(),
                 kind: ParserKind::Ulov,
                 name: "Ulov".to_string(),
-                internal_base_url: base,
+                internal_base_url: base.clone(),
                 public_base_url: "http://proxy.example/ulov".to_string(),
                 enabled: true,
             })
@@ -251,7 +309,7 @@ mod tests {
         let cache = Arc::new(HealthCache::new());
         let poller = HealthPoller::new(Arc::new(store), Arc::clone(&cache));
         poller.poll_once().await;
-        assert_eq!(cache.get("ulov"), ParserStatus::Unhealthy);
+        assert_eq!(cache.get("ulov", &base), ParserStatus::Unhealthy);
     }
 
     #[tokio::test]
@@ -263,7 +321,7 @@ mod tests {
                 id: "ulov".to_string(),
                 kind: ParserKind::Ulov,
                 name: "Ulov".to_string(),
-                internal_base_url: base,
+                internal_base_url: base.clone(),
                 public_base_url: "http://proxy.example/ulov".to_string(),
                 enabled: false,
             })
@@ -272,6 +330,6 @@ mod tests {
         let cache = Arc::new(HealthCache::new());
         let poller = HealthPoller::new(Arc::new(store), Arc::clone(&cache));
         poller.poll_once().await;
-        assert_eq!(cache.get("ulov"), ParserStatus::Unknown);
+        assert_eq!(cache.get("ulov", &base), ParserStatus::Unknown);
     }
 }

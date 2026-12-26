@@ -45,11 +45,8 @@ async fn list_parsers<S: ParserStore>(State(state): State<Arc<AppState<S>>>) -> 
     match state.store.list_parsers().await {
         Ok(records) => {
             let parsers: Vec<ParserView> = records
-                .into_iter()
-                .map(|record| ParserView {
-                    status: status_of(&state, &record),
-                    record,
-                })
+                .iter()
+                .map(|record| ParserView::from_record(record, status_of(&state, record)))
                 .collect();
             (
                 StatusCode::OK,
@@ -86,10 +83,7 @@ async fn create_parser<S: ParserStore>(
     }
     match state.store.insert_parser(&input).await {
         Ok(record) => {
-            let view = ParserView {
-                status: ParserStatus::Unknown,
-                record,
-            };
+            let view = ParserView::from_record(&record, ParserStatus::Unknown);
             (
                 StatusCode::CREATED,
                 axum::Json(serde_json::json!({ "parser": view })),
@@ -127,10 +121,7 @@ async fn update_parser<S: ParserStore>(
     }
     match state.store.update_parser(&id, &patch).await {
         Ok(record) => {
-            let view = ParserView {
-                status: status_of(&state, &record),
-                record,
-            };
+            let view = ParserView::from_record(&record, status_of(&state, &record));
             (
                 StatusCode::OK,
                 axum::Json(serde_json::json!({ "parser": view })),
@@ -173,10 +164,12 @@ async fn delete_parser<S: ParserStore>(
 }
 
 /// Cached health status for a record; disabled parsers report `unknown`
-/// (the poller skips them, design §5.2).
+/// (the poller skips them, design §5.2). The cache is keyed by the record's
+/// CURRENT target (CodeRabbit PR #86): after a PATCH changes
+/// `internal_base_url`, the old target's cached status is unreachable.
 fn status_of<S: ParserStore>(state: &AppState<S>, record: &ParserRecord) -> ParserStatus {
     if record.enabled {
-        state.health.get(&record.id)
+        state.health.get(&record.id, &record.internal_base_url)
     } else {
         ParserStatus::Unknown
     }
@@ -232,8 +225,18 @@ fn valid_patch(patch: &ParserPatch) -> bool {
         && patch.public_base_url.as_deref().is_none_or(valid_base_url)
 }
 
+/// Strict base-URL validation (CodeRabbit PR #86): the old prefix check
+/// accepted malformed authorities (`http://[bad` passed and was persisted —
+/// reqwest only fails later, at probe time). Parse the URL, require an
+/// http/https scheme and a non-empty host.
 fn valid_base_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    match url::Url::parse(url) {
+        Ok(parsed) => {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some_and(|host| !host.is_empty())
+        }
+        Err(_) => false,
+    }
 }
 
 fn invalid_body() -> Response {
@@ -356,10 +359,8 @@ mod tests {
             ulov["publicBaseUrl"],
             serde_json::json!("http://proxy.example/v1/parsers/ulov")
         );
-        assert_eq!(
-            ulov["internalBaseUrl"],
-            serde_json::json!("http://ulov:9117")
-        );
+        // Greptile PR #86: the open endpoint never leaks internal addresses.
+        assert!(ulov.get("internalBaseUrl").is_none());
         assert_eq!(ulov["enabled"], serde_json::json!(true));
         assert_eq!(ulov["status"], serde_json::json!("unknown"));
         assert!(ulov.get("api_key").is_none(), "registry never exposes keys");
@@ -573,5 +574,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// CodeRabbit PR #86: malformed base URLs (`http://[bad` — invalid
+    /// authority) must be rejected with 400 invalid_body on BOTH POST and
+    /// PATCH, not persisted (the old prefix check accepted them).
+    #[tokio::test]
+    async fn admin_rejects_malformed_base_urls() {
+        let app_router = app(Some(ADMIN_KEY));
+        let bad_post = serde_json::json!({
+            "id": "x", "kind": "ulov", "name": "X",
+            "internalBaseUrl": "http://[bad",
+            "publicBaseUrl": "http://proxy.example/x"
+        })
+        .to_string();
+        let response = app_router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v1/billing/admin/parsers",
+                Some(ADMIN_KEY),
+                Some(&bad_post),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({ "error": "invalid_body" })
+        );
+        // Nothing persisted (same app/store as the rejected POST).
+        let response = app_router
+            .clone()
+            .oneshot(request("GET", "/v1/billing/parsers", None, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({ "parsers": [] })
+        );
+
+        // Same for PATCH on an existing record.
+        let state = test_state(Some(ADMIN_KEY));
+        state
+            .store
+            .insert_parser(&NewParser {
+                id: "jackett".to_string(),
+                kind: ParserKind::Jackett,
+                name: "Jackett".to_string(),
+                internal_base_url: "http://jackett:9117".to_string(),
+                public_base_url: "http://proxy.example/jackett".to_string(),
+                enabled: true,
+            })
+            .await
+            .expect("insert");
+        let store = Arc::clone(&state.store);
+        let patch_router = router(state);
+        let bad_patch = serde_json::json!({ "publicBaseUrl": "http://[bad" }).to_string();
+        let response = patch_router
+            .oneshot(request(
+                "PATCH",
+                "/v1/billing/admin/parsers/jackett",
+                Some(ADMIN_KEY),
+                Some(&bad_patch),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let stored = store.get_parser("jackett").await.expect("get");
+        assert_eq!(stored.public_base_url, "http://proxy.example/jackett");
     }
 }

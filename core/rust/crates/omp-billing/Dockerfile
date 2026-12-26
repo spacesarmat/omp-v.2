@@ -7,7 +7,7 @@
 # (cargo resolves every workspace member from its manifest). Compose wiring:
 #   omp-billing:
 #     build:
-#       context: ../rust                      # (path relative to docker-compose.yml)
+#       context: ../../core/rust              # (path relative to docker-compose.yml)
 #       dockerfile: crates/omp-billing/Dockerfile
 # Migrations are embedded in the binary via include_str! (backend/migrations/
 # embed.go precedent) — no runtime files needed.

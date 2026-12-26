@@ -44,9 +44,12 @@ const MIGRATIONS: &[(&str, &str)] = &[
 
 /// Column list shared by read queries; timestamps are read as Unix epoch
 /// milliseconds (bigint) so no time-crate type mapping is needed.
+/// `EXTRACT(EPOCH FROM ...)` returns SECONDS — multiply by 1000 before the
+/// cast so created_ms/updated_ms honor the millisecond contract of the domain
+/// (Greptile/CodeRabbit PR #86; memory store and mobile fixtures are ms).
 const PARSER_COLUMNS: &str = "id, kind, name, internal_base_url, public_base_url, enabled, \
-     extract(epoch from created_at)::bigint AS created_ms, \
-     extract(epoch from updated_at)::bigint AS updated_ms";
+     (extract(epoch from created_at) * 1000)::bigint AS created_ms, \
+     (extract(epoch from updated_at) * 1000)::bigint AS updated_ms";
 
 fn backend(err: tokio_postgres::Error) -> StoreError {
     StoreError::Backend(err.to_string())
@@ -88,17 +91,28 @@ impl PostgresStore {
     /// Connect to pgrust. NoTls: the database is internal-network only and
     /// plaintext by design (ADR-032/ADR-034; the DB is never published).
     /// Spawns the connection driver task (tokio-postgres requirement).
+    ///
+    /// FAILOVER POLICY (Greptile/CodeRabbit PR #86): when the driver task
+    /// ends — the connection is closed, for any reason — the process exits
+    /// with code 1 instead of keeping a dead `Client` (tokio-postgres fails
+    /// every subsequent query on a closed client, and /healthz would keep
+    /// reporting 200 while all registry IO fails). Compose's
+    /// `restart: unless-stopped` then restarts billing and it reconnects
+    /// cleanly. Chosen over in-process reconnect: one connection, no retry
+    /// machinery, and the failure is visible to the supervisor + healthcheck.
     pub async fn connect(database_url: &str) -> Result<Self, StoreError> {
         let (client, connection) = tokio_postgres::connect(database_url, NoTls)
             .await
             .map_err(|err| StoreError::Backend(format!("connect: {err}")))?;
         tokio::spawn(async move {
             if let Err(err) = connection.await {
-                // Driver task end = connection lost; the store's queries will
-                // surface the failure. Never log the URL (it carries the
-                // password).
+                // Never log the URL (it carries the password).
                 tracing::error!(error = %err, "postgres connection driver finished");
             }
+            // Graceful completion of the driver task ALSO means the session
+            // is gone: fail fast so the supervisor restarts the service.
+            tracing::error!("postgres connection closed; exiting for supervisor restart");
+            std::process::exit(1);
         });
         Ok(Self { client })
     }
@@ -339,6 +353,7 @@ mod tests {
         for id in ids {
             let _ = store.delete_parser(id).await; // clean previous run
         }
+        let before_ms = crate::domain::parsers::now_ms();
         let created = store
             .insert_parser(&NewParser {
                 id: ids[0].to_string(),
@@ -351,7 +366,20 @@ mod tests {
             .await
             .expect("insert via pgrust");
         assert_eq!(created.id, ids[0]);
-        assert!(created.created_at > 0, "timestamptz read as epoch ms");
+        // Millisecond contract (Greptile/CodeRabbit PR #86): compare against
+        // the current wall clock, not just "positive" — a seconds-based read
+        // would land near 1970 and fail this window (60 s slack covers
+        // clock skew between app host and DB).
+        assert!(
+            created.created_at >= before_ms - 60_000 && created.created_at <= before_ms + 60_000,
+            "created_at {} is not a current epoch-ms timestamp (before={before_ms})",
+            created.created_at
+        );
+        assert!(
+            created.updated_at >= before_ms - 60_000 && created.updated_at <= before_ms + 60_000,
+            "updated_at {} is not a current epoch-ms timestamp (before={before_ms})",
+            created.updated_at
+        );
 
         assert!(matches!(
             store

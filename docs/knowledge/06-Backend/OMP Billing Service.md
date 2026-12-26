@@ -48,22 +48,35 @@ HTTP (axum; ошибки — формат `{"error":"<code>"}` по прецед
 | `PATCH /v1/billing/admin/parsers/{id}` | same | 200 `{"parser":...}`; 404 `not_found`; 400 `invalid_body` |
 | `DELETE /v1/billing/admin/parsers/{id}` | same | 204; 404 `not_found` |
 
-- `ParserView`: `id, kind (ulov|jackett), name, internalBaseUrl,
+- `ParserView` (публичный ответ): `id, kind (ulov|jackett), name,
   publicBaseUrl, enabled, createdAt, updatedAt (epoch-ms ЧИСЛА), status
   (healthy|unhealthy|unknown)`; disabled-парсеры отчитываются `unknown`.
+  **`internalBaseUrl` НЕ включается** (PR #86: открытый endpoint не должен
+  светить internal-адреса compose-сети; mobile-контракт использует только
+  `publicBaseUrl`).
 - Admin-guard (fail-closed): ключ не сконфигурирован (`BILLING_ADMIN_KEY`
   unset) → **503** `{"error":"internal"}` (даже с переданным заголовком);
   ключ задан, заголовок отсутствует/неверен → 401 `{"error":"unauthorized"}`.
   Сравнение constant-time (crates `subtle`; 08-Security — без timing-канала).
+  Base URLs в POST/PATCH валидируются строго (`url::Url::parse`: http/https +
+  непустой host; malformed → 400 `invalid_body`, PR #86).
 - Admin-маршруты НЕ проксируются nginx (403 публично; internal-сеть only —
   см. [[07-Integrations/Parsers Ulov and Jackett|Parsers Ulov and Jackett]]).
-- Mobile-контракт: клиент читает `{"parsers":[...]}` (wrapper) и опустошает
-  `internalBaseUrl` — `apps/mobile/src/services/billing.ts`.
+- Mobile-контракт: клиент читает `{"parsers":[...]}` (wrapper);
+  `internalBaseUrl` сервер не отдаёт вовсе — `apps/mobile/src/services/billing.ts`.
 
 Health-поллинг (`src/domain/health.rs`): `GET {internal_base_url}/health`
 (ulov/jackett — анонимные), интервал 15 s, кэш-статус с TTL 30 s, timeout
 запроса 5 s; сбой поллинга → `unhealthy`, сервис не роняется (интервалы —
-решение builder'а, дизайн §6).
+решение builder'а, дизайн §6). Пробы внутри pass'а **конкурентны** (JoinSet;
+PR #86: последовательные таймауты pushing'и refresh'и за TTL), кэш
+ключуется **(id, internal_base_url)** — смена target'а (PATCH/delete+recreate)
+не переиспользует кэш старого target'а.
+
+Postgres-соединение (PR #86, fail-fast): когда driver-task соединения
+завершается (DB рестарт/обрыв), процесс **выходит с кодом 1** — мёртвый
+`Client` не переиспользуется, `/healthz` не врёт про живость; Compose
+`restart: unless-stopped` перезапускает сервис с чистым reconnect'ом.
 
 Конфиг (env-only; секреты никогда не логируются — ошибки называют переменную
 без значения, прецедент `backend/cmd/README.md`):
@@ -94,6 +107,7 @@ Workspace `core/rust/` (ADR-025: edition 2024, toolchain 1.100.1); все
 | serde / serde_json | 1 | та же линия, что omp-engine; camelCase = mobile-контракт |
 | tokio-postgres | 0.7.19 (НЕ sqlx 0.9.1) | async-native; NO pg_catalog-интроспекция (своя OID-таблица) → безопаснее против pgrust v0.4-beta; та же lineage что pgx (проверен против pgrust, ADR-034); проверено live (gated-тест) |
 | reqwest | 0.13, `default-features=false` | health-поллинг; только plaintext HTTP (ADR-032) — TLS-бэкенд не компилируется |
+| url | 2 | строгая валидация base URLs в admin-handlers (PR #86; уже transitive-зависимость reqwest) |
 | tracing + tracing-subscriber | 0.1 / 0.3 (env-filter,json) | ADR-010 structured logs |
 | subtle | 2.6.1 | constant-time сравнение admin-ключа |
 | tower (dev) | 0.5 (util) | `ServiceExt::oneshot` для handler-тестов (уже axum-transitive) |

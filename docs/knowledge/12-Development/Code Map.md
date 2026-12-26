@@ -90,8 +90,8 @@ Cargo workspace (ADR-025: edition 2024, toolchain 1.100.1): крейты `omp-en
   Host-порты публикуют только `omp-server` и `nginx` (interim — ADR-037 §6
   follow-up).
 - `nginx/nginx.conf` + `nginx/templates/omp.conf.template` (envsubst
-  `${JACKETT_API_KEY}` при старте; маршруты `/v1/billing/*`,
-  `/v1/parsers/ulov|jackett/*`, admin → 403).
+  `${JACKETT_API_KEY}` при старте; маршруты `/v1/billing/*`, parser-пути —
+  allowlist search/health (PR #86), всё прочее → 403).
 - `ulov-data/` (init.yaml, crontab; uid 1000), `.env.example` (секреты только
   в gitignored `.env`), `README.md` (bootstrap Jackett apikey, ZimaOS).
   Подробности — [[06-Backend/Deployment Stack|Deployment Stack]],

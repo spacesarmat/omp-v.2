@@ -55,6 +55,12 @@ tokio-postgres = "0.7.19"
 # compiled in. MIT/Apache-2.0.
 reqwest = { version = "0.13", default-features = false }
 
+# url — strict base-URL validation in the admin handlers (Greptile PR #86:
+# `http://[bad` passed the old prefix check; Url::parse rejects malformed
+# authorities, scheme/host are verified before persistence). Already a
+# transitive dependency of reqwest — no new tree is compiled. MIT/Apache-2.0.
+url = "2"
+
 # tracing + tracing-subscriber — ADR-010 structured logs; subscriber JSON
 # format (design §5.2: structured logs, secrets never logged). MIT/Apache-2.0.
 tracing = "0.1"

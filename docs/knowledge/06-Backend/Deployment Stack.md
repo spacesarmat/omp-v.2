@@ -68,8 +68,11 @@ Docker Compose-стек серверной части: `infrastructure/docker/do
 
 Маршруты nginx (рендер из `nginx/templates/omp.conf.template`):
 `/v1/billing/admin/*` → 403; `/v1/billing/*` → `omp-billing:8091` (префикс
-сохранён); `/v1/parsers/ulov/*` → `ulov:9117` (strip); `/v1/parsers/jackett/*`
-→ `jackett:9117` (strip + инъекция `?apikey=`) — таблица и механизм —
+сохранён); parser-маршруты — **allowlist search/health-путей** (PR #86):
+Ulov `health|api/v1.0/torrents|torznab/api|api/v2.0/indexers/<t>/results/torznab/api`
+→ `ulov:9117` (strip); Jackett `health|all|torznab|api/v2.0/indexers/<id>/results[/torznab/api]`
+→ `jackett:9117` (strip + инъекция `?apikey=`); всё прочее под префиксами
+парсеров → 403 — таблица и механизм —
 [[07-Integrations/Parsers Ulov and Jackett|Parsers Ulov and Jackett]].
 
 ## ZimaOS (целевой деплой)

@@ -62,19 +62,30 @@ compose/сети/env/bootstrap — [[06-Backend/Deployment Stack|Deployment Stac
 |---|---|
 | `/v1/billing/admin/` (+ `= /v1/billing/admin`) | **403** — admin не проксируется (internal-сеть only) |
 | `/v1/billing/` | → `omp-billing:8091`, **префикс сохранён** (биллинг роутит под `/v1/billing/*` сам) |
-| `/v1/parsers/ulov/` | → `ulov:9117/*`, **префикс stripped** (trailing `/` в proxy_pass); инъекции apikey нет — Ulov открыт (`apikey: ""`) |
-| `/v1/parsers/jackett/` | → `jackett:9117/*`, **префикс stripped + инъекция `?apikey=`** |
+| `/v1/parsers/ulov/{health, api/v1.0/torrents, torznab/api, api/v2.0/indexers/<t>/results/torznab/api}` | → `ulov:9117/...`, **префикс stripped** (regex-rewrite); инъекции apikey нет — Ulov открыт (`apikey: ""`) |
+| `/v1/parsers/ulov/*` (прочее: /settings, /admin/*, /dev/*, /cron/*, /jsondb/*) | **403** |
+| `/v1/parsers/jackett/{health, all, torznab, api/v2.0/indexers/<id>/results[/torznab/api]}` | → `jackett:9117/...`, **префикс stripped + инъекция `?apikey=`** |
+| `/v1/parsers/jackett/*` (прочее: /UI, server config, management) | **403** |
+
+**Allowlist (PR #86, security):** публично доступны только search/health-пути.
+Regex-локации nginx проверяются ДО prefix catch-all'ов, поэтому разрешённые
+пути проксируются, а всё остальное под префиксами парсеров получает 403 до
+форвардинга и до инъекции ключа. Это обязательно: Ulov/Jackett считают
+запросы от nginx «локальной сетью» (private IP), их собственные guard'ы
+(`apikey: ""`, `/cron/*` из private) пустили бы public-клиентов к admin-
+поверхностям.
 
 Инъекция Jackett-apikey (единственная точка ввода ключа):
 
 1. `${JACKETT_API_KEY}` подставляется в template при старте контейнера —
    литеральный ключ живёт в rendered `conf.d/omp.conf`, **никогда не хранится
    в реестре/ответах API** (решение senior Q2, подтверждено владельцем).
-2. `map $args $jackett_extra` сворачивает исходный query (`""` / `&<args>`),
-   `rewrite ... break` приклеивает `?apikey=<key>` + исходный query;
-   `proxy_pass` без URI форвардит rewritten URI. Инъекция действует на все пути
-   под префиксом (`/health` лишний параметр игнорирует; search-параметры
-   сохраняются после apikey).
+2. `rewrite ... break` снимает префикс и приклеивает `?apikey=<key>`; т.к.
+   replacement не заканчивается на `?`, nginx **дописывает исходный query один
+   раз** после apikey (запрос `?query=ubuntu` форвардит ровно один
+   `query=ubuntu`; без args — только ключ). `proxy_pass` без URI форвардит
+   rewritten URI. Инъекция действует только на allowlist-пути (search/health;
+   `/health` лишний параметр игнорирует).
 3. Ротация: правка `JACKETT_API_KEY` в `.env` → `docker compose up -d nginx`
    (recreate; `nginx -s reload` envsubst НЕ переигрывает).
 
@@ -87,7 +98,10 @@ IP не нужен.
 - Реестр хранит для каждого парсера `kind, name, internalBaseUrl,
   publicBaseUrl, enabled` + кэшированный health-статус (поллинг
   `GET {internal_base_url}/health`, 15 s / TTL 30 s); **ключей нет** —
-  открытый `GET /v1/billing/parsers` отдаёт только метаданные + статус.
+  открытый `GET /v1/billing/parsers` отдаёт только metadata + status;
+  **`internalBaseUrl` в публичный ответ НЕ входит** (PR #86: internal-адреса
+  compose-сети не светятся анонимному клиенту; mobile использует только
+  `publicBaseUrl`).
 - Seed при первом запуске из `ULOV/JACKETT_PUBLIC_BASE_URL` (`.env`; public-
   адреса «как видны через nginx» — зависят от топологии прокси).
 - Клиенты строят URL поиска как `registry.publicBaseUrl + путь эндпоинта`
