@@ -23,6 +23,9 @@ class MainApplication : Application(), ReactApplication {
           // Manual TurboModule registration (plan Task 9): same pattern for
           // the mDNS discovery module (OmpNsdPackage lives in this package).
           add(OmpNsdPackage())
+          // Manual TurboModule registration (plan Task 10): same pattern for
+          // the native TLS fingerprint/transport module (OmpTlsPackage).
+          add(OmpTlsPackage())
         },
     )
   }

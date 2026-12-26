@@ -1,0 +1,211 @@
+package com.omp.mobile
+
+import android.util.Base64
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.bridge.WritableMap
+import com.omp.mobile.generated.NativeOmpTlsSpec
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.toRequestBody
+import java.security.MessageDigest
+import java.security.cert.X509Certificate
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+/**
+ * TurboModule implementation for the native TLS fingerprint transport
+ * (plan Task 10, design R2-Q3=b): peer-certificate access for self-signed LAN
+ * TorrServer instances. No npm library in this stack exposes the peer cert
+ * (see apps/mobile/src/platform/tlsFingerprint.ts Dependency Control table);
+ * React Native 0.89 Android core bundles OkHttp 4.9.2 (`api(libs.okhttp3)` in
+ * ReactAndroid/build.gradle.kts), so this module uses it directly — zero new
+ * dependencies.
+ *
+ * Security model (mirrors modules/torrserver/src/auth.ts assertTransportSecurity):
+ * - The handshake uses a trust-all [X509TrustManager] because LAN peers are
+ *   typically self-signed; the trust DECISION lives in JS (FingerprintTrustStore),
+ *   never here. A trust-all client alone would be a MITM hole, which is why the
+ *   JS gate + [pinFingerprint] below close it: for self-signed dispatches the
+ *   observed fingerprint is pinned via OkHttp [CertificatePinner], and a pin
+ *   mismatch fails the handshake BEFORE any request bytes (including
+ *   Authorization) are written.
+ * - [getPeerFingerprint] opens one connection and reports the peer certificate
+ *   (version, self-signed, SHA-256 hex fingerprint of the public key SPKI DER,
+ *   colon-separated lowercase — the openssl `x509 -fingerprint -sha256` form
+ *   shown to the user).
+ * - [request] performs the HTTP request and reports the negotiated TLS info
+ *   back to JS (TlsInfo contract).
+ *
+ * Threading: all OkHttp work runs on OkHttp dispatcher threads via enqueue;
+ * [Promise] resolution from those threads is dispatched onto the React queue
+ * by React Native itself (no runOnUiQueueThread needed for promises).
+ */
+class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(reactContext) {
+
+    /**
+     * Trust-all verifier: accepts every certificate so the handshake succeeds
+     * against self-signed LAN peers. The trust decision is made in JS after the
+     * probe; pinned dispatches add CertificatePinner on top (checked after the
+     * handshake, before the request is sent).
+     */
+    private val trustAllManager = object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
+        override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+
+    private val sslContext: SSLContext = SSLContext.getInstance("TLS").apply {
+        init(null, arrayOf<TrustManager>(trustAllManager), null)
+    }
+
+    /** Shared client for unpinned dispatches and probes (connection pooling). */
+    private val baseClient: OkHttpClient = OkHttpClient.Builder()
+        .sslSocketFactory(sslContext.socketFactory, trustAllManager)
+        .build()
+
+    /**
+     * Opens one TLS connection to host:port and reports the peer certificate.
+     * Rejects on handshake/connect failure (JS maps it to null / NETWORK).
+     */
+    override fun getPeerFingerprint(host: String, port: Int, timeoutMs: Double, promise: Promise) {
+        val client = baseClient.newBuilder().timeouts(timeoutMs).build()
+        val request = Request.Builder().url("https://$host:$port/").get().build()
+        client.newCall(request).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                promise.reject("TLS_PROBE_FAILED", "TLS probe failed: ${e.javaClass.simpleName}")
+            }
+
+            override fun onResponse(call: okhttp3.Call, response: Response) {
+                response.use {
+                    val handshake = it.handshake
+                    val cert = handshake?.peerCertificate
+                    if (handshake == null || cert == null) {
+                        promise.reject("TLS_PROBE_FAILED", "no peer certificate")
+                        return
+                    }
+                    promise.resolve(tlsInfoMap(handshake.tlsVersion, cert))
+                }
+            }
+        })
+    }
+
+    /**
+     * Performs the HTTP request. When [options][ReadableMap] carries
+     * `pinFingerprint`, the peer certificate must match it (OkHttp
+     * CertificatePinner) or the call fails before any request bytes go out.
+     */
+    override fun request(options: ReadableMap, promise: Promise) {
+        val method = options.getString("method") ?: "GET"
+        val url = options.getString("url")
+        if (url == null) {
+            promise.reject("TLS_REQUEST_FAILED", "request url is missing")
+            return
+        }
+        val timeoutMs = if (options.hasKey("timeoutMs")) options.getDouble("timeoutMs") else 0.0
+        val client = baseClient.newBuilder().apply {
+            if (timeoutMs > 0.0) timeouts(timeoutMs)
+            val pin = if (options.hasKey("pinFingerprint")) options.getString("pinFingerprint") else null
+            if (!pin.isNullOrEmpty()) {
+                // CertificatePinner is client-level: build a per-pin client so
+                // only the pinned dispatch is restricted.
+                val host = java.net.URI(url).host ?: url
+                certificatePinner(
+                    okhttp3.CertificatePinner.Builder()
+                        .add(host, okHttpPin(pin))
+                        .build(),
+                )
+            }
+        }.build()
+
+        val builder = Request.Builder().url(url)
+        options.getArray("headers")?.let { headers ->
+            for (i in 0 until headers.size()) {
+                val header = headers.getMap(i) ?: continue
+                val name = header.getString("name") ?: continue
+                val value = header.getString("value") ?: continue
+                builder.addHeader(name, value)
+            }
+        }
+        val body = if (options.hasKey("body")) options.getString("body") else null
+        builder.method(method, body?.toRequestBody(null))
+        // Note: no Content-Type override — TorrServer endpoints accept the
+        // defaults; callers pass explicit headers when needed.
+
+        client.newCall(builder.build()).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                // Includes CertificatePinner mismatch (SSLPeerUnverifiedException):
+                // the request never left the device, so no credentials leaked.
+                promise.reject("TLS_REQUEST_FAILED", "request failed: ${e.javaClass.simpleName}")
+            }
+
+            override fun onResponse(call: okhttp3.Call, response: Response) {
+                response.use {
+                    val handshake = it.handshake
+                    val cert = handshake?.peerCertificate
+                    val map: WritableMap = Arguments.createMap()
+                    map.putInt("status", it.code)
+                    val headers = Arguments.createArray()
+                    for (name in it.headers.names()) {
+                        val header = Arguments.createMap()
+                        header.putString("name", name)
+                        header.putString("value", it.headers.values(name).joinToString(", "))
+                        headers.pushMap(header)
+                    }
+                    map.putArray("headers", headers)
+                    map.putString("body", it.body?.string() ?: "")
+                    if (handshake != null && cert != null) {
+                        map.putMap("tls", tlsInfoMap(handshake.tlsVersion, cert))
+                    } else {
+                        promise.reject("TLS_REQUEST_FAILED", "no peer certificate")
+                        return
+                    }
+                    promise.resolve(map)
+                }
+            }
+        })
+    }
+
+    private fun OkHttpClient.Builder.timeouts(timeoutMs: Double) {
+        val millis = timeoutMs.toLong().coerceAtLeast(1L)
+        connectTimeout(millis, TimeUnit.MILLISECONDS)
+        readTimeout(millis, TimeUnit.MILLISECONDS)
+        writeTimeout(millis, TimeUnit.MILLISECONDS)
+    }
+
+    companion object {
+        /** Negotiated TLS details map (version, selfSigned, fingerprint). */
+        private fun tlsInfoMap(version: okhttp3.Handshake.TlsVersion, cert: X509Certificate): WritableMap {
+            val map: WritableMap = Arguments.createMap()
+            // OkHttp enum names are like "TLS_1_3"; the JS gate
+            // (tlsVersionAtLeast) expects "TLS 1.3" and fails closed on
+            // anything else (e.g. "SSL_3_0" -> rejected).
+            val rawVersion = version.name
+            val versionString =
+                if (rawVersion.startsWith("TLS_")) "TLS " + rawVersion.substring(4).replace('_', '.')
+                else rawVersion
+            map.putString("version", versionString)
+            map.putBoolean("selfSigned", cert.issuerX500Principal.name == cert.subjectX500Principal.name)
+            map.putString("fingerprint", sha256Fingerprint(cert))
+            return map
+        }
+
+        /** SHA-256 hex (lowercase, colon-separated) of the public key SPKI DER. */
+        private fun sha256Fingerprint(cert: X509Certificate): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
+            return digest.joinToString(":") { "%02x".format(it) }
+        }
+
+        /** Converts the bridge hex fingerprint to OkHttp's `sha256/<base64>` pin. */
+        private fun okHttpPin(hexFingerprint: String): String {
+            val hex = hexFingerprint.replace(":", "").lowercase()
+            val digest = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+            return "sha256/" + Base64.encodeToString(digest, Base64.NO_WRAP)
+        }
+    }
+}
