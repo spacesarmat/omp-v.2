@@ -124,6 +124,8 @@ export class DiscoveryService {
   #cache: TorrServerSource[] = [];
   #started = false;
   #stopped = false;
+  /** Active refresh() count — stop() only runs when the last refresh ends. */
+  #refreshCount = 0;
 
   constructor(
     providers: ReadonlyArray<DiscoveryProvider | null | undefined>,
@@ -205,6 +207,7 @@ export class DiscoveryService {
     }
     this.#stopped = true;
     this.#started = false;
+    this.#refreshCount = 0;
     await Promise.all(
       this.#providers.map(async (provider, index) => {
         if (provider === null || provider === undefined) {
@@ -241,16 +244,26 @@ export class DiscoveryService {
     if (this.#windowMs <= 0) {
       return this.#refreshOnce();
     }
-    const endsAt = this.#now() + this.#windowMs;
+    this.#refreshCount += 1;
     try {
+      const endsAt = this.#now() + this.#windowMs;
       let sources = await this.#refreshOnce();
       while (this.#now() < endsAt) {
         await this.#sleep(Math.max(1, Math.min(this.#pollMs, endsAt - this.#now())));
         sources = await this.#refreshOnce();
       }
+      // CodeRabbit PR #85 Doyx/DmEb: one final drain catches announcements
+      // that arrived while the last probe was in flight so the current search
+      // does not miss nearby servers. Providers stay running — the finally
+      // block stops them only when no refresh is in progress (concurrent
+      // searches must not stop each other's providers).
+      sources = await this.#refreshOnce();
       return sources;
     } finally {
-      await this.stop();
+      this.#refreshCount -= 1;
+      if (this.#refreshCount <= 0 && !this.#stopped) {
+        await this.stop();
+      }
     }
   }
 

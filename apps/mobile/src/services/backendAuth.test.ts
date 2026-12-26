@@ -357,15 +357,74 @@ describe('createBackendAuth', () => {
     await waitFor(() => putReleases.length === 1);
     expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-old');
 
-    // User switches endpoint; a NEW verify completes fully (gen 1).
+    // User switches endpoint; a NEW verify is started while the stale persist
+    // is still held - its put is queued behind the stale task (the serialized
+    // secret-op chain, CodeRabbit PR #85 follow-up).
     await auth.setBaseUrl('https://new.example.com');
-    const fresh = await auth.verifyEmailCode('user@example.com', '222222');
-    expect(fresh.token).toBe('tok-new');
+    const fresh = auth.verifyEmailCode('user@example.com', '222222');
 
-    // Release the stale put: it must throw and must NOT delete the newer
-    // token (the slot no longer holds the stale value).
+    // Release the stale put: it must throw; its cleanup deletes the stale
+    // token (the slot still holds it), and the queued fresh put lands after -
+    // the newer token survives.
     putReleases[0]?.();
     await expect(staleVerify).rejects.toThrow('stale_verification');
+    expect((await fresh).token).toBe('tok-new');
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
+    expect(auth.getSession()).toEqual({ token: 'tok-new' });
+  });
+
+  // CodeRabbit PR #85 follow-up (thread 5058870571): the stale cleanup's
+  // get+delete must be atomic with respect to a newer verify's put - a newer
+  // token persisted mid-cleanup must survive the delete.
+  it('stale cleanup cannot delete a token persisted while its get+delete run', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const realPut = secrets.put.bind(secrets);
+    let putCount = 0;
+    // Array-of-resolvers: TS control-flow keeps closure-assigned holders
+    // narrowed to null; indexed access stays honestly optional.
+    const putReleases: Array<() => void> = [];
+    secrets.put = async (ref: string, secret: string) => {
+      await realPut(ref, secret);
+      putCount += 1;
+      if (putCount === 1) {
+        // Hold the FIRST (stale) persist open until the test releases it.
+        await new Promise<void>((resolve) => {
+          putReleases.push(resolve);
+        });
+      }
+    };
+    const realDelete = secrets.delete.bind(secrets);
+    const deleteReleases: Array<() => void> = [];
+    secrets.delete = async (ref: string) => {
+      // Hold the FIRST (stale cleanup) delete open until the test releases it.
+      await new Promise<void>((resolve) => {
+        deleteReleases.push(resolve);
+      });
+      await realDelete(ref);
+    };
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-old' }),
+      jsonResponse(200, { token: 'tok-new' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+    const staleVerify = auth.verifyEmailCode('user@example.com', '111111');
+    await waitFor(() => putReleases.length === 1);
+    await auth.setBaseUrl('https://new.example.com');
+    putReleases[0]?.();
+    // The stale cleanup reaches its held delete; the slot still holds the
+    // stale token (the fresh put is queued behind the stale task).
+    await waitFor(() => deleteReleases.length === 1);
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-old');
+
+    // Start the NEW verify while the cleanup's delete is held: without
+    // serialization its put would land here and the delete would clobber it.
+    const fresh = auth.verifyEmailCode('user@example.com', '222222');
+    deleteReleases[0]?.();
+
+    await expect(staleVerify).rejects.toThrow('stale_verification');
+    expect((await fresh).token).toBe('tok-new');
     expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
     expect(auth.getSession()).toEqual({ token: 'tok-new' });
   });

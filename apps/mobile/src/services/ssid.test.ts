@@ -10,7 +10,15 @@ describe('normalizeSsid', () => {
     // before the bridge; a JS-side strip would double-strip and corrupt
     // legitimate SSIDs, so the mirror must not touch quotes at all.
     expect(normalizeSsid('"HomeNet"')).toBe('"HomeNet"');
-    expect(normalizeSsid('  "Guest"  ')).toBe('"Guest"');
+    expect(normalizeSsid('  "Guest"  ')).toBe('  "Guest"  ');
+  });
+
+  it('keeps boundary whitespace distinct - binding keys stay faithful (PR #85 follow-up)', () => {
+    // CodeRabbit thread 5058870544: " Home " and "Home" are different
+    // networks; trimming collapsed them into one binding key.
+    expect(normalizeSsid(' Home ')).toBe(' Home ');
+    expect(normalizeSsid('Home')).toBe('Home');
+    expect(normalizeSsid(' Home ')).not.toBe(normalizeSsid('Home'));
   });
 
   it('maps the Android unknown-SSID sentinel and blanks to null', () => {

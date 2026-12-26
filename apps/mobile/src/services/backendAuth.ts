@@ -190,8 +190,37 @@ function isValidBaseUrl(value: string): boolean {
   if (!BACKEND_URL_RE.test(value)) return false;
   const host = extractHost(value);
   if (host === undefined) return false;
+  // CodeRabbit PR #85 Doyp: reject malformed ports (:notaport, :70000) so a
+  // port typo cannot silently replace a working configuration.
+  const port = extractPort(value);
+  if (port !== undefined && (port < 1 || port > 65535)) return false;
   if (value.indexOf('https://') === 0) return true;
   return isLoopbackHost(host) || isPrivateLanHost(host);
+}
+
+/** Port from an absolute URL, or undefined when absent or non-numeric. */
+function extractPort(value: string): number | undefined {
+  const schemeSep = value.indexOf('://');
+  if (schemeSep < 0) return undefined;
+  const rest = value.slice(schemeSep + 3);
+  let authorityEnd = rest.length;
+  const slash = rest.indexOf('/');
+  if (slash !== -1 && slash < authorityEnd) authorityEnd = slash;
+  const authority = rest.slice(0, authorityEnd);
+  if (authority.startsWith('[')) {
+    const bracketEnd = authority.indexOf(']');
+    if (bracketEnd === -1) return undefined;
+    const after = authority.slice(bracketEnd + 1);
+    if (after.startsWith(':')) {
+      const n = Number(after.slice(1));
+      return Number.isFinite(n) ? n : undefined;
+    }
+    return undefined;
+  }
+  const colon = authority.lastIndexOf(':');
+  if (colon === -1) return undefined;
+  const n = Number(authority.slice(colon + 1));
+  return Number.isFinite(n) ? n : undefined;
 }
 
 export function createBackendAuth(
@@ -204,6 +233,19 @@ export function createBackendAuth(
   // it, so a verifyEmailCode started against an older URL can never persist a
   // token issued by that (old) URL after the user switched endpoints.
   let baseUrlGeneration = 0;
+  // CodeRabbit PR #85 follow-up (thread 5058870571): serialize every mutation
+  // of the session secret slot (verify persists, stale cleanup get+delete,
+  // logout deletes) so a stale cleanup can never interleave its get+delete
+  // with a newer verify's put and delete the newer token.
+  let secretOps: Promise<unknown> = Promise.resolve();
+  function runSecretOp<T>(op: () => Promise<T>): Promise<T> {
+    const run = secretOps.then(op, op);
+    secretOps = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   function getBaseUrl(): string | null {
     let raw: string | null;
@@ -213,7 +255,10 @@ export function createBackendAuth(
       void error;
       return null;
     }
-    return raw !== null && raw !== '' ? raw : null;
+    if (raw === null || raw === '') return null;
+    // CodeRabbit PR #85 Doym: a URL saved before the write-time restriction
+    // (e.g. a public http://) must not bypass current policy when restored.
+    return isValidBaseUrl(raw) ? raw : null;
   }
 
   async function post(
@@ -258,10 +303,12 @@ export function createBackendAuth(
         throw new Error('invalid_url');
       }
       const normalized = trimmed.replace(/\/+$/, '');
+      const previous = getBaseUrl();
       storage.setItem(BACKEND_BASE_URL_KEY, normalized);
-      // Invalidate in-flight verifications: their token belongs to the OLD
-      // endpoint and must not land in the shared session slot.
-      baseUrlGeneration += 1;
+      // CodeRabbit PR #85 EX38/EfXw: advance the generation only when the
+      // saved address actually changed. Saving the same address during a
+      // pending verification must not fail it with stale_verification.
+      if (previous !== normalized) baseUrlGeneration += 1;
     },
 
     async requestEmailCode(email: string): Promise<void> {
@@ -321,28 +368,46 @@ export function createBackendAuth(
         rawAccountId === undefined
           ? { token: parsed.token }
           : { token: parsed.token, accountId: rawAccountId };
-      // Token goes ONLY into the SecretStore (ADR-023 §4) + memory.
+      // Token goes ONLY into the SecretStore (ADR-023 §4) + memory. The whole
+      // persist + stale-cleanup section runs on the serialized secret-op chain
+      // (CodeRabbit PR #85 follow-up): a newer verify's put can never land
+      // between this cleanup's get and delete.
       if (generation !== baseUrlGeneration) throw stale();
-      await secrets.put(SESSION_SECRET_REF, session.token);
-      if (generation !== baseUrlGeneration) {
-        // The URL changed while the token was persisting: drop it ONLY if it
-        // is still ours (a newer verify may have replaced the slot), then
-        // fail closed - the old endpoint's token must not become the session.
-        try {
-          const current = await secrets.get(SESSION_SECRET_REF);
-          if (current === session.token) {
-            await secrets.delete(SESSION_SECRET_REF);
+      return runSecretOp(async () => {
+        await secrets.put(SESSION_SECRET_REF, session.token);
+        if (generation !== baseUrlGeneration) {
+          // The URL changed while the token was persisting: drop it ONLY if it
+          // is still ours (a newer verify may have replaced the slot), then
+          // fail closed - the old endpoint's token must not become the session.
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              const current = await secrets.get(SESSION_SECRET_REF);
+              if (current === session.token) {
+                await secrets.delete(SESSION_SECRET_REF);
+              }
+              break;
+            } catch (error) {
+              void error;
+              // Best-effort cleanup with one retry; the stale throw below is
+              // the authoritative outcome either way. A persistent storage
+              // failure can leave the stale token until the next successful
+              // write/delete of the slot.
+              if (attempt >= 1) break;
+            }
           }
-        } catch {
-          // best-effort cleanup; the throw below is the authoritative outcome
+          throw stale();
         }
-        throw stale();
-      }
-      memorySession = session;
-      return session;
+        memorySession = session;
+        return session;
+      });
     },
 
     async init(): Promise<void> {
+      // CodeRabbit PR #85 Doyu: capture the base URL in effect when
+      // restoration began; if setBaseUrl() changes it before the SecretStore
+      // read resolves, this backend's token must not become the session for a
+      // different URL.
+      const baseUrl = getBaseUrl();
       let raw: string | undefined;
       try {
         raw = await secrets.get(SESSION_SECRET_REF);
@@ -350,6 +415,7 @@ export function createBackendAuth(
         void error;
         raw = undefined;
       }
+      if (baseUrl !== null && baseUrl !== getBaseUrl()) return;
       memorySession = raw !== undefined && raw !== '' ? { token: raw } : null;
     },
 
@@ -359,7 +425,11 @@ export function createBackendAuth(
 
     async logout(): Promise<void> {
       memorySession = null;
-      await secrets.delete(SESSION_SECRET_REF);
+      // Serialized with verify persists/cleanups (CodeRabbit PR #85
+      // follow-up): a delete can never interleave with a newer put.
+      await runSecretOp(async () => {
+        await secrets.delete(SESSION_SECRET_REF);
+      });
     },
   };
 }

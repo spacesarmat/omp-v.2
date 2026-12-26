@@ -146,7 +146,6 @@ async function applyBasicCredentials(
       'credentials may only be stored for https sources or loopback http',
     );
   }
-  const oldRef = record.secretRef;
   // Fresh ref per credential change (module store parity): removing the old
   // secret must never target the same key as the new one.
   const ref =
@@ -175,6 +174,12 @@ async function applyBasicCredentials(
     return;
   }
   freshRecord.basicUser = user;
+  // CodeRabbit PR #85 follow-up (thread 5058870574): read the outgoing ref
+  // from the FRESH record (after the put await) - the delete must target the
+  // ref the record actually held at update time, so a concurrent writer that
+  // changed the reference mid-save cannot leave its newer secret orphaned by
+  // a stale pre-await snapshot.
+  const oldRef = freshRecord.secretRef;
   freshRecord.secretRef = ref;
   fresh[freshIndex] = freshRecord;
   const wrote = writeSources(storage, fresh);

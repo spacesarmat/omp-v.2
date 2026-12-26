@@ -441,6 +441,10 @@ export function TorrServerScreen({
     })();
     return () => {
       cancelled = true;
+      // CodeRabbit PR #85 EfXy/EX3-: discard queued refreshes on unmount so
+      // a remounted screen does not restart network browsing for a screen
+      // that is gone.
+      refreshQueued.current = false;
     };
   }, [discovery, loadAll]);
 

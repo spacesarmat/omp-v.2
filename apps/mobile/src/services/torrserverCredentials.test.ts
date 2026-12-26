@@ -305,6 +305,54 @@ describe('task 16 carries: write-failure handling and serialization', () => {
     });
   });
 
+  // CodeRabbit PR #85 follow-up (thread 5058870574): a concurrent writer that
+  // changes the reference during the put await must not leave its newer secret
+  // orphaned - the outgoing ref is read from the FRESH record at update time.
+  it('reads the outgoing secret ref at update time, not before the put await (PR #85 follow-up)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    secrets.dump().set('torrserver-source/src-1/password/old', 'old-password');
+    seedSource(storage, 'src-1', 'https://192.168.1.50:5665', {
+      basicUser: 'old-user',
+      secretRef: 'torrserver-source/src-1/password/old',
+    });
+
+    // Hold the credential persist open until the test releases it.
+    // Array-of-resolvers: TS control-flow keeps closure-assigned holders
+    // narrowed to null; indexed access stays honestly optional.
+    const putReleases: Array<() => void> = [];
+    const realPut = secrets.put.bind(secrets);
+    secrets.put = (ref: string, secret: string) => {
+      realPut(ref, secret);
+      return new Promise<void>((resolve) => {
+        putReleases.push(resolve);
+      });
+    };
+
+    const save = saveBasicCredentials(secrets, storage, 'src-1', 'admin', PASSWORD);
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    expect(putReleases.length).toBe(1);
+
+    // A concurrent writer (outside this module's chain) swaps the record's
+    // reference mid-await and stores its own secret.
+    const concurrentRef = 'torrserver-source/src-1/password/concurrent';
+    secrets.dump().set(concurrentRef, 'concurrent-password');
+    seedSource(storage, 'src-1', 'https://192.168.1.50:5665', {
+      basicUser: 'conc-user',
+      secretRef: concurrentRef,
+    });
+
+    putReleases[0]?.();
+    await save;
+
+    // The record points at this save's fresh ref; the ref the record held at
+    // update time (the concurrent one) is cleaned up instead of orphaned.
+    const rec = findSource(storage, 'src-1');
+    expect(rec?.basicUser).toBe('admin');
+    expect(rec?.secretRef).not.toBe('torrserver-source/src-1/password/old');
+    expect(secrets.dump().has(concurrentRef)).toBe(false);
+  });
+
   // CodeRabbit PR #85: the secrets.put await gap must not resurrect a source
   // removed mid-save (a cross-module write landing between read and write).
   it('a source removed mid-save is not resurrected and the fresh secret is dropped (PR #85)', async () => {

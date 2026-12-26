@@ -273,15 +273,24 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
         private const val MAX_BODY_BYTES = 2L * 1024 * 1024
 
         /**
-         * Reads the response body with a hard cap: reads cap+1 bytes and
-         * returns null when the extra byte proves the body exceeds the cap.
-         * okio.Buffer is bundled with OkHttp 4.9.2 (zero new dependencies).
+         * Reads the response body with a hard cap: accumulates reads until EOF
+         * or until the accumulated size exceeds MAX_BODY_BYTES, then returns
+         * null when the cap is exceeded. okio.Buffer is bundled with OkHttp
+         * 4.9.2 (zero new dependencies). CodeRabbit PR #85 Doyj: a single
+         * `source().read()` can return fewer bytes than requested without
+         * reaching EOF, so we loop until the source is exhausted.
          */
         private fun readBodyCapped(body: ResponseBody?): String? {
             if (body === null) return ""
             val buffer = okio.Buffer()
-            val read = body.source().read(buffer, MAX_BODY_BYTES + 1)
-            if (read > MAX_BODY_BYTES) return null
+            var total = 0L
+            val limit = MAX_BODY_BYTES + 1
+            while (total < limit) {
+                val read = body.source().read(buffer, limit - total)
+                if (read <= 0) break // -1 = EOF; 0 = no data available
+                total += read
+            }
+            if (total > MAX_BODY_BYTES) return null
             return buffer.readString(Charsets.UTF_8)
         }
 
