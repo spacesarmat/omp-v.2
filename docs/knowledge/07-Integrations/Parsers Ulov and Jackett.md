@@ -62,7 +62,7 @@ compose/сети/env/bootstrap — [[06-Backend/Deployment Stack|Deployment Stac
 |---|---|
 | `/v1/billing/admin/` (+ `= /v1/billing/admin`) | **403** — admin не проксируется (internal-сеть only) |
 | `/v1/billing/` | → `omp-billing:8091`, **префикс сохранён** (биллинг роутит под `/v1/billing/*` сам) |
-| `/v1/parsers/ulov/{health, api/v1.0/torrents, torznab/api, api/v2.0/indexers/<t>/results/torznab/api}` | → `ulov:9117/...`, **префикс stripped** (regex-rewrite); инъекции apikey нет — Ulov открыт (`apikey: ""`) |
+| `/v1/parsers/ulov/{health, api/v1.0/torrents, torznab/api, api/v2.0/indexers/<t>/results[/torznab/api]}` | → `ulov:9117/...`, **префикс stripped** (regex-rewrite); инъекции apikey нет — Ulov открыт (`apikey: ""`) |
 | `/v1/parsers/ulov/*` (прочее: /settings, /admin/*, /dev/*, /cron/*, /jsondb/*) | **403** |
 | `/v1/parsers/jackett/{health, all, torznab, api/v2.0/indexers/<id>/results[/torznab/api]}` | → `jackett:9117/...`, **префикс stripped + инъекция `?apikey=`** |
 | `/v1/parsers/jackett/*` (прочее: /UI, server config, management) | **403** |

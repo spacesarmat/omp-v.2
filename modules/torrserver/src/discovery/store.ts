@@ -339,7 +339,9 @@ export class TorrServerSourceStore {
    *   `discovery: 'manual'` — discovery TTL pruning never deletes an
    *   explicitly configured source, even if the new address is reachable but
    *   not announced (probes report reachability without refreshing
-   *   `lastSeenAt`);
+   *   `lastSeenAt`) — and recomputes the derived `kind` (loopback -> 'local',
+   *   otherwise 'lan', same derivation as `addManual`; an explicit 'cloud'
+   *   kind is preserved);
    * - an ORIGIN change (scheme/host/port) clears stored credentials and the
    *   TLS fingerprint from the record — credentials are scoped to the source
    *   origin, so they must never follow a source to a new host (re-enter them
@@ -402,6 +404,13 @@ export class TorrServerSourceStore {
       // TTL pruning without future announcements (PR #86 threads 6/19).
       if (oldKey !== newKey) {
         record.discovery = 'manual';
+        // Recompute the DERIVED local/LAN classification for the new address
+        // (same derivation as addManual): an edit crossing the loopback
+        // boundary must not keep the old kind (CodeRabbit PR #86). An
+        // explicit cloud kind is preserved.
+        if (record.kind !== 'cloud') {
+          record.kind = isLoopbackHost(edit.url.hostname) ? 'local' : 'lan';
+        }
       }
       // Origin change: credentials/fingerprint belong to the OLD origin —
       // drop them so requests can never carry old-origin secrets to the new
