@@ -119,6 +119,81 @@ function mapErrorResponse(
   return new AuthError('auth error: ' + code, code, opts);
 }
 
+// --- backend base-URL validation (Greptile PR #85 F16) -----------------------
+// Self-contained mirror of apps/client/src/config/backendConfig.ts
+// isValidBaseUrl (mobile is deliberately self-contained - no cross-app
+// imports; same pattern as StorageLike above). Rules: max 2048 chars; no
+// '?', '#' (would swallow the appended /v1/... path), no '@'/'\\' (userinfo
+// authority confusion - WHATWG resolves the REAL host after the LAST '@', so
+// a private-looking userinfo prefix would validate as "private" yet send the
+// Bearer session to a public host in cleartext); http(s) only; https:// on any
+// host; plaintext http only on loopback or RFC1918 private LAN (ADR-032
+// parity: the self-hosted backend runs on the user's home network).
+
+const BACKEND_URL_VALUE_MAX_LEN = 2048;
+const BACKEND_URL_RE = /^https?:\/\/[^\s]+$/;
+const LOOPBACK_HOSTS: string[] = ['localhost', '127.0.0.1', '::1', '[::1]'];
+
+/** Strict dotted-quad IPv4 (no leading zeros); RFC1918 ranges only. */
+function isPrivateLanHost(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const octets: number[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part === undefined || part.length === 0 || part.length > 3) return false;
+    for (let c = 0; c < part.length; c += 1) {
+      const ch = part.charAt(c);
+      if (ch < '0' || ch > '9') return false;
+    }
+    if (part.length > 1 && part.charAt(0) === '0') return false;
+    const value = Number(part);
+    if (value > 255) return false;
+    octets.push(value);
+  }
+  const a = octets[0];
+  const b = octets[1];
+  if (a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  return a === 172 && b !== undefined && b >= 16 && b <= 31;
+}
+
+/** Authority host of an absolute URL (bracketed IPv6 kept as-is). */
+function extractHost(value: string): string | undefined {
+  const schemeSep = value.indexOf('://');
+  if (schemeSep < 0) return undefined;
+  const rest = value.slice(schemeSep + 3);
+  let end = rest.length;
+  if (rest.startsWith('[')) {
+    const bracketEnd = rest.indexOf(']');
+    if (bracketEnd !== -1) end = bracketEnd + 1;
+  } else {
+    const colon = rest.indexOf(':');
+    if (colon !== -1 && colon < end) end = colon;
+  }
+  const slash = rest.indexOf('/');
+  if (slash !== -1 && slash < end) end = slash;
+  const host = rest.slice(0, end);
+  return host === '' ? undefined : host;
+}
+
+function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTS.indexOf(host) !== -1;
+}
+
+function isValidBaseUrl(value: string): boolean {
+  if (typeof value !== 'string' || value.length > BACKEND_URL_VALUE_MAX_LEN) {
+    return false;
+  }
+  if (value.indexOf('?') !== -1 || value.indexOf('#') !== -1) return false;
+  if (value.indexOf('@') !== -1 || value.indexOf('\\') !== -1) return false;
+  if (!BACKEND_URL_RE.test(value)) return false;
+  const host = extractHost(value);
+  if (host === undefined) return false;
+  if (value.indexOf('https://') === 0) return true;
+  return isLoopbackHost(host) || isPrivateLanHost(host);
+}
+
 export function createBackendAuth(
   storage: StorageLike,
   secrets: SecretStore,
@@ -171,16 +246,11 @@ export function createBackendAuth(
 
     async setBaseUrl(url: string): Promise<void> {
       const trimmed = url.trim();
-      let parsed: URL;
-      try {
-        parsed = new URL(trimmed);
-      } catch (error) {
-        void error;
-        throw new Error('invalid_url');
-      }
-      // The baseUrl is only ever used for HTTP(S) requests; other schemes
-      // are rejected as invalid.
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      // Greptile PR #85 F16: strict validation before persisting - the old
+      // `new URL()` check accepted userinfo (@evil.com), query/fragment
+      // suffixes, oversized values and cleartext http to ANY host (the Bearer
+      // session would travel in the clear to a public target).
+      if (!isValidBaseUrl(trimmed)) {
         throw new Error('invalid_url');
       }
       const normalized = trimmed.replace(/\/+$/, '');

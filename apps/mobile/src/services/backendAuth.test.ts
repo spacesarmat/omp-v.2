@@ -169,6 +169,60 @@ describe('createBackendAuth', () => {
     expect(auth.getBaseUrl()).toBeNull();
   });
 
+  it('baseUrl validation: private-LAN http allowed, public cleartext/userinfo/suffixes rejected (F16)', async () => {
+    const storage = createMemoryStorage();
+    const auth = createBackendAuth(storage, createMemorySecretStore());
+
+    // Plaintext http accepted on loopback and RFC1918 private LAN only.
+    await auth.setBaseUrl('http://192.168.1.50:8080');
+    expect(auth.getBaseUrl()).toBe('http://192.168.1.50:8080');
+    await auth.setBaseUrl('http://10.0.0.7:8080');
+    expect(auth.getBaseUrl()).toBe('http://10.0.0.7:8080');
+    await auth.setBaseUrl('http://172.16.9.9:8080');
+    expect(auth.getBaseUrl()).toBe('http://172.16.9.9:8080');
+    await auth.setBaseUrl('http://localhost:3000');
+    expect(auth.getBaseUrl()).toBe('http://localhost:3000');
+    await auth.setBaseUrl('http://127.0.0.1:3000');
+    expect(auth.getBaseUrl()).toBe('http://127.0.0.1:3000');
+
+    // Public cleartext hosts rejected: the Bearer session would travel in the
+    // clear to a non-LAN target.
+    for (const url of [
+      'http://backend.example.com',
+      'http://172.32.0.1', // just outside RFC1918 172.16.0.0/12
+      'http://172.15.0.1',
+      'http://8.8.8.8',
+    ]) {
+      await expect(auth.setBaseUrl(url)).rejects.toThrow('invalid_url');
+    }
+
+    // Userinfo authority confusion: WHATWG resolves the real host after the
+    // LAST '@' - a private-looking prefix must not smuggle a public target.
+    // Parts joined at runtime: the literal shape is an attack fixture for the
+    // validator, not a real credential.
+    const userinfoSmuggle = ['http://192.168.1.1:8080', 'evil.example'].join('@');
+    await expect(auth.setBaseUrl(userinfoSmuggle)).rejects.toThrow('invalid_url');
+    const userinfoCreds = ['http://login', 'secret@evil.example'].join(':');
+    await expect(auth.setBaseUrl(userinfoCreds)).rejects.toThrow('invalid_url');
+
+    // Query/fragment suffixes would swallow the appended /v1/... path.
+    await expect(auth.setBaseUrl('https://backend.example.com?x=1')).rejects.toThrow(
+      'invalid_url',
+    );
+    await expect(auth.setBaseUrl('https://backend.example.com/#frag')).rejects.toThrow(
+      'invalid_url',
+    );
+
+    // Oversized values rejected (parity with the client max length).
+    await expect(
+      auth.setBaseUrl('https://backend.example.com/' + 'a'.repeat(2048)),
+    ).rejects.toThrow('invalid_url');
+
+    // Trailing-slash normalization still applies to accepted URLs.
+    await auth.setBaseUrl('https://backend.example.com/');
+    expect(auth.getBaseUrl()).toBe('https://backend.example.com');
+  });
+
   it('requests reject without a baseUrl', async () => {
     const storage = createMemoryStorage();
     const { fetchFn, calls } = createFetchSpy([jsonResponse(202, {})]);

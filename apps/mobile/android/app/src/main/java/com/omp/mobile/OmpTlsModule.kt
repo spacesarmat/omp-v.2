@@ -10,6 +10,7 @@ import com.omp.mobile.generated.NativeOmpTlsSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
@@ -151,7 +152,17 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
             if (!pin.isNullOrEmpty()) {
                 // CertificatePinner is client-level: build a per-pin client so
                 // only the pinned dispatch is restricted.
-                val host = java.net.URI(url).host ?: url
+                // Greptile PR #85 F17: CertificatePinner matches OkHttp's own
+                // host string - java.net.URI.getHost() returns the BRACKETED
+                // form for IPv6 literals ("[::1]"), which never matches, so
+                // pinning was silently skipped. HttpUrl.host (reached through
+                // OkHttp's own parser; HttpUrl.parse is ERROR-deprecated in
+                // the bundled OkHttp 4.9.2 and its toHttpUrlOrNull replacement
+                // only exists in later OkHttp) is the unbracketed form OkHttp
+                // pins against. Unparseable URL -> fall back to the raw string.
+                val host =
+                    runCatching { Request.Builder().url(url).build().url.host }.getOrNull()
+                        ?: url
                 certificatePinner(
                     okhttp3.CertificatePinner.Builder()
                         .add(host, okHttpPin(pin))
@@ -195,7 +206,15 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
                         headers.pushMap(header)
                     }
                     map.putArray("headers", headers)
-                    map.putString("body", it.body?.string() ?: "")
+                    // Greptile PR #85 F15: ~2 MiB body cap - read cap+1 bytes
+                    // and refuse when the extra byte proves the body is larger
+                    // (a hostile/broken peer must not OOM the bridge).
+                    val bodyText = readBodyCapped(it.body)
+                    if (bodyText === null) {
+                        promise.reject("TLS_REQUEST_FAILED", "response body too large")
+                        return
+                    }
+                    map.putString("body", bodyText)
                     if (handshake != null && cert != null) {
                         map.putMap("tls", tlsInfoMap(handshake.tlsVersion, cert))
                     } else {
@@ -217,6 +236,22 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
     }
 
     companion object {
+        /** Greptile PR #85 F15: ~2 MiB native response body cap (parity JS). */
+        private const val MAX_BODY_BYTES = 2L * 1024 * 1024
+
+        /**
+         * Reads the response body with a hard cap: reads cap+1 bytes and
+         * returns null when the extra byte proves the body exceeds the cap.
+         * okio.Buffer is bundled with OkHttp 4.9.2 (zero new dependencies).
+         */
+        private fun readBodyCapped(body: ResponseBody?): String? {
+            if (body === null) return ""
+            val buffer = okio.Buffer()
+            val read = body.source().read(buffer, MAX_BODY_BYTES + 1)
+            if (read > MAX_BODY_BYTES) return null
+            return buffer.readString(Charsets.UTF_8)
+        }
+
         /** Negotiated TLS details map (version, selfSigned, fingerprint). */
         private fun tlsInfoMap(version: okhttp3.TlsVersion, cert: X509Certificate): WritableMap {
             val map: WritableMap = Arguments.createMap()

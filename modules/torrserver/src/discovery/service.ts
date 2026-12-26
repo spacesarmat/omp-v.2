@@ -61,6 +61,19 @@ export interface DiscoveryServiceOptions {
   loopbackPorts?: readonly number[];
   /** Max parallel probes; default 8. */
   probeConcurrency?: number;
+  /**
+   * Announcement window in ms (Greptile PR #85 F3/F13): when > 0, refresh()
+   * restarts the providers, polls the announcement buffer every
+   * `announcementPollMs` until the window elapses, and stops the providers
+   * when the window ends (bounded search, ADR-018). Default 0 keeps the
+   * legacy immediate-drain behaviour for TV/web (refresh() never touches the
+   * provider lifecycle in that mode).
+   */
+  announcementWindowMs?: number;
+  /** Poll interval inside the announcement window; default 250 ms. */
+  announcementPollMs?: number;
+  /** Sleep helper; injectable for deterministic tests (default setTimeout). */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 type ProviderState = 'idle' | 'started' | 'failed';
@@ -102,6 +115,9 @@ export class DiscoveryService {
   readonly #includeLoopback: boolean;
   readonly #loopbackPorts: readonly number[];
   readonly #probeConcurrency: number;
+  readonly #windowMs: number;
+  readonly #pollMs: number;
+  readonly #sleep: (ms: number) => Promise<void>;
   readonly #states: ProviderState[];
   /** Pending announcements, keyed by address; drained on every refresh(). */
   readonly #buffer = new Map<string, DiscoveredInstance>();
@@ -141,6 +157,11 @@ export class DiscoveryService {
           )
         : DEFAULT_LOOPBACK_PROBE_PORTS;
     this.#probeConcurrency = opts.probeConcurrency ?? DEFAULT_PROBE_CONCURRENCY;
+    this.#windowMs = opts.announcementWindowMs ?? 0;
+    this.#pollMs = opts.announcementPollMs ?? 250;
+    this.#sleep =
+      opts.sleep ??
+      ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.#states = providers.map(() => 'idle');
   }
 
@@ -205,8 +226,36 @@ export class DiscoveryService {
   /**
    * Drains announcements, probes candidates, updates the store and returns
    * the sorted source list (loopback -> mDNS -> manual order; see sortSources).
+   *
+   * With `announcementWindowMs > 0` this is a bounded search (Greptile PR #85
+   * F3/F13, ADR-018): poll the announcement buffer every
+   * `announcementPollMs` until the window elapses (late mDNS/NsdManager
+   * announcements are picked up by later polls) and always stop the providers
+   * when the window ends - discovery never keeps browsing afterwards. The
+   * caller starts the providers before a windowed refresh (the mobile
+   * wrapper restarts them on every manual refresh). Default mode (window 0)
+   * is the legacy immediate drain and never touches the provider lifecycle,
+   * so TV/web behaviour is unchanged.
    */
   async refresh(): Promise<TorrServerSource[]> {
+    if (this.#windowMs <= 0) {
+      return this.#refreshOnce();
+    }
+    const endsAt = this.#now() + this.#windowMs;
+    try {
+      let sources = await this.#refreshOnce();
+      while (this.#now() < endsAt) {
+        await this.#sleep(Math.max(1, Math.min(this.#pollMs, endsAt - this.#now())));
+        sources = await this.#refreshOnce();
+      }
+      return sources;
+    } finally {
+      await this.stop();
+    }
+  }
+
+  /** One drain/probe/store-update cycle (the former refresh() body). */
+  async #refreshOnce(): Promise<TorrServerSource[]> {
     const candidates: DiscoveredInstance[] = [];
     if (this.#includeLoopback) {
       for (const port of this.#loopbackPorts) {

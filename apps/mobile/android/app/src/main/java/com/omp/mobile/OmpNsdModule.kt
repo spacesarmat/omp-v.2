@@ -138,21 +138,33 @@ class OmpNsdModule(reactContext: ReactApplicationContext) : NativeOmpNsdSpec(rea
         private const val SERVICE_TYPE = "_torrserver._tcp"
 
         /**
-         * Decodes DNS-SD TXT records (UTF-8) into a key -> value map. Mirrors
-         * backend/internal/mdnsbridge parseEntry: split on the first `=`,
-         * lower-case + trim the key. Records without `=` or with an empty
-         * value are dropped (the backend relies on JSON omitempty for that;
-         * dropping here keeps the JS `https := httpsPort announced` mapping
-         * exact for empty `https=` records).
+         * Decodes DNS-SD TXT records (UTF-8) into a key -> value map.
+         * Greptile PR #85 F10: NsdManager delivers TXT records as key -> value
+         * pairs (rawKey = the TXT key, rawValue = its bytes), so the key comes
+         * from rawKey; the old value-only parse required an embedded '=' and
+         * dropped every normal record (e.g. "version" -> "2.60"). Defensive
+         * fallback for a blank rawKey: parse the key from an embedded '='
+         * record. Keys are trimmed + lower-cased; empty values are dropped
+         * (mirrors backend/internal/mdnsbridge parseEntry + JSON omitempty;
+         * keeps the JS `https := httpsPort announced` mapping exact for empty
+         * `https=` records).
          */
         internal fun parseTxt(attributes: Map<String, ByteArray>?): Map<String, String> {
             val out = mutableMapOf<String, String>()
             for ((rawKey, rawValue) in attributes ?: emptyMap()) {
-                val record = String(rawValue, StandardCharsets.UTF_8)
-                val cut = record.indexOf('=')
-                if (cut < 0) continue
-                val key = record.substring(0, cut).trim().lowercase()
-                val value = record.substring(cut + 1)
+                val keySource = rawKey.trim()
+                val key: String
+                val value: String
+                if (keySource.isNotEmpty()) {
+                    key = keySource.lowercase()
+                    value = String(rawValue, StandardCharsets.UTF_8)
+                } else {
+                    val record = String(rawValue, StandardCharsets.UTF_8)
+                    val cut = record.indexOf('=')
+                    if (cut < 0) continue
+                    key = record.substring(0, cut).trim().lowercase()
+                    value = record.substring(cut + 1)
+                }
                 if (value.isEmpty()) continue
                 out[key] = value
             }

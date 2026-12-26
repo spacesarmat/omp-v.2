@@ -16,6 +16,7 @@
 import {
   MemoryFingerprintTrustStore,
   TorrServerApiClient,
+  TorrServerAuthError,
   type BasicCredentials,
   type FingerprintTrustStore,
   type HttpTransport,
@@ -46,7 +47,9 @@ export interface TrustFlowInput {
 
 export type TrustFlowOutcome =
   | { status: 'connected'; version: string }
-  | { status: 'failed'; message: string };
+  | { status: 'failed'; message: string }
+  /** 401: credentials missing/wrong/revoked - the UI opens the auth modal. */
+  | { status: 'auth_failed' };
 
 async function pingSource(
   input: TrustFlowInput,
@@ -78,6 +81,12 @@ async function pingSource(
     const status = await client.ping();
     return { status: 'connected', version: status.version };
   } catch (error) {
+    // Greptile PR #85 F8: a 401 is an auth problem, not a generic failure -
+    // the client throws TorrServerAuthError (code AUTH_FAILED); the UI maps
+    // it to the credentials modal instead of a dead-end error banner.
+    if (error instanceof TorrServerAuthError) {
+      return { status: 'auth_failed' };
+    }
     // Fixed-shape message for the UI; upstream details are never echoed to
     // the screen beyond the error class message (no request data inside).
     return {

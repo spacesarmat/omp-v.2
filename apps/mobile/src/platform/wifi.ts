@@ -20,11 +20,14 @@
 // change event), permission flow owned by this wrapper, no new dependency.
 //
 // Permission flow (owner ruling Q6=b, brief step 1): Android full SSID via
-// WifiManager - NEARBY_WIFI_DEVICES runtime permission on API 33+; below 33
-// connectionInfo.ssid requires ACCESS_FINE_LOCATION (declared with
-// maxSdkVersion=32 in the manifest). Denial, non-Android, or a native
-// failure degrades to `ssid === null` (bindings off, manual selection still
-// works - plan acceptance).
+// WifiManager. API < 33: ACCESS_FINE_LOCATION (connectionInfo.ssid is
+// location-sensitive). API 33+ (Greptile PR #85 F11): NEARBY_WIFI_DEVICES +
+// ACCESS_FINE_LOCATION - the official flowchart says neverForLocation
+// NEARBY suffices on 13+, but Samsung OEM builds (device-confirmed: Galaxy
+// S21, Android 13+) still withhold the SSID without location, so both are
+// requested sequentially (fail-closed if either is denied). Denial,
+// non-Android, or a native failure degrades to `ssid === null` (bindings off,
+// manual selection still works - plan acceptance).
 
 import { PermissionsAndroid, Platform } from 'react-native';
 import type { EventSubscription } from 'react-native';
@@ -32,14 +35,35 @@ import { normalizeSsid } from '../services/ssid';
 import NativeOmpWifi from './torrent-engine/NativeOmpWifi';
 
 const PERMISSION_TITLE = 'Show your network name';
+// Honest wording (Greptile PR #85 F11): on Android 13+ the flow also asks
+// for location, so the old "No location data is used or collected" claim is
+// no longer accurate.
 const PERMISSION_MESSAGE =
-  'OMP reads the name of the WiFi network you are connected to, so it can reopen your TorrServer source when you switch networks. No location data is used or collected.';
+  'OMP reads the name of the WiFi network you are connected to, so it can reopen your TorrServer source when you switch networks. On Android 13+ it may also ask for location permission: some manufacturers (e.g. Samsung) withhold the network name without it. OMP does not use or store location data.';
+
+/** One runtime request: pre-checked, explained, granted -> true. */
+// Permission literal union derived from the installed RN typings (RN 0.89
+// types_generated PermissionsAndroid.request) - no import guessing.
+type AndroidPermission = Parameters<typeof PermissionsAndroid.request>[0];
+
+async function requestRuntimePermission(
+  permission: AndroidPermission,
+): Promise<boolean> {
+  if (await PermissionsAndroid.check(permission)) return true;
+  const status = await PermissionsAndroid.request(permission, {
+    title: PERMISSION_TITLE,
+    message: PERMISSION_MESSAGE,
+    buttonNegative: 'Not now',
+    buttonPositive: 'Allow',
+  });
+  return status === PermissionsAndroid.RESULTS.GRANTED;
+}
 
 /**
  * Runtime-permission gate for the SSID read. True when the SSID may be read:
- * non-Android -> false (no native module), API 33+ -> NEARBY_WIFI_DEVICES,
- * API < 33 -> ACCESS_FINE_LOCATION (WifiManager SSID is location-sensitive
- * below 33). Both requests carry the explanation above.
+ * non-Android -> false (no native module), API 33+ -> NEARBY_WIFI_DEVICES and
+ * ACCESS_FINE_LOCATION both granted (F11: OEM SSID withholding), API < 33 ->
+ * ACCESS_FINE_LOCATION. All requests carry the explanation above.
  *
  * Task 16 carry (task 14 review): dedupe - getCurrentSsid() AND watchSsid()
  * call this at startup, so a module-level cache resolves the pair from ONE
@@ -53,18 +77,17 @@ export function ensureWifiPermission(): Promise<boolean> {
   if (Platform.OS !== 'android') return Promise.resolve(false);
   if (permissionCache === null) {
     permissionCache = (async () => {
-      const permission =
-        Platform.Version >= 33
-          ? PermissionsAndroid.PERMISSIONS.NEARBY_WIFI_DEVICES
-          : PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION;
-      if (await PermissionsAndroid.check(permission)) return true;
-      const status = await PermissionsAndroid.request(permission, {
-        title: PERMISSION_TITLE,
-        message: PERMISSION_MESSAGE,
-        buttonNegative: 'Not now',
-        buttonPositive: 'Allow',
-      });
-      return status === PermissionsAndroid.RESULTS.GRANTED;
+      if (Platform.Version >= 33) {
+        // Greptile PR #85 F11: sequential NEARBY -> LOCATION, fail-closed if
+        // either is denied (the SSID stays withheld on the OEM path without
+        // location, so a location denial must not report "granted").
+        const nearbyGranted = await requestRuntimePermission(
+          PermissionsAndroid.PERMISSIONS.NEARBY_WIFI_DEVICES,
+        );
+        if (!nearbyGranted) return false;
+        return requestRuntimePermission(PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION);
+      }
+      return requestRuntimePermission(PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION);
     })();
     permissionCache.catch(() => {
       // Transient request failure: drop the cache so the next call retries.

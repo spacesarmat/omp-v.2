@@ -35,8 +35,13 @@ export type InstancesFetcher = (
 ) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
 
 export interface BackendInstancesOptions {
-  /** Backend origin (omp.config.v1 backendUrl); trailing slashes are trimmed. */
-  baseUrl: string;
+  /**
+   * Backend origin (omp.config.v1 backendUrl); trailing slashes are trimmed.
+   * A getter form resolves at request time (Greptile PR #85 F12: the mobile
+   * backend URL is user-editable after construction, so a snapshot string
+   * would keep probing the old origin).
+   */
+  baseUrl: string | (() => string | null | undefined);
   /** Current bearer (session or device token); null/undefined skips the fetch. */
   token: () => string | null | undefined;
   fetcher?: InstancesFetcher;
@@ -96,8 +101,22 @@ function createProviderAbortController(): ProviderAbortController {
   };
 }
 
+/** String form trims once at construction; getter form trims per call. */
+function normalizeBaseUrl(
+  source: string | (() => string | null | undefined),
+): () => string {
+  if (typeof source === 'function') {
+    return () => {
+      const value = source();
+      return typeof value === 'string' ? value.replace(/\/+$/, '') : '';
+    };
+  }
+  const trimmed = source.replace(/\/+$/, '');
+  return () => trimmed;
+}
+
 export class BackendInstancesProvider implements DiscoveryProvider {
-  readonly #baseUrl: string;
+  readonly #getBaseUrl: () => string;
   readonly #token: () => string | null | undefined;
   readonly #fetcher: InstancesFetcher;
   readonly #timeoutMs: number;
@@ -105,7 +124,7 @@ export class BackendInstancesProvider implements DiscoveryProvider {
   #controller: ProviderAbortController | null = null;
 
   constructor(options: BackendInstancesOptions) {
-    this.#baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.#getBaseUrl = normalizeBaseUrl(options.baseUrl);
     this.#token = options.token;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS;
     this.#fetcher =
@@ -138,11 +157,12 @@ export class BackendInstancesProvider implements DiscoveryProvider {
     }
     this.#controller = createProviderAbortController();
     const controller = this.#controller;
+    const baseUrl = this.#getBaseUrl();
     try {
       // Both the fetch and the body wait are deadline-bounded so an
       // unavailable backend cannot stall refresh() (Greptile PR #79).
       const res = await withDeadline(
-        this.#fetcher(`${this.#baseUrl}/v1/torrserver/instances`, {
+        this.#fetcher(`${baseUrl}/v1/torrserver/instances`, {
           headers: { Authorization: `Bearer ${token}` },
           signal: controller.signal,
         }),

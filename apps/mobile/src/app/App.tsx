@@ -29,7 +29,7 @@ import { colors } from '../ui/tokens';
 import { createAppStorage } from '../data/app-storage';
 import { getCurrentSsid, watchSsid, type SsidWatcher } from '../platform/wifi';
 import type { StorageLike } from '../services/backendAuth';
-import { createBackendAuth, type BackendAuth } from '../services/backendAuth';
+import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../services/backendAuth';
 import { errorTag } from '../services/errorTag';
 import {
   NETWORK_BINDINGS_KEY,
@@ -115,6 +115,10 @@ export function App() {
       TORRSERVER_SOURCES_STORAGE_KEY,
       TORRSERVER_ACTIVE_STORAGE_KEY,
       NETWORK_BINDINGS_KEY,
+      // Greptile PR #85 F9: the backend URL must be preloaded, otherwise the
+      // synchronous adapter reads it as "nothing stored" on first access and
+      // the auth flow loses a previously saved URL.
+      BACKEND_BASE_URL_KEY,
     ]);
     storageRef.current = storage;
     return storage;
@@ -152,6 +156,10 @@ export function App() {
       storage,
       secrets,
       extraProviders: [createNsdProvider()],
+      // Greptile PR #85 F3/F13: bounded 2 s announcement window per manual
+      // refresh (ADR-018) - late mDNS/NsdManager announcements are polled,
+      // and the service stops the providers when the window ends.
+      announcementWindowMs: 2000,
     });
     const wired: Wiring = { auth, bindings, discovery };
     wiringRef.current = wired;
@@ -175,6 +183,10 @@ export function App() {
       });
     return () => {
       cancelled = true;
+      // Greptile PR #85 F13: teardown safety net - the wired discovery service
+      // must not keep providers browsing after unmount (the windowed refresh
+      // already stops them at window end; this covers a mid-window unmount).
+      wiringRef.current?.discovery.service.stop();
     };
   }, [ensureWiring]);
 
@@ -252,7 +264,9 @@ export function App() {
       );
       if (outcome.status !== 'connected') return false;
       setAuthTarget(null);
-      setScreen('home');
+      // Greptile PR #85 F6: navigate() bumps the generation so a late SSID-
+      // resolver verdict cannot clobber this screen with a stale gate result.
+      navigate('home');
       return true;
     } catch (error) {
       // Task 16 carry (task 13 review (6)): the modal stays open on failure;
@@ -336,7 +350,7 @@ export function App() {
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
       {screen === 'torr' ? (
         <TorrServerScreen
-          onConnected={() => setScreen('home')}
+          onConnected={() => navigate('home')}
           onRequireAuth={(sourceId, label) => setAuthTarget({ sourceId, label })}
           ensureStorage={ensureStorage}
           ensureSecrets={ensureSecrets}
@@ -348,7 +362,7 @@ export function App() {
         />
       ) : (
         <HomeScreen
-          onOpenTorrServer={() => setScreen('torr')}
+          onOpenTorrServer={() => navigate('torr')}
         />
       )}
 

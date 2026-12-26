@@ -145,6 +145,40 @@ describe('createMobileTorrServerDiscovery', () => {
     expect(stored.length).toBe(2);
   });
 
+  it('sees sources written directly to storage by other writers (F4: no memory cache)', async () => {
+    const storage = createMemoryStorage();
+    const auth = createFakeAuth({ baseUrl: null, token: null });
+    const transport = createFakeTransport(() => 'throw');
+    const discovery = createMobileTorrServerDiscovery({
+      auth,
+      storage,
+      transport,
+    });
+
+    // First read primes any persistence state.
+    await discovery.refresh();
+
+    // torrserverCredentials.ts and the trust flow write this same key
+    // directly; the discovery layer must not mask those writes behind a
+    // stale in-memory array (Greptile PR #85 F4: reads always hit storage).
+    storage.setItem(
+      TORRSERVER_SOURCES_STORAGE_KEY,
+      JSON.stringify([
+        {
+          sourceId: 'manual-external',
+          kind: 'lan',
+          instanceName: 'External',
+          baseUrl: 'http://192.168.1.40:8090',
+          discovery: 'manual',
+          lastSeenAt: 1,
+        },
+      ]),
+    );
+
+    const sources = await discovery.refresh();
+    expect(sources.map((s) => s.sourceId)).toContain('manual-external');
+  });
+
   it('without a token the backend provider is skipped and refresh does not throw', async () => {
     const storage = createMemoryStorage();
     const auth = createFakeAuth({

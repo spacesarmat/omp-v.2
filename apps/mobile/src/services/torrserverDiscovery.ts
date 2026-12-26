@@ -17,6 +17,7 @@ import {
   BackendInstancesProvider,
   DiscoveryService,
   HttpCandidateProber,
+  MemoryFingerprintTrustStore,
   TorrServerSourceStore,
   parseBaseUrl,
   probeAll as probeCandidates,
@@ -70,6 +71,13 @@ export interface CreateMobileTorrServerDiscoveryOptions {
   fetcher?: InstancesFetcher;
   /** Test seam: fake for the probe transport. */
   transport?: HttpTransport;
+  /**
+   * Announcement window (ms) for the bounded search (Greptile PR #85 F3/F13,
+   * ADR-018): forwarded to DiscoveryService as `announcementWindowMs`. The
+   * composition root (task 16) passes 2000; default 0 keeps the legacy
+   * immediate-drain behaviour (tests / unwired slices).
+   */
+  announcementWindowMs?: number;
 }
 
 // --- source persistence (StorageLike-backed, ports the client sample
@@ -146,16 +154,16 @@ function writeArray(storage: StorageLike, key: string, sources: TorrServerSource
 }
 
 function createTorrServerSourcePersistence(storage: StorageLike): SourcePersistence {
-  let memory: TorrServerSource[] | null = null;
-
+  // No memory cache (Greptile PR #85 F4): torrserverCredentials.ts and the
+  // auth flow write this same key directly, so a cached array would clobber
+  // those writes (last-write-wins). Reads always reflect storage; writes stay
+  // best-effort (writeArray swallows failures). Trade-off: a failed persist is
+  // no longer masked by stale in-memory state.
   function current(): TorrServerSource[] {
-    if (memory !== null) return memory;
-    memory = readArray(storage, TORRSERVER_SOURCES_STORAGE_KEY);
-    return memory;
+    return readArray(storage, TORRSERVER_SOURCES_STORAGE_KEY);
   }
 
   function persist(sources: TorrServerSource[]): void {
-    memory = sources;
     writeArray(storage, TORRSERVER_SOURCES_STORAGE_KEY, sources);
   }
 
@@ -250,14 +258,21 @@ export function createMobileTorrServerDiscovery(
     options.transport === undefined ? createFetchTransport() : options.transport;
   const prober = new HttpCandidateProber({ transport });
   const provider = new BackendInstancesProvider({
-    // No backend configured yet: an empty origin can only produce a failing
-    // fetch, which the provider catches and degrades (token-less start() is
-    // a no-op anyway - module contract).
-    baseUrl: auth.getBaseUrl() ?? '',
+    // Resolved at request time (Greptile PR #85 F12): the backend URL is
+    // user-editable after construction, so a snapshot string would keep
+    // probing the old origin. An empty/null origin can only produce a
+    // failing fetch, which the provider catches and degrades (token-less
+    // start() is a no-op anyway - module contract).
+    baseUrl: () => auth.getBaseUrl() ?? '',
     token: () => auth.getSession()?.token ?? null,
     fetcher: options.fetcher,
   });
-  const service = new DiscoveryService([provider, ...(options.extraProviders ?? [])], prober, store);
+  const service = new DiscoveryService(
+    [provider, ...(options.extraProviders ?? [])],
+    prober,
+    store,
+    { announcementWindowMs: options.announcementWindowMs ?? 0 },
+  );
 
   function readActiveId(): string | null {
     let raw: string | null;
@@ -346,10 +361,21 @@ export function createMobileTorrServerDiscovery(
 export async function createWiredMobileDiscovery(
   options: CreateMobileTorrServerDiscoveryOptions,
 ): Promise<MobileDiscovery> {
-  if (options.secrets !== undefined) {
-    return createMobileTorrServerDiscovery(options);
+  let secrets = options.secrets;
+  if (secrets === undefined) {
+    const { createSecureSecretStore } = await import('../platform/secureStore');
+    secrets = await createSecureSecretStore();
   }
-  const { createSecureSecretStore } = await import('../platform/secureStore');
-  const secrets = await createSecureSecretStore();
-  return createMobileTorrServerDiscovery({ ...options, secrets });
+  let transport = options.transport;
+  if (transport === undefined) {
+    // Greptile PR #85 F7: production probing must go through the native
+    // OkHttp transport so self-signed TLS surfaces as `self_signed` (the
+    // fingerprint confirmation flow) instead of degrading to `unreachable`
+    // via RN fetch, which exposes no negotiated-TLS info. The dynamic import
+    // keeps react-native out of the node test path; an injected `transport`
+    // test seam stays untouched (seam-identity asserted in the tests).
+    const { createMobileHttpTransport } = await import('../platform/tlsFingerprint');
+    transport = createMobileHttpTransport(secrets, new MemoryFingerprintTrustStore());
+  }
+  return createMobileTorrServerDiscovery({ ...options, secrets, transport });
 }

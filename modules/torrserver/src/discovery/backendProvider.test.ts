@@ -239,4 +239,44 @@ describe('BackendInstancesProvider', () => {
 
     expect(found).toHaveLength(0);
   });
+
+  it('getter form resolves the origin at request time (Greptile PR #85 F12)', async () => {
+    // The mobile backend URL is user-editable after construction: a snapshot
+    // string would keep probing the old origin, so the getter is re-read per
+    // start().
+    const { fetcher, calls } = makeFetcher([
+      { status: 200, body: { instances: [] } },
+      { status: 200, body: { instances: [] } },
+    ]);
+    let current = 'http://old.backend:8080';
+    const provider = new BackendInstancesProvider({
+      baseUrl: () => current,
+      token: () => 'tok',
+      fetcher,
+    });
+
+    await collect(provider);
+    current = 'http://new.backend:8080';
+    await collect(provider);
+
+    expect(calls.map((c) => c.url)).toEqual([
+      'http://old.backend:8080/v1/torrserver/instances',
+      'http://new.backend:8080/v1/torrserver/instances',
+    ]);
+  });
+
+  it('getter returning a non-string degrades silently (empty origin)', async () => {
+    // null/undefined/non-string resolve to '' -> the fetch fails -> the
+    // provider catches and degrades (module contract: discovery is best-effort).
+    const fetcher: InstancesFetcher = () => Promise.reject(new Error('invalid url'));
+    const provider = new BackendInstancesProvider({
+      baseUrl: () => null,
+      token: () => 'tok',
+      fetcher,
+    });
+
+    const found = await collect(provider);
+
+    expect(found).toHaveLength(0);
+  });
 });

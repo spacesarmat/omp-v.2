@@ -30,7 +30,7 @@
  * protocol is NOT emulated for it (spec Non-Goal).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton, OmpInput } from './components';
@@ -577,6 +577,12 @@ export function TorrServerScreen({
         if (outcome.status === 'connected') {
           setTrustTarget(null);
           onConnected(target.sourceId);
+        } else if (outcome.status === 'auth_failed') {
+          // Greptile PR #85 F8: 401 -> open the credentials modal instead of
+          // a dead-end error banner. The fingerprint is already persisted by
+          // trustFingerprintAndRetry, so the modal's retry reuses it.
+          setTrustTarget(null);
+          onRequireAuth(target.sourceId, target.label);
         } else {
           setTrustError(true);
         }
@@ -639,7 +645,15 @@ export function TorrServerScreen({
   }
 
   return (
-    <View style={styles.container}>
+    // Greptile PR #85 F5: scrollable content - the manual-add form and source
+    // rows no longer push the save button off-screen on small devices; the
+    // update/trust modals below stay absolute-fill overlays OUTSIDE the
+    // ScrollView (inside the container), so they still cover the full screen.
+    <KeyboardAvoidingView
+      style={styles.container}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
       <Text style={styles.title}>TorrServer</Text>
 
       <OmpButton label={t('torrserver.search')} onPress={() => void loadAll()} />
@@ -919,6 +933,7 @@ export function TorrServerScreen({
       <Text style={styles.accountText}>Telegram: не привязан</Text>
       <OmpButton label="Привязать Telegram" radiusOverride={radius.sm} />
       <OmpButton label="Сохранить" onPress={() => onConnected('demo')} />
+      </ScrollView>
 
       {update !== null ? (
         <View style={styles.overlay}>
@@ -980,7 +995,7 @@ export function TorrServerScreen({
           </View>
         </View>
       ) : null}
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -988,6 +1003,13 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: colors.bg,
+  },
+  // Greptile PR #85 F5: the container's padding/gap moved into the scroll
+  // content so the keyboard-avoiding wrapper stays edge-to-edge.
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
     paddingTop: 20,
     paddingHorizontal: 16,
     gap: 12,
