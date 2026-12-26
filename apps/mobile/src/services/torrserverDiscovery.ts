@@ -5,8 +5,9 @@
 // selection persists the chosen sourceId for the playback wiring.
 // Mobile stays self-contained: StorageLike is re-used from backendAuth.ts
 // (same shape as networkBindings.ts / settings.ts, no cross-app imports).
-// Secrets stay in a memory SecretStore for this slice - the Keystore impl
-// (task 8) and the real wiring (task 13) replace it.
+// Secrets: the composition root injects the Keystore SecretStore (task 8,
+// src/platform/secureStore.ts createSecureSecretStore); without injection the
+// factory falls back to an in-memory store (tests / unwired slices).
 //
 // Security (TorrServer Integration spec): probing is unauthenticated, the
 // backend endpoint answer is never auto-connected and the session token is
@@ -57,6 +58,12 @@ export interface MobileDiscovery {
 export interface CreateMobileTorrServerDiscoveryOptions {
   auth: BackendAuth;
   storage: StorageLike;
+  /**
+   * SecretStore override; the composition root (task 16) injects the Keystore
+   * impl (`createSecureSecretStore`, src/platform/secureStore.ts). Without it
+   * the factory uses an in-memory store (tests / unwired slices).
+   */
+  secrets?: SecretStore;
   /** Task 9's native mDNS provider slots in here (module contract). */
   extraProviders?: DiscoveryProvider[];
   /** Test seam: fake for the backend instances endpoint fetch. */
@@ -173,7 +180,8 @@ function createTorrServerSourcePersistence(storage: StorageLike): SourcePersiste
   };
 }
 
-/** In-memory SecretStore (Map-backed); task 8/13 swaps in the Keystore impl. */
+/** Fallback SecretStore for tests/unwired slices; the composition root
+ * injects the Keystore impl (src/platform/secureStore.ts, task 8). */
 function createMemorySecretStore(): SecretStore {
   const map = new Map<string, string>();
   return {
@@ -236,7 +244,7 @@ export function createMobileTorrServerDiscovery(
   const { auth, storage } = options;
   const store = new TorrServerSourceStore({
     persistence: createTorrServerSourcePersistence(storage),
-    secrets: createMemorySecretStore(),
+    secrets: options.secrets ?? createMemorySecretStore(),
   });
   const transport =
     options.transport === undefined ? createFetchTransport() : options.transport;

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type {
   HttpTransport,
   InstancesFetcher,
+  SecretStore,
   TransportRequest,
 } from '@omp/torrserver';
 
@@ -226,5 +227,39 @@ describe('createMobileTorrServerDiscovery', () => {
     // Probes target /echo and carry no credentials.
     expect(transport.calls.length).toBe(3);
     expect(transport.calls.every((url) => url.endsWith('/echo'))).toBe(true);
+  });
+
+  it('injects the SecretStore for source credentials (task 8 seam)', async () => {
+    const storage = createMemoryStorage();
+    const auth = createFakeAuth({ baseUrl: null, token: null });
+    const transport = createFakeTransport(() => 'throw');
+    const puts: Array<{ ref: string; secret: string }> = [];
+    const secrets: SecretStore = {
+      put: (ref, secret) => {
+        puts.push({ ref, secret });
+        return Promise.resolve();
+      },
+      get: () => Promise.resolve(undefined),
+      delete: () => Promise.resolve(),
+    };
+    const discovery = createMobileTorrServerDiscovery({
+      auth,
+      storage,
+      transport,
+      secrets,
+    });
+
+    const source = await discovery.addManual({
+      baseUrl: 'https://10.0.0.9:8090',
+      basicUser: 'user',
+      password: 'pw-1',
+    });
+
+    // Real behavior: the injected store receives the credential under the
+    // record's secretRef, and the secret never lands in StorageLike.
+    expect(source.secretRef).toBeDefined();
+    expect(puts).toEqual([{ ref: source.secretRef, secret: 'pw-1' }]);
+    const stored = storage.dump().get(TORRSERVER_SOURCES_STORAGE_KEY) ?? '';
+    expect(stored).not.toContain('pw-1');
   });
 });
