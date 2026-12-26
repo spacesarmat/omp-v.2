@@ -1,6 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- mDNS service discovery (NsdManager) for TorrServer on the LAN
+         (ADR-033, plan Task 9). Runtime permission on Android 13+ (API 33);
+         neverForLocation: nearby scanning is never used to derive location. -->
+    <uses-permission
+      android:name="android.permission.NEARBY_WIFI_DEVICES"
+      android:usesPermissionFlags="neverForLocation" />
 
     <application
       android:name=".MainApplication"

@@ -20,6 +20,9 @@ class MainApplication : Application(), ReactApplication {
           // Manual TurboModule registration (plan Task 14): RN 0.89 codegen
           // does not generate a ReactPackage for app-embedded specs.
           add(OmpTorrentEnginePackage())
+          // Manual TurboModule registration (plan Task 9): same pattern for
+          // the mDNS discovery module (OmpNsdPackage lives in this package).
+          add(OmpNsdPackage())
         },
     )
   }
