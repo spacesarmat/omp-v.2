@@ -98,6 +98,9 @@ function makeService(opts: {
   ttlMs?: number;
   includeLoopback?: boolean;
   loopbackPorts?: readonly number[];
+  announcementWindowMs?: number;
+  announcementPollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
 } = {}) {
   const persistence = new MemoryPersistence();
   const store = new TorrServerSourceStore({ persistence, secrets, now: opts.now });
@@ -106,6 +109,9 @@ function makeService(opts: {
     ttlMs: opts.ttlMs,
     includeLoopback: opts.includeLoopback,
     loopbackPorts: opts.loopbackPorts,
+    announcementWindowMs: opts.announcementWindowMs,
+    announcementPollMs: opts.announcementPollMs,
+    sleep: opts.sleep,
   });
   return { service, store, persistence };
 }
@@ -354,5 +360,53 @@ describe('DiscoveryService (brief interface)', () => {
           store,
         ),
     ).toThrow(TorrServerError);
+  });
+
+  it('windowed refresh() polls until the window elapses and stops providers at the end (F3/F13)', async () => {
+    let clock = 1000;
+    const sleeps: number[] = [];
+    const provider = new FakeProvider();
+    const prober = new FakeProber({ '192.168.1.77:8090': { result: 'ok', version: '3.20' } });
+    const { service } = makeService({
+      providers: [provider],
+      prober,
+      now: () => clock,
+      announcementWindowMs: 1000,
+      announcementPollMs: 250,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+        // A late announcement arriving mid-window (after the first drain).
+        if (sleeps.length === 1) {
+          announce(provider, { host: '192.168.1.77', port: 8090, instanceName: 'TV' });
+        }
+      },
+    });
+    await service.start();
+    const sources = await service.refresh();
+    // Polls every announcementPollMs until now() >= endsAt (1000ms window /
+    // 250ms poll = 4 sleeps, each clamped to the window tail).
+    expect(sleeps).toEqual([250, 250, 250, 250]);
+    // The mid-window announcement IS picked up by a later poll.
+    expect(sources.map((s) => s.instanceName)).toEqual(['TV']);
+    expect(sources[0]?.version).toBe('3.20');
+    // finally: providers are stopped when the window ends (no dangling browse).
+    expect(provider.stopped).toBe(1);
+  });
+
+  it('window <= 0 keeps the legacy single-drain refresh (providers untouched)', async () => {
+    const provider = new FakeProvider();
+    const prober = new FakeProber({ '192.168.1.77:8090': 'ok' });
+    const { service } = makeService({
+      providers: [provider],
+      prober,
+      announcementWindowMs: 0,
+    });
+    await service.start();
+    announce(provider, { host: '192.168.1.77', port: 8090, instanceName: 'TV' });
+    const sources = await service.refresh();
+    expect(sources.map((s) => s.instanceName)).toEqual(['TV']);
+    // Legacy path: no windowed stop - providers keep browsing (TV/web parity).
+    expect(provider.stopped).toBe(0);
   });
 });

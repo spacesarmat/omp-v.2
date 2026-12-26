@@ -1,17 +1,40 @@
 /**
  * TorrServer screen — Penpot board «TorrServer / Mobile» (400,0): single
- * screen (owner option A): search / manual input / account. All values from
- * the board dump 2026-12-25; demo instances are placeholders until the
- * backend mDNS bridge (ADR-033) lands.
+ * screen (owner option A): search / manual input / account. Task 11: the
+ * demo instance rows are replaced by the real source list — rows from
+ * buildTorrServerRows (task 3) over MobileDiscovery (task 6) sources, with
+ * statuses from probeAll(); Select/Remove/Refresh/Add-manual all go through
+ * discovery (ADR-018: selection is explicit, nothing auto-connects). The
+ * native mDNS permission denial (task 9 provider no-op) surfaces as a hint.
  * Owner 2026-12-25: TorrServer update check — the latest GitHub release
  * (YouROK/TorrServer) is compared with the connected instance version; when
  * it is newer, an update modal asks the owner to update (once per release,
- * dismissals persisted in AsyncStorage).
+ * dismissals persisted in AsyncStorage). Spec §7: the update modal stays
+ * untouched. Task 12: the «Сервер OMP» section (baseUrl config + email
+ * login, ADR-005) lives on this screen per owner ruling R2-Q5=b (no
+ * Settings shell); the «не аутентифицирован» state stays visible until
+ * verify succeeds (ADR-018: login is explicitly user-initiated).
+ * Task 13: self_signed rows open the fingerprint confirmation (the «Доверять»
+ * tap writes tlsFingerprint and retries through the trusted mobile
+ * transport); auth_required rows hand sourceId+label to the App-level
+ * AuthModal, whose submit stores credentials through the platform
+ * SecretStore (secretRef only in persistence) and retries the connection.
+ * Task 14: the «Привязка к сети» section binds the active source to the
+ * current WiFi SSID (NetworkBindings, task 2) and lists SSID -> source with
+ * unbind; the App-level SSID listener feeds the debounced auto-switch
+ * (task 7 resolveNetworkSwitch) - this screen only renders the bindings.
+ * Task 15: the special «Локальный движок» source entry (spec §5): a toggle
+ * (enable/disable, explicit user action per ADR-018 §9) plus the row with
+ * EngineManager health status (NOT an HTTP /echo), select -> the rust-local
+ * playback path, and the ADR-018 §12 resource warning. The TorrServer
+ * protocol is NOT emulated for it (spec Non-Goal).
  */
-import { useEffect, useState } from 'react';
-import { Linking, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton, OmpInput } from './components';
+import type { LocalEngineControl } from '../app/engine';
 import {
   fetchLatestTorrServerRelease,
   isNewerRelease,
@@ -19,11 +42,115 @@ import {
   saveSeenVersion,
   type TorrServerRelease,
 } from '../data/torrserver-update';
+import { DEFAULT_LANGUAGE, createTranslator } from '../i18n/i18n';
+import { ensureNsdPermission } from '../platform/nsd';
+import type { StorageLike } from '../services/backendAuth';
+import { AuthError, type BackendAuth } from '../services/backendAuth';
+import { errorTag } from '../services/errorTag';
+import type { NetworkBinding, NetworkBindings } from '../services/networkBindings';
+import {
+  probePeerFingerprint,
+  trustFingerprintAndRetry,
+} from '../services/torrserverTrustFlow';
+import type { MobileDiscovery } from '../services/torrserverDiscovery';
+import { buildTorrServerRows, type TorrServerRow } from '../services/torrserverListModel';
 
 interface Props {
-  onConnected: () => void;
-  onRequireAuth: () => void;
+  onConnected: (sourceId: string) => void;
+  onRequireAuth: (sourceId: string, label: string) => void;
+  /**
+   * CodeRabbit PR #85: explicit user-selection hook - called BEFORE
+   * discovery.select so the App composition root can advance its
+   * user-selection generation (a stale SSID resolver must not overwrite this
+   * selection). Optional; the screen behaves identically without it.
+   */
+  onUserSelect?: () => void;
+  /**
+   * Task 13 wiring seams; the composition root (task 16) injects the wired
+   * instances. Lazy + cached in App (AsyncStorage adapter / platform secure
+   * store), so the flows never dead-end silently.
+   */
+  ensureStorage: () => Promise<StorageLike>;
+  ensureSecrets: () => Promise<SecretStore>;
+  /**
+   * Task 6 discovery wiring; the composition root (task 16) injects it.
+   * Until then the list renders empty and manual add stays inert.
+   */
+  discovery?: MobileDiscovery;
+  /**
+   * Task 12 backend-auth wiring; the composition root (task 16) injects it.
+   * Until then the section renders and its actions stay inert.
+   */
+  auth?: BackendAuth;
+  /**
+   * Task 14 WiFi-binding wiring; the App composition root injects the same
+   * NetworkBindings instance the auto-switch resolver uses. Until then the
+   * binding section stays hidden.
+   */
+  bindings?: NetworkBindings;
+  /**
+   * Task 14 current WiFi SSID from the App-level listener (platform/wifi.ts);
+   * null means unavailable (permission denied / iOS / no native module) -
+   * the section then shows the hint and the bind action stays hidden.
+   */
+  currentSsid?: string | null;
+  /**
+   * Task 15 local-engine wiring (spec §5): the composition root injects the
+   * AppEngine-backed control (EngineManager health + explicit
+   * enable/disable/select). Until then the special «Локальный движок» row
+   * stays hidden (same pattern as discovery/auth/bindings).
+   */
+  localEngine?: LocalEngineControl;
 }
+
+const t = createTranslator(DEFAULT_LANGUAGE);
+
+// Task 12: typed error -> i18n key. AuthError codes come from the wire
+// contract (task 5); plain Errors carry 'invalid_url' (setBaseUrl) and
+// 'no_base_url' (request before the address is saved).
+function authErrorKey(error: unknown): string {
+  if (error instanceof AuthError) {
+    switch (error.code) {
+      case 'invalid_email':
+        return 'omp.backend.error.invalid_email';
+      case 'invalid_code':
+        return 'omp.backend.error.invalid_code';
+      case 'code_expired':
+        return 'omp.backend.error.code_expired';
+      case 'rate_limited':
+        return 'omp.backend.error.rate_limited';
+      case 'NETWORK_ERROR':
+        return 'omp.backend.error.network';
+      case 'BAD_RESPONSE':
+        return 'omp.backend.error.bad_response';
+      case 'HTTP':
+        return 'omp.backend.error.http';
+    }
+  }
+  if (error instanceof Error) {
+    if (error.message === 'invalid_url') return 'omp.backend.error.invalid_url';
+    if (error.message === 'no_base_url') return 'omp.backend.error.no_url';
+  }
+  return 'omp.backend.error.unknown';
+}
+
+// Status label color per model status key (task 3 keys); unknown keys fall
+// back to muted.
+const STATUS_COLOR: Record<string, string> = {
+  'torrserver.status.ok': colors.ok,
+  'torrserver.status.auth_required': colors.accent,
+  'torrserver.status.self_signed': colors.accent,
+  'torrserver.status.unreachable': colors.muted,
+  'torrserver.status.probing': colors.muted,
+};
+
+// Task 15: the special row's status colors, keyed by the EngineManager
+// health status (contract EngineHealthStatus: healthy/degraded/unavailable).
+const LOCAL_HEALTH_COLOR: Record<string, string> = {
+  healthy: colors.ok,
+  degraded: colors.accent,
+  unavailable: colors.muted,
+};
 
 // Demo instance version behind the «нужен ключ» row. The real instance
 // version comes from TorrServer GET /version once the mDNS bridge (ADR-033)
@@ -31,12 +158,352 @@ interface Props {
 // update modal is exercisable on device.
 const DEMO_SERVER_VERSION = 'MatriX.151';
 
-export function TorrServerScreen({ onConnected, onRequireAuth }: Props) {
+// Task 16 (spec §5): TorrServe APK handoff target - the official GitHub
+// releases page (YouROK/TorrServe). "latest" keeps the link version-free;
+// OMP never downloads the APK itself. The F-Droid package (ru.yourok.torrserve)
+// is the alternative store the spec names; one official link is enough for
+// the handoff button.
+const TORRSERVER_HANDOFF_URL = 'https://github.com/youROK/TorrServe/releases/latest';
+
+export function TorrServerScreen({
+  onConnected,
+  onRequireAuth,
+  onUserSelect,
+  ensureStorage,
+  ensureSecrets,
+  discovery,
+  auth,
+  bindings,
+  currentSsid,
+  localEngine,
+}: Props) {
+  const [rows, setRows] = useState<TorrServerRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [nsdDenied, setNsdDenied] = useState(false);
   const [manualUrl, setManualUrl] = useState('');
+  const [manualError, setManualError] = useState(false);
   const [update, setUpdate] = useState<TorrServerRelease | null>(null);
   // CodeRabbit PR #79: a failed release-page handoff must stay visible and
   // retryable instead of closing the prompt.
   const [updateError, setUpdateError] = useState(false);
+  // Task 16 (spec §5): the TorrServe handoff open failure stays visible and
+  // retryable (same PR #79 pattern as the update modal).
+  const [handoffError, setHandoffError] = useState(false);
+
+  // Task 13 self_signed flow (ADR-018: trust is written only on the explicit
+  // «Доверять» tap). fingerprint is the probed peer-cert fingerprint shown for
+  // confirmation; trustError keeps a failed retry visible and retryable.
+  const [trustTarget, setTrustTarget] = useState<{
+    sourceId: string;
+    label: string;
+    fingerprint: string;
+  } | null>(null);
+  const [trustBusy, setTrustBusy] = useState(false);
+  const [trustError, setTrustError] = useState(false);
+  // Task 16 carry (task 13 review (3)): a null fingerprint from the peer-cert
+  // probe leaves nothing to confirm - the screen shows an explicit
+  // "probe failed, retry" state instead of navigating Home silently. Cleared
+  // on a successful list reload (loadAll) or a successful re-probe.
+  const [probeFailed, setProbeFailed] = useState(false);
+
+  // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic — the
+  // session is only loaded on mount via init() and the login flow is
+  // explicitly user-initiated).
+  const [ompUrl, setOmpUrl] = useState('');
+  const [email, setEmail] = useState('');
+  const [code, setCode] = useState('');
+  const [authed, setAuthed] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Task 14 «Привязка к сети»: persisted SSID -> source bindings (task 2);
+  // the list reloads after every bind/unbind so the section mirrors storage.
+  const [bindingList, setBindingList] = useState<NetworkBinding[]>([]);
+
+  // Task 15 «Локальный движок» (spec §5): EngineManager health status for
+  // the rust-local engine ('healthy' | 'degraded' | 'unavailable'; a failed
+  // probe reads as 'unavailable' — worst case, same rule as select()), plus
+  // the busy/error flags for the explicit toggle/select actions (ADR-018:
+  // the engine is never started automatically).
+  const [localHealth, setLocalHealth] = useState<
+    'healthy' | 'degraded' | 'unavailable' | null
+  >(null);
+  const [localBusy, setLocalBusy] = useState(false);
+  const [localError, setLocalError] = useState(false);
+
+  const refreshLocalHealth = useCallback(async () => {
+    if (localEngine === undefined) return;
+    try {
+      const health = await localEngine.health();
+      setLocalHealth(health.status);
+    } catch {
+      setLocalHealth('unavailable');
+    }
+  }, [localEngine]);
+
+  // Mount/wiring: show the current EngineManager health (cached probe).
+  useEffect(() => {
+    void refreshLocalHealth();
+  }, [refreshLocalHealth]);
+
+  // Toggle ON/OFF (explicit user action, ADR-018 §9): enable = initialize +
+  // start, disable = stop; the health cache is refreshed by the control, so
+  // the status line re-probes after every switch.
+  function onToggleLocalEngine() {
+    if (localEngine === undefined || localBusy || localHealth === null) return;
+    const on = localHealth === 'healthy' || localHealth === 'degraded';
+    setLocalBusy(true);
+    setLocalError(false);
+    void (async () => {
+      try {
+        if (on) {
+          await localEngine.disable();
+        } else {
+          await localEngine.enable();
+        }
+      } catch {
+        setLocalError(true);
+      } finally {
+        await refreshLocalHealth();
+        setLocalBusy(false);
+      }
+    })();
+  }
+
+  // Select: EngineManager.select() (fresh probe under the local-only
+  // policy) -> the rust-local playback path (onConnected); a rejected
+  // selection (engine not healthy) surfaces the error instead of navigating.
+  function onSelectLocalEngine() {
+    if (localEngine === undefined || localBusy) return;
+    setLocalBusy(true);
+    setLocalError(false);
+    void (async () => {
+      try {
+        await localEngine.select();
+        onConnected('rust-local');
+      } catch {
+        setLocalError(true);
+      } finally {
+        setLocalBusy(false);
+      }
+    })();
+  }
+
+  // Mount: seed the baseUrl field from storage and load any persisted
+  // session into memory (init() is fail-safe); the section then reflects
+  // getSession() presence (authenticated vs «не аутентифицирован»).
+  useEffect(() => {
+    if (auth === undefined) return;
+    setOmpUrl(auth.getBaseUrl() ?? '');
+    let cancelled = false;
+    void (async () => {
+      try {
+        await auth.init();
+      } catch {
+        // fail-safe: stay unauthenticated if the store errors
+      }
+      if (!cancelled) setAuthed(auth.getSession() !== null);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [auth]);
+
+  function onSaveOmpUrl() {
+    if (auth === undefined) return;
+    const url = ompUrl.trim();
+    if (url === '') return;
+    void (async () => {
+      try {
+        await auth.setBaseUrl(url);
+        // Show the normalized URL the service persisted.
+        setOmpUrl(auth.getBaseUrl() ?? url);
+        setAuthError(null);
+      } catch (error) {
+        setAuthError(authErrorKey(error));
+      }
+    })();
+  }
+
+  function onSendCode() {
+    if (auth === undefined || authBusy) return;
+    const mail = email.trim();
+    if (mail === '') return;
+    setAuthBusy(true);
+    setAuthError(null);
+    void (async () => {
+      try {
+        await auth.requestEmailCode(mail);
+      } catch (error) {
+        setAuthError(authErrorKey(error));
+      } finally {
+        setAuthBusy(false);
+      }
+    })();
+  }
+
+  function onVerifyCode() {
+    if (auth === undefined || authBusy) return;
+    const mail = email.trim();
+    const verifyCode = code.trim();
+    if (mail === '' || verifyCode === '') return;
+    setAuthBusy(true);
+    setAuthError(null);
+    void (async () => {
+      try {
+        await auth.verifyEmailCode(mail, verifyCode);
+        setCode('');
+        setAuthed(true);
+      } catch (error) {
+        setAuthError(authErrorKey(error));
+      } finally {
+        setAuthBusy(false);
+      }
+    })();
+  }
+
+  function onLogout() {
+    if (auth === undefined) return;
+    void (async () => {
+      try {
+        await auth.logout();
+      } catch {
+        // Memory is cleared before the ref delete; still show the logged-out
+        // state (baseUrl survives logout).
+      }
+      setAuthed(false);
+      setCode('');
+      setAuthError(null);
+    })();
+  }
+
+  // Refresh = restart providers (backend endpoint re-fetched) + re-probe
+  // every stored source; statuses feed the task 3 row model.
+  // Task 16 carry (task 11 review (1)): a re-entrant call (double tap on
+  // «Найти в сети», or a trigger landing while a cycle is in flight) must not
+  // start an overlapping refresh - probeAll would re-probe every source twice
+  // and the slower cycle could clobber the newer rows.
+  // CodeRabbit PR #85: keep the overlap guard, but a trigger landing mid-cycle
+  // (e.g. a source add/remove invalidating the in-flight snapshot) queues
+  // exactly ONE follow-up refresh instead of being dropped - the completed
+  // action must update the display without another user action.
+  const loadInFlight = useRef(false);
+  const refreshQueued = useRef(false);
+  const loadAll = useCallback(async () => {
+    if (discovery === undefined) return;
+    if (loadInFlight.current) {
+      refreshQueued.current = true;
+      return;
+    }
+    loadInFlight.current = true;
+    try {
+      do {
+        refreshQueued.current = false;
+        setLoading(true);
+        setLoadError(false);
+        try {
+          const sources = await discovery.refresh();
+          const active = await discovery.getActive();
+          const statuses = await discovery.probeAll();
+          setRows(buildTorrServerRows(sources, active?.sourceId ?? null, statuses));
+          setProbeFailed(false);
+        } catch {
+          setLoadError(true);
+        } finally {
+          setLoading(false);
+        }
+      } while (refreshQueued.current);
+    } finally {
+      loadInFlight.current = false;
+    }
+  }, [discovery]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      if (discovery !== undefined) {
+        // Task 9: denial makes the mDNS provider a no-op — surface the hint
+        // (Android only; iOS has no native module in this slice). Task 11
+        // carry: a throwing permission gate must not skip the data load.
+        try {
+          const granted = await ensureNsdPermission();
+          if (!cancelled && Platform.OS === 'android' && !granted) {
+            setNsdDenied(true);
+          }
+        } catch {
+          if (!cancelled && Platform.OS === 'android') {
+            setNsdDenied(true);
+          }
+        }
+      }
+      await loadAll();
+    })();
+    return () => {
+      cancelled = true;
+      // CodeRabbit PR #85 EfXy/EX3-: discard queued refreshes on unmount so
+      // a remounted screen does not restart network browsing for a screen
+      // that is gone.
+      refreshQueued.current = false;
+    };
+  }, [discovery, loadAll]);
+
+  // Task 14: load the persisted SSID -> source bindings whenever the wiring
+  // lands; createNetworkBindings is fail-safe, the catch keeps the section
+  // empty instead of unhandled.
+  useEffect(() => {
+    if (bindings === undefined) return;
+    let cancelled = false;
+    void bindings
+      .list()
+      .then((list) => {
+        if (!cancelled) setBindingList(list);
+      })
+      .catch(() => {
+        if (!cancelled) setBindingList([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bindings]);
+
+  // Task 14: bind the ACTIVE source to the current SSID («Привязать к
+  // текущей сети»); hidden without an SSID or an active row (ADR-018: the
+  // tap is the only binding-writing action).
+  function onBindCurrentNetwork() {
+    if (bindings === undefined || discovery === undefined) return;
+    if (currentSsid === null || currentSsid === undefined) return;
+    // CodeRabbit PR #85: bind the CURRENT discovery selection, not the
+    // rendered rows' cached active row - a selection landing after the last
+    // load (e.g. an auth-required source whose modal was cancelled) would
+    // otherwise bind the stale active source.
+    void discovery
+      .getActive()
+      .then((active) => {
+        if (active === undefined) return undefined;
+        return bindings
+          .bind(currentSsid, active.sourceId)
+          .then(() => bindings.list())
+          .then((list) => setBindingList(list));
+      })
+      .catch(() => undefined);
+  }
+
+  function onUnbind(ssid: string) {
+    if (bindings === undefined) return;
+    void bindings
+      .unbind(ssid)
+      .then(() => bindings.list())
+      .then((list) => setBindingList(list))
+      .catch(() => undefined);
+  }
+
+  // Binding row label: SSID -> source title (rows model), falling back to
+  // the raw sourceId when the source was removed since the binding landed.
+  function bindingLabel(binding: NetworkBinding): string {
+    const title = rows.find((row) => row.sourceId === binding.sourceId)?.title;
+    return `${binding.ssid} -> ${title ?? binding.sourceId}`;
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -65,53 +532,445 @@ export function TorrServerScreen({ onConnected, onRequireAuth }: Props) {
     setUpdate(null);
   }
 
+  // ADR-018: selection is explicit (a tap on Select). auth_required rows open
+  // the auth modal (task 13: credentials go through the platform SecretStore),
+  // self_signed rows open the fingerprint confirmation (task 13: «Доверять»
+  // writes tlsFingerprint and retries through the trusted transport); other
+  // rows go Home.
+  function onSelect(row: TorrServerRow) {
+    if (discovery === undefined) return;
+    void (async () => {
+      try {
+        // CodeRabbit PR #85: advance the user-selection generation BEFORE the
+        // select lands, so an in-flight SSID resolver run is superseded.
+        onUserSelect?.();
+        await discovery.select(row.sourceId);
+      } catch {
+        // Unknown source (removed since render): resync the list.
+        await loadAll();
+        return;
+      }
+      if (row.statusKey === 'torrserver.status.auth_required') {
+        onRequireAuth(row.sourceId, row.title);
+      } else if (row.statusKey === 'torrserver.status.self_signed') {
+        await openTrustPrompt(row);
+      } else {
+        onConnected(row.sourceId);
+      }
+    })();
+  }
+
+  // Task 13: probe the peer certificate and show it for confirmation. A null
+  // fingerprint (probe failure / plaintext) leaves nothing to confirm - task
+  // 16 carry (task 13 review (3)): the row shows an explicit "probe failed,
+  // retry" state instead of navigating Home silently (ADR-018: no silent
+  // pass-through of an unconfirmed certificate).
+  async function openTrustPrompt(row: TorrServerRow) {
+    if (discovery === undefined) return;
+    try {
+      const source = await discovery.store.get(row.sourceId);
+      if (source === undefined) {
+        await loadAll();
+        return;
+      }
+      const secrets = await ensureSecrets();
+      const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
+      const fingerprint = await probePeerFingerprint(
+        createTrustFlowPlatform(secrets),
+        source.baseUrl,
+      );
+      if (fingerprint === null) {
+        setProbeFailed(true);
+        return;
+      }
+      setProbeFailed(false);
+      setTrustTarget({ sourceId: row.sourceId, label: row.title, fingerprint });
+    } catch {
+      await loadAll();
+    }
+  }
+
+  // «Доверять»: write the confirmed fingerprint onto the source record and
+  // retry through the mobile transport (trusted fingerprint + Authorization
+  // when credentials are stored). This explicit tap is the only place trust
+  // is persisted (ADR-018).
+  function onTrust() {
+    if (trustTarget === null || trustBusy) return;
+    const target = trustTarget;
+    setTrustBusy(true);
+    setTrustError(false);
+    void (async () => {
+      try {
+        const [storage, secrets] = await Promise.all([
+          ensureStorage(),
+          ensureSecrets(),
+        ]);
+        const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
+        const outcome = await trustFingerprintAndRetry(
+          { storage, secrets, platform: createTrustFlowPlatform(secrets) },
+          target.sourceId,
+          target.fingerprint,
+        );
+        if (outcome.status === 'connected') {
+          setTrustTarget(null);
+          onConnected(target.sourceId);
+        } else if (outcome.status === 'auth_failed') {
+          // Greptile PR #85 F8: 401 -> open the credentials modal instead of
+          // a dead-end error banner. The fingerprint is already persisted by
+          // trustFingerprintAndRetry, so the modal's retry reuses it.
+          setTrustTarget(null);
+          onRequireAuth(target.sourceId, target.label);
+        } else {
+          setTrustError(true);
+        }
+      } catch (error) {
+        // Task 16 carry (task 13 review (6)): swallowed flow errors get a
+        // console.warn with the error code/name ONLY - never the message
+        // (request data / credentials-adjacent context, ADR-023 hygiene).
+        console.warn('[omp] trust retry failed:', errorTag(error));
+        setTrustError(true);
+      } finally {
+        setTrustBusy(false);
+      }
+    })();
+  }
+
+  function dismissTrust() {
+    setTrustTarget(null);
+    setTrustError(false);
+  }
+
+  function onRemove(sourceId: string) {
+    if (discovery === undefined) return;
+    void discovery
+      .remove(sourceId)
+      .then(() => loadAll())
+      .catch(() => setLoadError(true));
+  }
+
+  // Task 16 (spec §5): TorrServe APK handoff - open the official releases
+  // page via Linking (no hardcoded version; OMP never downloads the APK).
+  // A failed open stays visible and retryable (CodeRabbit PR #79 pattern,
+  // same as the update modal); the error is logged as a code/name only.
+  function onHandoff() {
+    setHandoffError(false);
+    void (async () => {
+      try {
+        await Linking.openURL(TORRSERVER_HANDOFF_URL);
+      } catch (error) {
+        console.warn('[omp] TorrServe handoff failed:', errorTag(error));
+        setHandoffError(true);
+      }
+    })();
+  }
+
+  function onAddManual() {
+    if (discovery === undefined) return;
+    const baseUrl = manualUrl.trim();
+    if (baseUrl === '') return;
+    void (async () => {
+      try {
+        await discovery.addManual({ baseUrl });
+        setManualUrl('');
+        setManualError(false);
+        await loadAll();
+      } catch {
+        // store.addManual rejects invalid URLs (parseBaseUrl).
+        setManualError(true);
+      }
+    })();
+  }
+
   return (
-    <View style={styles.container}>
+    // Greptile PR #85 F5: scrollable content - the manual-add form and source
+    // rows no longer push the save button off-screen on small devices; the
+    // update/trust modals below stay absolute-fill overlays OUTSIDE the
+    // ScrollView (inside the container), so they still cover the full screen.
+    <KeyboardAvoidingView
+      style={styles.container}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
       <Text style={styles.title}>TorrServer</Text>
 
-      <OmpButton label="Найти в сети" onPress={onConnected} />
+      <OmpButton label={t('torrserver.search')} onPress={() => void loadAll()} />
 
-      <Pressable style={styles.row} onPress={onConnected}>
-        <View style={[styles.dot, { backgroundColor: colors.ok }]} />
-        <Text style={styles.rowText} numberOfLines={1}>
-          TorrServer · 192.168.1.121:8090
-        </Text>
-        <Text style={[styles.rowStatus, { color: colors.ok }]}>ok</Text>
-      </Pressable>
+      {loading ? <Text style={styles.hint}>{t('torrserver.loading')}</Text> : null}
+      {loadError ? <Text style={styles.errorText}>{t('torrserver.error')}</Text> : null}
+      {nsdDenied ? <Text style={styles.errorText}>{t('torrserver.mdns.denied')}</Text> : null}
+      {probeFailed ? (
+        // Task 16 carry (task 13 review (3)): explicit retry state for a
+        // failed peer-cert probe; retry re-runs the list refresh (statuses
+        // re-probe and the flag clears on success).
+        <View style={styles.probeFailedRow}>
+          <Text style={styles.errorText}>{t('torrserver.trust.probe_failed')}</Text>
+          <OmpButton
+            label={t('torrserver.trust.retry')}
+            variant="ghost"
+            onPress={() => void loadAll()}
+            radiusOverride={radius.sm}
+            padHorizontal={8}
+          />
+        </View>
+      ) : null}
 
-      <Pressable style={styles.row} onPress={onRequireAuth}>
-        <View style={[styles.dot, styles.dotOutline]} />
-        <Text style={styles.rowText} numberOfLines={1}>
-          MatriX.152 · 192.168.1.191:5665
-        </Text>
-        <Text style={[styles.rowStatus, { color: colors.accent }]}>нужен ключ</Text>
-      </Pressable>
+      {!loading && !loadError && rows.length === 0 ? (
+        <Text style={styles.hint}>{t('torrserver.empty')}</Text>
+      ) : null}
 
-      <Text style={styles.warning}>
-        ⚠ Экземпляры найдены в чужой сети - подключайтесь, только если доверяете источнику.
-      </Text>
+      {localEngine !== undefined ? (
+        // Task 15 special source entry (spec §5, rank `local`): status from
+        // EngineManager health, explicit toggle + select, ADR-018 §12
+        // resource warning. Rendered above the discovery rows (built-in
+        // engine = production-v1 preferred engine).
+        <View style={styles.sourceRow}>
+          <View style={styles.sourceHead}>
+            <View
+              style={[
+                styles.dot,
+                localHealth === 'healthy'
+                  ? { backgroundColor: colors.ok }
+                  : styles.dotOutline,
+              ]}
+            />
+            <Text style={styles.rowTitle} numberOfLines={1}>
+              {t('torrserver.local.title')}
+            </Text>
+            {localEngine.isActive() ? (
+              <Text style={[styles.rowStatus, { color: colors.ok }]}>
+                {t('torrserver.row.active')}
+              </Text>
+            ) : null}
+          </View>
+          <Text style={styles.rowSubtitle} numberOfLines={1}>
+            {t('torrserver.local.subtitle')}
+          </Text>
+          <Text
+            style={[
+              styles.rowStatus,
+              { color: LOCAL_HEALTH_COLOR[localHealth ?? 'unavailable'] ?? colors.muted },
+            ]}
+          >
+            {t(`torrserver.local.status.${localHealth ?? 'unavailable'}`)}
+          </Text>
+          <Text style={styles.warning}>{t('torrserver.local.resource')}</Text>
+          <View style={styles.rowActions}>
+            <View style={styles.rowAction}>
+              <OmpButton
+                label={t('torrserver.select')}
+                onPress={onSelectLocalEngine}
+                radiusOverride={radius.sm}
+                padHorizontal={8}
+              />
+            </View>
+            <View style={styles.rowAction}>
+              <OmpButton
+                label={
+                  localBusy
+                    ? t('torrserver.local.pending')
+                    : localHealth === 'healthy' || localHealth === 'degraded'
+                      ? t('torrserver.local.disable')
+                      : t('torrserver.local.enable')
+                }
+                variant="ghost"
+                onPress={onToggleLocalEngine}
+                radiusOverride={radius.sm}
+                padHorizontal={8}
+              />
+            </View>
+          </View>
+          {localError ? (
+            <Text style={styles.errorText}>{t('torrserver.local.error')}</Text>
+          ) : null}
+        </View>
+      ) : null}
 
-      <Text style={styles.label}>Вручную</Text>
+      {rows.map((row) => (
+        <View key={row.sourceId} style={styles.sourceRow}>
+          <View style={styles.sourceHead}>
+            <View
+              style={[
+                styles.dot,
+                row.statusKey === 'torrserver.status.ok'
+                  ? { backgroundColor: colors.ok }
+                  : styles.dotOutline,
+              ]}
+            />
+            <Text style={styles.rowTitle} numberOfLines={1}>
+              {row.title}
+            </Text>
+            {row.isActive ? (
+              <Text style={[styles.rowStatus, { color: colors.ok }]}>
+                {t('torrserver.row.active')}
+              </Text>
+            ) : null}
+          </View>
+          <Text style={styles.rowSubtitle} numberOfLines={1}>
+            {row.subtitle}
+          </Text>
+          <Text style={[styles.rowStatus, { color: STATUS_COLOR[row.statusKey] ?? colors.muted }]}>
+            {t(row.kindLabelKey)} · {t(row.statusKey)}
+          </Text>
+          <View style={styles.rowActions}>
+            <View style={styles.rowAction}>
+              <OmpButton
+                label={t('torrserver.select')}
+                onPress={() => onSelect(row)}
+                radiusOverride={radius.sm}
+                padHorizontal={8}
+              />
+            </View>
+            {row.isRemovable ? (
+              <View style={styles.rowAction}>
+                <OmpButton
+                  label={t('torrserver.remove')}
+                  variant="ghost"
+                  onPress={() => onRemove(row.sourceId)}
+                  radiusOverride={radius.sm}
+                  padHorizontal={8}
+                />
+              </View>
+            ) : null}
+          </View>
+        </View>
+      ))}
+
+      {bindings !== undefined ? (
+        <View style={styles.bindBlock}>
+          <Text style={styles.label}>{t('torrserver.bind.title')}</Text>
+          {currentSsid === null || currentSsid === undefined ? (
+            <Text style={styles.hint}>{t('torrserver.bind.ssid_unavailable')}</Text>
+          ) : rows.some((row) => row.isActive) ? (
+            <OmpButton
+              label={t('torrserver.bind.action')}
+              onPress={onBindCurrentNetwork}
+              variant="ghost"
+              radiusOverride={radius.sm}
+              padHorizontal={8}
+            />
+          ) : null}
+          {bindingList.length === 0 ? (
+            <Text style={styles.hint}>{t('torrserver.bind.empty')}</Text>
+          ) : (
+            bindingList.map((binding) => (
+              <View key={binding.ssid} style={styles.bindingRow}>
+                <Text style={styles.bindingText} numberOfLines={1}>
+                  {bindingLabel(binding)}
+                </Text>
+                <OmpButton
+                  label={t('torrserver.bind.unbind')}
+                  variant="ghost"
+                  onPress={() => onUnbind(binding.ssid)}
+                  radiusOverride={radius.sm}
+                  padHorizontal={8}
+                />
+              </View>
+            ))
+          )}
+        </View>
+      ) : null}
+
+      <Text style={styles.warning}>{t('torrserver.warning')}</Text>
+
+      <Text style={styles.label}>{t('torrserver.manual')}</Text>
       <View style={styles.inputRow}>
         <View style={styles.inputFlex}>
           <OmpInput
-            placeholder="http://адрес:порт"
+            placeholder={t('torrserver.manual.placeholder')}
             value={manualUrl}
             onChangeText={setManualUrl}
             onClear={() => setManualUrl('')}
           />
         </View>
         <View style={styles.addButton}>
-          <OmpButton label="Добавить" onPress={onConnected} padHorizontal={8} />
+          <OmpButton label={t('torrserver.add')} onPress={onAddManual} padHorizontal={8} />
         </View>
       </View>
+      {manualError ? (
+        <Text style={styles.errorText}>{t('torrserver.manual.invalid')}</Text>
+      ) : null}
+      {discovery === undefined ? (
+        // Task 11 carry (task 16): manual add without an injected discovery
+        // is inert - surface it instead of a silent no-op.
+        <Text style={styles.hint}>{t('torrserver.manual.unavailable')}</Text>
+      ) : null}
 
-      <OmpButton label="Установить на устройство" onPress={onConnected} radiusOverride={radius.sm} />
+      <Text style={styles.label}>{t('omp.backend.title')}</Text>
+      {authed ? (
+        <View style={styles.authBlock}>
+          <Text style={styles.hint}>{t('omp.backend.authed')}</Text>
+          <OmpButton
+            label={t('omp.backend.logout')}
+            variant="ghost"
+            onPress={onLogout}
+            radiusOverride={radius.sm}
+          />
+        </View>
+      ) : (
+        <View style={styles.authBlock}>
+          <Text style={styles.hint}>{t('omp.backend.not_authed')}</Text>
+          <View style={styles.inputRow}>
+            <View style={styles.inputFlex}>
+              <OmpInput
+                placeholder={t('omp.backend.url.placeholder')}
+                value={ompUrl}
+                onChangeText={setOmpUrl}
+                onClear={() => setOmpUrl('')}
+              />
+            </View>
+            <OmpButton label={t('omp.backend.save')} onPress={onSaveOmpUrl} padHorizontal={8} />
+          </View>
+          <View style={styles.inputRow}>
+            <View style={styles.inputFlex}>
+              <OmpInput
+                placeholder={t('omp.backend.email.placeholder')}
+                value={email}
+                onChangeText={setEmail}
+                onClear={() => setEmail('')}
+              />
+            </View>
+            <OmpButton label={t('omp.backend.send_code')} onPress={onSendCode} padHorizontal={8} />
+          </View>
+          <View style={styles.inputRow}>
+            <View style={styles.inputFlex}>
+              <OmpInput
+                placeholder={t('omp.backend.code.placeholder')}
+                value={code}
+                onChangeText={setCode}
+                onClear={() => setCode('')}
+              />
+            </View>
+            <OmpButton label={t('omp.backend.verify')} onPress={onVerifyCode} padHorizontal={8} />
+          </View>
+        </View>
+      )}
+      {authError !== null ? (
+        <Text style={styles.errorText}>{t(authError)}</Text>
+      ) : null}
+
+      <OmpButton
+        label="Установить на устройство"
+        onPress={() => onConnected('demo')}
+        radiusOverride={radius.sm}
+      />
+
+      {/* Task 16 (spec §5): TorrServe APK handoff - official releases page,
+          no hardcoded version; a failed open stays visible + retryable. */}
+      <OmpButton
+        label={t('torrserver.handoff')}
+        variant="ghost"
+        onPress={onHandoff}
+        radiusOverride={radius.sm}
+      />
+      {handoffError ? (
+        <Text style={styles.errorText}>{t('torrserver.handoff.error')}</Text>
+      ) : null}
 
       <Text style={styles.label}>Аккаунт</Text>
       <Text style={styles.accountText}>Telegram: не привязан</Text>
       <OmpButton label="Привязать Telegram" radiusOverride={radius.sm} />
-      <OmpButton label="Сохранить" onPress={onConnected} />
+      <OmpButton label="Сохранить" onPress={() => onConnected('demo')} />
+      </ScrollView>
 
       {update !== null ? (
         <View style={styles.overlay}>
@@ -148,7 +1007,32 @@ export function TorrServerScreen({ onConnected, onRequireAuth }: Props) {
           </View>
         </View>
       ) : null}
-    </View>
+
+      {trustTarget !== null ? (
+        // Task 13 self_signed confirmation — same overlay/card pattern as the
+        // update modal; «Доверять» is the only trust-writing action (ADR-018).
+        <View style={styles.overlay}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>{t('torrserver.trust.title')}</Text>
+            <Text style={styles.modalSubtitle}>{trustTarget.label}</Text>
+            <Text style={styles.fingerprintLabel}>{t('torrserver.trust.fingerprint')}</Text>
+            <Text style={styles.fingerprint} selectable>
+              {trustTarget.fingerprint}
+            </Text>
+            <OmpButton
+              label={trustBusy ? t('torrserver.trust.pending') : t('torrserver.trust.confirm')}
+              onPress={onTrust}
+            />
+            {trustError ? (
+              <Text style={styles.modalError}>{t('torrserver.trust.error')}</Text>
+            ) : null}
+            <Pressable style={styles.modalCancel} onPress={dismissTrust}>
+              <Text style={styles.modalCancelText}>{t('torrserver.trust.cancel')}</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+    </KeyboardAvoidingView>
   );
 }
 
@@ -156,6 +1040,13 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: colors.bg,
+  },
+  // Greptile PR #85 F5: the container's padding/gap moved into the scroll
+  // content so the keyboard-avoiding wrapper stays edge-to-edge.
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
     paddingTop: 20,
     paddingHorizontal: 16,
     gap: 12,
@@ -166,13 +1057,15 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.bold,
     lineHeight: 24,
   },
-  row: {
-    height: 48,
+  sourceRow: {
     backgroundColor: colors.surface,
     borderRadius: radius.md,
+    padding: 12,
+    gap: 6,
+  },
+  sourceHead: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
     gap: 10,
   },
   dot: {
@@ -184,15 +1077,38 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: colors.muted,
   },
-  rowText: {
+  rowTitle: {
     flex: 1,
     color: colors.text,
     fontSize: fontSize.lg,
     fontWeight: fontWeight.medium,
   },
+  rowSubtitle: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
+  },
   rowStatus: {
     fontSize: fontSize.base,
     fontWeight: fontWeight.medium,
+  },
+  rowActions: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  rowAction: {
+    flex: 1,
+  },
+  hint: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
+  },
+  errorText: {
+    color: colors.accent,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
+    lineHeight: 14,
   },
   warning: {
     color: colors.accent,
@@ -209,11 +1125,40 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 16,
   },
+  // Task 16: probe-failed banner (message + retry button on one row).
+  probeFailedRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
   inputFlex: {
     flex: 1,
   },
   addButton: {
     width: 96,
+  },
+  authBlock: {
+    gap: 8,
+  },
+  // Task 14 «Привязка к сети»: same surface-row pattern as sourceRow,
+  // tighter (label + ghost unbind per binding).
+  bindBlock: {
+    gap: 8,
+  },
+  bindingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  bindingText: {
+    flex: 1,
+    color: colors.text,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
   },
   accountText: {
     color: colors.muted,
@@ -244,6 +1189,17 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: fontSize.base,
     fontWeight: fontWeight.regular,
+  },
+  fingerprintLabel: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.semibold,
+  },
+  fingerprint: {
+    color: colors.text,
+    fontSize: fontSize.base,
+    fontFamily: 'monospace',
+    lineHeight: 18,
   },
   modalCancel: {
     height: 44,

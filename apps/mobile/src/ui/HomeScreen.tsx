@@ -3,12 +3,20 @@
  * search), tabs, two catalog sections (demo posters until the TMDB catalog
  * backend lands), bottom bar y736 h64 radius 16 surface with 5 tabs (owner
  * decision 2026-12-11: icons + labels; «Моё» active in accent).
+ * Task 16 (spec §6): the TorrServer screen stays reachable from Home via the
+ * «Настройки» tab entry (builder picks the entry point; `onOpenTorrServer`
+ * is injected by the App composition root).
  */
 import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { Logo } from './Logo';
 import { CatalogScreen } from './CatalogScreen';
+
+interface Props {
+  /** Task 16 (spec §6): opens the TorrServer screen from the settings tab. */
+  onOpenTorrServer: () => void;
+}
 
 interface Poster {
   title: string;
@@ -86,7 +94,7 @@ function TabIcon({ tab, active }: { tab: string; active?: boolean }) {
   );
 }
 
-export function HomeScreen() {
+export function HomeScreen({ onOpenTorrServer }: Props) {
   const [activeTab, setActiveTab] = useState(ACTIVE_TAB);
   return (
     <View style={styles.container}>
@@ -108,6 +116,15 @@ export function HomeScreen() {
 
       {activeTab === 'Каталог' ? (
         <CatalogScreen />
+      ) : activeTab === 'Настройки' ? (
+        // Task 16 (spec §6): «Экран всегда доступен из HomeScreen» - the
+        // TorrServer entry lives in the settings tab (builder's pick).
+        <View style={styles.settings}>
+          <Text style={styles.sectionTitle}>Настройки</Text>
+          <Pressable style={styles.settingsRow} onPress={onOpenTorrServer}>
+            <Text style={styles.settingsRowText}>TorrServer</Text>
+          </Pressable>
+        </View>
       ) : (
         <>
           <View style={styles.tabs}>
@@ -240,6 +257,23 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 44,
+  },
+  // Task 16 settings tab: surface rows like the catalog cards.
+  settings: {
+    flex: 1,
+    marginTop: 10,
+    paddingHorizontal: 16,
+    gap: 10,
+  },
+  settingsRow: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    padding: 14,
+  },
+  settingsRowText: {
+    color: colors.text,
+    fontSize: fontSize.lg,
+    fontWeight: fontWeight.medium,
   },
   tabActiveWrap: {
     alignItems: 'flex-start',

@@ -1,6 +1,23 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- mDNS service discovery (NsdManager) for TorrServer on the LAN
+         (ADR-033, plan Task 9). Runtime permission on Android 13+ (API 33);
+         neverForLocation: nearby scanning is never used to derive location. -->
+    <uses-permission
+      android:name="android.permission.NEARBY_WIFI_DEVICES"
+      android:usesPermissionFlags="neverForLocation" />
+    <!-- WifiManager SSID read (plan task 14): ACCESS_WIFI_STATE is a normal
+         permission. ACCESS_FINE_LOCATION is required below API 33 (the SSID
+         is location-sensitive there) AND kept for API 33+ too (Greptile PR
+         #85 F11): the official flowchart says NEARBY_WIFI_DEVICES
+         neverForLocation suffices on 13+, but Samsung OEM builds on Android
+         13+ still withhold the SSID without location (device-confirmed on
+         Galaxy S21), so both are requested on 33+ (src/platform/wifi.ts).
+         Runtime requests live in src/platform/wifi.ts
+         (ensureWifiPermission). -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
     <application
       android:name=".MainApplication"

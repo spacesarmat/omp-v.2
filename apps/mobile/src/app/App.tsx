@@ -1,37 +1,417 @@
 /**
  * App shell — UI flow from the Penpot «OMP Mobile» boards (2026-12-25):
- * Splash (logo only) -> TorrServer (option A: search / manual / account) ->
- * Home; the auth modal opens for instances that need a key. Backend wiring
- * (mDNS bridge, TorrServer connect, account binding) is separate tasks.
- * Device smoke (plan R15) stays reachable in __DEV__ builds only.
+ * Splash (logo only) -> gate decision -> Home / TorrServer; the auth modal
+ * opens for instances that need a key. Backend wiring (mDNS bridge,
+ * TorrServer connect, account binding) is separate tasks.
+ * Task 14: the App composition root wires discovery (createWiredMobileDiscovery
+ * + the task 9 mDNS provider), backend-auth (createBackendAuth) and the WiFi
+ * bindings (createNetworkBindings), and subscribes to SSID changes: every
+ * change goes through the trailing-edge debouncer into resolveNetworkSwitch
+ * (task 7 truth table) - `auto-switch` selects the bound source and opens
+ * Home, `show-screen` opens the TorrServer screen (fail-closed). Device smoke
+ * (plan R15) stays reachable in __DEV__ builds only.
+ * Task 16 (final wiring, spec §6): the splash timer feeds the startup gate -
+ * active source set -> optimistic Home + background probe that re-decides via
+ * decideGate; engine enabled+healthy -> Home; otherwise the TorrServer screen.
+ * The local-engine stack (createAppEngine + createLocalEngineControl) is built
+ * once here and injected into the screen; the Keystore SecretStore is injected
+ * non-optionally (task 8 carry); the Home «Настройки» tab entry re-opens the
+ * TorrServer screen (spec §6: always reachable from Home).
  */
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
+import type { SecretStore } from '@omp/torrserver';
 import { AuthModal } from '../ui/AuthModal';
 import { HomeScreen } from '../ui/HomeScreen';
 import { SplashScreen } from '../ui/SplashScreen';
 import { TorrServerScreen } from '../ui/TorrServerScreen';
 import { colors } from '../ui/tokens';
+import { createAppStorage } from '../data/app-storage';
+import { getCurrentSsid, watchSsid, type SsidWatcher } from '../platform/wifi';
+import type { StorageLike } from '../services/backendAuth';
+import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../services/backendAuth';
+import { errorTag } from '../services/errorTag';
+import {
+  NETWORK_BINDINGS_KEY,
+  createNetworkBindings,
+  type NetworkBindings,
+} from '../services/networkBindings';
+import { createSwitchDebouncer, resolveNetworkSwitch } from '../services/networkSwitch';
+import {
+  TORRSERVER_ACTIVE_STORAGE_KEY,
+  TORRSERVER_SOURCES_STORAGE_KEY,
+  createWiredMobileDiscovery,
+  type MobileDiscovery,
+} from '../services/torrserverDiscovery';
+import { planStartupGate, runPostProbeGate } from '../services/torrserverGate';
+import { saveCredentialsAndRetry } from '../services/torrserverTrustFlow';
 import {
   runLifecycleSmoke,
   runRestoreSmoke,
   runSustainedSmoke,
   type SmokeReport,
 } from './device-smoke';
+import {
+  createAppEngine,
+  createLocalEngineControl,
+  readLocalEngineState,
+  type AppEngine,
+} from './engine';
 
 type Screen = 'splash' | 'torr' | 'home';
 
+interface AuthTarget {
+  sourceId: string;
+  label: string;
+}
+
+/** Task 14 composition bundle shared by the screen props and the SSID
+ * resolver: backend-auth client, WiFi bindings and the wired discovery. */
+interface Wiring {
+  auth: BackendAuth;
+  bindings: NetworkBindings;
+  discovery: MobileDiscovery;
+}
+
 export function App() {
   const [screen, setScreen] = useState<Screen>('splash');
-  const [authOpen, setAuthOpen] = useState(false);
+  const [authTarget, setAuthTarget] = useState<AuthTarget | null>(null);
   const [report, setReport] = useState<SmokeReport | null>(null);
   const [smokeRunning, setSmokeRunning] = useState(false);
 
+  // Task 16: mirror of the current screen for the async startup gate - the
+  // gate must not clobber a navigation the SSID resolver already made while
+  // its probe was in flight.
+  const screenRef = useRef<Screen>('splash');
+  screenRef.current = screen;
+
+  // Task 16 reviewer fix: navigation generation - EVERY navigation (SSID
+  // resolver runs and gate navigations) bumps it. The startup gate applies
+  // its post-probe downgrade only while the generation is unchanged since
+  // the optimistic entry, so a resolver auto-switch landing mid-probe is
+  // never clobbered by a stale verdict for the old active source.
+  const navGenRef = useRef(0);
+  function navigate(next: Screen) {
+    navGenRef.current += 1;
+    setScreen(next);
+  }
+
+  // Task 16: the local-engine stack is built once at mount (construction is
+  // side-effect free - initialize/start stay explicit user actions, ADR-018
+  // §9) and shared by the screen control (task 15 prop) and the startup gate.
+  const [engine] = useState<AppEngine>(() => createAppEngine());
+  const [localEngine] = useState(() => createLocalEngineControl(engine));
+
+  // Task 13 wiring seams (the task 16 composition root may replace the
+  // internals): lazy + cached, so App loads without the platform secure store
+  // (react-native-keychain) and the credential/trust flows never dead-end
+  // silently. Task 14 adds the bindings key to the storage preload.
+  const storageRef = useRef<StorageLike | null>(null);
+  const secretsRef = useRef<SecretStore | null>(null);
+  // CodeRabbit PR #85: in-flight promise memoization - the construction
+  // promise is cached BEFORE the first await, so concurrent callers (screen
+  // props, wiring preload, startup gate) share ONE construction instead of
+  // double-building the storage adapter / secure store. The slot is cleared
+  // when the promise settles, so a failed attempt stays retryable.
+  const storagePromiseRef = useRef<Promise<StorageLike> | null>(null);
+  const secretsPromiseRef = useRef<Promise<SecretStore> | null>(null);
+
+  const ensureStorage = useCallback((): Promise<StorageLike> => {
+    if (storageRef.current !== null) return Promise.resolve(storageRef.current);
+    if (storagePromiseRef.current !== null) return storagePromiseRef.current;
+    const promise = createAppStorage([
+      TORRSERVER_SOURCES_STORAGE_KEY,
+      TORRSERVER_ACTIVE_STORAGE_KEY,
+      NETWORK_BINDINGS_KEY,
+      // Greptile PR #85 F9: the backend URL must be preloaded, otherwise the
+      // synchronous adapter reads it as "nothing stored" on first access and
+      // the auth flow loses a previously saved URL.
+      BACKEND_BASE_URL_KEY,
+    ])
+      .then((storage) => {
+        storageRef.current = storage;
+        return storage;
+      })
+      .finally(() => {
+        storagePromiseRef.current = null;
+      });
+    storagePromiseRef.current = promise;
+    return promise;
+  }, []);
+
+  const ensureSecrets = useCallback((): Promise<SecretStore> => {
+    if (secretsRef.current !== null) return Promise.resolve(secretsRef.current);
+    if (secretsPromiseRef.current !== null) return secretsPromiseRef.current;
+    const promise = (async () => {
+      const { createSecureSecretStore } = await import('../platform/secureStore');
+      const secrets = await createSecureSecretStore();
+      secretsRef.current = secrets;
+      return secrets;
+    })().finally(() => {
+      secretsPromiseRef.current = null;
+    });
+    secretsPromiseRef.current = promise;
+    return promise;
+  }, []);
+
+  // Task 14 composition: one lazily-built bundle shared by the screen props
+  // (discovery/auth/bindings) and the SSID auto-switch resolver. The mDNS
+  // provider (task 9) slots in as an extra provider; the dynamic import keeps
+  // react-native-keychain out of the load path until first use.
+  const wiringRef = useRef<Wiring | null>(null);
+  const [wiring, setWiring] = useState<Wiring | null>(null);
+  // CodeRabbit PR #85: same in-flight memoization as the storage/secrets
+  // seams - the screen props, the preload effect and the startup gate can
+  // all call ensureWiring concurrently on first render.
+  const wiringPromiseRef = useRef<Promise<Wiring> | null>(null);
+
+  const ensureWiring = useCallback((): Promise<Wiring> => {
+    if (wiringRef.current !== null) return Promise.resolve(wiringRef.current);
+    if (wiringPromiseRef.current !== null) return wiringPromiseRef.current;
+    const promise = (async (): Promise<Wiring> => {
+      const [storage, secrets] = await Promise.all([ensureStorage(), ensureSecrets()]);
+      // Task 16 carry (task 8 review): the Keystore SecretStore is injected
+      // NON-OPTIONALLY; the defensive assert keeps the discovery factory's
+      // in-memory fallback (tests / unwired slices only) from ever activating
+      // in the composition root - a missing secure store fails the wiring
+      // (fail-closed TorrServer screen) instead of downgrading silently.
+      if (!secrets) throw new Error('secure secret store unavailable');
+      const auth = createBackendAuth(storage, secrets);
+      const bindings = createNetworkBindings(storage);
+      const { createNsdProvider } = await import('../platform/nsd');
+      const discovery = await createWiredMobileDiscovery({
+        auth,
+        storage,
+        secrets,
+        extraProviders: [createNsdProvider()],
+        // Greptile PR #85 F3/F13: bounded 2 s announcement window per manual
+        // refresh (ADR-018) - late mDNS/NsdManager announcements are polled,
+        // and the service stops the providers when the window ends.
+        announcementWindowMs: 2000,
+      });
+      const wired: Wiring = { auth, bindings, discovery };
+      wiringRef.current = wired;
+      return wired;
+    })().finally(() => {
+      wiringPromiseRef.current = null;
+    });
+    wiringPromiseRef.current = promise;
+    return promise;
+  }, [ensureStorage, ensureSecrets]);
+
+  // Preload the wiring so the screen sections activate; a failure (e.g. the
+  // platform secure store is unavailable) leaves the screen inert - the
+  // binding/auto-switch paths stay fail-closed (TorrServer screen shown).
   useEffect(() => {
-    if (screen !== 'splash') return;
-    const timer = setTimeout(() => setScreen('torr'), 1800);
-    return () => clearTimeout(timer);
-  }, [screen]);
+    let cancelled = false;
+    void ensureWiring()
+      .then((wired) => {
+        if (!cancelled) setWiring(wired);
+      })
+      .catch((error) => {
+        // fail-safe: sections stay hidden. Task 16 carry (task 13 review
+        // (6)): the swallowed failure is logged as a code/name ONLY (never
+        // request data / credentials-adjacent message text).
+        console.warn('[omp] wiring preload failed:', errorTag(error));
+      });
+    return () => {
+      cancelled = true;
+      // Greptile PR #85 F13: teardown safety net - the wired discovery service
+      // must not keep providers browsing after unmount (the windowed refresh
+      // already stops them at window end; this covers a mid-window unmount).
+      wiringRef.current?.discovery.service.stop();
+    };
+  }, [ensureWiring]);
+
+  // Task 16 carry (task 14 review (2)): overlapping resolver runs (a second
+  // SSID change landing while the first resolveNetworkSwitch cycle is still
+  // awaiting) must not both navigate - every run carries a generation number;
+  // only the newest run may touch the screen. Swallowed failures are logged
+  // as a code/name only (carry, task 13 review (6)).
+  // CodeRabbit PR #85: declared above the SSID effect - the generation is
+  // advanced by the RAW watcher callback (event time), not by the debounced
+  // run (fire time).
+  const switchGenRef = useRef(0);
+  // CodeRabbit PR #85: user-selection generation - every explicit user select
+  // (screen onSelect -> onUserSelect prop) advances it. The SSID resolver
+  // captures it at start and re-checks before committing its source selection
+  // and before navigating, so a resolver probing a bound source cannot
+  // overwrite a newer explicit selection.
+  const selectionGenRef = useRef(0);
+  function onUserSelect(): void {
+    selectionGenRef.current += 1;
+  }
+  // CodeRabbit PR #85: auth-attempt generation - Cancel and target
+  // replacement advance it; a successful submit re-checks it before clearing
+  // authTarget or navigating Home, so a late success for a cancelled/replaced
+  // target cannot close the newer modal or open Home for the wrong source.
+  const authGenRef = useRef(0);
+
+  // Task 14: SSID listener -> debounced auto-switch (task 7 truth table).
+  // `auto-switch` selects the bound source and opens Home; `show-screen`
+  // opens the TorrServer screen; `keep` is a no-op. The debouncer swallows a
+  // rejected run and dispose() clears a pending switch at teardown (task 7
+  // review carry); the watcher unsubscribe races the permission grant.
+  const [currentSsid, setCurrentSsid] = useState<string | null | undefined>(undefined);
+
+  useEffect(() => {
+    const debounced = createSwitchDebouncer(1500);
+    let watcher: SsidWatcher | null = null;
+    let cancelled = false;
+    void (async () => {
+      const ssid = await getCurrentSsid();
+      if (cancelled) return;
+      setCurrentSsid(ssid);
+      watcher = watchSsid((next) => {
+        if (cancelled) return;
+        setCurrentSsid(next);
+        // CodeRabbit PR #85: advance the switch generation as soon as the
+        // event arrives - during the 1500 ms debounce the previous resolver
+        // must already be stale (a disconnect landing mid-probe must not
+        // select the old source); the delayed run carries the captured
+        // generation.
+        const generation = ++switchGenRef.current;
+        debounced(() => onSsidChange(next, generation));
+      });
+    })();
+    return () => {
+      cancelled = true;
+      // CodeRabbit PR #85: invalidate any pending debounced run at teardown.
+      switchGenRef.current += 1;
+      watcher?.stop();
+      debounced.dispose();
+    };
+  }, []);
+
+  async function onSsidChange(ssid: string | null, generation: number): Promise<void> {
+    const selectionGen = selectionGenRef.current;
+    try {
+      const { bindings, discovery } = await ensureWiring();
+      const action = await resolveNetworkSwitch({ ssid, bindings, discovery });
+      if (generation !== switchGenRef.current) return;
+      if (action.kind === 'auto-switch') {
+        // CodeRabbit PR #85: a user selection landing after the resolver
+        // started supersedes this run - do not overwrite it with the bound
+        // source (the check after select() cannot undo the write).
+        if (selectionGenRef.current !== selectionGen) return;
+        await discovery.select(action.sourceId);
+        if (selectionGenRef.current !== selectionGen) return;
+        if (generation !== switchGenRef.current) return;
+        navigate('home');
+      } else if (action.kind === 'show-screen') {
+        navigate('torr');
+      }
+    } catch (error) {
+      if (generation !== switchGenRef.current) return;
+      // Fail-closed: a wiring/probe failure falls back to the TorrServer
+      // screen (resolveNetworkSwitch already catches internally; this guards
+      // the wiring resolution itself).
+      console.warn('[omp] ssid switch failed:', errorTag(error));
+      navigate('torr');
+    }
+  }
+
+  // AuthModal submit (task 13): store credentials through the SecretStore
+  // (secretRef only in persistence) and retry the connection; the modal
+  // closes only on success (ADR-018: explicit user action).
+  async function onAuthSubmit(username: string, password: string): Promise<boolean> {
+    if (authTarget === null) return false;
+    // CodeRabbit PR #85: capture the attempt generation - Cancel or a target
+    // replacement during the pending submit supersedes this run.
+    const generation = authGenRef.current;
+    try {
+      const [storage, secrets] = await Promise.all([ensureStorage(), ensureSecrets()]);
+      const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
+      const outcome = await saveCredentialsAndRetry(
+        { storage, secrets, platform: createTrustFlowPlatform(secrets) },
+        authTarget.sourceId,
+        username,
+        password,
+      );
+      if (outcome.status !== 'connected') return false;
+      // Stale attempt (cancelled / replaced): the newer modal owns the target -
+      // do not clear it and do not open Home for this source.
+      if (generation !== authGenRef.current) return false;
+      setAuthTarget(null);
+      // Greptile PR #85 F6: navigate() bumps the generation so a late SSID-
+      // resolver verdict cannot clobber this screen with a stale gate result.
+      navigate('home');
+      return true;
+    } catch (error) {
+      // Task 16 carry (task 13 review (6)): the modal stays open on failure;
+      // the swallowed error is logged as a code/name ONLY (never the message -
+      // request data / credentials-adjacent context, ADR-023 hygiene).
+      console.warn('[omp] auth submit failed:', errorTag(error));
+      return false;
+    }
+  }
+
+  // Task 16 startup gate (spec §6, task 4 decideGate + planStartupGate):
+  // splash (1800 ms logo) -> gate decision. Active source set -> optimistic
+  // Home IMMEDIATELY (the probe must not block the first frame) + background
+  // /echo probe that re-decides via decideGate (unreachable -> TorrServer
+  // screen, fail-closed); engine enabled+healthy (no active source) -> Home;
+  // otherwise -> TorrServer screen. The effect runs once per mount (deps are
+  // stable); `cancelled` only flips at unmount so the background re-decision
+  // still applies after the optimistic entry changed the screen. Reviewer
+  // fix: every gate navigation is guarded by the navGenRef baseline - a
+  // competing navigation (SSID resolver auto-switch landing while the probe
+  // is in flight) bumps the generation, and the stale verdict becomes a
+  // no-op instead of clobbering the resolver's screen.
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      let baseline = navGenRef.current;
+      void (async () => {
+        try {
+          if (screenRef.current !== 'splash') return; // resolver won the race
+          const [storage, engineState] = await Promise.all([
+            ensureStorage(),
+            readLocalEngineState(engine),
+          ]);
+          const activeId = storage.getItem(TORRSERVER_ACTIVE_STORAGE_KEY);
+          const { discovery } = await ensureWiring();
+          const active =
+            activeId === null || activeId === '' ? undefined : await discovery.getActive();
+          const plan = planStartupGate(active, engineState);
+          if (navGenRef.current !== baseline) return; // resolver won the race
+          if (plan === 'screen') {
+            navigate('torr');
+            return;
+          }
+          // Optimistic Home entry (spec §6: probe never blocks the first
+          // frame); 'home' means the engine was already ready - no probe.
+          navigate('home');
+          baseline = navGenRef.current;
+          if (plan === 'home' || active === undefined) return;
+          await runPostProbeGate({
+            probe: discovery.probeAll().then((results) => {
+              const verdict = results[active.sourceId];
+              // Probe verdict mapping: only 'ok' counts as reachable (task 7
+              // parity); a missing verdict reads as no probe (fail-closed).
+              return verdict === undefined ? undefined : { reachable: verdict === 'ok' };
+            }),
+            activeSource: active,
+            localEngine: engineState,
+            // Guard: apply the verdict only while no competing navigation
+            // landed since the optimistic entry.
+            isCurrent: () => !cancelled && navGenRef.current === baseline,
+            onDowngrade: () => navigate('torr'),
+          });
+        } catch (error) {
+          // Fail-closed: a gate/wiring/probe failure lands on the TorrServer
+          // screen; logged as a code/name only (carry, task 13 review (6)).
+          console.warn('[omp] startup gate failed:', errorTag(error));
+          if (!cancelled && navGenRef.current === baseline) navigate('torr');
+        }
+      })();
+    }, 1800);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [engine, ensureStorage, ensureWiring]);
 
   if (screen === 'splash') return <SplashScreen />;
 
@@ -39,21 +419,37 @@ export function App() {
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
       {screen === 'torr' ? (
         <TorrServerScreen
-          onConnected={() => setScreen('home')}
-          onRequireAuth={() => setAuthOpen(true)}
+          onConnected={() => navigate('home')}
+          onRequireAuth={(sourceId, label) => {
+            // CodeRabbit PR #85: target replacement supersedes any pending
+            // auth attempt for the previous target.
+            authGenRef.current += 1;
+            setAuthTarget({ sourceId, label });
+          }}
+          onUserSelect={onUserSelect}
+          ensureStorage={ensureStorage}
+          ensureSecrets={ensureSecrets}
+          discovery={wiring?.discovery}
+          auth={wiring?.auth}
+          bindings={wiring?.bindings}
+          currentSsid={currentSsid}
+          localEngine={localEngine}
         />
       ) : (
-        <HomeScreen />
+        <HomeScreen
+          onOpenTorrServer={() => navigate('torr')}
+        />
       )}
 
-      {authOpen ? (
+      {authTarget !== null ? (
         <AuthModal
-          serverLabel="TorrServer · 192.168.1.191:5665"
-          onConnected={() => {
-            setAuthOpen(false);
-            setScreen('home');
+          serverLabel={authTarget.label}
+          onSubmit={onAuthSubmit}
+          onCancel={() => {
+            // CodeRabbit PR #85: cancel supersedes the pending submit attempt.
+            authGenRef.current += 1;
+            setAuthTarget(null);
           }}
-          onCancel={() => setAuthOpen(false)}
         />
       ) : null}
 

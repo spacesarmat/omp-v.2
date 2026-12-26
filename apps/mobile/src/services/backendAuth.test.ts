@@ -1,0 +1,431 @@
+import { describe, expect, it } from 'vitest';
+import type { SecretStore } from '@omp/torrserver';
+
+import {
+  BACKEND_BASE_URL_KEY,
+  SESSION_SECRET_REF,
+  AuthError,
+  createBackendAuth,
+  type StorageLike,
+} from './backendAuth';
+
+// In-memory fakes (same pattern as networkBindings.test.ts): tests assert
+// real persisted state in the fakes, no mocks of the unit under test.
+function createMemoryStorage(): StorageLike & { dump(): Map<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+    dump: () => map,
+  };
+}
+
+// Memory fake of the @omp/torrserver SecretStore contract (put/get/delete,
+// get returns string | undefined); Task 8 provides the real Keystore impl.
+function createMemorySecretStore(): SecretStore & { dump(): Map<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    put: async (ref: string, secret: string) => {
+      map.set(ref, secret);
+    },
+    get: async (ref: string) => map.get(ref),
+    delete: async (ref: string) => {
+      map.delete(ref);
+    },
+    dump: () => map,
+  };
+}
+
+interface FetchCall {
+  url: string;
+  init?: RequestInit;
+}
+
+function jsonResponse(
+  status: number,
+  body: unknown,
+  headers?: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+}
+
+function createFetchSpy(
+  responses: Array<Response | (() => Promise<Response>)>,
+) {
+  const calls: FetchCall[] = [];
+  const fetchFn = async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init });
+    const res = responses.shift();
+    if (res === undefined) throw new Error('no scripted response left');
+    return typeof res === 'function' ? res() : res;
+  };
+  return { calls, fetchFn: fetchFn as unknown as typeof fetch };
+}
+
+describe('createBackendAuth', () => {
+  it('email code -> verify -> session lands in SecretStore, not StorageLike', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { calls, fetchFn } = createFetchSpy([
+      jsonResponse(202, {}),
+      jsonResponse(200, { token: 'tok-123', accountId: 'acc-1' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    await auth.requestEmailCode('user@example.com');
+    expect(calls[0]?.url).toBe('https://backend.example.com/v1/auth/email/code');
+    expect(calls[0]?.init?.method).toBe('POST');
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      email: 'user@example.com',
+    });
+
+    const session = await auth.verifyEmailCode('user@example.com', '123456');
+    expect(session).toEqual({ token: 'tok-123', accountId: 'acc-1' });
+    expect(calls[1]?.url).toBe('https://backend.example.com/v1/auth/email/verify');
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({
+      email: 'user@example.com',
+      code: '123456',
+    });
+
+    // Token ONLY in SecretStore under SESSION_SECRET_REF + in memory.
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-123');
+    expect(auth.getSession()).toEqual({ token: 'tok-123', accountId: 'acc-1' });
+
+    // Token NEVER in StorageLike: storage holds only the baseUrl key.
+    expect(storage.dump().size).toBe(1);
+    expect(storage.dump().get(BACKEND_BASE_URL_KEY)).toBe('https://backend.example.com');
+    for (const value of storage.dump().values()) {
+      expect(value).not.toContain('tok-123');
+    }
+  });
+
+  it('init() loads the session from SecretStore into memory; empty store -> null', async () => {
+    const storage = createMemoryStorage();
+
+    const empty = createBackendAuth(storage, createMemorySecretStore());
+    await empty.init();
+    expect(empty.getSession()).toBeNull();
+
+    const secrets = createMemorySecretStore();
+    await secrets.put(SESSION_SECRET_REF, 'tok-restored');
+    const auth = createBackendAuth(storage, secrets);
+    await auth.init();
+    expect(auth.getSession()).toEqual({ token: 'tok-restored' });
+  });
+
+  it('verify error bodies are typed AuthErrors (invalid_code, rate_limited)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(401, { error: 'invalid_code' }),
+      jsonResponse(429, { error: 'rate_limited' }, { 'retry-after': '30' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    const invalid = await auth
+      .verifyEmailCode('user@example.com', '000000')
+      .catch((error: unknown) => error);
+    expect(invalid).toBeInstanceOf(AuthError);
+    expect((invalid as AuthError).code).toBe('invalid_code');
+    expect((invalid as AuthError).status).toBe(401);
+
+    const limited = await auth
+      .verifyEmailCode('user@example.com', '111111')
+      .catch((error: unknown) => error);
+    expect(limited).toBeInstanceOf(AuthError);
+    expect((limited as AuthError).code).toBe('rate_limited');
+    expect((limited as AuthError).retryAfterSeconds).toBe(30);
+
+    // Failed verify never stores a session.
+    expect(secrets.dump().size).toBe(0);
+    expect(auth.getSession()).toBeNull();
+  });
+
+  it('persists baseUrl normalized (trim, no trailing slash)', async () => {
+    const storage = createMemoryStorage();
+    const auth = createBackendAuth(storage, createMemorySecretStore());
+    expect(auth.getBaseUrl()).toBeNull();
+
+    await auth.setBaseUrl('  https://backend.example.com/  ');
+    expect(auth.getBaseUrl()).toBe('https://backend.example.com');
+    expect(storage.dump().get(BACKEND_BASE_URL_KEY)).toBe('https://backend.example.com');
+  });
+
+  it('rejects invalid URLs with Error("invalid_url") and persists nothing', async () => {
+    const storage = createMemoryStorage();
+    const auth = createBackendAuth(storage, createMemorySecretStore());
+
+    for (const url of ['not a url', 'ftp://backend.example.com', '   ']) {
+      await expect(auth.setBaseUrl(url)).rejects.toThrow('invalid_url');
+    }
+    expect(storage.dump().size).toBe(0);
+    expect(auth.getBaseUrl()).toBeNull();
+  });
+
+  it('baseUrl validation: private-LAN http allowed, public cleartext/userinfo/suffixes rejected (F16)', async () => {
+    const storage = createMemoryStorage();
+    const auth = createBackendAuth(storage, createMemorySecretStore());
+
+    // Plaintext http accepted on loopback and RFC1918 private LAN only.
+    await auth.setBaseUrl('http://192.168.1.50:8080');
+    expect(auth.getBaseUrl()).toBe('http://192.168.1.50:8080');
+    await auth.setBaseUrl('http://10.0.0.7:8080');
+    expect(auth.getBaseUrl()).toBe('http://10.0.0.7:8080');
+    await auth.setBaseUrl('http://172.16.9.9:8080');
+    expect(auth.getBaseUrl()).toBe('http://172.16.9.9:8080');
+    await auth.setBaseUrl('http://localhost:3000');
+    expect(auth.getBaseUrl()).toBe('http://localhost:3000');
+    await auth.setBaseUrl('http://127.0.0.1:3000');
+    expect(auth.getBaseUrl()).toBe('http://127.0.0.1:3000');
+
+    // Public cleartext hosts rejected: the Bearer session would travel in the
+    // clear to a non-LAN target.
+    for (const url of [
+      'http://backend.example.com',
+      'http://172.32.0.1', // just outside RFC1918 172.16.0.0/12
+      'http://172.15.0.1',
+      'http://8.8.8.8',
+    ]) {
+      await expect(auth.setBaseUrl(url)).rejects.toThrow('invalid_url');
+    }
+
+    // Userinfo authority confusion: WHATWG resolves the real host after the
+    // LAST '@' - a private-looking prefix must not smuggle a public target.
+    // Parts joined at runtime: the literal shape is an attack fixture for the
+    // validator, not a real credential.
+    const userinfoSmuggle = ['http://192.168.1.1:8080', 'evil.example'].join('@');
+    await expect(auth.setBaseUrl(userinfoSmuggle)).rejects.toThrow('invalid_url');
+    const userinfoCreds = ['http://login', 'secret@evil.example'].join(':');
+    await expect(auth.setBaseUrl(userinfoCreds)).rejects.toThrow('invalid_url');
+
+    // Query/fragment suffixes would swallow the appended /v1/... path.
+    await expect(auth.setBaseUrl('https://backend.example.com?x=1')).rejects.toThrow(
+      'invalid_url',
+    );
+    await expect(auth.setBaseUrl('https://backend.example.com/#frag')).rejects.toThrow(
+      'invalid_url',
+    );
+
+    // Oversized values rejected (parity with the client max length).
+    await expect(
+      auth.setBaseUrl('https://backend.example.com/' + 'a'.repeat(2048)),
+    ).rejects.toThrow('invalid_url');
+
+    // Trailing-slash normalization still applies to accepted URLs.
+    await auth.setBaseUrl('https://backend.example.com/');
+    expect(auth.getBaseUrl()).toBe('https://backend.example.com');
+  });
+
+  it('requests reject without a baseUrl', async () => {
+    const storage = createMemoryStorage();
+    const { fetchFn, calls } = createFetchSpy([jsonResponse(202, {})]);
+    const auth = createBackendAuth(storage, createMemorySecretStore(), fetchFn);
+
+    await expect(auth.requestEmailCode('user@example.com')).rejects.toThrow('no_base_url');
+    await expect(auth.verifyEmailCode('user@example.com', '123456')).rejects.toThrow(
+      'no_base_url',
+    );
+    expect(calls.length).toBe(0);
+  });
+
+  it('transport failures and malformed bodies map to NETWORK_ERROR / BAD_RESPONSE / HTTP', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      () => Promise.reject(new TypeError('fetch failed')),
+      jsonResponse(500, 'not json'),
+      jsonResponse(200, { token: '' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    const network = await auth
+      .requestEmailCode('user@example.com')
+      .catch((error: unknown) => error);
+    expect(network).toBeInstanceOf(AuthError);
+    expect((network as AuthError).code).toBe('NETWORK_ERROR');
+
+    const http = await auth
+      .verifyEmailCode('user@example.com', '123456')
+      .catch((error: unknown) => error);
+    expect(http).toBeInstanceOf(AuthError);
+    expect((http as AuthError).code).toBe('HTTP');
+    expect((http as AuthError).status).toBe(500);
+
+    const bad = await auth
+      .verifyEmailCode('user@example.com', '123456')
+      .catch((error: unknown) => error);
+    expect(bad).toBeInstanceOf(AuthError);
+    expect((bad as AuthError).code).toBe('BAD_RESPONSE');
+    expect(secrets.dump().size).toBe(0);
+  });
+
+  it('logout deletes the secret ref and clears memory', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(202, {}),
+      jsonResponse(200, { token: 'tok-123', accountId: 'acc-1' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+    await auth.requestEmailCode('user@example.com');
+    await auth.verifyEmailCode('user@example.com', '123456');
+    expect(auth.getSession()).not.toBeNull();
+
+    await auth.logout();
+
+    expect(auth.getSession()).toBeNull();
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
+    // baseUrl (non-secret) survives logout.
+    expect(auth.getBaseUrl()).toBe('https://backend.example.com');
+  });
+
+  // CodeRabbit PR #85: setBaseUrl advances a generation - a verify started
+  // against the old URL must never persist (or keep) its token.
+  // Bounded wait for a predicate: microtask-count flush() is timing-fragile
+  // on slow CI runners (the held secrets.put path has a variable number of
+  // awaits); yield until the condition holds, with a hard iteration cap.
+  const waitFor = async (predicate: () => boolean): Promise<void> => {
+    for (let i = 0; i < 200; i += 1) {
+      if (predicate()) return;
+      await Promise.resolve();
+    }
+    throw new Error('waitFor: condition never held');
+  };
+
+  it('setBaseUrl during the verify request supersedes the stale token', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    // Array-of-resolvers: TS control-flow keeps closure-assigned holders
+    // narrowed to null; indexed access stays honestly optional.
+    const verifyResolvers: Array<(res: Response) => void> = [];
+    const { fetchFn } = createFetchSpy([
+      () =>
+        new Promise<Response>((resolve) => {
+          verifyResolvers.push(resolve);
+        }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+    const verify = auth.verifyEmailCode('user@example.com', '123456');
+    // Wait until verify reaches the held fetch (bounded; fixed microtask
+    // counts are timing-fragile on slow CI runners).
+    await waitFor(() => verifyResolvers.length === 1);
+    await auth.setBaseUrl('https://new.example.com');
+    verifyResolvers[0]?.(jsonResponse(200, { token: 'tok-old' }));
+    await expect(verify).rejects.toThrow('stale_verification');
+    // Nothing persisted: the old endpoint's token never reached the store.
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
+    expect(auth.getSession()).toBeNull();
+  });
+
+  it('setBaseUrl mid-persist drops the stale token but keeps a newer one', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const realPut = secrets.put.bind(secrets);
+    let putCount = 0;
+    // Array-of-resolvers: TS control-flow keeps closure-assigned holders
+    // narrowed to null; indexed access stays honestly optional.
+    const putReleases: Array<() => void> = [];
+    secrets.put = async (ref: string, secret: string) => {
+      await realPut(ref, secret);
+      putCount += 1;
+      if (putCount === 1) {
+        // Hold the FIRST (stale) persist open until the test releases it.
+        await new Promise<void>((resolve) => {
+          putReleases.push(resolve);
+        });
+      }
+    };
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-old' }),
+      jsonResponse(200, { token: 'tok-new' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+    const staleVerify = auth.verifyEmailCode('user@example.com', '111111');
+    // Wait until the stale verify is inside the held secrets.put (bounded;
+    // a fixed microtask count is timing-fragile on slow CI runners).
+    await waitFor(() => putReleases.length === 1);
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-old');
+
+    // User switches endpoint; a NEW verify is started while the stale persist
+    // is still held - its put is queued behind the stale task (the serialized
+    // secret-op chain, CodeRabbit PR #85 follow-up).
+    await auth.setBaseUrl('https://new.example.com');
+    const fresh = auth.verifyEmailCode('user@example.com', '222222');
+
+    // Release the stale put: it must throw; its cleanup deletes the stale
+    // token (the slot still holds it), and the queued fresh put lands after -
+    // the newer token survives.
+    putReleases[0]?.();
+    await expect(staleVerify).rejects.toThrow('stale_verification');
+    expect((await fresh).token).toBe('tok-new');
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
+    expect(auth.getSession()).toEqual({ token: 'tok-new' });
+  });
+
+  // CodeRabbit PR #85 follow-up (thread 5058870571): the stale cleanup's
+  // get+delete must be atomic with respect to a newer verify's put - a newer
+  // token persisted mid-cleanup must survive the delete.
+  it('stale cleanup cannot delete a token persisted while its get+delete run', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const realPut = secrets.put.bind(secrets);
+    let putCount = 0;
+    // Array-of-resolvers: TS control-flow keeps closure-assigned holders
+    // narrowed to null; indexed access stays honestly optional.
+    const putReleases: Array<() => void> = [];
+    secrets.put = async (ref: string, secret: string) => {
+      await realPut(ref, secret);
+      putCount += 1;
+      if (putCount === 1) {
+        // Hold the FIRST (stale) persist open until the test releases it.
+        await new Promise<void>((resolve) => {
+          putReleases.push(resolve);
+        });
+      }
+    };
+    const realDelete = secrets.delete.bind(secrets);
+    const deleteReleases: Array<() => void> = [];
+    secrets.delete = async (ref: string) => {
+      // Hold the FIRST (stale cleanup) delete open until the test releases it.
+      await new Promise<void>((resolve) => {
+        deleteReleases.push(resolve);
+      });
+      await realDelete(ref);
+    };
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-old' }),
+      jsonResponse(200, { token: 'tok-new' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+    const staleVerify = auth.verifyEmailCode('user@example.com', '111111');
+    await waitFor(() => putReleases.length === 1);
+    await auth.setBaseUrl('https://new.example.com');
+    putReleases[0]?.();
+    // The stale cleanup reaches its held delete; the slot still holds the
+    // stale token (the fresh put is queued behind the stale task).
+    await waitFor(() => deleteReleases.length === 1);
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-old');
+
+    // Start the NEW verify while the cleanup's delete is held: without
+    // serialization its put would land here and the delete would clobber it.
+    const fresh = auth.verifyEmailCode('user@example.com', '222222');
+    deleteReleases[0]?.();
+
+    await expect(staleVerify).rejects.toThrow('stale_verification');
+    expect((await fresh).token).toBe('tok-new');
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
+    expect(auth.getSession()).toEqual({ token: 'tok-new' });
+  });
+});
