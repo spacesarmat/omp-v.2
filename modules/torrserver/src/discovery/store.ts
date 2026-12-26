@@ -341,10 +341,19 @@ export class TorrServerSourceStore {
    *   not announced (probes report reachability without refreshing
    *   `lastSeenAt`);
    * - an ORIGIN change (scheme/host/port) clears stored credentials and the
-   *   TLS fingerprint and deletes the old secret from the SecretStore —
-   *   credentials are scoped to the source origin, so they must never follow
-   *   a source to a new host (re-enter them via addManual if needed).
-   *   Name-only and same-origin edits preserve credentials untouched.
+   *   TLS fingerprint from the record — credentials are scoped to the source
+   *   origin, so they must never follow a source to a new host (re-enter them
+   *   via addManual if needed). The old SecretStore entry is deliberately NOT
+   *   deleted here (Greptile PR #86): the record write cannot be confirmed —
+   *   mobile persistence is a synchronous StorageLike contract over
+   *   fire-and-forget disk writes (apps/mobile/src/data/app-storage.ts), so
+   *   `put` can resolve while the write silently fails, leaving the OLD
+   *   record saved with its secretRef; deleting the secret then erases the
+   *   credential of a source that is still stored (broken auth after
+   *   relaunch). Trade-off: the orphaned entry stays in the OS secret store
+   *   until a secret-GC follow-up removes it (it is unreferenced —
+   *   getCredentials never reaches it). Name-only and same-origin edits
+   *   preserve credentials untouched.
    * `baseUrl` goes through the same validation/normalization as an add
    * (parseBaseUrl -> TorrServerUrlError on invalid input, nothing persisted)
    * and the same (host, port) deduplication: repointing onto ANOTHER
@@ -385,7 +394,6 @@ export class TorrServerSourceStore {
     if (input.instanceName !== undefined) {
       record.instanceName = input.instanceName;
     }
-    const oldSecretRef = record.secretRef;
     if (edit !== undefined) {
       const oldUrl = new URL(existing.baseUrl);
       const oldKey = addressKey(oldUrl.hostname, portFromUrl(oldUrl));
@@ -417,11 +425,6 @@ export class TorrServerSourceStore {
     }
     record.lastSeenAt = this.#now();
     await this.#persistence.put(record);
-    // Old secret deleted only after the credential-free record is persisted
-    // (same crash-safety ordering as #applyCredentials).
-    if (oldSecretRef !== undefined && record.secretRef !== oldSecretRef) {
-      await this.#secrets.delete(oldSecretRef);
-    }
     const url = new URL(record.baseUrl);
     this.#logger.info(SCOPE, 'source edited', {
       sourceId,

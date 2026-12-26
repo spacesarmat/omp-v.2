@@ -514,7 +514,13 @@ describe('renameSource', () => {
     expect(touched.discovery).toBe('mdns');
   });
 
-  it('an origin change clears credentials, fingerprint and the old secret', async () => {
+  // Greptile PR #86: the old secret is deliberately NOT deleted on an origin
+  // change — a silently failed record write (mobile persistence resolves even
+  // when the storage write fails: sync StorageLike over fire-and-forget disk
+  // writes, apps/mobile/src/data/app-storage.ts) must never erase the
+  // credential of the still-saved old record. The orphaned entry is inert:
+  // unreferenced by any record, unreachable via getCredentials.
+  it('an origin change clears credentials and fingerprint, keeping the old secret', async () => {
     const { store, secrets } = makeStore();
     const source = await store.addManual({
       baseUrl: 'https://tv.example:8091',
@@ -530,7 +536,40 @@ describe('renameSource', () => {
     expect(renamed.secretRef).toBeUndefined();
     expect(renamed.tlsFingerprint).toBeUndefined();
     expect(renamed.discovery).toBe('manual'); // already manual
-    expect(secrets.deletes).toContain(oldRef);
+    expect(secrets.deletes).not.toContain(oldRef);
+    expect(await secrets.get(oldRef)).toBe(PASSWORD);
+  });
+
+  // Regression (Greptile PR #86): a persistence that DOES reject the edit
+  // write leaves everything untouched — no secret deleted, the old record
+  // keeps its origin, credentials and secretRef (credential intact).
+  it('a failing persistence write rejects and deletes no secret', async () => {
+    const { store, secrets } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'https://tv.example:8091',
+      basicUser: 'andy',
+      password: PASSWORD,
+    });
+    const oldRef = source.secretRef as string;
+    const strictStore = new TorrServerSourceStore({
+      persistence: {
+        getAll: () => Promise.resolve([source]),
+        put: () => Promise.reject(new Error('storage write failed')),
+        delete: () => Promise.reject(new Error('storage write failed')),
+      },
+      secrets,
+    });
+    await expect(
+      strictStore.renameSource(source.sourceId, {
+        baseUrl: 'https://other.example:8091',
+      }),
+    ).rejects.toThrow('storage write failed');
+    expect(secrets.deletes).toHaveLength(0);
+    expect(await secrets.get(oldRef)).toBe(PASSWORD);
+    const stored = await store.get(source.sourceId);
+    expect(stored?.baseUrl).toBe('https://tv.example:8091');
+    expect(stored?.basicUser).toBe('andy');
+    expect(stored?.secretRef).toBe(oldRef);
   });
 
   it('a same-origin edit preserves credentials', async () => {
