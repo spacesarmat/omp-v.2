@@ -95,6 +95,13 @@ export interface AddManualSourceInput {
   version?: string;
 }
 
+/** Edit one stored source (parsers+billing task, mobile spec §5.4): only the
+ * fields present are changed; everything else on the record is preserved. */
+export interface RenameSourceInput {
+  instanceName?: string;
+  baseUrl?: string;
+}
+
 export interface TorrServerSourceStoreOptions {
   persistence: SourcePersistence;
   secrets: SecretStore;
@@ -317,6 +324,49 @@ export class TorrServerSourceStore {
       port: candidate.port,
       kind: record.kind,
       discovery: record.discovery,
+    });
+    return cloneSource(record);
+  }
+
+  /**
+   * Edits one stored source: renames it (instanceName) and/or repoints it at
+   * a new base URL. Only the fields present in `input` change; every other
+   * record field (version, credentials, fingerprint, labels) is preserved.
+   * `baseUrl` goes through the same validation/normalization as an add
+   * (parseBaseUrl -> TorrServerUrlError on invalid input, nothing persisted).
+   * An unknown sourceId is a BAD_REQUEST (unlike the idempotent `remove`);
+   * the message never echoes the input (secret hygiene). `lastSeenAt` is
+   * touched like every other mutation.
+   */
+  async renameSource(
+    sourceId: string,
+    input: RenameSourceInput,
+  ): Promise<TorrServerSource> {
+    const all = await this.#persistence.getAll();
+    const existing = all.find((source) => source.sourceId === sourceId);
+    if (existing === undefined) {
+      throw new TorrServerError('BAD_REQUEST', 'unknown sourceId');
+    }
+    let baseUrl: string | undefined;
+    if (input.baseUrl !== undefined) {
+      // Validate BEFORE cloning: an invalid URL must not touch persistence.
+      parseBaseUrl(input.baseUrl);
+      baseUrl = normalizeBaseUrl(input.baseUrl);
+    }
+    const record = cloneSource(existing);
+    if (input.instanceName !== undefined) {
+      record.instanceName = input.instanceName;
+    }
+    if (baseUrl !== undefined) {
+      record.baseUrl = baseUrl;
+    }
+    record.lastSeenAt = this.#now();
+    await this.#persistence.put(record);
+    const url = new URL(record.baseUrl);
+    this.#logger.info(SCOPE, 'source edited', {
+      sourceId,
+      host: bareHost(url.hostname),
+      port: portFromUrl(url),
     });
     return cloneSource(record);
   }

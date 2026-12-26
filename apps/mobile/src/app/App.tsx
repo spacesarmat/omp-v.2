@@ -16,7 +16,11 @@
  * The local-engine stack (createAppEngine + createLocalEngineControl) is built
  * once here and injected into the screen; the Keystore SecretStore is injected
  * non-optionally (task 8 carry); the Home «Настройки» tab entry re-opens the
- * TorrServer screen (spec §6: always reachable from Home).
+ * TorrServer screen (spec §6: always reachable from Home). Parsers+billing
+ * (spec 2026-12-26 §5.4): the Wiring bundle carries the omp-billing client
+ * (open parsers registry, hardcoded base URL per owner decision); the preload
+ * effect fetches the registry once - fail-safe, no UI consumer yet (parser
+ * search = separate ТЗ).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
@@ -30,6 +34,7 @@ import { createAppStorage } from '../data/app-storage';
 import { getCurrentSsid, watchSsid, type SsidWatcher } from '../platform/wifi';
 import type { StorageLike } from '../services/backendAuth';
 import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../services/backendAuth';
+import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
 import {
   NETWORK_BINDINGS_KEY,
@@ -66,11 +71,14 @@ interface AuthTarget {
 }
 
 /** Task 14 composition bundle shared by the screen props and the SSID
- * resolver: backend-auth client, WiFi bindings and the wired discovery. */
+ * resolver: backend-auth client, WiFi bindings, the wired discovery and the
+ * omp-billing client (parsers+billing spec §5.4; open registry, no storage/
+ * secrets seam needed). */
 interface Wiring {
   auth: BackendAuth;
   bindings: NetworkBindings;
   discovery: MobileDiscovery;
+  billing: BillingClient;
 }
 
 export function App() {
@@ -178,6 +186,9 @@ export function App() {
       if (!secrets) throw new Error('secure secret store unavailable');
       const auth = createBackendAuth(storage, secrets);
       const bindings = createNetworkBindings(storage);
+      // Parsers+billing spec §5.4: the open registry needs no storage/secrets
+      // seam (owner decision: open access); the client is stateless.
+      const billing = createBillingClient();
       const { createNsdProvider } = await import('../platform/nsd');
       const discovery = await createWiredMobileDiscovery({
         auth,
@@ -189,7 +200,7 @@ export function App() {
         // and the service stops the providers when the window ends.
         announcementWindowMs: 2000,
       });
-      const wired: Wiring = { auth, bindings, discovery };
+      const wired: Wiring = { auth, bindings, discovery, billing };
       wiringRef.current = wired;
       return wired;
     })().finally(() => {
@@ -205,8 +216,20 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     void ensureWiring()
-      .then((wired) => {
+      .then(async (wired) => {
         if (!cancelled) setWiring(wired);
+        // Parsers+billing spec §5.4: one-shot open registry preload through
+        // the billing client. No parsers UI section here (parser search =
+        // separate ТЗ, owner decision) - the preload only proves the connect
+        // works and is verifiable. getParsers() is fail-safe (null on any
+        // failure, never throws; the client logs code/name tags itself), the
+        // catch below is a defensive net for unexpected errors (same
+        // hygiene as the wiring preload log).
+        try {
+          await wired.billing.getParsers();
+        } catch (error) {
+          console.warn('[omp] billing parsers preload failed:', errorTag(error));
+        }
       })
       .catch((error) => {
         // fail-safe: sections stay hidden. Task 16 carry (task 13 review

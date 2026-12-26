@@ -90,6 +90,13 @@ describe('catalogs', () => {
       'torrserver.trust.confirm',
       'torrserver.trust.error',
       'torrserver.trust.cancel',
+      // Parsers+billing task §5.4 per-source rename/edit keys.
+      'torrserver.rename',
+      'torrserver.edit.name',
+      'torrserver.edit.url',
+      'torrserver.edit.save',
+      'torrserver.edit.cancel',
+      'torrserver.edit.invalid',
     ];
     for (const locale of ['ru', 'en'] as const) {
       for (const key of required) {

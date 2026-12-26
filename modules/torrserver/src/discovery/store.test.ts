@@ -332,6 +332,105 @@ describe('upsertDiscovered', () => {
   });
 });
 
+describe('renameSource', () => {
+  it('renames instanceName and touches lastSeenAt, preserving other fields', async () => {
+    const { store, advance, persistence } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'https://192.168.1.50:8090',
+      instanceName: 'Old Name',
+      version: '3.20',
+      basicUser: 'andy',
+      password: PASSWORD,
+    });
+    advance(5000);
+    const renamed = await store.renameSource(source.sourceId, {
+      instanceName: 'New Name',
+    });
+    expect(renamed.sourceId).toBe(source.sourceId);
+    expect(renamed.instanceName).toBe('New Name');
+    expect(renamed.baseUrl).toBe('https://192.168.1.50:8090');
+    expect(renamed.version).toBe('3.20');
+    expect(renamed.secretRef).toBe(source.secretRef); // credentials untouched
+    expect(renamed.lastSeenAt).toBe(6000); // touched like every mutation
+    expect(persistence.writes).toHaveLength(2); // add + edit persisted
+    const stored = await store.get(source.sourceId);
+    expect(stored?.instanceName).toBe('New Name');
+  });
+
+  it('validates and normalizes baseUrl (trailing slash + default port)', async () => {
+    const { store } = makeStore();
+    const source = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    const renamed = await store.renameSource(source.sourceId, {
+      baseUrl: 'http://192.168.1.77:8090/',
+    });
+    expect(renamed.baseUrl).toBe('http://192.168.1.77:8090');
+    const bare = await store.renameSource(source.sourceId, {
+      baseUrl: 'http://tv.example',
+    });
+    expect(bare.baseUrl).toBe('http://tv.example:8090'); // default port applied
+  });
+
+  it('invalid baseUrl throws TorrServerError and persists nothing', async () => {
+    const { store, persistence } = makeStore();
+    const source = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    await expect(
+      store.renameSource(source.sourceId, { baseUrl: 'file:///etc/passwd' }),
+    ).rejects.toThrow(TorrServerError);
+    expect(persistence.writes).toHaveLength(1); // only the add
+    const stored = await store.get(source.sourceId);
+    expect(stored?.baseUrl).toBe('http://192.168.1.50:8090');
+  });
+
+  it('unknown sourceId throws TorrServerError BAD_REQUEST', async () => {
+    const { store, persistence } = makeStore();
+    const error: unknown = await store
+      .renameSource('does-not-exist', { instanceName: 'x' })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(TorrServerError);
+    expect((error as TorrServerError).code).toBe('BAD_REQUEST');
+    expect(persistence.writes).toHaveLength(0);
+  });
+
+  it('updates name and URL together in one write', async () => {
+    const { store, persistence } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'http://192.168.1.50:8090',
+      instanceName: 'A',
+    });
+    const renamed = await store.renameSource(source.sourceId, {
+      instanceName: 'B',
+      baseUrl: 'https://tv.example:8091',
+    });
+    expect(renamed.instanceName).toBe('B');
+    expect(renamed.baseUrl).toBe('https://tv.example:8091');
+    expect(persistence.writes).toHaveLength(2);
+  });
+
+  it('empty input only touches the record', async () => {
+    const { store, advance } = makeStore();
+    const source = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    advance(1000);
+    const touched = await store.renameSource(source.sourceId, {});
+    expect(touched.instanceName).toBe(source.instanceName);
+    expect(touched.baseUrl).toBe(source.baseUrl);
+    expect(touched.lastSeenAt).toBe(2000);
+  });
+
+  it('returns a clone that cannot mutate the store', async () => {
+    const { store } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'http://192.168.1.50:8090',
+      instanceName: 'A',
+    });
+    const renamed = await store.renameSource(source.sourceId, {
+      instanceName: 'B',
+    });
+    renamed.instanceName = 'hacked';
+    const fresh = await store.get(source.sourceId);
+    expect(fresh?.instanceName).toBe('B');
+  });
+});
+
 describe('remove', () => {
   it('deletes the record and the secret', async () => {
     const { store, secrets } = makeStore();

@@ -28,6 +28,11 @@
  * EngineManager health status (NOT an HTTP /echo), select -> the rust-local
  * playback path, and the ADR-018 §12 resource warning. The TorrServer
  * protocol is NOT emulated for it (spec Non-Goal).
+ * Parsers+billing task §5.4 (three UI tweaks): the «Найти в сети» button
+ * moved below the source list; the kind·status line moved into the row head
+ * (right-aligned via the title's flex:1, STATUS_COLOR kept); per-source
+ * «Изменить» ghost button opens an inline name/URL edit form
+ * (discovery.renameSource -> store.renameSource).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -206,6 +211,16 @@ export function TorrServerScreen({
   // "probe failed, retry" state instead of navigating Home silently. Cleared
   // on a successful list reload (loadAll) or a successful re-probe.
   const [probeFailed, setProbeFailed] = useState(false);
+
+  // Parsers+billing §5.4: inline edit of one source (rename / base-URL
+  // change), keyed by sourceId; opened from the row «Изменить» ghost button,
+  // closed by Save (discovery.renameSource -> loadAll) or Cancel.
+  const [editing, setEditing] = useState<{
+    sourceId: string;
+    instanceName: string;
+    baseUrl: string;
+  } | null>(null);
+  const [editError, setEditError] = useState(false);
 
   // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic — the
   // session is only loaded on mount via init() and the login flow is
@@ -648,6 +663,56 @@ export function TorrServerScreen({
       .catch(() => setLoadError(true));
   }
 
+  // Parsers+billing §5.4: open the inline edit form seeded from the STORED
+  // record (the rendered subtitle carries a version suffix, so it cannot seed
+  // the URL field). A source removed meanwhile resyncs the list.
+  function onEditSource(row: TorrServerRow) {
+    if (discovery === undefined) return;
+    void (async () => {
+      try {
+        const source = await discovery.store.get(row.sourceId);
+        if (source === undefined) {
+          await loadAll();
+          return;
+        }
+        setEditError(false);
+        setEditing({
+          sourceId: source.sourceId,
+          instanceName: source.instanceName,
+          baseUrl: source.baseUrl,
+        });
+      } catch {
+        await loadAll();
+      }
+    })();
+  }
+
+  // §5.4: Save -> discovery.renameSource (the store validates/normalizes the
+  // URL and rejects unknown ids) -> list reload; a rejected edit keeps the
+  // form open with the error text (same pattern as manual add).
+  function onSaveEdit() {
+    if (discovery === undefined || editing === null) return;
+    const target = editing;
+    const instanceName = target.instanceName.trim();
+    const baseUrl = target.baseUrl.trim();
+    if (instanceName === '' || baseUrl === '') return;
+    void (async () => {
+      try {
+        await discovery.renameSource(target.sourceId, { instanceName, baseUrl });
+        setEditing(null);
+        setEditError(false);
+        await loadAll();
+      } catch {
+        setEditError(true);
+      }
+    })();
+  }
+
+  function onCancelEdit() {
+    setEditing(null);
+    setEditError(false);
+  }
+
   // Task 16 (spec §5): TorrServe APK handoff - open the official releases
   // page via Linking (no hardcoded version; OMP never downloads the APK).
   // A failed open stays visible and retryable (CodeRabbit PR #79 pattern,
@@ -692,8 +757,6 @@ export function TorrServerScreen({
     >
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
       <Text style={styles.title}>TorrServer</Text>
-
-      <OmpButton label={t('torrserver.search')} onPress={() => void loadAll()} />
 
       {loading ? <Text style={styles.hint}>{t('torrserver.loading')}</Text> : null}
       {loadError ? <Text style={styles.errorText}>{t('torrserver.error')}</Text> : null}
@@ -799,6 +862,17 @@ export function TorrServerScreen({
             <Text style={styles.rowTitle} numberOfLines={1}>
               {row.title}
             </Text>
+            {/* §5.4 UI tweak: kind·status moved into the head row right after
+                the title (title flex:1 -> right-aligned); STATUS_COLOR kept. */}
+            <Text
+              style={[
+                styles.rowStatus,
+                { color: STATUS_COLOR[row.statusKey] ?? colors.muted },
+              ]}
+              numberOfLines={1}
+            >
+              {t(row.kindLabelKey)} · {t(row.statusKey)}
+            </Text>
             {row.isActive ? (
               <Text style={[styles.rowStatus, { color: colors.ok }]}>
                 {t('torrserver.row.active')}
@@ -808,32 +882,107 @@ export function TorrServerScreen({
           <Text style={styles.rowSubtitle} numberOfLines={1}>
             {row.subtitle}
           </Text>
-          <Text style={[styles.rowStatus, { color: STATUS_COLOR[row.statusKey] ?? colors.muted }]}>
-            {t(row.kindLabelKey)} · {t(row.statusKey)}
-          </Text>
-          <View style={styles.rowActions}>
-            <View style={styles.rowAction}>
-              <OmpButton
-                label={t('torrserver.select')}
-                onPress={() => onSelect(row)}
-                radiusOverride={radius.sm}
-                padHorizontal={8}
-              />
+          {editing !== null && editing.sourceId === row.sourceId ? (
+            // §5.4: the inline edit form replaces the action row while open
+            // (name + URL inputs, Save/Cancel; inputRow precedent).
+            <View style={styles.editBlock}>
+              <View style={styles.inputRow}>
+                <View style={styles.inputFlex}>
+                  <OmpInput
+                    placeholder={t('torrserver.edit.name')}
+                    value={editing.instanceName}
+                    onChangeText={(instanceName) =>
+                      setEditing((current) =>
+                        current === null ? current : { ...current, instanceName },
+                      )
+                    }
+                    onClear={() =>
+                      setEditing((current) =>
+                        current === null ? current : { ...current, instanceName: '' },
+                      )
+                    }
+                  />
+                </View>
+              </View>
+              <View style={styles.inputRow}>
+                <View style={styles.inputFlex}>
+                  <OmpInput
+                    placeholder={t('torrserver.edit.url')}
+                    value={editing.baseUrl}
+                    onChangeText={(baseUrl) =>
+                      setEditing((current) =>
+                        current === null ? current : { ...current, baseUrl },
+                      )
+                    }
+                    onClear={() =>
+                      setEditing((current) =>
+                        current === null ? current : { ...current, baseUrl: '' },
+                      )
+                    }
+                  />
+                </View>
+              </View>
+              <View style={styles.rowActions}>
+                <View style={styles.rowAction}>
+                  <OmpButton
+                    label={t('torrserver.edit.save')}
+                    onPress={onSaveEdit}
+                    radiusOverride={radius.sm}
+                    padHorizontal={8}
+                  />
+                </View>
+                <View style={styles.rowAction}>
+                  <OmpButton
+                    label={t('torrserver.edit.cancel')}
+                    variant="ghost"
+                    onPress={onCancelEdit}
+                    radiusOverride={radius.sm}
+                    padHorizontal={8}
+                  />
+                </View>
+              </View>
+              {editError ? (
+                <Text style={styles.errorText}>{t('torrserver.edit.invalid')}</Text>
+              ) : null}
             </View>
-            {row.isRemovable ? (
+          ) : (
+            <View style={styles.rowActions}>
               <View style={styles.rowAction}>
                 <OmpButton
-                  label={t('torrserver.remove')}
-                  variant="ghost"
-                  onPress={() => onRemove(row.sourceId)}
+                  label={t('torrserver.select')}
+                  onPress={() => onSelect(row)}
                   radiusOverride={radius.sm}
                   padHorizontal={8}
                 />
               </View>
-            ) : null}
-          </View>
+              <View style={styles.rowAction}>
+                <OmpButton
+                  label={t('torrserver.rename')}
+                  variant="ghost"
+                  onPress={() => onEditSource(row)}
+                  radiusOverride={radius.sm}
+                  padHorizontal={8}
+                />
+              </View>
+              {row.isRemovable ? (
+                <View style={styles.rowAction}>
+                  <OmpButton
+                    label={t('torrserver.remove')}
+                    variant="ghost"
+                    onPress={() => onRemove(row.sourceId)}
+                    radiusOverride={radius.sm}
+                    padHorizontal={8}
+                  />
+                </View>
+              ) : null}
+            </View>
+          )}
         </View>
       ))}
+
+      {/* §5.4 UI tweak: «Найти в сети» moved below the source list (owner
+          decision): it refreshes the list the user is looking at. */}
+      <OmpButton label={t('torrserver.search')} onPress={() => void loadAll()} />
 
       {bindings !== undefined ? (
         <View style={styles.bindBlock}>
@@ -1136,6 +1285,11 @@ const styles = StyleSheet.create({
   },
   addButton: {
     width: 96,
+  },
+  // Parsers+billing §5.4: inline per-source edit form (name + URL inputs,
+  // Save/Cancel buttons) replacing the row actions while open.
+  editBlock: {
+    gap: 8,
   },
   authBlock: {
     gap: 8,
