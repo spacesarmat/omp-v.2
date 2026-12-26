@@ -7,6 +7,7 @@ import {
   type SourcePersistence,
   type TorrServerSource,
 } from './store.js';
+import { isStaleSource, pruneStaleSources } from './candidates.js';
 import { TorrServerError } from '../errors.js';
 
 const PASSWORD = 'dummy-test-password';
@@ -329,6 +330,262 @@ describe('upsertDiscovered', () => {
       discovered({ host: 'tv.example', port: 8091, https: true }),
     );
     expect(source.baseUrl).toBe('https://tv.example:8091');
+  });
+});
+
+describe('renameSource', () => {
+  it('renames instanceName and touches lastSeenAt, preserving other fields', async () => {
+    const { store, advance, persistence } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'https://192.168.1.50:8090',
+      instanceName: 'Old Name',
+      version: '3.20',
+      basicUser: 'andy',
+      password: PASSWORD,
+    });
+    advance(5000);
+    const renamed = await store.renameSource(source.sourceId, {
+      instanceName: 'New Name',
+    });
+    expect(renamed.sourceId).toBe(source.sourceId);
+    expect(renamed.instanceName).toBe('New Name');
+    expect(renamed.baseUrl).toBe('https://192.168.1.50:8090');
+    expect(renamed.version).toBe('3.20');
+    expect(renamed.secretRef).toBe(source.secretRef); // credentials untouched
+    expect(renamed.lastSeenAt).toBe(6000); // touched like every mutation
+    expect(persistence.writes).toHaveLength(2); // add + edit persisted
+    const stored = await store.get(source.sourceId);
+    expect(stored?.instanceName).toBe('New Name');
+  });
+
+  it('validates and normalizes baseUrl (trailing slash + default port)', async () => {
+    const { store } = makeStore();
+    const source = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    const renamed = await store.renameSource(source.sourceId, {
+      baseUrl: 'http://192.168.1.77:8090/',
+    });
+    expect(renamed.baseUrl).toBe('http://192.168.1.77:8090');
+    const bare = await store.renameSource(source.sourceId, {
+      baseUrl: 'http://tv.example',
+    });
+    expect(bare.baseUrl).toBe('http://tv.example:8090'); // default port applied
+  });
+
+  it('invalid baseUrl throws TorrServerError and persists nothing', async () => {
+    const { store, persistence } = makeStore();
+    const source = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    await expect(
+      store.renameSource(source.sourceId, { baseUrl: 'file:///etc/passwd' }),
+    ).rejects.toThrow(TorrServerError);
+    expect(persistence.writes).toHaveLength(1); // only the add
+    const stored = await store.get(source.sourceId);
+    expect(stored?.baseUrl).toBe('http://192.168.1.50:8090');
+  });
+
+  it('repointing onto another source\'s address is BAD_REQUEST and persists nothing', async () => {
+    const { store, persistence } = makeStore();
+    const first = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    await store.addManual({ baseUrl: 'http://192.168.1.77:8090' });
+    const error: unknown = await store
+      .renameSource(first.sourceId, { baseUrl: 'http://192.168.1.77:8090/' })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(TorrServerError);
+    expect((error as TorrServerError).code).toBe('BAD_REQUEST');
+    expect(persistence.writes).toHaveLength(2); // both adds, no edit
+    const stored = await store.get(first.sourceId);
+    expect(stored?.baseUrl).toBe('http://192.168.1.50:8090'); // untouched
+  });
+
+  it('collision check is host-case-insensitive (same dedup key)', async () => {
+    const { store } = makeStore();
+    const first = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    await store.addManual({ baseUrl: 'http://tv.example:8090' });
+    await expect(
+      store.renameSource(first.sourceId, { baseUrl: 'http://TV.EXAMPLE:8090' }),
+    ).rejects.toThrow(TorrServerError);
+    expect(await store.list()).toHaveLength(2);
+  });
+
+  it('renaming to the source\'s OWN address is allowed (no-op touch)', async () => {
+    const { store, advance, persistence } = makeStore();
+    const source = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    advance(1000);
+    const touched = await store.renameSource(source.sourceId, {
+      baseUrl: 'http://192.168.1.50:8090/',
+    });
+    expect(touched.sourceId).toBe(source.sourceId);
+    expect(touched.baseUrl).toBe('http://192.168.1.50:8090');
+    expect(touched.lastSeenAt).toBe(2000); // touched like every mutation
+    expect(persistence.writes).toHaveLength(2);
+  });
+
+  it('same host with a different port is a different address (allowed)', async () => {
+    const { store } = makeStore();
+    const first = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    await store.addManual({ baseUrl: 'http://192.168.1.50:8091' });
+    const moved = await store.renameSource(first.sourceId, {
+      baseUrl: 'http://192.168.1.50:9090',
+    });
+    expect(moved.baseUrl).toBe('http://192.168.1.50:9090');
+  });
+
+  it('unknown sourceId throws TorrServerError BAD_REQUEST', async () => {
+    const { store, persistence } = makeStore();
+    const error: unknown = await store
+      .renameSource('does-not-exist', { instanceName: 'x' })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(TorrServerError);
+    expect((error as TorrServerError).code).toBe('BAD_REQUEST');
+    expect(persistence.writes).toHaveLength(0);
+  });
+
+  it('updates name and URL together in one write', async () => {
+    const { store, persistence } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'http://192.168.1.50:8090',
+      instanceName: 'A',
+    });
+    const renamed = await store.renameSource(source.sourceId, {
+      instanceName: 'B',
+      baseUrl: 'https://tv.example:8091',
+    });
+    expect(renamed.instanceName).toBe('B');
+    expect(renamed.baseUrl).toBe('https://tv.example:8091');
+    expect(persistence.writes).toHaveLength(2);
+  });
+
+  it('empty input only touches the record', async () => {
+    const { store, advance } = makeStore();
+    const source = await store.addManual({ baseUrl: 'http://192.168.1.50:8090' });
+    advance(1000);
+    const touched = await store.renameSource(source.sourceId, {});
+    expect(touched.instanceName).toBe(source.instanceName);
+    expect(touched.baseUrl).toBe(source.baseUrl);
+    expect(touched.lastSeenAt).toBe(2000);
+  });
+
+  it('returns a clone that cannot mutate the store', async () => {
+    const { store } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'http://192.168.1.50:8090',
+      instanceName: 'A',
+    });
+    const renamed = await store.renameSource(source.sourceId, {
+      instanceName: 'B',
+    });
+    renamed.instanceName = 'hacked';
+    const fresh = await store.get(source.sourceId);
+    expect(fresh?.instanceName).toBe('B');
+  });
+
+  // Greptile/CodeRabbit PR #86: an explicitly edited DISCOVERED source must
+  // survive discovery TTL pruning — probes report reachability without
+  // refreshing lastSeenAt, so a stale `discovery: 'mdns'` would let the next
+  // refresh delete the edited record (and its credentials).
+  it('an address edit promotes a discovered source to manual (survives TTL pruning)', async () => {
+    const { store, advance } = makeStore();
+    const discoveredSource = await store.upsertDiscovered(
+      discovered({ host: '192.168.1.77', port: 8090 }),
+    );
+    expect(discoveredSource.discovery).toBe('mdns');
+    // User repoints it at an address that never announces itself.
+    const edited = await store.renameSource(discoveredSource.sourceId, {
+      baseUrl: 'http://192.168.1.99:8090',
+    });
+    expect(edited.discovery).toBe('manual');
+    // Advance past the discovery TTL: the edited record is NEVER stale
+    // (manual configuration), unlike its old mdns self.
+    advance(24 * 60 * 60 * 1000 + 1);
+    const now = 1000 + 24 * 60 * 60 * 1000 + 1;
+    const all = await store.list();
+    expect(isStaleSource(all[0]!, now)).toBe(false);
+    expect(pruneStaleSources(all, now)).toHaveLength(1);
+    expect(all[0]?.baseUrl).toBe('http://192.168.1.99:8090');
+  });
+
+  it('a same-address edit keeps the discovery kind (still announced)', async () => {
+    const { store } = makeStore();
+    const source = await store.upsertDiscovered(
+      discovered({ host: '192.168.1.77', port: 8090 }),
+    );
+    const touched = await store.renameSource(source.sourceId, {
+      baseUrl: 'http://192.168.1.77:8090/',
+    });
+    expect(touched.discovery).toBe('mdns');
+  });
+
+  // Greptile PR #86: the old secret is deliberately NOT deleted on an origin
+  // change — a silently failed record write (mobile persistence resolves even
+  // when the storage write fails: sync StorageLike over fire-and-forget disk
+  // writes, apps/mobile/src/data/app-storage.ts) must never erase the
+  // credential of the still-saved old record. The orphaned entry is inert:
+  // unreferenced by any record, unreachable via getCredentials.
+  it('an origin change clears credentials and fingerprint, keeping the old secret', async () => {
+    const { store, secrets } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'https://tv.example:8091',
+      basicUser: 'andy',
+      password: PASSWORD,
+      tlsFingerprint: 'AA:BB',
+    });
+    const oldRef = source.secretRef as string;
+    const renamed = await store.renameSource(source.sourceId, {
+      baseUrl: 'https://other.example:8091',
+    });
+    expect(renamed.basicUser).toBeUndefined();
+    expect(renamed.secretRef).toBeUndefined();
+    expect(renamed.tlsFingerprint).toBeUndefined();
+    expect(renamed.discovery).toBe('manual'); // already manual
+    expect(secrets.deletes).not.toContain(oldRef);
+    expect(await secrets.get(oldRef)).toBe(PASSWORD);
+  });
+
+  // Regression (Greptile PR #86): a persistence that DOES reject the edit
+  // write leaves everything untouched — no secret deleted, the old record
+  // keeps its origin, credentials and secretRef (credential intact).
+  it('a failing persistence write rejects and deletes no secret', async () => {
+    const { store, secrets } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'https://tv.example:8091',
+      basicUser: 'andy',
+      password: PASSWORD,
+    });
+    const oldRef = source.secretRef as string;
+    const strictStore = new TorrServerSourceStore({
+      persistence: {
+        getAll: () => Promise.resolve([source]),
+        put: () => Promise.reject(new Error('storage write failed')),
+        delete: () => Promise.reject(new Error('storage write failed')),
+      },
+      secrets,
+    });
+    await expect(
+      strictStore.renameSource(source.sourceId, {
+        baseUrl: 'https://other.example:8091',
+      }),
+    ).rejects.toThrow('storage write failed');
+    expect(secrets.deletes).toHaveLength(0);
+    expect(await secrets.get(oldRef)).toBe(PASSWORD);
+    const stored = await store.get(source.sourceId);
+    expect(stored?.baseUrl).toBe('https://tv.example:8091');
+    expect(stored?.basicUser).toBe('andy');
+    expect(stored?.secretRef).toBe(oldRef);
+  });
+
+  it('a same-origin edit preserves credentials', async () => {
+    const { store, secrets } = makeStore();
+    const source = await store.addManual({
+      baseUrl: 'https://tv.example:8091',
+      basicUser: 'andy',
+      password: PASSWORD,
+    });
+    const renamed = await store.renameSource(source.sourceId, {
+      // Same origin (scheme+host+port), only normalized differently.
+      baseUrl: 'https://TV.EXAMPLE:8091/',
+    });
+    expect(renamed.basicUser).toBe('andy');
+    expect(renamed.secretRef).toBe(source.secretRef);
+    expect(secrets.deletes).toHaveLength(0);
   });
 });
 

@@ -1,0 +1,78 @@
+[package]
+name = "omp-billing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "omp-billing: parser registry (Ulov/Jackett) + billing schema skeleton service (design 2026-12-26 §5.2, ADR-037)"
+
+# Single binary service (design 2026-12-26 §5.2: crate omp-billing, bin).
+[[bin]]
+name = "omp-billing"
+path = "src/main.rs"
+
+# License position (ADR-025 decision 5): every dependency below is
+# MIT/Apache-2.0 — no copyleft obligations for OMP code. Repository rule:
+# each dependency carries its justification here (no deps without one).
+[dependencies]
+# tokio — workspace pin (version + base features rt-multi-thread/time from
+# core/rust/Cargo.toml). Features added here: macros (#[tokio::main]) and
+# signal (graceful SIGINT/SIGTERM shutdown, design §5.2). ADR-025 §6: tokio
+# is opt-in only with a real consumer — this HTTP server IS that consumer.
+tokio = { workspace = true, features = ["macros", "signal"] }
+
+# axum 0.8.9 — builder choice (design §5.2/§6 leaves the version to the
+# builder): current stable 0.8 line on crates.io at decision time
+# (2026-12-26), MIT/Apache-2.0, MSRV far below the workspace pin 1.100.1,
+# standard router/middleware model for /healthz + registry endpoints.
+axum = "0.8.9"
+
+# serde / serde_json — MIT/Apache-2.0, same 1.x line as omp-engine.
+# camelCase JSON mirrors the mobile ParserEntry contract (design §5.4).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# DB driver — builder choice sqlx vs postgres (design §5.2: verify against
+# pgrust wire). Chosen: tokio-postgres 0.7.19 (rust-postgres family), NOT
+# sqlx 0.9.1. Reasons:
+# - Async-native (this service is tokio + axum); sqlx would pull a much
+#   heavier tree (macros/migrate machinery) for what is runtime-only SQL —
+#   migrations use a custom runner mirroring backend/internal/db/migrate.go
+#   (advisory lock, one transaction per file), so sqlx::migrate adds nothing.
+# - Wire tolerance for pgrust v0.4-beta (ADR-034): tokio-postgres maps types
+#   from its own OID table and does NOT introspect pg_catalog, while sqlx
+#   leans on catalog introspection for unknown types — the safer default
+#   against a beta server. Verified live against malisper/pgrust:v0.4-beta
+#   in Docker (connect + migrations + CRUD round-trip; see the
+#   OMP_BILLING_TEST_DATABASE_URL-gated test in store/postgres.rs).
+# - Same driver lineage as pgx, which the Go backend already runs against
+#   pgrust v0.4-beta (ADR-034 verified path).
+# - No TLS feature: pgrust is internal-network only, plaintext (ADR-032/034).
+tokio-postgres = "0.7.19"
+
+# reqwest — health poller HTTP client (periodic GET {internal_base_url}/health
+# per parser, design §5.2). default-features = false: plaintext HTTP only
+# (ADR-032 MVP; TLS terminates at the reverse proxy), so no TLS backend is
+# compiled in. MIT/Apache-2.0.
+reqwest = { version = "0.13", default-features = false }
+
+# url — strict base-URL validation in the admin handlers (Greptile PR #86:
+# `http://[bad` passed the old prefix check; Url::parse rejects malformed
+# authorities, scheme/host are verified before persistence). Already a
+# transitive dependency of reqwest — no new tree is compiled. MIT/Apache-2.0.
+url = "2"
+
+# tracing + tracing-subscriber — ADR-010 structured logs; subscriber JSON
+# format (design §5.2: structured logs, secrets never logged). MIT/Apache-2.0.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# subtle — constant-time comparison of the X-Billing-Admin-Key secret
+# (design §5.2 admin guard; 08-Security: no timing side channel on secrets).
+# Tiny, MIT/Apache-2.0.
+subtle = "2.6.1"
+
+[dev-dependencies]
+# tower::ServiceExt::oneshot — drive axum handlers without binding a socket
+# (tests only; tower is already a transitive dependency of axum).
+# MIT/Apache-2.0.
+tower = { version = "0.5", features = ["util"] }

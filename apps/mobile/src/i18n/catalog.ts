@@ -112,6 +112,15 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.handoff.error': 'Не удалось открыть страницу релиза',
     'torrserver.manual.unavailable':
       'Добавление недоступно: список источников ещё не подключён.',
+    // Parsers+billing task §5.4: per-source rename/edit (inline form:
+    // name + URL, Save/Cancel; invalid input keeps the form open).
+    'torrserver.rename': 'Изменить',
+    'torrserver.edit.name': 'Название',
+    'torrserver.edit.url': 'Адрес сервера',
+    'torrserver.edit.save': 'Сохранить',
+    'torrserver.edit.cancel': 'Отмена',
+    'torrserver.edit.invalid': 'Некорректные данные источника',
+    'torrserver.edit.required': 'Укажите название и адрес сервера',
   },
   en: {
     'torrserver.search': 'Find on network',
@@ -204,5 +213,14 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.handoff.error': 'Could not open the release page',
     'torrserver.manual.unavailable':
       'Adding is unavailable: the source list is not connected yet.',
+    // Parsers+billing task §5.4: per-source rename/edit (inline form:
+    // name + URL, Save/Cancel; invalid input keeps the form open).
+    'torrserver.rename': 'Edit',
+    'torrserver.edit.name': 'Name',
+    'torrserver.edit.url': 'Server address',
+    'torrserver.edit.save': 'Save',
+    'torrserver.edit.cancel': 'Cancel',
+    'torrserver.edit.invalid': 'Invalid source data',
+    'torrserver.edit.required': 'Enter a name and server address',
   },
 };

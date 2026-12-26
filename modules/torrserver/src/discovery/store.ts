@@ -95,6 +95,15 @@ export interface AddManualSourceInput {
   version?: string;
 }
 
+/** Edit one stored source (parsers+billing task, mobile spec §5.4): only the
+ * fields present are changed, except that a base-URL change additionally
+ * promotes the record to manual configuration and, on an origin change,
+ * clears credentials/fingerprint (see `renameSource`). */
+export interface RenameSourceInput {
+  instanceName?: string;
+  baseUrl?: string;
+}
+
 export interface TorrServerSourceStoreOptions {
   persistence: SourcePersistence;
   secrets: SecretStore;
@@ -317,6 +326,110 @@ export class TorrServerSourceStore {
       port: candidate.port,
       kind: record.kind,
       discovery: record.discovery,
+    });
+    return cloneSource(record);
+  }
+
+  /**
+   * Edits one stored source: renames it (instanceName) and/or repoints it at
+   * a new base URL. Only the fields present in `input` change, EXCEPT that a
+   * base-URL change also protects/neutralizes the record (explicit user
+   * configuration, Greptile/CodeRabbit PR #86):
+   * - an address change (normalized host:port differs) promotes the record to
+   *   `discovery: 'manual'` — discovery TTL pruning never deletes an
+   *   explicitly configured source, even if the new address is reachable but
+   *   not announced (probes report reachability without refreshing
+   *   `lastSeenAt`);
+   * - an ORIGIN change (scheme/host/port) clears stored credentials and the
+   *   TLS fingerprint from the record — credentials are scoped to the source
+   *   origin, so they must never follow a source to a new host (re-enter them
+   *   via addManual if needed). The old SecretStore entry is deliberately NOT
+   *   deleted here (Greptile PR #86): the record write cannot be confirmed —
+   *   mobile persistence is a synchronous StorageLike contract over
+   *   fire-and-forget disk writes (apps/mobile/src/data/app-storage.ts), so
+   *   `put` can resolve while the write silently fails, leaving the OLD
+   *   record saved with its secretRef; deleting the secret then erases the
+   *   credential of a source that is still stored (broken auth after
+   *   relaunch). Trade-off: the orphaned entry stays in the OS secret store
+   *   until a secret-GC follow-up removes it (it is unreferenced —
+   *   getCredentials never reaches it). Name-only and same-origin edits
+   *   preserve credentials untouched.
+   * `baseUrl` goes through the same validation/normalization as an add
+   * (parseBaseUrl -> TorrServerUrlError on invalid input, nothing persisted)
+   * and the same (host, port) deduplication: repointing onto ANOTHER
+   * source's address is a BAD_REQUEST (renaming to the source's own current
+   * address is allowed). An unknown sourceId is a BAD_REQUEST (unlike the
+   * idempotent `remove`); the message never echoes the input (secret
+   * hygiene). `lastSeenAt` is touched like every other mutation.
+   */
+  async renameSource(
+    sourceId: string,
+    input: RenameSourceInput,
+  ): Promise<TorrServerSource> {
+    const all = await this.#persistence.getAll();
+    const existing = all.find((source) => source.sourceId === sourceId);
+    if (existing === undefined) {
+      throw new TorrServerError('BAD_REQUEST', 'unknown sourceId');
+    }
+    let edit: { baseUrl: string; url: URL } | undefined;
+    if (input.baseUrl !== undefined) {
+      // Validate BEFORE cloning: an invalid URL must not touch persistence.
+      const url = parseBaseUrl(input.baseUrl);
+      edit = { baseUrl: normalizeBaseUrl(input.baseUrl), url };
+      // Same dedup key as addManual: repointing onto another source's
+      // (host, port) would leave two records for one address (a later
+      // addManual would then merge into the first).
+      const key = addressKey(edit.url.hostname, portFromUrl(edit.url));
+      const collision = all.find(
+        (source) => source.sourceId !== sourceId && addressOf(source) === key,
+      );
+      if (collision !== undefined) {
+        throw new TorrServerError(
+          'BAD_REQUEST',
+          'address already belongs to another source',
+        );
+      }
+    }
+    const record = cloneSource(existing);
+    if (input.instanceName !== undefined) {
+      record.instanceName = input.instanceName;
+    }
+    if (edit !== undefined) {
+      const oldUrl = new URL(existing.baseUrl);
+      const oldKey = addressKey(oldUrl.hostname, portFromUrl(oldUrl));
+      const newKey = addressKey(edit.url.hostname, portFromUrl(edit.url));
+      // Explicit address change = manual configuration: survives discovery
+      // TTL pruning without future announcements (PR #86 threads 6/19).
+      if (oldKey !== newKey) {
+        record.discovery = 'manual';
+      }
+      // Origin change: credentials/fingerprint belong to the OLD origin —
+      // drop them so requests can never carry old-origin secrets to the new
+      // host (PR #86 security finding). Name-only and same-origin edits
+      // keep them.
+      const originChanged =
+        oldUrl.protocol !== edit.url.protocol ||
+        oldUrl.port !== edit.url.port ||
+        bareHost(oldUrl.hostname) !== bareHost(edit.url.hostname);
+      if (originChanged) {
+        delete record.basicUser;
+        delete record.secretRef;
+        delete record.tlsFingerprint;
+      }
+      record.baseUrl = edit.baseUrl;
+      // Defensive: a record that still carries credentials must satisfy the
+      // credential policy for its (possibly new) URL.
+      if (record.basicUser !== undefined && record.secretRef !== undefined) {
+        assertCredentialsAllowed(edit.url);
+      }
+    }
+    record.lastSeenAt = this.#now();
+    await this.#persistence.put(record);
+    const url = new URL(record.baseUrl);
+    this.#logger.info(SCOPE, 'source edited', {
+      sourceId,
+      host: bareHost(url.hostname),
+      port: portFromUrl(url),
     });
     return cloneSource(record);
   }

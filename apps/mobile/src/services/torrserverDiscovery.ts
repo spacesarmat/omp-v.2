@@ -29,6 +29,7 @@ import type {
   HttpTransport,
   InstancesFetcher,
   ProbeResultKind,
+  RenameSourceInput,
   SecretStore,
   SourcePersistence,
   TorrServerSource,
@@ -49,6 +50,12 @@ export interface MobileDiscovery {
   /** Restart providers (re-fetch the endpoint) and return the sorted sources. */
   refresh(): Promise<TorrServerSource[]>;
   addManual(input: AddManualSourceInput): Promise<TorrServerSource>;
+  /** Parsers+billing task §5.4: passthrough of store.renameSource (name/URL
+   * edit of one stored source). */
+  renameSource(
+    sourceId: string,
+    input: RenameSourceInput,
+  ): Promise<TorrServerSource>;
   remove(sourceId: string): Promise<void>;
   select(sourceId: string): Promise<void>;
   getActive(): Promise<TorrServerSource | undefined>;
@@ -315,6 +322,8 @@ export function createMobileTorrServerDiscovery(
         .then(() => service.start())
         .then(() => service.refresh()),
     addManual: (input: AddManualSourceInput) => store.addManual(input),
+    renameSource: (sourceId: string, input: RenameSourceInput) =>
+      store.renameSource(sourceId, input),
     remove: (sourceId: string) =>
       store.remove(sourceId).then(() => {
         if (activeId === sourceId) writeActiveId(null);
