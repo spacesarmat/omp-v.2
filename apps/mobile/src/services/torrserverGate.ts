@@ -58,3 +58,29 @@ export function planStartupGate(
   if (activeSource !== undefined) return 'home-probe';
   return localEngine.enabled && localEngine.healthy ? 'home' : 'screen';
 }
+
+/**
+ * Post-probe gate re-decision (task 16 reviewer fix): await the background
+ * probe, then apply the decideGate verdict ONLY while `isCurrent()` - the
+ * App navigation generation is unchanged since the optimistic entry. A
+ * competing navigation (SSID resolver auto-switch landing mid-probe) makes
+ * the stale verdict for the old active source a no-op instead of clobbering
+ * the resolver's screen. A rejected probe propagates to the caller (its
+ * fail-closed path applies its own generation guard).
+ */
+export async function runPostProbeGate(input: {
+  probe: Promise<ProbeResult | undefined>;
+  activeSource: TorrServerSource;
+  localEngine: LocalEngineState;
+  isCurrent: () => boolean;
+  onDowngrade: () => void;
+}): Promise<void> {
+  const probe = await input.probe;
+  if (!input.isCurrent()) return;
+  const decision = decideGate({
+    activeSource: input.activeSource,
+    probe,
+    localEngine: input.localEngine,
+  });
+  if (decision === 'screen') input.onDowngrade();
+}

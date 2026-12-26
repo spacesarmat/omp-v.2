@@ -43,7 +43,7 @@ import {
   createWiredMobileDiscovery,
   type MobileDiscovery,
 } from '../services/torrserverDiscovery';
-import { decideGate, planStartupGate } from '../services/torrserverGate';
+import { planStartupGate, runPostProbeGate } from '../services/torrserverGate';
 import { saveCredentialsAndRetry } from '../services/torrserverTrustFlow';
 import {
   runLifecycleSmoke,
@@ -84,6 +84,17 @@ export function App() {
   // its probe was in flight.
   const screenRef = useRef<Screen>('splash');
   screenRef.current = screen;
+
+  // Task 16 reviewer fix: navigation generation - EVERY navigation (SSID
+  // resolver runs and gate navigations) bumps it. The startup gate applies
+  // its post-probe downgrade only while the generation is unchanged since
+  // the optimistic entry, so a resolver auto-switch landing mid-probe is
+  // never clobbered by a stale verdict for the old active source.
+  const navGenRef = useRef(0);
+  function navigate(next: Screen) {
+    navGenRef.current += 1;
+    setScreen(next);
+  }
 
   // Task 16: the local-engine stack is built once at mount (construction is
   // side-effect free - initialize/start stay explicit user actions, ADR-018
@@ -211,9 +222,9 @@ export function App() {
       if (action.kind === 'auto-switch') {
         await discovery.select(action.sourceId);
         if (generation !== switchGenRef.current) return;
-        setScreen('home');
+        navigate('home');
       } else if (action.kind === 'show-screen') {
-        setScreen('torr');
+        navigate('torr');
       }
     } catch (error) {
       if (generation !== switchGenRef.current) return;
@@ -221,7 +232,7 @@ export function App() {
       // screen (resolveNetworkSwitch already catches internally; this guards
       // the wiring resolution itself).
       console.warn('[omp] ssid switch failed:', errorTag(error));
-      setScreen('torr');
+      navigate('torr');
     }
   }
 
@@ -259,16 +270,19 @@ export function App() {
   // screen, fail-closed); engine enabled+healthy (no active source) -> Home;
   // otherwise -> TorrServer screen. The effect runs once per mount (deps are
   // stable); `cancelled` only flips at unmount so the background re-decision
-  // still applies after the optimistic entry changed the screen. The
-  // screenRef mirror keeps the gate from clobbering a navigation the SSID
-  // resolver already made while the probe was in flight.
+  // still applies after the optimistic entry changed the screen. Reviewer
+  // fix: every gate navigation is guarded by the navGenRef baseline - a
+  // competing navigation (SSID resolver auto-switch landing while the probe
+  // is in flight) bumps the generation, and the stale verdict becomes a
+  // no-op instead of clobbering the resolver's screen.
   useEffect(() => {
     let cancelled = false;
     const timer = setTimeout(() => {
       if (cancelled) return;
+      let baseline = navGenRef.current;
       void (async () => {
         try {
-          if (screenRef.current !== 'splash') return; // SSID resolver won the race
+          if (screenRef.current !== 'splash') return; // resolver won the race
           const [storage, engineState] = await Promise.all([
             ensureStorage(),
             readLocalEngineState(engine),
@@ -278,29 +292,35 @@ export function App() {
           const active =
             activeId === null || activeId === '' ? undefined : await discovery.getActive();
           const plan = planStartupGate(active, engineState);
+          if (navGenRef.current !== baseline) return; // resolver won the race
           if (plan === 'screen') {
-            setScreen('torr');
+            navigate('torr');
             return;
           }
           // Optimistic Home entry (spec §6: probe never blocks the first
           // frame); 'home' means the engine was already ready - no probe.
-          setScreen('home');
+          navigate('home');
+          baseline = navGenRef.current;
           if (plan === 'home' || active === undefined) return;
-          const results = await discovery.probeAll();
-          const verdict = results[active.sourceId];
-          const decision = decideGate({
+          await runPostProbeGate({
+            probe: discovery.probeAll().then((results) => {
+              const verdict = results[active.sourceId];
+              // Probe verdict mapping: only 'ok' counts as reachable (task 7
+              // parity); a missing verdict reads as no probe (fail-closed).
+              return verdict === undefined ? undefined : { reachable: verdict === 'ok' };
+            }),
             activeSource: active,
-            // Probe verdict mapping: only 'ok' counts as reachable (task 7
-            // parity); a missing verdict reads as no probe (fail-closed).
-            probe: verdict === undefined ? undefined : { reachable: verdict === 'ok' },
             localEngine: engineState,
+            // Guard: apply the verdict only while no competing navigation
+            // landed since the optimistic entry.
+            isCurrent: () => !cancelled && navGenRef.current === baseline,
+            onDowngrade: () => navigate('torr'),
           });
-          if (decision === 'screen') setScreen('torr');
         } catch (error) {
           // Fail-closed: a gate/wiring/probe failure lands on the TorrServer
           // screen; logged as a code/name only (carry, task 13 review (6)).
           console.warn('[omp] startup gate failed:', errorTag(error));
-          if (!cancelled) setScreen('torr');
+          if (!cancelled && navGenRef.current === baseline) navigate('torr');
         }
       })();
     }, 1800);

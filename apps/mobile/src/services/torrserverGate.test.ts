@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import type { TorrServerSource } from '@omp/torrserver';
-import { decideGate, planStartupGate, type LocalEngineState } from './torrserverGate';
+import {
+  decideGate,
+  planStartupGate,
+  runPostProbeGate,
+  type LocalEngineState,
+  type ProbeResult,
+} from './torrserverGate';
 
 // Gate tests for the TorrServer screen (plan task 4): spec section 6 -
 // Home iff (active source AND probe reachable) OR (local engine enabled and
@@ -94,5 +100,47 @@ describe('planStartupGate (task 16 startup entry, spec section 6)', () => {
     // 'home-probe' plan -> App shows Home, then re-decides with the probe:
     expect(decideGate({ activeSource: active, probe: { reachable: true }, localEngine })).toBe('home');
     expect(decideGate({ activeSource: active, probe: { reachable: false }, localEngine })).toBe('screen');
+  });
+});
+
+describe('runPostProbeGate (task 16 reviewer fix: post-probe navigation guard)', () => {
+  it('a resolver auto-switch landing mid-probe survives: the stale screen verdict is not applied', async () => {
+    const active = source();
+    const localEngine = engine();
+    let resolveProbe: (probe: ProbeResult) => void = () => {};
+    const probe = new Promise<ProbeResult>((resolve) => {
+      resolveProbe = resolve;
+    });
+    // Generation flips to "stale" exactly when the probe lands mid-flight -
+    // the App models this with navGenRef bumped by the resolver navigation.
+    let current = true;
+    let downgraded = false;
+    const run = runPostProbeGate({
+      probe,
+      activeSource: active,
+      localEngine,
+      isCurrent: () => current,
+      onDowngrade: () => {
+        downgraded = true;
+      },
+    });
+    resolveProbe({ reachable: false }); // verdict WOULD downgrade...
+    current = false; // ...but the resolver auto-switch bumped the generation
+    await run;
+    expect(downgraded).toBe(false);
+
+    // Control: unchanged generation -> the same verdict IS applied.
+    downgraded = false;
+    current = true;
+    await runPostProbeGate({
+      probe: Promise.resolve({ reachable: false }),
+      activeSource: active,
+      localEngine,
+      isCurrent: () => current,
+      onDowngrade: () => {
+        downgraded = true;
+      },
+    });
+    expect(downgraded).toBe(true);
   });
 });
