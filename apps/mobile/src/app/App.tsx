@@ -1,8 +1,8 @@
 /**
  * App shell — UI flow from the Penpot «OMP Mobile» boards (2026-12-25):
- * Splash (logo only) -> TorrServer (option A: search / manual / account) ->
- * Home; the auth modal opens for instances that need a key. Backend wiring
- * (mDNS bridge, TorrServer connect, account binding) is separate tasks.
+ * Splash (logo only) -> gate decision -> Home / TorrServer; the auth modal
+ * opens for instances that need a key. Backend wiring (mDNS bridge,
+ * TorrServer connect, account binding) is separate tasks.
  * Task 14: the App composition root wires discovery (createWiredMobileDiscovery
  * + the task 9 mDNS provider), backend-auth (createBackendAuth) and the WiFi
  * bindings (createNetworkBindings), and subscribes to SSID changes: every
@@ -10,6 +10,13 @@
  * (task 7 truth table) - `auto-switch` selects the bound source and opens
  * Home, `show-screen` opens the TorrServer screen (fail-closed). Device smoke
  * (plan R15) stays reachable in __DEV__ builds only.
+ * Task 16 (final wiring, spec §6): the splash timer feeds the startup gate -
+ * active source set -> optimistic Home + background probe that re-decides via
+ * decideGate; engine enabled+healthy -> Home; otherwise the TorrServer screen.
+ * The local-engine stack (createAppEngine + createLocalEngineControl) is built
+ * once here and injected into the screen; the Keystore SecretStore is injected
+ * non-optionally (task 8 carry); the Home «Настройки» tab entry re-opens the
+ * TorrServer screen (spec §6: always reachable from Home).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
@@ -23,6 +30,7 @@ import { createAppStorage } from '../data/app-storage';
 import { getCurrentSsid, watchSsid, type SsidWatcher } from '../platform/wifi';
 import type { StorageLike } from '../services/backendAuth';
 import { createBackendAuth, type BackendAuth } from '../services/backendAuth';
+import { errorTag } from '../services/errorTag';
 import {
   NETWORK_BINDINGS_KEY,
   createNetworkBindings,
@@ -35,6 +43,7 @@ import {
   createWiredMobileDiscovery,
   type MobileDiscovery,
 } from '../services/torrserverDiscovery';
+import { decideGate, planStartupGate } from '../services/torrserverGate';
 import { saveCredentialsAndRetry } from '../services/torrserverTrustFlow';
 import {
   runLifecycleSmoke,
@@ -42,6 +51,12 @@ import {
   runSustainedSmoke,
   type SmokeReport,
 } from './device-smoke';
+import {
+  createAppEngine,
+  createLocalEngineControl,
+  readLocalEngineState,
+  type AppEngine,
+} from './engine';
 
 type Screen = 'splash' | 'torr' | 'home';
 
@@ -63,6 +78,18 @@ export function App() {
   const [authTarget, setAuthTarget] = useState<AuthTarget | null>(null);
   const [report, setReport] = useState<SmokeReport | null>(null);
   const [smokeRunning, setSmokeRunning] = useState(false);
+
+  // Task 16: mirror of the current screen for the async startup gate - the
+  // gate must not clobber a navigation the SSID resolver already made while
+  // its probe was in flight.
+  const screenRef = useRef<Screen>('splash');
+  screenRef.current = screen;
+
+  // Task 16: the local-engine stack is built once at mount (construction is
+  // side-effect free - initialize/start stay explicit user actions, ADR-018
+  // §9) and shared by the screen control (task 15 prop) and the startup gate.
+  const [engine] = useState<AppEngine>(() => createAppEngine());
+  const [localEngine] = useState(() => createLocalEngineControl(engine));
 
   // Task 13 wiring seams (the task 16 composition root may replace the
   // internals): lazy + cached, so App loads without the platform secure store
@@ -100,6 +127,12 @@ export function App() {
   const ensureWiring = useCallback(async (): Promise<Wiring> => {
     if (wiringRef.current !== null) return wiringRef.current;
     const [storage, secrets] = await Promise.all([ensureStorage(), ensureSecrets()]);
+    // Task 16 carry (task 8 review): the Keystore SecretStore is injected
+    // NON-OPTIONALLY; the defensive assert keeps the discovery factory's
+    // in-memory fallback (tests / unwired slices only) from ever activating
+    // in the composition root - a missing secure store fails the wiring
+    // (fail-closed TorrServer screen) instead of downgrading silently.
+    if (!secrets) throw new Error('secure secret store unavailable');
     const auth = createBackendAuth(storage, secrets);
     const bindings = createNetworkBindings(storage);
     const { createNsdProvider } = await import('../platform/nsd');
@@ -123,8 +156,11 @@ export function App() {
       .then((wired) => {
         if (!cancelled) setWiring(wired);
       })
-      .catch(() => {
-        // fail-safe: sections stay hidden.
+      .catch((error) => {
+        // fail-safe: sections stay hidden. Task 16 carry (task 13 review
+        // (6)): the swallowed failure is logged as a code/name ONLY (never
+        // request data / credentials-adjacent message text).
+        console.warn('[omp] wiring preload failed:', errorTag(error));
       });
     return () => {
       cancelled = true;
@@ -159,20 +195,32 @@ export function App() {
     };
   }, []);
 
+  // Task 16 carry (task 14 review (2)): overlapping resolver runs (a second
+  // SSID change landing while the first resolveNetworkSwitch cycle is still
+  // awaiting) must not both navigate - every run carries a generation number;
+  // only the newest run may touch the screen. Swallowed failures are logged
+  // as a code/name only (carry, task 13 review (6)).
+  const switchGenRef = useRef(0);
+
   async function onSsidChange(ssid: string | null): Promise<void> {
+    const generation = ++switchGenRef.current;
     try {
       const { bindings, discovery } = await ensureWiring();
       const action = await resolveNetworkSwitch({ ssid, bindings, discovery });
+      if (generation !== switchGenRef.current) return;
       if (action.kind === 'auto-switch') {
         await discovery.select(action.sourceId);
+        if (generation !== switchGenRef.current) return;
         setScreen('home');
       } else if (action.kind === 'show-screen') {
         setScreen('torr');
       }
-    } catch {
+    } catch (error) {
+      if (generation !== switchGenRef.current) return;
       // Fail-closed: a wiring/probe failure falls back to the TorrServer
       // screen (resolveNetworkSwitch already catches internally; this guards
       // the wiring resolution itself).
+      console.warn('[omp] ssid switch failed:', errorTag(error));
       setScreen('torr');
     }
   }
@@ -195,16 +243,72 @@ export function App() {
       setAuthTarget(null);
       setScreen('home');
       return true;
-    } catch {
+    } catch (error) {
+      // Task 16 carry (task 13 review (6)): the modal stays open on failure;
+      // the swallowed error is logged as a code/name ONLY (never the message -
+      // request data / credentials-adjacent context, ADR-023 hygiene).
+      console.warn('[omp] auth submit failed:', errorTag(error));
       return false;
     }
   }
 
+  // Task 16 startup gate (spec §6, task 4 decideGate + planStartupGate):
+  // splash (1800 ms logo) -> gate decision. Active source set -> optimistic
+  // Home IMMEDIATELY (the probe must not block the first frame) + background
+  // /echo probe that re-decides via decideGate (unreachable -> TorrServer
+  // screen, fail-closed); engine enabled+healthy (no active source) -> Home;
+  // otherwise -> TorrServer screen. The effect runs once per mount (deps are
+  // stable); `cancelled` only flips at unmount so the background re-decision
+  // still applies after the optimistic entry changed the screen. The
+  // screenRef mirror keeps the gate from clobbering a navigation the SSID
+  // resolver already made while the probe was in flight.
   useEffect(() => {
-    if (screen !== 'splash') return;
-    const timer = setTimeout(() => setScreen('torr'), 1800);
-    return () => clearTimeout(timer);
-  }, [screen]);
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      void (async () => {
+        try {
+          if (screenRef.current !== 'splash') return; // SSID resolver won the race
+          const [storage, engineState] = await Promise.all([
+            ensureStorage(),
+            readLocalEngineState(engine),
+          ]);
+          const activeId = storage.getItem(TORRSERVER_ACTIVE_STORAGE_KEY);
+          const { discovery } = await ensureWiring();
+          const active =
+            activeId === null || activeId === '' ? undefined : await discovery.getActive();
+          const plan = planStartupGate(active, engineState);
+          if (plan === 'screen') {
+            setScreen('torr');
+            return;
+          }
+          // Optimistic Home entry (spec §6: probe never blocks the first
+          // frame); 'home' means the engine was already ready - no probe.
+          setScreen('home');
+          if (plan === 'home' || active === undefined) return;
+          const results = await discovery.probeAll();
+          const verdict = results[active.sourceId];
+          const decision = decideGate({
+            activeSource: active,
+            // Probe verdict mapping: only 'ok' counts as reachable (task 7
+            // parity); a missing verdict reads as no probe (fail-closed).
+            probe: verdict === undefined ? undefined : { reachable: verdict === 'ok' },
+            localEngine: engineState,
+          });
+          if (decision === 'screen') setScreen('torr');
+        } catch (error) {
+          // Fail-closed: a gate/wiring/probe failure lands on the TorrServer
+          // screen; logged as a code/name only (carry, task 13 review (6)).
+          console.warn('[omp] startup gate failed:', errorTag(error));
+          if (!cancelled) setScreen('torr');
+        }
+      })();
+    }, 1800);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [engine, ensureStorage, ensureWiring]);
 
   if (screen === 'splash') return <SplashScreen />;
 
@@ -220,9 +324,12 @@ export function App() {
           auth={wiring?.auth}
           bindings={wiring?.bindings}
           currentSsid={currentSsid}
+          localEngine={localEngine}
         />
       ) : (
-        <HomeScreen />
+        <HomeScreen
+          onOpenTorrServer={() => setScreen('torr')}
+        />
       )}
 
       {authTarget !== null ? (

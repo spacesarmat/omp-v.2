@@ -38,3 +38,23 @@ export function decideGate(input: TorrServerGateInput): TorrServerGateDecision {
   const engineReady = input.localEngine.enabled && input.localEngine.healthy;
   return activeReachable || engineReady ? 'home' : 'screen';
 }
+
+// --- task 16 startup plan (spec section 6, App-level orchestration) ---------
+
+/**
+ * Startup entry plan, computed BEFORE any probe completes:
+ * - active source set        -> 'home-probe': optimistic Home immediately,
+ *   the background probe then re-decides via decideGate (unreachable ->
+ *   'screen'); the probe must not block the first frame.
+ * - no active source, engine enabled+healthy -> 'home' (no probe needed).
+ * - otherwise -> 'screen'.
+ */
+export type StartupGatePlan = 'home' | 'home-probe' | 'screen';
+
+export function planStartupGate(
+  activeSource: TorrServerSource | undefined,
+  localEngine: LocalEngineState,
+): StartupGatePlan {
+  if (activeSource !== undefined) return 'home-probe';
+  return localEngine.enabled && localEngine.healthy ? 'home' : 'screen';
+}

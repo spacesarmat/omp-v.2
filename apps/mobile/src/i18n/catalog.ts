@@ -101,6 +101,17 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.local.status.unavailable': 'Выключен',
     'torrserver.local.resource':
       '⚠ Локальный движок нагружает CPU, RAM и батарею - следите за трафиком раздач.',
+    // Task 16: explicit probe-failure state for the self_signed flow (a null
+    // fingerprint never navigates Home silently), the TorrServe APK handoff
+    // (spec §5: official releases page, no hardcoded version) and the
+    // manual-add hint while discovery is not injected yet.
+    'torrserver.trust.probe_failed':
+      'Не удалось проверить сертификат - повторите попытку.',
+    'torrserver.trust.retry': 'Повторить',
+    'torrserver.handoff': 'Скачать TorrServe',
+    'torrserver.handoff.error': 'Не удалось открыть страницу релиза',
+    'torrserver.manual.unavailable':
+      'Добавление недоступно: список источников ещё не подключён.',
   },
   en: {
     'torrserver.search': 'Find on network',
@@ -183,5 +194,15 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.local.status.unavailable': 'Off',
     'torrserver.local.resource':
       '⚠ The local engine uses CPU, RAM and battery - watch your torrent traffic.',
+    // Task 16: explicit probe-failure state for the self_signed flow, the
+    // TorrServe APK handoff (official releases page, no hardcoded version)
+    // and the manual-add hint while discovery is not injected yet.
+    'torrserver.trust.probe_failed':
+      'Could not check the certificate - try again.',
+    'torrserver.trust.retry': 'Retry',
+    'torrserver.handoff': 'Download TorrServe',
+    'torrserver.handoff.error': 'Could not open the release page',
+    'torrserver.manual.unavailable':
+      'Adding is unavailable: the source list is not connected yet.',
   },
 };

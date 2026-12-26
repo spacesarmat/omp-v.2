@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { TorrServerSource } from '@omp/torrserver';
-import { decideGate, type LocalEngineState } from './torrserverGate';
+import { decideGate, planStartupGate, type LocalEngineState } from './torrserverGate';
 
 // Gate tests for the TorrServer screen (plan task 4): spec section 6 -
 // Home iff (active source AND probe reachable) OR (local engine enabled and
@@ -69,5 +69,30 @@ describe('decideGate', () => {
     // is task 16's App behavior; this function only re-decides once a probe
     // result exists (unreachable -> screen).
     expect(decideGate({ activeSource: source(), localEngine: engine() })).toBe('screen');
+  });
+});
+
+describe('planStartupGate (task 16 startup entry, spec section 6)', () => {
+  it('plans the optimistic Home + background probe when an active source exists (engine state irrelevant)', () => {
+    expect(planStartupGate(source(), engine())).toBe('home-probe');
+    expect(planStartupGate(source(), { enabled: true, healthy: true })).toBe('home-probe');
+  });
+
+  it('plans Home without a probe when the engine is enabled and healthy (no active source)', () => {
+    expect(planStartupGate(undefined, { enabled: true, healthy: true })).toBe('home');
+  });
+
+  it('plans the screen when there is no active source and the engine is not ready', () => {
+    expect(planStartupGate(undefined, engine())).toBe('screen');
+    expect(planStartupGate(undefined, { enabled: true, healthy: false })).toBe('screen');
+    expect(planStartupGate(undefined, { enabled: false, healthy: true })).toBe('screen');
+  });
+
+  it('the optimistic entry feeds the post-probe re-decision: reachable probe -> home, unreachable -> screen', () => {
+    const active = source();
+    const localEngine = engine();
+    // 'home-probe' plan -> App shows Home, then re-decides with the probe:
+    expect(decideGate({ activeSource: active, probe: { reachable: true }, localEngine })).toBe('home');
+    expect(decideGate({ activeSource: active, probe: { reachable: false }, localEngine })).toBe('screen');
   });
 });

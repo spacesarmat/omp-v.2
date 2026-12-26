@@ -29,7 +29,7 @@
  * playback path, and the ADR-018 §12 resource warning. The TorrServer
  * protocol is NOT emulated for it (spec Non-Goal).
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
@@ -46,6 +46,7 @@ import { DEFAULT_LANGUAGE, createTranslator } from '../i18n/i18n';
 import { ensureNsdPermission } from '../platform/nsd';
 import type { StorageLike } from '../services/backendAuth';
 import { AuthError, type BackendAuth } from '../services/backendAuth';
+import { errorTag } from '../services/errorTag';
 import type { NetworkBinding, NetworkBindings } from '../services/networkBindings';
 import {
   probePeerFingerprint,
@@ -150,6 +151,13 @@ const LOCAL_HEALTH_COLOR: Record<string, string> = {
 // update modal is exercisable on device.
 const DEMO_SERVER_VERSION = 'MatriX.151';
 
+// Task 16 (spec §5): TorrServe APK handoff target - the official GitHub
+// releases page (YouROK/TorrServe). "latest" keeps the link version-free;
+// OMP never downloads the APK itself. The F-Droid package (ru.yourok.torrserve)
+// is the alternative store the spec names; one official link is enough for
+// the handoff button.
+const TORRSERVER_HANDOFF_URL = 'https://github.com/youROK/TorrServe/releases/latest';
+
 export function TorrServerScreen({
   onConnected,
   onRequireAuth,
@@ -171,6 +179,9 @@ export function TorrServerScreen({
   // CodeRabbit PR #79: a failed release-page handoff must stay visible and
   // retryable instead of closing the prompt.
   const [updateError, setUpdateError] = useState(false);
+  // Task 16 (spec §5): the TorrServe handoff open failure stays visible and
+  // retryable (same PR #79 pattern as the update modal).
+  const [handoffError, setHandoffError] = useState(false);
 
   // Task 13 self_signed flow (ADR-018: trust is written only on the explicit
   // «Доверять» tap). fingerprint is the probed peer-cert fingerprint shown for
@@ -182,6 +193,11 @@ export function TorrServerScreen({
   } | null>(null);
   const [trustBusy, setTrustBusy] = useState(false);
   const [trustError, setTrustError] = useState(false);
+  // Task 16 carry (task 13 review (3)): a null fingerprint from the peer-cert
+  // probe leaves nothing to confirm - the screen shows an explicit
+  // "probe failed, retry" state instead of navigating Home silently. Cleared
+  // on a successful list reload (loadAll) or a successful re-probe.
+  const [probeFailed, setProbeFailed] = useState(false);
 
   // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic — the
   // session is only loaded on mount via init() and the login flow is
@@ -356,8 +372,15 @@ export function TorrServerScreen({
 
   // Refresh = restart providers (backend endpoint re-fetched) + re-probe
   // every stored source; statuses feed the task 3 row model.
+  // Task 16 carry (task 11 review (1)): a re-entrant call (double tap on
+  // «Найти в сети», or a trigger landing while a cycle is in flight) must not
+  // start an overlapping refresh - probeAll would re-probe every source twice
+  // and the slower cycle could clobber the newer rows.
+  const loadInFlight = useRef(false);
   const loadAll = useCallback(async () => {
     if (discovery === undefined) return;
+    if (loadInFlight.current) return;
+    loadInFlight.current = true;
     setLoading(true);
     setLoadError(false);
     try {
@@ -365,9 +388,11 @@ export function TorrServerScreen({
       const active = await discovery.getActive();
       const statuses = await discovery.probeAll();
       setRows(buildTorrServerRows(sources, active?.sourceId ?? null, statuses));
+      setProbeFailed(false);
     } catch {
       setLoadError(true);
     } finally {
+      loadInFlight.current = false;
       setLoading(false);
     }
   }, [discovery]);
@@ -499,8 +524,10 @@ export function TorrServerScreen({
   }
 
   // Task 13: probe the peer certificate and show it for confirmation. A null
-  // fingerprint (probe failure / plaintext) leaves nothing to confirm — the
-  // row falls back to the pre-task-13 behaviour and goes Home.
+  // fingerprint (probe failure / plaintext) leaves nothing to confirm - task
+  // 16 carry (task 13 review (3)): the row shows an explicit "probe failed,
+  // retry" state instead of navigating Home silently (ADR-018: no silent
+  // pass-through of an unconfirmed certificate).
   async function openTrustPrompt(row: TorrServerRow) {
     if (discovery === undefined) return;
     try {
@@ -516,9 +543,10 @@ export function TorrServerScreen({
         source.baseUrl,
       );
       if (fingerprint === null) {
-        onConnected(row.sourceId);
+        setProbeFailed(true);
         return;
       }
+      setProbeFailed(false);
       setTrustTarget({ sourceId: row.sourceId, label: row.title, fingerprint });
     } catch {
       await loadAll();
@@ -552,7 +580,11 @@ export function TorrServerScreen({
         } else {
           setTrustError(true);
         }
-      } catch {
+      } catch (error) {
+        // Task 16 carry (task 13 review (6)): swallowed flow errors get a
+        // console.warn with the error code/name ONLY - never the message
+        // (request data / credentials-adjacent context, ADR-023 hygiene).
+        console.warn('[omp] trust retry failed:', errorTag(error));
         setTrustError(true);
       } finally {
         setTrustBusy(false);
@@ -571,6 +603,22 @@ export function TorrServerScreen({
       .remove(sourceId)
       .then(() => loadAll())
       .catch(() => setLoadError(true));
+  }
+
+  // Task 16 (spec §5): TorrServe APK handoff - open the official releases
+  // page via Linking (no hardcoded version; OMP never downloads the APK).
+  // A failed open stays visible and retryable (CodeRabbit PR #79 pattern,
+  // same as the update modal); the error is logged as a code/name only.
+  function onHandoff() {
+    setHandoffError(false);
+    void (async () => {
+      try {
+        await Linking.openURL(TORRSERVER_HANDOFF_URL);
+      } catch (error) {
+        console.warn('[omp] TorrServe handoff failed:', errorTag(error));
+        setHandoffError(true);
+      }
+    })();
   }
 
   function onAddManual() {
@@ -599,6 +647,21 @@ export function TorrServerScreen({
       {loading ? <Text style={styles.hint}>{t('torrserver.loading')}</Text> : null}
       {loadError ? <Text style={styles.errorText}>{t('torrserver.error')}</Text> : null}
       {nsdDenied ? <Text style={styles.errorText}>{t('torrserver.mdns.denied')}</Text> : null}
+      {probeFailed ? (
+        // Task 16 carry (task 13 review (3)): explicit retry state for a
+        // failed peer-cert probe; retry re-runs the list refresh (statuses
+        // re-probe and the flag clears on success).
+        <View style={styles.probeFailedRow}>
+          <Text style={styles.errorText}>{t('torrserver.trust.probe_failed')}</Text>
+          <OmpButton
+            label={t('torrserver.trust.retry')}
+            variant="ghost"
+            onPress={() => void loadAll()}
+            radiusOverride={radius.sm}
+            padHorizontal={8}
+          />
+        </View>
+      ) : null}
 
       {!loading && !loadError && rows.length === 0 ? (
         <Text style={styles.hint}>{t('torrserver.empty')}</Text>
@@ -775,6 +838,11 @@ export function TorrServerScreen({
       {manualError ? (
         <Text style={styles.errorText}>{t('torrserver.manual.invalid')}</Text>
       ) : null}
+      {discovery === undefined ? (
+        // Task 11 carry (task 16): manual add without an injected discovery
+        // is inert - surface it instead of a silent no-op.
+        <Text style={styles.hint}>{t('torrserver.manual.unavailable')}</Text>
+      ) : null}
 
       <Text style={styles.label}>{t('omp.backend.title')}</Text>
       {authed ? (
@@ -834,6 +902,18 @@ export function TorrServerScreen({
         onPress={() => onConnected('demo')}
         radiusOverride={radius.sm}
       />
+
+      {/* Task 16 (spec §5): TorrServe APK handoff - official releases page,
+          no hardcoded version; a failed open stays visible + retryable. */}
+      <OmpButton
+        label={t('torrserver.handoff')}
+        variant="ghost"
+        onPress={onHandoff}
+        radiusOverride={radius.sm}
+      />
+      {handoffError ? (
+        <Text style={styles.errorText}>{t('torrserver.handoff.error')}</Text>
+      ) : null}
 
       <Text style={styles.label}>Аккаунт</Text>
       <Text style={styles.accountText}>Telegram: не привязан</Text>
@@ -985,6 +1065,12 @@ const styles = StyleSheet.create({
   inputRow: {
     flexDirection: 'row',
     gap: 16,
+  },
+  // Task 16: probe-failed banner (message + retry button on one row).
+  probeFailedRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   inputFlex: {
     flex: 1,

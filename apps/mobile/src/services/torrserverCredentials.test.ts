@@ -200,6 +200,112 @@ describe('saveBasicCredentials / getBasicCredentials', () => {
   });
 });
 
+describe('task 16 carries: write-failure handling and serialization', () => {
+  it('does not delete the old secret when the record write failed (carry 1)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    secrets.dump().set('torrserver-source/src-1/password/old', 'old-password');
+    seedSource(storage, 'src-1', 'https://192.168.1.50:5665', {
+      basicUser: 'old-user',
+      secretRef: 'torrserver-source/src-1/password/old',
+    });
+    // Storage write throws (quota / serialization failure): the stored record
+    // still points at the old ref, so the old secret must stay resolvable.
+    storage.setItem = () => {
+      throw new Error('quota exceeded');
+    };
+
+    await saveBasicCredentials(secrets, storage, 'src-1', 'admin', PASSWORD);
+
+    expect(secrets.dump().has('torrserver-source/src-1/password/old')).toBe(true);
+    expect(secrets.dump().get('torrserver-source/src-1/password/old')).toBe(
+      'old-password',
+    );
+    // The old record is untouched; the credentials round-trip stays intact.
+    expect(findSource(storage, 'src-1')?.secretRef).toBe(
+      'torrserver-source/src-1/password/old',
+    );
+    expect(await getBasicCredentials(secrets, storage, 'src-1')).toEqual({
+      user: 'old-user',
+      password: 'old-password',
+    });
+  });
+
+  it('serializes concurrent saves so no secret is orphaned by an interleaved write (carry 2)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    // seedSource overwrites the whole array, so both records go in one write.
+    storage.setItem(
+      TORRSERVER_SOURCES_STORAGE_KEY,
+      JSON.stringify([
+        {
+          sourceId: 'src-1',
+          baseUrl: 'https://192.168.1.50:5665',
+          instanceName: 'a',
+          discovery: 'manual',
+          kind: 'lan',
+          lastSeenAt: 1,
+        },
+        {
+          sourceId: 'src-2',
+          baseUrl: 'https://192.168.1.51:5665',
+          instanceName: 'b',
+          discovery: 'manual',
+          kind: 'lan',
+          lastSeenAt: 2,
+        },
+      ]),
+    );
+
+    // Two saves on DIFFERENT sources launched together. Without serialization
+    // both read the same sources snapshot, so the second write would clobber
+    // the first record (lost update) and leak the first secret ref.
+    const first = saveBasicCredentials(secrets, storage, 'src-1', 'admin-1', 'pw-1');
+    const second = saveBasicCredentials(secrets, storage, 'src-2', 'admin-2', 'pw-2');
+    await Promise.all([first, second]);
+
+    const rec1 = findSource(storage, 'src-1');
+    const rec2 = findSource(storage, 'src-2');
+    expect(rec1?.basicUser).toBe('admin-1');
+    expect(rec2?.basicUser).toBe('admin-2');
+    expect(await getBasicCredentials(secrets, storage, 'src-1')).toEqual({
+      user: 'admin-1',
+      password: 'pw-1',
+    });
+    expect(await getBasicCredentials(secrets, storage, 'src-2')).toEqual({
+      user: 'admin-2',
+      password: 'pw-2',
+    });
+    // No orphaned secrets: every stored ref is referenced by a record.
+    const refs = new Set(
+      [rec1?.secretRef, rec2?.secretRef].filter(
+        (ref): ref is string => ref !== undefined,
+      ),
+    );
+    for (const ref of secrets.dump().keys()) {
+      expect(refs.has(ref)).toBe(true);
+    }
+  });
+
+  it('a failed save does not poison the chain: the next save still succeeds (carry 2)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    seedSource(storage, 'src-1', 'http://192.168.1.50:8090'); // policy-rejected
+
+    await expect(
+      saveBasicCredentials(secrets, storage, 'src-1', 'admin', PASSWORD),
+    ).rejects.toThrow();
+
+    // Fix the source, retry: the chain must be usable after a rejected run.
+    seedSource(storage, 'src-1', 'https://192.168.1.50:5665');
+    await saveBasicCredentials(secrets, storage, 'src-1', 'admin', PASSWORD);
+    expect(await getBasicCredentials(secrets, storage, 'src-1')).toEqual({
+      user: 'admin',
+      password: PASSWORD,
+    });
+  });
+});
+
 describe('saveTlsFingerprint / getTlsFingerprint', () => {
   it('round-trips the confirmed fingerprint without touching credentials', () => {
     const storage = createMemoryStorage();

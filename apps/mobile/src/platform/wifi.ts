@@ -40,21 +40,38 @@ const PERMISSION_MESSAGE =
  * non-Android -> false (no native module), API 33+ -> NEARBY_WIFI_DEVICES,
  * API < 33 -> ACCESS_FINE_LOCATION (WifiManager SSID is location-sensitive
  * below 33). Both requests carry the explanation above.
+ *
+ * Task 16 carry (task 14 review): dedupe - getCurrentSsid() AND watchSsid()
+ * call this at startup, so a module-level cache resolves the pair from ONE
+ * permission flow (no double dialog). A granted/denied outcome is cached for
+ * the session; a rejected request clears the cache so a transient failure
+ * stays retryable.
  */
-export async function ensureWifiPermission(): Promise<boolean> {
-  if (Platform.OS !== 'android') return false;
-  const permission =
-    Platform.Version >= 33
-      ? PermissionsAndroid.PERMISSIONS.NEARBY_WIFI_DEVICES
-      : PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION;
-  if (await PermissionsAndroid.check(permission)) return true;
-  const status = await PermissionsAndroid.request(permission, {
-    title: PERMISSION_TITLE,
-    message: PERMISSION_MESSAGE,
-    buttonNegative: 'Not now',
-    buttonPositive: 'Allow',
-  });
-  return status === PermissionsAndroid.RESULTS.GRANTED;
+let permissionCache: Promise<boolean> | null = null;
+
+export function ensureWifiPermission(): Promise<boolean> {
+  if (Platform.OS !== 'android') return Promise.resolve(false);
+  if (permissionCache === null) {
+    permissionCache = (async () => {
+      const permission =
+        Platform.Version >= 33
+          ? PermissionsAndroid.PERMISSIONS.NEARBY_WIFI_DEVICES
+          : PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION;
+      if (await PermissionsAndroid.check(permission)) return true;
+      const status = await PermissionsAndroid.request(permission, {
+        title: PERMISSION_TITLE,
+        message: PERMISSION_MESSAGE,
+        buttonNegative: 'Not now',
+        buttonPositive: 'Allow',
+      });
+      return status === PermissionsAndroid.RESULTS.GRANTED;
+    })();
+    permissionCache.catch(() => {
+      // Transient request failure: drop the cache so the next call retries.
+      permissionCache = null;
+    });
+  }
+  return permissionCache;
 }
 
 /**

@@ -58,13 +58,28 @@ function readSources(storage: StorageLike): TorrServerSource[] {
   return sources;
 }
 
-function writeSources(storage: StorageLike, sources: TorrServerSource[]): void {
+function writeSources(storage: StorageLike, sources: TorrServerSource[]): boolean {
   try {
     storage.setItem(TORRSERVER_SOURCES_STORAGE_KEY, JSON.stringify(sources));
+    return true;
   } catch (error) {
     void error;
+    return false;
   }
 }
+
+// Task 16 carry (task 13 review (2)): lost-update race on the sources key.
+// saveBasicCredentials has an await gap (secrets.put) between readSources and
+// the write; concurrent saves (two modal submits) interleave and the last
+// write wins while the earlier secret leaks. All mutation paths run on ONE
+// promise chain: each read-modify-write starts only after the previous one
+// settled. saveTlsFingerprint stays synchronous (no await gap -> the
+// read-modify-write is atomic under JS single-threading). Residual race,
+// documented not guarded: a discovery persistence write landing between this
+// module's read and write can still clobber; the window is one synchronous
+// setItem, and full cross-module serialization would require a shared write
+// queue in the discovery factory (out of task 16 scope).
+let sourcesWriteChain: Promise<unknown> = Promise.resolve();
 
 /** The stored record for a source, or null when unknown/corrupt. */
 export function findSource(
@@ -80,9 +95,29 @@ export function findSource(
  * Stores the Basic password in the SecretStore under a fresh ref and updates
  * the record (`basicUser` + `secretRef`). Policy parity with the module store:
  * credentials only for https sources or loopback http. The previous secret
- * (if any) is deleted only after the new one is stored.
+ * (if any) is deleted only after the new one is stored AND the record write
+ * took effect (task 16 carry, task 13 review (1): a failed record write must
+ * not delete the secret the still-stored record points at). Concurrent saves
+ * serialize on the module write chain (carry (2), see sourcesWriteChain).
  */
 export async function saveBasicCredentials(
+  secrets: SecretStore,
+  storage: StorageLike,
+  sourceId: string,
+  user: string,
+  password: string,
+): Promise<void> {
+  const run = sourcesWriteChain.then(() =>
+    applyBasicCredentials(secrets, storage, sourceId, user, password),
+  );
+  sourcesWriteChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function applyBasicCredentials(
   secrets: SecretStore,
   storage: StorageLike,
   sourceId: string,
@@ -120,8 +155,12 @@ export async function saveBasicCredentials(
   record.basicUser = user;
   record.secretRef = ref;
   sources[index] = record;
-  writeSources(storage, sources);
-  if (oldRef !== undefined) {
+  const wrote = writeSources(storage, sources);
+  // Task 16 carry: the old secret is deleted only when the record write
+  // took effect - otherwise the stored record still references oldRef and
+  // deleting it would orphan the working credentials (the new secret stays
+  // stored but unreachable until the next successful save replaces it).
+  if (wrote && oldRef !== undefined) {
     await secrets.delete(oldRef);
   }
 }
