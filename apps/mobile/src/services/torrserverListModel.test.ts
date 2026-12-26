@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { TorrServerSource } from '@omp/torrserver';
+import { catalogs } from '../i18n/catalog';
 import { buildTorrServerRows } from './torrserverListModel';
 
 // Row-model tests for the TorrServer screen source list (plan task 3).
@@ -151,5 +152,64 @@ describe('buildTorrServerRows', () => {
       {},
     );
     expect(rows.every((row) => row.isRemovable)).toBe(true);
+  });
+});
+
+// Task 11 (screen contract): TorrServerScreen renders every row through the
+// mobile catalogs (t(row.kindLabelKey) / t(row.statusKey)) and reads the row
+// fields below; both contracts are pinned here so a key/shape change breaks
+// this test instead of the device UI.
+describe('screen label-key contract (task 11)', () => {
+  const kinds = ['local', 'lan', 'cloud'] as const;
+  const statuses = ['ok', 'auth_required', 'self_signed', 'unreachable', 'probing'] as const;
+
+  it('produces rows whose kind/status keys exist in both catalogs', () => {
+    const combos = kinds.flatMap((kind, kindIndex) =>
+      statuses.map((status, statusIndex) => ({
+        id: 'c-' + String(kindIndex) + '-' + String(statusIndex),
+        kind,
+        status,
+      })),
+    );
+    const sources = combos.map((combo) => source({ sourceId: combo.id, kind: combo.kind }));
+    const statusMap: Record<string, (typeof statuses)[number]> = {};
+    for (const combo of combos) {
+      statusMap[combo.id] = combo.status;
+    }
+    const rows = buildTorrServerRows(sources, null, statusMap);
+    expect(rows).toHaveLength(kinds.length * statuses.length);
+    for (const row of rows) {
+      expect(catalogs.ru[row.kindLabelKey], 'ru ' + row.kindLabelKey).toBeTruthy();
+      expect(catalogs.en[row.kindLabelKey], 'en ' + row.kindLabelKey).toBeTruthy();
+      expect(catalogs.ru[row.statusKey], 'ru ' + row.statusKey).toBeTruthy();
+      expect(catalogs.en[row.statusKey], 'en ' + row.statusKey).toBeTruthy();
+    }
+  });
+
+  it('keeps the exact row shape the screen renders', () => {
+    const rows = buildTorrServerRows(
+      [
+        source({
+          sourceId: 'a',
+          instanceName: 'TorrServer',
+          baseUrl: 'http://10.0.0.5:8090',
+          version: 'MatriX.151',
+        }),
+      ],
+      'a',
+      { a: 'ok' },
+    );
+    expect(Object.keys(rows[0] ?? {}).sort()).toEqual([
+      'isActive',
+      'isRemovable',
+      'kindLabelKey',
+      'sourceId',
+      'statusKey',
+      'subtitle',
+      'title',
+    ]);
+    expect(rows[0]?.statusKey).toBe('torrserver.status.ok');
+    expect(rows[0]?.isActive).toBe(true);
+    expect(rows[0]?.isRemovable).toBe(true);
   });
 });
