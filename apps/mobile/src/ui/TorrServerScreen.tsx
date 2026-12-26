@@ -14,9 +14,15 @@
  * login, ADR-005) lives on this screen per owner ruling R2-Q5=b (no
  * Settings shell); the «не аутентифицирован» state stays visible until
  * verify succeeds (ADR-018: login is explicitly user-initiated).
+ * Task 13: self_signed rows open the fingerprint confirmation (the «Доверять»
+ * tap writes tlsFingerprint and retries through the trusted mobile
+ * transport); auth_required rows hand sourceId+label to the App-level
+ * AuthModal, whose submit stores credentials through the platform
+ * SecretStore (secretRef only in persistence) and retries the connection.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton, OmpInput } from './components';
 import {
@@ -28,13 +34,25 @@ import {
 } from '../data/torrserver-update';
 import { DEFAULT_LANGUAGE, createTranslator } from '../i18n/i18n';
 import { ensureNsdPermission } from '../platform/nsd';
+import type { StorageLike } from '../services/backendAuth';
 import { AuthError, type BackendAuth } from '../services/backendAuth';
+import {
+  probePeerFingerprint,
+  trustFingerprintAndRetry,
+} from '../services/torrserverTrustFlow';
 import type { MobileDiscovery } from '../services/torrserverDiscovery';
 import { buildTorrServerRows, type TorrServerRow } from '../services/torrserverListModel';
 
 interface Props {
-  onConnected: () => void;
-  onRequireAuth: () => void;
+  onConnected: (sourceId: string) => void;
+  onRequireAuth: (sourceId: string, label: string) => void;
+  /**
+   * Task 13 wiring seams; the composition root (task 16) injects the wired
+   * instances. Lazy + cached in App (AsyncStorage adapter / platform secure
+   * store), so the flows never dead-end silently.
+   */
+  ensureStorage: () => Promise<StorageLike>;
+  ensureSecrets: () => Promise<SecretStore>;
   /**
    * Task 6 discovery wiring; the composition root (task 16) injects it.
    * Until then the list renders empty and manual add stays inert.
@@ -94,7 +112,14 @@ const STATUS_COLOR: Record<string, string> = {
 // update modal is exercisable on device.
 const DEMO_SERVER_VERSION = 'MatriX.151';
 
-export function TorrServerScreen({ onConnected, onRequireAuth, discovery, auth }: Props) {
+export function TorrServerScreen({
+  onConnected,
+  onRequireAuth,
+  ensureStorage,
+  ensureSecrets,
+  discovery,
+  auth,
+}: Props) {
   const [rows, setRows] = useState<TorrServerRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -105,6 +130,17 @@ export function TorrServerScreen({ onConnected, onRequireAuth, discovery, auth }
   // CodeRabbit PR #79: a failed release-page handoff must stay visible and
   // retryable instead of closing the prompt.
   const [updateError, setUpdateError] = useState(false);
+
+  // Task 13 self_signed flow (ADR-018: trust is written only on the explicit
+  // «Доверять» tap). fingerprint is the probed peer-cert fingerprint shown for
+  // confirmation; trustError keeps a failed retry visible and retryable.
+  const [trustTarget, setTrustTarget] = useState<{
+    sourceId: string;
+    label: string;
+    fingerprint: string;
+  } | null>(null);
+  const [trustBusy, setTrustBusy] = useState(false);
+  const [trustError, setTrustError] = useState(false);
 
   // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic — the
   // session is only loaded on mount via init() and the login flow is
@@ -268,7 +304,10 @@ export function TorrServerScreen({ onConnected, onRequireAuth, discovery, auth }
   }
 
   // ADR-018: selection is explicit (a tap on Select). auth_required rows open
-  // the auth modal (task 13 wires the credential flow); other rows go Home.
+  // the auth modal (task 13: credentials go through the platform SecretStore),
+  // self_signed rows open the fingerprint confirmation (task 13: «Доверять»
+  // writes tlsFingerprint and retries through the trusted transport); other
+  // rows go Home.
   function onSelect(row: TorrServerRow) {
     if (discovery === undefined) return;
     void (async () => {
@@ -280,11 +319,80 @@ export function TorrServerScreen({ onConnected, onRequireAuth, discovery, auth }
         return;
       }
       if (row.statusKey === 'torrserver.status.auth_required') {
-        onRequireAuth();
+        onRequireAuth(row.sourceId, row.title);
+      } else if (row.statusKey === 'torrserver.status.self_signed') {
+        await openTrustPrompt(row);
       } else {
-        onConnected();
+        onConnected(row.sourceId);
       }
     })();
+  }
+
+  // Task 13: probe the peer certificate and show it for confirmation. A null
+  // fingerprint (probe failure / plaintext) leaves nothing to confirm — the
+  // row falls back to the pre-task-13 behaviour and goes Home.
+  async function openTrustPrompt(row: TorrServerRow) {
+    if (discovery === undefined) return;
+    try {
+      const source = await discovery.store.get(row.sourceId);
+      if (source === undefined) {
+        await loadAll();
+        return;
+      }
+      const secrets = await ensureSecrets();
+      const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
+      const fingerprint = await probePeerFingerprint(
+        createTrustFlowPlatform(secrets),
+        source.baseUrl,
+      );
+      if (fingerprint === null) {
+        onConnected(row.sourceId);
+        return;
+      }
+      setTrustTarget({ sourceId: row.sourceId, label: row.title, fingerprint });
+    } catch {
+      await loadAll();
+    }
+  }
+
+  // «Доверять»: write the confirmed fingerprint onto the source record and
+  // retry through the mobile transport (trusted fingerprint + Authorization
+  // when credentials are stored). This explicit tap is the only place trust
+  // is persisted (ADR-018).
+  function onTrust() {
+    if (trustTarget === null || trustBusy) return;
+    const target = trustTarget;
+    setTrustBusy(true);
+    setTrustError(false);
+    void (async () => {
+      try {
+        const [storage, secrets] = await Promise.all([
+          ensureStorage(),
+          ensureSecrets(),
+        ]);
+        const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
+        const outcome = await trustFingerprintAndRetry(
+          { storage, secrets, platform: createTrustFlowPlatform(secrets) },
+          target.sourceId,
+          target.fingerprint,
+        );
+        if (outcome.status === 'connected') {
+          setTrustTarget(null);
+          onConnected(target.sourceId);
+        } else {
+          setTrustError(true);
+        }
+      } catch {
+        setTrustError(true);
+      } finally {
+        setTrustBusy(false);
+      }
+    })();
+  }
+
+  function dismissTrust() {
+    setTrustTarget(null);
+    setTrustError(false);
   }
 
   function onRemove(sourceId: string) {
@@ -449,12 +557,16 @@ export function TorrServerScreen({ onConnected, onRequireAuth, discovery, auth }
         <Text style={styles.errorText}>{t(authError)}</Text>
       ) : null}
 
-      <OmpButton label="Установить на устройство" onPress={onConnected} radiusOverride={radius.sm} />
+      <OmpButton
+        label="Установить на устройство"
+        onPress={() => onConnected('demo')}
+        radiusOverride={radius.sm}
+      />
 
       <Text style={styles.label}>Аккаунт</Text>
       <Text style={styles.accountText}>Telegram: не привязан</Text>
       <OmpButton label="Привязать Telegram" radiusOverride={radius.sm} />
-      <OmpButton label="Сохранить" onPress={onConnected} />
+      <OmpButton label="Сохранить" onPress={() => onConnected('demo')} />
 
       {update !== null ? (
         <View style={styles.overlay}>
@@ -487,6 +599,31 @@ export function TorrServerScreen({ onConnected, onRequireAuth, discovery, auth }
             ) : null}
             <Pressable style={styles.modalCancel} onPress={dismissUpdate}>
               <Text style={styles.modalCancelText}>Пропустить</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {trustTarget !== null ? (
+        // Task 13 self_signed confirmation — same overlay/card pattern as the
+        // update modal; «Доверять» is the only trust-writing action (ADR-018).
+        <View style={styles.overlay}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>{t('torrserver.trust.title')}</Text>
+            <Text style={styles.modalSubtitle}>{trustTarget.label}</Text>
+            <Text style={styles.fingerprintLabel}>{t('torrserver.trust.fingerprint')}</Text>
+            <Text style={styles.fingerprint} selectable>
+              {trustTarget.fingerprint}
+            </Text>
+            <OmpButton
+              label={trustBusy ? t('torrserver.trust.pending') : t('torrserver.trust.confirm')}
+              onPress={onTrust}
+            />
+            {trustError ? (
+              <Text style={styles.modalError}>{t('torrserver.trust.error')}</Text>
+            ) : null}
+            <Pressable style={styles.modalCancel} onPress={dismissTrust}>
+              <Text style={styles.modalCancelText}>{t('torrserver.trust.cancel')}</Text>
             </Pressable>
           </View>
         </View>
@@ -615,6 +752,17 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: fontSize.base,
     fontWeight: fontWeight.regular,
+  },
+  fingerprintLabel: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.semibold,
+  },
+  fingerprint: {
+    color: colors.text,
+    fontSize: fontSize.base,
+    fontFamily: 'monospace',
+    lineHeight: 18,
   },
   modalCancel: {
     height: 44,

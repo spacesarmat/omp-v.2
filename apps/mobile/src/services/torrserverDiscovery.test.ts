@@ -11,6 +11,7 @@ import {
   TORRSERVER_ACTIVE_STORAGE_KEY,
   TORRSERVER_SOURCES_STORAGE_KEY,
   createMobileTorrServerDiscovery,
+  createWiredMobileDiscovery,
 } from './torrserverDiscovery';
 
 // In-memory fakes (same pattern as backendAuth.test.ts): tests assert real
@@ -261,5 +262,40 @@ describe('createMobileTorrServerDiscovery', () => {
     expect(puts).toEqual([{ ref: source.secretRef, secret: 'pw-1' }]);
     const stored = storage.dump().get(TORRSERVER_SOURCES_STORAGE_KEY) ?? '';
     expect(stored).not.toContain('pw-1');
+  });
+
+  it('createWiredMobileDiscovery passes injected secrets through (task 13 seam)', async () => {
+    const storage = createMemoryStorage();
+    const auth = createFakeAuth({ baseUrl: null, token: null });
+    const transport = createFakeTransport(() => 'throw');
+    const puts: Array<{ ref: string; secret: string }> = [];
+    const secrets: SecretStore = {
+      put: (ref, secret) => {
+        puts.push({ ref, secret });
+        return Promise.resolve();
+      },
+      get: () => Promise.resolve(undefined),
+      delete: () => Promise.resolve(),
+    };
+    // With secrets injected the helper never reaches for the platform secure
+    // store (the dynamic react-native-keychain import stays unexecuted in the
+    // node test env), so it is behaviour-identical to the factory.
+    const discovery = await createWiredMobileDiscovery({
+      auth,
+      storage,
+      transport,
+      secrets,
+    });
+
+    const source = await discovery.addManual({
+      baseUrl: 'https://10.0.0.9:8090',
+      basicUser: 'user',
+      password: 'pw-wired',
+    });
+
+    expect(puts).toEqual([{ ref: source.secretRef, secret: 'pw-wired' }]);
+    expect(
+      storage.dump().get(TORRSERVER_SOURCES_STORAGE_KEY) ?? '',
+    ).not.toContain('pw-wired');
   });
 });

@@ -2,6 +2,10 @@
  * Auth modal — Penpot board «Auth modal / Mobile» (800,0): overlay
  * rgba(0,0,0,0.6), card 328x304 surface radius 12 at x16 y248 (owner
  * decision). Two fields (логин/пароль), Подключить + Отмена.
+ * Task 13: the submit path is live — the parent binds onSubmit to the source
+ * (saveCredentialsAndRetry: the password goes to the platform SecretStore
+ * under an opaque secretRef and the source record keeps user+ref only;
+ * ADR-018: credentials are stored only on this explicit user action).
  */
 import { useState } from 'react';
 import {
@@ -15,16 +19,35 @@ import {
 } from 'react-native';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton, OmpInput } from './components';
+import { DEFAULT_LANGUAGE, createTranslator } from '../i18n/i18n';
+
+const t = createTranslator(DEFAULT_LANGUAGE);
 
 interface Props {
   serverLabel: string;
-  onConnected: () => void;
+  /** Explicit submit (ADR-018); resolves true when the connection succeeded. */
+  onSubmit: (username: string, password: string) => Promise<boolean>;
   onCancel: () => void;
 }
 
-export function AuthModal({ serverLabel, onConnected, onCancel }: Props) {
+export function AuthModal({ serverLabel, onSubmit, onCancel }: Props) {
   const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+
+  function submit() {
+    if (busy) return;
+    const username = login.trim();
+    if (username === '' || password === '') return;
+    setBusy(true);
+    setError(false);
+    void (async () => {
+      const connected = await onSubmit(username, password);
+      setBusy(false);
+      if (!connected) setError(true);
+    })();
+  }
 
   return (
     // CodeRabbit PR #79: the fixed-height card hid the password field and
@@ -41,13 +64,17 @@ export function AuthModal({ serverLabel, onConnected, onCancel }: Props) {
           keyboardShouldPersistTaps="handled"
         >
           <View style={styles.card}>
-            <Text style={styles.title}>Требуется авторизация</Text>
+            <Text style={styles.title}>{t('auth.title')}</Text>
             <Text style={styles.subtitle}>{serverLabel}</Text>
-            <OmpInput placeholder="логин" value={login} onChangeText={setLogin} />
-            <OmpInput placeholder="пароль" value={password} onChangeText={setPassword} secure />
-            <OmpButton label="Подключить" onPress={onConnected} />
+            <OmpInput placeholder={t('auth.login.placeholder')} value={login} onChangeText={setLogin} />
+            <OmpInput placeholder={t('auth.password.placeholder')} value={password} onChangeText={setPassword} secure />
+            {error ? <Text style={styles.error}>{t('auth.error')}</Text> : null}
+            <OmpButton
+              label={busy ? t('auth.pending') : t('auth.submit')}
+              onPress={submit}
+            />
             <Pressable onPress={onCancel} style={styles.cancel}>
-              <Text style={styles.cancelText}>Отмена</Text>
+              <Text style={styles.cancelText}>{t('auth.cancel')}</Text>
             </Pressable>
           </View>
         </ScrollView>
@@ -89,6 +116,11 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: fontSize.base,
     fontWeight: fontWeight.regular,
+  },
+  error: {
+    color: colors.accent,
+    fontSize: fontSize.base,
+    lineHeight: 14,
   },
   cancel: {
     height: 44,

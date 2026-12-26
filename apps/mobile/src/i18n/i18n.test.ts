@@ -76,6 +76,20 @@ describe('catalogs', () => {
       'omp.backend.error.bad_response',
       'omp.backend.error.http',
       'omp.backend.error.unknown',
+      // Task 13 credential + fingerprint confirmation keys.
+      'auth.title',
+      'auth.login.placeholder',
+      'auth.password.placeholder',
+      'auth.error',
+      'auth.pending',
+      'auth.submit',
+      'auth.cancel',
+      'torrserver.trust.title',
+      'torrserver.trust.fingerprint',
+      'torrserver.trust.pending',
+      'torrserver.trust.confirm',
+      'torrserver.trust.error',
+      'torrserver.trust.cancel',
     ];
     for (const locale of ['ru', 'en'] as const) {
       for (const key of required) {

@@ -62,6 +62,23 @@ export const catalogs: Record<Language, Catalog> = {
     'omp.backend.error.bad_response': 'Некорректный ответ сервера',
     'omp.backend.error.http': 'Ошибка сервера',
     'omp.backend.error.unknown': 'Не удалось выполнить вход',
+    // Task 13: AuthModal credential flow (ADR-018: explicit submit only) and
+    // the self_signed fingerprint confirmation («Доверять» is the only
+    // trust-writing action).
+    'auth.title': 'Требуется авторизация',
+    'auth.login.placeholder': 'логин',
+    'auth.password.placeholder': 'пароль',
+    'auth.error': 'Не удалось подключиться. Проверьте логин и пароль.',
+    'auth.pending': 'Подключение…',
+    'auth.submit': 'Подключить',
+    'auth.cancel': 'Отмена',
+    'torrserver.trust.title': 'Самоподписанный сертификат',
+    'torrserver.trust.fingerprint': 'Отпечаток сертификата',
+    'torrserver.trust.pending': 'Подключение…',
+    'torrserver.trust.confirm': 'Доверять',
+    'torrserver.trust.error':
+      'Не удалось подключиться с доверенным сертификатом.',
+    'torrserver.trust.cancel': 'Отмена',
   },
   en: {
     'torrserver.search': 'Find on network',
@@ -107,5 +124,20 @@ export const catalogs: Record<Language, Catalog> = {
     'omp.backend.error.bad_response': 'Invalid server response',
     'omp.backend.error.http': 'Server error',
     'omp.backend.error.unknown': 'Sign-in failed',
+    // Task 13: AuthModal credential flow (ADR-018: explicit submit only) and
+    // the self_signed fingerprint confirmation (explicit Trust tap only).
+    'auth.title': 'Sign-in required',
+    'auth.login.placeholder': 'username',
+    'auth.password.placeholder': 'password',
+    'auth.error': 'Connection failed. Check the username and password.',
+    'auth.pending': 'Connecting…',
+    'auth.submit': 'Connect',
+    'auth.cancel': 'Cancel',
+    'torrserver.trust.title': 'Self-signed certificate',
+    'torrserver.trust.fingerprint': 'Certificate fingerprint',
+    'torrserver.trust.pending': 'Connecting…',
+    'torrserver.trust.confirm': 'Trust',
+    'torrserver.trust.error': 'Could not connect with the trusted certificate.',
+    'torrserver.trust.cancel': 'Cancel',
   },
 };

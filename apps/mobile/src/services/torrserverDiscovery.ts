@@ -333,3 +333,23 @@ export function createMobileTorrServerDiscovery(
     },
   };
 }
+
+/**
+ * Task 13 wiring seam for the task 16 composition root: same factory, but the
+ * SecretStore is resolved lazily from the platform secure store
+ * (src/platform/secureStore.ts, task 8: Keystore/Keychain via
+ * react-native-keychain) when it is not injected. The dynamic import keeps
+ * this module free of react-native-keychain at load time (the node tests
+ * import it directly); with `secrets` injected the helper is behaviour-
+ * identical to the factory (asserted in the tests).
+ */
+export async function createWiredMobileDiscovery(
+  options: CreateMobileTorrServerDiscoveryOptions,
+): Promise<MobileDiscovery> {
+  if (options.secrets !== undefined) {
+    return createMobileTorrServerDiscovery(options);
+  }
+  const { createSecureSecretStore } = await import('../platform/secureStore');
+  const secrets = await createSecureSecretStore();
+  return createMobileTorrServerDiscovery({ ...options, secrets });
+}
