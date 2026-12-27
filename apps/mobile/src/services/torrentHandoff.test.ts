@@ -180,17 +180,23 @@ describe('addMagnetToSource', () => {
     seedSource(storage);
     const { platform, state } = createFakePlatform();
     const fake = createFakeFactory();
+    // Task-2 review (Minor): silence the expected warn tag (test 6 pattern).
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    const outcome = await addMagnetToSource(
-      { storage, secrets, platform },
-      'src-unknown',
-      MAGNET,
-      fake.factory,
-    );
+    try {
+      const outcome = await addMagnetToSource(
+        { storage, secrets, platform },
+        'src-unknown',
+        MAGNET,
+        fake.factory,
+      );
 
-    expect(outcome).toEqual({ status: 'no_source' });
-    expect(fake.calls).toEqual([]);
-    expect(state.transportCalls).toBe(0);
+      expect(outcome).toEqual({ status: 'no_source' });
+      expect(fake.calls).toEqual([]);
+      expect(state.transportCalls).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('maps TorrServerAuthError to auth_failed (UI opens the credentials modal)', async () => {
@@ -199,16 +205,22 @@ describe('addMagnetToSource', () => {
     seedSource(storage);
     const { platform } = createFakePlatform();
     const fake = createFakeFactory({ throws: new TorrServerAuthError() });
+    // Task-2 review (Minor): silence the expected warn tag (test 6 pattern).
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    const outcome = await addMagnetToSource(
-      { storage, secrets, platform },
-      'src-1',
-      MAGNET,
-      fake.factory,
-    );
+    try {
+      const outcome = await addMagnetToSource(
+        { storage, secrets, platform },
+        'src-1',
+        MAGNET,
+        fake.factory,
+      );
 
-    expect(outcome).toEqual({ status: 'auth_failed' });
-    expect(fake.calls).toEqual([MAGNET]);
+      expect(outcome).toEqual({ status: 'auth_failed' });
+      expect(fake.calls).toEqual([MAGNET]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('maps a plain error to failed with its message', async () => {
@@ -217,15 +229,21 @@ describe('addMagnetToSource', () => {
     seedSource(storage);
     const { platform } = createFakePlatform();
     const fake = createFakeFactory({ throws: new Error('upstream boom') });
+    // Task-2 review (Minor): silence the expected warn tag (test 6 pattern).
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    const outcome = await addMagnetToSource(
-      { storage, secrets, platform },
-      'src-1',
-      MAGNET,
-      fake.factory,
-    );
+    try {
+      const outcome = await addMagnetToSource(
+        { storage, secrets, platform },
+        'src-1',
+        MAGNET,
+        fake.factory,
+      );
 
-    expect(outcome).toEqual({ status: 'failed', message: 'upstream boom' });
+      expect(outcome).toEqual({ status: 'failed', message: 'upstream boom' });
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('rejects an empty magnet without any network call', async () => {

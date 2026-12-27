@@ -51,8 +51,19 @@ import { DEFAULT_LANGUAGE, createTranslator } from '../i18n/i18n';
 import { ensureNsdPermission } from '../platform/nsd';
 import type { StorageLike } from '../services/backendAuth';
 import { AuthError, type BackendAuth } from '../services/backendAuth';
+import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
 import type { NetworkBinding, NetworkBindings } from '../services/networkBindings';
+import {
+  isBlankQuery,
+  searchParsers,
+  sortResults,
+  type SearchOutcome,
+  type SortDir,
+  type SortKey,
+  type TorrentResult,
+} from '../services/parsersSearch';
+import { addMagnetToSource } from '../services/torrentHandoff';
 import {
   probePeerFingerprint,
   trustFingerprintAndRetry,
@@ -93,6 +104,14 @@ interface Props {
    * binding section stays hidden.
    */
   bindings?: NetworkBindings;
+  /**
+   * Task 3 parsers-search wiring: the omp-billing client from the
+   * composition root's Wiring bundle (same injection pattern as
+   * discovery/auth/bindings). The client is stateless (open registry); until
+   * the root passes the wired instance the screen lazily creates an
+   * equivalent one, so the search section works either way.
+   */
+  billing?: BillingClient;
   /**
    * Task 14 current WiFi SSID from the App-level listener (platform/wifi.ts);
    * null means unavailable (permission denied / iOS / no native module) -
@@ -170,6 +189,26 @@ const DEMO_SERVER_VERSION = 'MatriX.151';
 // the handoff button.
 const TORRSERVER_HANDOFF_URL = 'https://github.com/youROK/TorrServe/releases/latest';
 
+// Task 3 parsers-search (spec §4): client-side sort chips, rendered in this
+// order; the default selection is date desc (spec §4 default).
+const SORT_KEYS: SortKey[] = ['seeds', 'peers', 'date', 'size'];
+
+// Task 3 result meta line: parser/indexer badge + size + seeds/peers + date.
+// Missing fields stay hidden; numbers/labels only (no localized template).
+function resultMeta(result: TorrentResult): string {
+  const parts: string[] = [
+    result.indexer === null
+      ? result.parserName
+      : `${result.parserName} · ${result.indexer}`,
+  ];
+  if (result.sizeLabel !== null) parts.push(result.sizeLabel);
+  if (result.seeds !== null && result.peers !== null) {
+    parts.push(`${result.seeds}/${result.peers}`);
+  }
+  if (result.date !== null) parts.push(result.date);
+  return parts.join(' · ');
+}
+
 export function TorrServerScreen({
   onConnected,
   onRequireAuth,
@@ -179,6 +218,7 @@ export function TorrServerScreen({
   discovery,
   auth,
   bindings,
+  billing,
   currentSsid,
   localEngine,
 }: Props) {
@@ -225,6 +265,36 @@ export function TorrServerScreen({
   // silently (the form looked dead). This flag makes the omission visible;
   // cleared as soon as both fields are corrected (see the input handlers).
   const [editMissing, setEditMissing] = useState(false);
+
+  // Task 3 parsers-search section (spec §4): inline search form over the
+  // billing registry; results sort client-side; «Скачать» hands the magnet to
+  // the selected TorrServer source. Inline-form pattern: the open button
+  // reveals the form; searchOutcome null = not searched yet.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchOutcome, setSearchOutcome] = useState<SearchOutcome | null>(null);
+  const [sortKey, setSortKey] = useState<SortKey>('date');
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
+  // Handoff feedback: busy id guards re-entrancy (one download at a time);
+  // per-result inline outcome text (added/error/no_source).
+  const [downloadBusyId, setDownloadBusyId] = useState<string | null>(null);
+  const [downloadFeedback, setDownloadFeedback] = useState<{
+    id: string;
+    status: 'added' | 'failed' | 'no_source';
+  } | null>(null);
+
+  // Registry client: the injected Wiring instance when the composition root
+  // passes one (same pattern as discovery/auth/bindings); the client is
+  // stateless, so the screen lazily creates an equivalent one until then.
+  const ownBillingRef = useRef<BillingClient | null>(null);
+  function getBillingClient(): BillingClient {
+    if (billing !== undefined) return billing;
+    if (ownBillingRef.current === null) {
+      ownBillingRef.current = createBillingClient();
+    }
+    return ownBillingRef.current;
+  }
 
   // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic — the
   // session is only loaded on mount via init() and the login flow is
@@ -735,6 +805,100 @@ export function TorrServerScreen({
       ? t('torrserver.edit.required')
       : undefined;
 
+  // Task 3: registry-driven search. getParsers() is fail-safe (null on any
+  // failure -> no parsers -> empty results, never a throw); searchParsers
+  // settles per parser (partial failures surface via failedParsers). The
+  // isBlankQuery guard keeps a blank/whitespace query from ever firing.
+  function onSearch() {
+    if (searchBusy) return;
+    const query = searchQuery.trim();
+    if (isBlankQuery(query)) return;
+    setSearchBusy(true);
+    void (async () => {
+      try {
+        const parsers = await getBillingClient().getParsers();
+        const enabled = (parsers ?? []).filter((parser) => parser.enabled === true);
+        setSearchOutcome(await searchParsers({ query, parsers: enabled }));
+      } catch {
+        // Defensive net: both callees are contractually fail-safe (never
+        // throw); keep the previous results if the contract is ever broken.
+      } finally {
+        setSearchBusy(false);
+      }
+    })();
+  }
+
+  // Sort chips: re-pressing the active chip flips direction; another chip
+  // activates with the default desc direction (spec §4).
+  function onSortChip(key: SortKey) {
+    if (key === sortKey) {
+      setSortDir(sortDir === 'asc' ? 'desc' : 'asc');
+    } else {
+      setSortKey(key);
+      setSortDir('desc');
+    }
+  }
+
+  // «Скачать»: hand the magnet to the SELECTED source (discovery store truth
+  // - CodeRabbit PR #85: the rendered active row can be stale) through the
+  // trust-flow construction (ensureStorage/ensureSecrets + platform, same as
+  // onTrust). Outcomes: added -> inline success; auth_failed -> the existing
+  // AuthModal pattern (onRequireAuth); no_source/failed -> inline text.
+  function onDownload(result: TorrentResult) {
+    if (!result.canDownload || result.magnet === null) return;
+    if (downloadBusyId !== null) return;
+    const disc = discovery;
+    if (disc === undefined) {
+      setDownloadFeedback({ id: result.id, status: 'no_source' });
+      return;
+    }
+    const magnet = result.magnet;
+    const id = result.id;
+    setDownloadBusyId(id);
+    setDownloadFeedback(null);
+    void (async () => {
+      try {
+        const active = await disc.getActive();
+        if (active === undefined) {
+          setDownloadFeedback({ id, status: 'no_source' });
+          return;
+        }
+        const [storage, secrets] = await Promise.all([
+          ensureStorage(),
+          ensureSecrets(),
+        ]);
+        const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
+        const outcome = await addMagnetToSource(
+          { storage, secrets, platform: createTrustFlowPlatform(secrets) },
+          active.sourceId,
+          magnet,
+        );
+        if (outcome.status === 'added') {
+          setDownloadFeedback({ id, status: 'added' });
+        } else if (outcome.status === 'auth_failed') {
+          // Greptile PR #85 F8 pattern: 401 -> credentials modal instead of
+          // a dead-end error banner.
+          setDownloadFeedback(null);
+          onRequireAuth(
+            active.sourceId,
+            rows.find((row) => row.sourceId === active.sourceId)?.title ?? active.sourceId,
+          );
+        } else if (outcome.status === 'no_source') {
+          setDownloadFeedback({ id, status: 'no_source' });
+        } else {
+          setDownloadFeedback({ id, status: 'failed' });
+        }
+      } catch (error) {
+        // Trust-input construction errors: tag-only log (ADR-023 hygiene),
+        // inline error text (same pattern as onTrust).
+        console.warn('[omp] download handoff failed:', errorTag(error));
+        setDownloadFeedback({ id, status: 'failed' });
+      } finally {
+        setDownloadBusyId(null);
+      }
+    })();
+  }
+
   // Task 16 (spec §5): TorrServe APK handoff - open the official releases
   // page via Linking (no hardcoded version; OMP never downloads the APK).
   // A failed open stays visible and retryable (CodeRabbit PR #79 pattern,
@@ -1014,6 +1178,116 @@ export function TorrServerScreen({
       {/* §5.4 UI tweak: «Найти в сети» moved below the source list (owner
           decision): it refreshes the list the user is looking at. */}
       <OmpButton label={t('torrserver.search')} onPress={() => void loadAll()} />
+
+      {/* Task 3 parsers-search section (spec §4): billing registry -> enabled
+          parsers -> searchParsers; client-side sort chips (default date desc);
+          «Скачать» hands the magnet to the selected TorrServer source.
+          Inline-form pattern: the open button reveals the form. */}
+      {!searchOpen ? (
+        <OmpButton
+          label={t('torrserver.search.title')}
+          onPress={() => setSearchOpen(true)}
+        />
+      ) : (
+        <View style={styles.searchBlock}>
+          <View style={styles.inputRow}>
+            <View style={styles.inputFlex}>
+              <OmpInput
+                placeholder={t('torrserver.search.placeholder')}
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                onClear={() => setSearchQuery('')}
+              />
+            </View>
+            <View style={styles.addButton}>
+              <OmpButton
+                label={t('torrserver.search.submit')}
+                onPress={onSearch}
+                padHorizontal={8}
+              />
+            </View>
+          </View>
+          {searchBusy ? (
+            <Text style={styles.hint}>{t('torrserver.search.pending')}</Text>
+          ) : null}
+          {searchOutcome !== null && searchOutcome.failedParsers.length > 0 ? (
+            <Text style={styles.errorText}>{t('torrserver.search.partial')}</Text>
+          ) : null}
+          {searchOutcome === null ? null : searchOutcome.results.length === 0 ? (
+            // Completed search with an empty result set (a busy re-search
+            // keeps the previous state visible instead of flashing empty).
+            searchBusy ? null : (
+              <Text style={styles.hint}>{t('torrserver.search.empty')}</Text>
+            )
+          ) : (
+            <>
+              <View style={styles.sortRow}>
+                {SORT_KEYS.map((key) => (
+                  <Pressable
+                    key={key}
+                    onPress={() => onSortChip(key)}
+                    style={[
+                      styles.sortChip,
+                      key === sortKey ? styles.sortChipActive : null,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.sortChipText,
+                        key === sortKey ? styles.sortChipTextActive : null,
+                      ]}
+                    >
+                      {t(`torrserver.search.sort.${key}`)}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              {sortResults(searchOutcome.results, sortKey, sortDir).map((result) => (
+                <View key={result.id} style={styles.resultRow}>
+                  <Text style={styles.resultTitle} numberOfLines={2}>
+                    {result.title}
+                  </Text>
+                  <Text style={styles.resultMeta} numberOfLines={1}>
+                    {resultMeta(result)}
+                  </Text>
+                  {/* «Скачать» disabled look while the result has no magnet
+                      (!canDownload) or another handoff is in flight; the
+                      handler re-checks both (Pressable has no disabled). */}
+                  <Pressable
+                    onPress={() => onDownload(result)}
+                    style={({ pressed }) => [
+                      styles.downloadButton,
+                      result.canDownload && downloadBusyId === null
+                        ? null
+                        : styles.downloadButtonDisabled,
+                      pressed ? { opacity: 0.85 } : null,
+                    ]}
+                  >
+                    <Text style={styles.downloadButtonText}>
+                      {t('torrserver.search.download')}
+                    </Text>
+                  </Pressable>
+                  {downloadFeedback !== null && downloadFeedback.id === result.id ? (
+                    <Text
+                      style={
+                        downloadFeedback.status === 'added'
+                          ? styles.successText
+                          : styles.errorText
+                      }
+                    >
+                      {downloadFeedback.status === 'added'
+                        ? t('torrserver.search.added')
+                        : downloadFeedback.status === 'no_source'
+                          ? t('torrserver.search.noSource')
+                          : t('torrserver.search.error')}
+                    </Text>
+                  ) : null}
+                </View>
+              ))}
+            </>
+          )}
+        </View>
+      )}
 
       {bindings !== undefined ? (
         <View style={styles.bindBlock}>
@@ -1321,6 +1595,74 @@ const styles = StyleSheet.create({
   // Save/Cancel buttons) replacing the row actions while open.
   editBlock: {
     gap: 8,
+  },
+  // Task 3 parsers-search section: inline form + sort chips + result rows
+  // (same surface-row pattern as sourceRow/bindingRow).
+  searchBlock: {
+    gap: 8,
+  },
+  sortRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  sortChip: {
+    backgroundColor: colors.bg,
+    borderRadius: radius.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  sortChipActive: {
+    backgroundColor: colors.surface,
+  },
+  sortChipText: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.medium,
+  },
+  sortChipTextActive: {
+    color: colors.accent,
+  },
+  resultRow: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    padding: 12,
+    gap: 6,
+  },
+  resultTitle: {
+    color: colors.text,
+    fontSize: fontSize.lg,
+    fontWeight: fontWeight.medium,
+  },
+  resultMeta: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
+  },
+  successText: {
+    color: colors.ok,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
+    lineHeight: 14,
+  },
+  // «Скачать» per result: OmpButton primary geometry, but it needs a
+  // DISABLED look (!canDownload / another handoff busy) and OmpButton has no
+  // disabled prop, so this Pressable mirrors the button style + dimming.
+  downloadButton: {
+    height: 44,
+    backgroundColor: colors.accent,
+    borderRadius: radius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+  },
+  downloadButtonDisabled: {
+    opacity: 0.4,
+  },
+  downloadButtonText: {
+    color: colors.onAccent,
+    fontSize: fontSize.xl,
+    fontWeight: fontWeight.semibold,
   },
   authBlock: {
     gap: 8,

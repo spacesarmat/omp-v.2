@@ -98,6 +98,22 @@ describe('catalogs', () => {
       'torrserver.edit.cancel',
       'torrserver.edit.invalid',
       'torrserver.edit.required',
+      // Mobile parsers-search task 3: search section keys (form, results,
+      // sort chips, handoff outcome feedback).
+      'torrserver.search.title',
+      'torrserver.search.placeholder',
+      'torrserver.search.submit',
+      'torrserver.search.empty',
+      'torrserver.search.partial',
+      'torrserver.search.download',
+      'torrserver.search.noSource',
+      'torrserver.search.sort.seeds',
+      'torrserver.search.sort.peers',
+      'torrserver.search.sort.date',
+      'torrserver.search.sort.size',
+      'torrserver.search.pending',
+      'torrserver.search.added',
+      'torrserver.search.error',
     ];
     for (const locale of ['ru', 'en'] as const) {
       for (const key of required) {
