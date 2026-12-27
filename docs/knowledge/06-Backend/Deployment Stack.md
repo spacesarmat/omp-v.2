@@ -24,7 +24,7 @@ Docker Compose-стек серверной части: `infrastructure/docker/do
 | `omp-billing` | build context `../../core/rust`, dockerfile `crates/omp-billing/Dockerfile` | internal + frontend | нет | env: `DATABASE_URL`, `ADDR=:8091`, `BILLING_ADMIN_KEY` (обязателен, `:?`), `ULOV/JACKETT_PUBLIC_BASE_URL` (seed); depends_on db healthy; healthcheck bash `/dev/tcp` → `/healthz` (follow-up: curl в образе) |
 | `ulov` | `ghcr.io/trinity-aml/ulov:1.0.1` (pin, multi-arch) | frontend | нет | volume `./ulov-data:/data` (uid 1000); `TZ`; `stop_grace_period: 120s`; healthcheck `curl /health` |
 | `jackett` | `lscr.io/linuxserver/jackett:v0.25.282-ls78` (pin) | frontend | нет | volume `./jackett-config:/config` (ServerConfig.json persist); `PUID/PGID/TZ`; healthcheck busybox `wget /health` |
-| `nginx` | `nginx:1.28-alpine` | frontend | `${OMP_PROXY_PORT:-8088}:80` | единая публичная точка; `nginx.conf:ro` + `templates:ro`; env `JACKETT_API_KEY` (envsubst при старте); depends_on billing/ulov/jackett/omp-server (service_started) |
+| `nginx` | `nginx:1.28-alpine` | frontend | `${OMP_PROXY_PORT:-8088}:80` | единая публичная точка; `nginx.conf:ro` + `templates:ro`; env `JACKETT_API_KEY` (envsubst при старте); пустой `templates/default.conf.template` перекрывает встроенный `conf.d/default.conf` (иначе default.conf = default-server, затеняет omp.conf → все маршруты 404 на свежем контейнере, ZimaOS 2026-12-27); depends_on billing/ulov/jackett/omp-server (service_started) |
 
 Порт-ы публикуют только `omp-server` и `nginx`; `db` / `omp-billing` /
 парсеры — internal only.

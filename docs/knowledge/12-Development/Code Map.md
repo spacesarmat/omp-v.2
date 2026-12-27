@@ -91,7 +91,10 @@ Cargo workspace (ADR-025: edition 2024, toolchain 1.100.1): крейты `omp-en
   follow-up).
 - `nginx/nginx.conf` + `nginx/templates/omp.conf.template` (envsubst
   `${JACKETT_API_KEY}` при старте; маршруты `/v1/billing/*`, parser-пути —
-  allowlist search/health (PR #86), всё прочее → 403).
+  allowlist search/health (PR #86), всё прочее → 403; в comments ключ —
+  только без `$`/`{}`) + пустой `templates/default.conf.template`
+  (перекрывает встроенный `conf.d/default.conf` — иначе default-server
+  shadowing → все маршруты 404, ZimaOS 2026-12-27).
 - `ulov-data/` (init.yaml, crontab; uid 1000), `.env.example` (секреты только
   в gitignored `.env`), `README.md` (bootstrap Jackett apikey, ZimaOS).
   Подробности — [[06-Backend/Deployment Stack|Deployment Stack]],

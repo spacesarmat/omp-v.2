@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// OMP v.2 - regression test: nginx parser allowlist (Greptile finding, PR #87).
+// OMP v.2 - regression test: nginx parser allowlist (Greptile finding, PR #87;
+// hardened per Greptile + CodeRabbit findings on PR #88).
 //
 // WHAT IT GUARDS: infrastructure/docker/nginx/templates/omp.conf.template
 // exposes Ulov and Jackett ONLY through an explicit allowlist of regex
@@ -13,16 +14,33 @@
 //      (the official nginx image entrypoint runs envsubst over the template at
 //      container start; ${...} braced env vars are the only substituted form -
 //      nginx runtime vars like $host/$1 have no braces and stay untouched).
-//   2. Extract the two `location ~ ^/v1/parsers/<name>/(...)$ {` regex sources
+//   2. Strip full-line comments (`^\s*#`) before any structural matching: a
+//      commented-out `location ... { return 403; }` must NOT satisfy the
+//      catch-all/handler checks (Greptile + CodeRabbit, PR #88).
+//   3. Extract the two `location ~ ^/v1/parsers/<name>/(...)$ {` regex sources
 //      verbatim and use them as JS RegExp objects. The patterns only use
 //      literals, \. escapes, [^/]+, groups, ?, alternation and anchors - a
 //      subset where nginx PCRE and JS regex semantics agree. nginx `~` is
 //      case-sensitive, matching JS RegExp without the `i` flag; location regex
 //      matches the request PATH only (no query string), which is how the table
 //      below is expressed.
-//   3. Data-driven table: every listed route must be allowed (regex matches ->
+//   4. Data-driven table: every listed route must be allowed (regex matches ->
 //      proxied) or denied (regex does NOT match -> 403 catch-all).
-//   4. Structural check: each parser prefix keeps its `return 403` catch-all.
+//   5. Handler check (CodeRabbit, PR #88: regex membership alone does not
+//      establish routing): each allowlist block MUST contain its parser's
+//      `proxy_pass http://<parser>:9117` and NO `return 403`.
+//   6. No-extra-location check (CodeRabbit, PR #88): under each parser prefix
+//      there must be EXACTLY two location blocks - the allowlist regex and the
+//      prefix catch-all. An injected `location = /v1/parsers/<name>/settings
+//      { proxy_pass ... }` (exact match outranks regex + prefix) would proxy a
+//      denied route while the regex table still passes; it MUST fail here.
+//   7. Structural check: each parser prefix keeps its `return 403` catch-all
+//      (evaluated on comment-free lines).
+//
+// MUTATION PROOFS (each MUST fail this test; verified 2026-12-27):
+//   - comment out a prefix catch-all (active block replaced by return 404);
+//   - replace an allowlist `proxy_pass http://<parser>:9117;` with `return 403;`;
+//   - add `location = /v1/parsers/<name>/settings { proxy_pass ...; }`.
 //
 // Run from anywhere: node tests/architecture/nginx-parser-allowlist.mjs
 
@@ -39,6 +57,10 @@ const TEMPLATE = join(
   'templates',
   'omp.conf.template',
 );
+const PARSERS = {
+  ulov: 'http://ulov:9117',
+  jackett: 'http://jackett:9117',
+};
 
 let failures = 0;
 const fail = (msg) => {
@@ -59,38 +81,56 @@ try {
 // template. A dummy keeps the test independent of the real key value.
 conf = conf.replace(/\$\{JACKETT_API_KEY\}/g, 'TEST_API_KEY');
 
-// --- Step 2: extract the parser allowlist regexes -----------------------------
+// --- Step 2: strip full-line comments -----------------------------------------
+// Greptile + CodeRabbit (PR #88): commented-out directives must not satisfy
+// structural checks. Each full-line comment becomes an empty line (positions
+// preserved; `\s*` gaps between directives still match across lines).
+const codeLines = conf
+  .split(/\r?\n/)
+  .map((line) => (/^\s*#/.test(line) ? '' : line));
+const code = codeLines.join('\n');
+
+// --- Step 3: extract the parser allowlist regexes -----------------------------
 function extractAllowlist(parser) {
   const sources = [];
-  for (const line of conf.split(/\r?\n/)) {
+  codeLines.forEach((line, idx) => {
     const m = line.match(/^\s*location ~ (\S+) \{\s*$/);
-    if (m && m[1].startsWith(`^/v1/parsers/${parser}/`)) sources.push(m[1]);
-  }
+    if (m && m[1].startsWith(`^/v1/parsers/${parser}/`)) sources.push({ src: m[1], idx });
+  });
   if (sources.length !== 1) {
     fail(
       `expected exactly 1 regex allowlist location for parser "${parser}", found ${sources.length}`,
     );
     return null;
   }
-  const src = sources[0];
+  const { src, idx } = sources[0];
   if (!src.endsWith('$')) {
     fail(`parser "${parser}" allowlist regex is not end-anchored: ${src}`);
     return null;
   }
+  let re;
   try {
-    return new RegExp(src);
+    re = new RegExp(src);
   } catch (err) {
     fail(`parser "${parser}" allowlist regex is not a valid regex: ${err.message}`);
     return null;
   }
+  // Block body: lines after the location line up to (excluding) the first
+  // line that is just a closing brace - used by the handler check (step 5).
+  const body = [];
+  for (let i = idx + 1; i < codeLines.length; i += 1) {
+    if (codeLines[i].trim() === '}') break;
+    body.push(codeLines[i]);
+  }
+  return { re, src, idx, body: body.join('\n') };
 }
 
-const regexes = {
-  ulov: extractAllowlist('ulov'),
-  jackett: extractAllowlist('jackett'),
-};
+const allowlists = {};
+for (const parser of Object.keys(PARSERS)) {
+  allowlists[parser] = extractAllowlist(parser);
+}
 
-// --- Step 3: data-driven route table ------------------------------------------
+// --- Step 4: data-driven route table ------------------------------------------
 // route = path AFTER the /v1/parsers/<parser>/ prefix (no query string).
 // expected: 'allow' = regex matches (proxied), 'deny' = regex does NOT match
 // (falls through to the prefix catch-all 403).
@@ -134,11 +174,11 @@ let allowedCount = 0;
 let deniedCount = 0;
 let tableRan = 0;
 for (const [parser, route, expected, note] of CASES) {
-  const re = regexes[parser];
-  if (!re) continue; // extraction already failed; nothing to assert
+  const entry = allowlists[parser];
+  if (!entry) continue; // extraction already failed; nothing to assert
   tableRan += 1;
   const uri = `/v1/parsers/${parser}/${route}`;
-  const matched = re.test(uri);
+  const matched = entry.re.test(uri);
   const pass = expected === 'allow' ? matched : !matched;
   if (pass) {
     if (expected === 'allow') allowedCount += 1;
@@ -153,10 +193,76 @@ if (tableRan === CASES.length) {
   ok(`route table: ${allowedCount} allowed + ${deniedCount} denied route(s) behave as specified`);
 }
 
-// --- Step 4: prefix catch-all must return 403 ----------------------------------
-for (const parser of ['ulov', 'jackett']) {
+// --- Step 5: allowlist blocks must actually proxy (CodeRabbit, PR #88) --------
+// Regex membership alone does not establish routing: the block could deny or
+// bypass. Each allowlist block must contain its parser's proxy_pass upstream
+// and must NOT contain `return 403`.
+for (const [parser, upstream] of Object.entries(PARSERS)) {
+  const entry = allowlists[parser];
+  if (!entry) continue; // extraction already failed; reported in step 3
+  const hasProxy = entry.body.includes(`proxy_pass ${upstream}`);
+  const hasReturn403 = /return\s+403\s*;/.test(entry.body);
+  if (hasProxy && !hasReturn403) {
+    ok(`parser "${parser}": allowlist block proxies to ${upstream} (no return 403)`);
+  } else {
+    fail(
+      `parser "${parser}": allowlist block must contain "proxy_pass ${upstream};" and no "return 403;" ` +
+        `(proxy_pass found: ${hasProxy}, return 403 found: ${hasReturn403})`,
+    );
+  }
+}
+
+// --- Step 6: no extra location blocks under the parser prefixes ---------------
+// An injected `location = /v1/parsers/<name>/settings { proxy_pass ... }`
+// (exact match outranks regex + prefix locations) would proxy a denied route
+// while the regex table still passes. Under each parser prefix there must be
+// EXACTLY two location blocks: the allowlist regex and the prefix catch-all.
+const LOCATION_LINE = /^\s*location\s+(?:(=|~\*?|!~\*?)\s+)?(\S+)/;
+for (const parser of Object.keys(PARSERS)) {
+  const entry = allowlists[parser];
+  if (!entry) continue; // extraction already failed; reported in step 3
+  const prefix = `/v1/parsers/${parser}/`;
+  const locations = [];
+  codeLines.forEach((line, idx) => {
+    const m = line.match(LOCATION_LINE);
+    if (!m) return;
+    // anchored regexes start with ^; strip it so prefix matching is uniform
+    const path = m[2].replace(/^\^/, '');
+    if (path.startsWith(prefix)) {
+      locations.push({ idx, modifier: m[1] ?? '', path: m[2] });
+    }
+  });
+  const catchAlls = locations.filter(
+    (loc) => loc.modifier === '' && loc.path === prefix,
+  );
+  const extra = locations.filter(
+    (loc) => loc.idx !== entry.idx && !(loc.modifier === '' && loc.path === prefix),
+  );
+  if (extra.length === 0 && catchAlls.length === 1) {
+    ok(
+      `parser "${parser}": exactly allowlist + catch-all under ${prefix} (no overriding locations)`,
+    );
+  } else {
+    if (extra.length > 0) {
+      fail(
+        `parser "${parser}": unexpected extra location block(s) under ${prefix}: ` +
+          extra
+            .map((loc) => `line ${loc.idx + 1}: location ${loc.modifier} ${loc.path}`.trim())
+            .join('; '),
+      );
+    }
+    if (catchAlls.length !== 1) {
+      fail(
+        `parser "${parser}": expected exactly 1 prefix catch-all "location ${prefix} {", found ${catchAlls.length}`,
+      );
+    }
+  }
+}
+
+// --- Step 7: prefix catch-all must return 403 (comment-free lines) ------------
+for (const parser of Object.keys(PARSERS)) {
   const catchAll = new RegExp(`location /v1/parsers/${parser}/ \\{\\s*return 403;`);
-  if (catchAll.test(conf)) {
+  if (catchAll.test(code)) {
     ok(`parser "${parser}": non-allowlisted paths fall through to the 403 catch-all`);
   } else {
     fail(`parser "${parser}": no "location /v1/parsers/${parser}/ { return 403; }" catch-all found`);

@@ -19,6 +19,16 @@ omp-server/db, `internal: true` — без gateway). Host-порты публи�
 
 Маршруты nginx (`nginx/templates/omp.conf.template`, рендерится entrypoint-ом
 образа через envsubst — `${JACKETT_API_KEY}` подставляется из env nginx).
+`nginx/templates/default.conf.template` — намеренно пустой (comment-only):
+entrypoint рендерит КАЖДЫЙ `templates/*.template` в `conf.d/<name>.conf` при
+старте, поэтому он перекрывает встроенный образ `conf.d/default.conf`. Без
+него default.conf грузится первым (алфавитный порядок include) и становится
+default-server для :80, затеняя omp.conf — все маршруты 404 на свежем
+контейнере (ZimaOS-деплой 2026-12-27; deploy-side `rm default.conf` внутри
+контейнера эфемерен — пересоздание возвращает regression). envsubst
+подставляет переменные и внутри комментариев, поэтому в template ключ
+упоминается только без `$`/`{}` — единственная скобочная ссылка на
+`JACKETT_API_KEY` это точка инъекции в rewrite-строке Jackett.
 Публично доступны ТОЛЬКО search/health-пути парсеров (explicit allowlist;
 всё остальное под префиксами парсеров — 403: admin-поверхности парсеров
 считают запросы от nginx «локальной сетью», поэтому public-клиент не должен

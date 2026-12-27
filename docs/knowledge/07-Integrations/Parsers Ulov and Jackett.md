@@ -56,7 +56,13 @@ compose/сети/env/bootstrap — [[06-Backend/Deployment Stack|Deployment Stac
 `nginx/templates/omp.conf.template` entrypoint-ом образа через envsubst при
 старте контейнера (envsubst подставляет ТОЛЬКО env-переменные —
 `${JACKETT_API_KEY}`; остальные `$var` — runtime-переменные nginx, не
-затронуты). Таблица:
+затронуты). envsubst подставляет и внутри комментариев — в template ключ
+упоминается только без `$`/`{}` (единственная скобочная ссылка = точка
+инъекции; скобочная ссылка в комментарии ранее проливала ключ в rendered
+conf, ZimaOS 2026-12-27). Пустой `nginx/templates/default.conf.template`
+рендерится в `conf.d/default.conf`, перекрывая встроенный — иначе
+default.conf становится default-server и затеняет omp.conf (все маршруты
+404 на свежем контейнере; ZimaOS 2026-12-27). Таблица:
 
 | Location | Действие |
 |---|---|
