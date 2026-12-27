@@ -61,11 +61,13 @@ server {
     #   /health — anonymous health endpoint (compose/e2e).
     #   /api/v1.0/torrents — JSON search (design §5.1 example).
     #   /torznab/api — Torznab API (Radarr/Sonarr/Prowlarr clients).
+    #   /api/v2.0/indexers/<tracker>/results — per-tracker Jackett-compatible
+    #     JSON search (separate route, always on in Ulov).
     #   /api/v2.0/indexers/<tracker>/results/torznab/api — per-tracker Torznab.
     # Rewrite strips the /v1/parsers/ulov/ prefix; `break` + proxy_pass
     # without URI forwards the rewritten path, and nginx appends the original
     # query string once (no manual folding needed).
-    location ~ ^/v1/parsers/ulov/(api/v1\.0/torrents|torznab/api|api/v2\.0/indexers/[^/]+/results/torznab/api|health)$ {
+    location ~ ^/v1/parsers/ulov/(api/v1\.0/torrents|torznab/api|api/v2\.0/indexers/[^/]+/results(/torznab/api)?|health)$ {
         rewrite ^/v1/parsers/ulov/(.*)$ /$1 break;
         proxy_pass http://ulov:9117;
     }

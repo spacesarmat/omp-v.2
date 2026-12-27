@@ -146,6 +146,9 @@ describe('createBillingClient', () => {
     ];
     try {
       for (const body of bodies) {
+        // Isolate this request's warnings: calls left by earlier iterations
+        // must never satisfy this iteration's BAD_RESPONSE assertion.
+        warn.mockClear();
         const { fetchFn } = createFetchSpy([jsonResponse(200, body)]);
         await expect(createBillingClient(fetchFn).getParsers()).resolves.toBeNull();
         const logged = warn.mock.calls.map((call) => call.join(' ')).join('\n');

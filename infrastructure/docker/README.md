@@ -28,7 +28,7 @@ omp-server/db, `internal: true` — без gateway). Host-порты публи�
 |---|---|
 | `/v1/billing/admin/*` | 403 (admin — только internal-сеть) |
 | `/v1/billing/*` | → `omp-billing:8091`, префикс сохранён |
-| `/v1/parsers/ulov/{health,api/v1.0/torrents,torznab/api,api/v2.0/indexers/<t>/results/torznab/api}` | → `ulov:9117/...`, префикс strip |
+| `/v1/parsers/ulov/{health,api/v1.0/torrents,torznab/api,api/v2.0/indexers/<t>/results[/torznab/api]}` | → `ulov:9117/...`, префикс strip |
 | `/v1/parsers/ulov/*` (остальное: /settings, /admin/*, /dev/*, /cron/*, /jsondb/*) | **403** |
 | `/v1/parsers/jackett/{health,all,torznab,api/v2.0/indexers/<id>/results[/torznab/api]}` | → `jackett:9117/...`, префикс strip + инъекция `?apikey=` |
 | `/v1/parsers/jackett/*` (остальное: /UI, server config, management) | **403** |

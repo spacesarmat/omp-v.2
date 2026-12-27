@@ -503,6 +503,39 @@ describe('renameSource', () => {
     expect(all[0]?.baseUrl).toBe('http://192.168.1.99:8090');
   });
 
+  // CodeRabbit PR #86: an address edit crossing the loopback boundary must
+  // recompute the derived kind — a source repointed from loopback to LAN (or
+  // back) must not carry the stale local/LAN classification.
+  it('an address edit across the loopback boundary recomputes the derived kind', async () => {
+    const { store } = makeStore();
+    const localSource = await store.upsertDiscovered(
+      discovered({ host: '127.0.0.1', port: 8090, discovery: 'loopback' }),
+    );
+    expect(localSource.kind).toBe('local');
+    const toLan = await store.renameSource(localSource.sourceId, {
+      baseUrl: 'http://192.168.1.99:8090',
+    });
+    expect(toLan.kind).toBe('lan');
+    expect(toLan.discovery).toBe('manual');
+    const backToLocal = await store.renameSource(localSource.sourceId, {
+      baseUrl: 'http://127.0.0.1:8090',
+    });
+    expect(backToLocal.kind).toBe('local');
+  });
+
+  it('an address edit preserves an explicit cloud kind', async () => {
+    const { store } = makeStore();
+    const cloud = await store.addManual({
+      baseUrl: 'http://192.168.1.50:8090',
+      kind: 'cloud',
+    });
+    const moved = await store.renameSource(cloud.sourceId, {
+      baseUrl: 'http://127.0.0.1:8090',
+    });
+    expect(moved.kind).toBe('cloud');
+    expect(moved.discovery).toBe('manual');
+  });
+
   it('a same-address edit keeps the discovery kind (still announced)', async () => {
     const { store } = makeStore();
     const source = await store.upsertDiscovered(
@@ -566,7 +599,10 @@ describe('renameSource', () => {
     ).rejects.toThrow('storage write failed');
     expect(secrets.deletes).toHaveLength(0);
     expect(await secrets.get(oldRef)).toBe(PASSWORD);
-    const stored = await store.get(source.sourceId);
+    // Assert against the store the operation ran on: strictStore's persistence
+    // returns [source], so a regression that mutated the record before put
+    // rejected would show up here (reading `store` would not — CodeRabbit PR #86).
+    const stored = await strictStore.get(source.sourceId);
     expect(stored?.baseUrl).toBe('https://tv.example:8091');
     expect(stored?.basicUser).toBe('andy');
     expect(stored?.secretRef).toBe(oldRef);
