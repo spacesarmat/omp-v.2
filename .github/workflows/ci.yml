@@ -27,13 +27,30 @@ jobs:
       - name: Run architecture checks
         run: node tools/ci/architecture-checks.mjs
 
-      # Greptile PR #87 regression guard: the nginx parser allowlist (Ulov /
-      # Jackett location regexes) must keep every search/health route listed
-      # in tests/architecture/nginx-parser-allowlist.mjs. Plain node, no
-      # dependencies - cheapest wiring in this job (checkout + Node already
-      # above; the `test` job would need a full pnpm install + build).
-      - name: Nginx parser allowlist regression
-        run: node tests/architecture/nginx-parser-allowlist.mjs
+  # Greptile PR #87 regression guard, semantic form (owner decision after the
+  # Round 5 review comments on PR #89): the parser/billing allowlist is checked
+  # by REAL nginx routing, not a hand-written text parser (the old
+  # tests/architecture/nginx-parser-allowlist.mjs step was removed with it).
+  # This job renders infrastructure/docker/nginx/templates with the official
+  # image entrypoint (envsubst, same mounts/env as the compose nginx service),
+  # runs three stub upstreams on a throwaway docker network, and drives the
+  # full 31-route table (12 allow + 19 deny) + billing cases + apikey
+  # injection through HTTP with fetch. 4 real-config mutation runs must fail
+  # the table, proving semantic coverage. Docker is preinstalled on
+  # ubuntu-latest; one image pull (nginx:1.28-alpine), no compose stack.
+  nginx-routing:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Nginx routing regression (docker)
+        run: node tests/architecture/nginx-routing.mjs
 
   test:
     runs-on: ubuntu-latest

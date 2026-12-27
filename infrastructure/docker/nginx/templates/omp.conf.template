@@ -4,13 +4,22 @@
 # entrypoint runs envsubst over /etc/nginx/templates/*.template at container
 # start, substituting ONLY environment variables (it builds the substitution
 # list from the container env), so:
-#   - ${JACKETT_API_KEY} is replaced here with the value from the nginx
-#     service env (.env -> JACKETT_API_KEY). This is the single injection
-#     point for the Jackett API key (senior decision: the key never appears
-#     in the billing registry or responses; nginx injects it into the query).
+#   - env var JACKETT_API_KEY is substituted at the SINGLE injection point:
+#     the braced reference in the Jackett rewrite line below (value comes
+#     from the nginx service env, .env -> JACKETT_API_KEY). Senior decision:
+#     the key never appears in the billing registry or responses; nginx
+#     injects it into the query.
 #   - every other $var below is an NGINX runtime variable (or a regex
 #     capture like $1), not an env var, so envsubst leaves it untouched.
-# After rendering the result lands in /etc/nginx/conf.d/omp.conf.
+#   - COMMENTS must never reference the key in braced/dollar form: envsubst
+#     substitutes inside comments too (a braced mention in this header and
+#     in the Jackett note below leaked the rendered key into a conf comment,
+#     ZimaOS deploy 2026-12-27). Refer to it by name only, without $ or {}.
+# After rendering the result lands in /etc/nginx/conf.d/omp.conf. The
+# image's built-in conf.d/default.conf is neutralized by the sibling
+# templates/default.conf.template (rendered over it at start); otherwise
+# default.conf loads first, becomes the default server and shadows this
+# block (every route 404 on a fresh container, ZimaOS deploy 2026-12-27).
 #
 # Rotation procedure: edit JACKETT_API_KEY in .env, then
 #   docker compose exec nginx nginx -s reload
@@ -83,9 +92,10 @@ server {
     #   /api/v2.0/indexers/<id>/results[/torznab/api] — v2.0 search API.
     #   /all, /torznab — legacy Jackett search endpoints.
     # Mechanism (design §5.2):
-    #   1. ${JACKETT_API_KEY} was substituted into this template at container
-    #      start (envsubst, see header) — the literal key value is baked into
-    #      the rendered conf, never stored in the registry/responses.
+    #   1. env var JACKETT_API_KEY is substituted into the braced reference
+    #      in the rewrite line below at container start (envsubst, see
+    #      header) — the literal key value is baked into the rendered conf,
+    #      never stored in the registry/responses.
     #   2. `rewrite ... break` strips the /v1/parsers/jackett/ prefix and
     #      attaches "?apikey=<key>". Because the replacement does not end in
     #      "?", nginx appends the ORIGINAL query string once after it (a
