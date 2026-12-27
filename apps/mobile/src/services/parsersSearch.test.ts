@@ -10,6 +10,7 @@ import {
   sortResults,
   type TorrentResult,
 } from './parsersSearch';
+import { ULOV_LIVE_RESULTS } from './__fixtures__/ulovLiveResults';
 
 interface FetchCall {
   url: string;
@@ -191,7 +192,7 @@ describe('searchParsers', () => {
     expect(outcome.failedParsers).toEqual([]);
     expect(outcome.results).toEqual([
       {
-        id: expect.stringMatching(/^ulov::[a-z0-9]+$/),
+        id: expect.stringMatching(/^ulov::0:[a-z0-9]+$/),
         parserId: 'ulov',
         parserName: 'Ulov',
         title: 'Only a title',
@@ -207,13 +208,14 @@ describe('searchParsers', () => {
     ]);
   });
 
-  it('a numeric Size fills sizeBytes (string Size fills sizeLabel)', async () => {
+  it('a numeric Size fills sizeBytes and derives a human sizeLabel', async () => {
     const { fetchFn } = createFetchSpy([
       jsonResponse(200, { Results: [{ ...FULL_RECORD, Size: 1610612736 }] }),
     ]);
     const outcome = await searchParsers({ query: 'x', parsers: [ULOV], fetchFn });
     expect(outcome.results[0]?.sizeBytes).toBe(1610612736);
-    expect(outcome.results[0]?.sizeLabel).toBeNull();
+    // 1610612736 = 1.5 * 1024^3 -> "1.5 GB" (one decimal, binary-ish units).
+    expect(outcome.results[0]?.sizeLabel).toBe('1.5 GB');
   });
 
   it('disabled parsers are skipped entirely', async () => {
@@ -296,6 +298,67 @@ describe('searchParsers', () => {
     const logged = warn.mock.calls.map((call) => call.join(' ')).join('\n');
     expect(logged).toContain('BAD_RESPONSE');
     expect(logged).not.toContain('DO-NOT-LOG');
+  });
+});
+
+describe('Ulov live shape (smoke F1/F2)', () => {
+  it('maps MagnetUri/PublishDate/Tracker and derives sizeLabel from numeric Size', async () => {
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { Results: ULOV_LIVE_RESULTS }),
+    ]);
+    const outcome = await searchParsers({
+      query: 'the',
+      parsers: [ULOV],
+      fetchFn,
+    });
+    expect(outcome.failedParsers).toEqual([]);
+    expect(outcome.results).toHaveLength(ULOV_LIVE_RESULTS.length);
+    const first = outcome.results[0];
+    // F1: magnet from MagnetUri (no Link in live Ulov records).
+    expect(first?.magnet?.startsWith('magnet:?xt=urn:btih:')).toBe(true);
+    expect(first?.canDownload).toBe(true);
+    expect(first?.date).toBe('2026-04-14T17:55:47Z'); // PublishDate
+    expect(first?.indexer).toBe('bitru'); // Tracker
+    expect(first?.sizeBytes).toBe(8922794557);
+    expect(first?.sizeLabel).toBe('8.3 GB');
+    const third = outcome.results[2];
+    expect(third?.sizeLabel).toBe('5.1 GB');
+    expect(third?.date).toBe('2026-12-24T17:32:59Z');
+  });
+
+  it('duplicate-title records still get distinct ids (React keys stay unique)', async () => {
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { Results: ULOV_LIVE_RESULTS }),
+    ]);
+    const outcome = await searchParsers({
+      query: 'the',
+      parsers: [ULOV],
+      fetchFn,
+    });
+    // Fixture records 0-1 share one Title (live duplicate-title group).
+    expect(outcome.results[0]?.title).toBe(outcome.results[1]?.title);
+    const ids = outcome.results.map((r) => r.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids[0]).not.toBe(ids[1]);
+  });
+
+  it('Jackett names win when both shapes are present (Link/PublicationDate/Indexer)', async () => {
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, {
+        Results: [
+          {
+            ...FULL_RECORD,
+            MagnetUri: 'magnet:?xt=urn:btih:ulovalias',
+            PublishDate: '2026-11-01T00:00:00Z',
+            Tracker: 'ulovtracker',
+          },
+        ],
+      }),
+    ]);
+    const outcome = await searchParsers({ query: 'x', parsers: [ULOV], fetchFn });
+    expect(outcome.results[0]?.magnet).toBe('magnet:?xt=urn:btih:abc123def456');
+    expect(outcome.results[0]?.date).toBe('2026-12-01T10:00:00Z');
+    expect(outcome.results[0]?.indexer).toBe('ExampleIndexer');
   });
 });
 

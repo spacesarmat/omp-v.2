@@ -67,6 +67,23 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
+/** Human size label for a numeric byte size (binary-ish units, one decimal;
+ * ruling 2026-12-28: derive when the record carries no string Size label,
+ * e.g. 5454608465 -> "5.1 GB"). */
+const SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+
+function formatSizeLabel(bytes: number): string {
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < SIZE_UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  // unit is bounded by the loop above; fallback keeps noUncheckedIndexedAccess
+  // happy without changing behaviour.
+  return `${value.toFixed(1)} ${SIZE_UNITS[unit] ?? 'B'}`;
+}
+
 /** Deterministic non-crypto suffix for result ids (display key only; the
  * raw magnet/title never lands in the id). */
 function idSuffix(source: string): string {
@@ -78,30 +95,44 @@ function idSuffix(source: string): string {
   return (hash >>> 0).toString(36);
 }
 
-/** Jackett Results record -> TorrentResult; null when the record is unusable
- * (non-object, or empty/non-string Title per the task brief). */
+/** Jackett/Ulov Results record -> TorrentResult; null when the record is
+ * unusable (non-object, or empty/non-string Title per the task brief).
+ *
+ * Field mapping (smoke F1, live shape verified 2026-12-28): Jackett names
+ * win (Link/PublicationDate/Indexer), Ulov v2.0 aliases are the fallback
+ * (MagnetUri/PublishDate/Tracker). Both magnet candidates must start with
+ * `magnet:` to count. `index` is the record position within the parser
+ * response and keeps ids unique across duplicate titles (smoke F2). */
 function normalizeRecord(
   record: unknown,
   parser: ParserEntry,
+  index: number,
 ): TorrentResult | null {
   if (!isRecord(record)) return null;
   const title = nonEmptyString(record.Title);
   if (title === null) return null;
-  const link = nonEmptyString(record.Link);
+  const link = nonEmptyString(record.Link) ?? nonEmptyString(record.MagnetUri);
   const magnet = link !== null && link.startsWith('magnet:') ? link : null;
+  const indexer =
+    nonEmptyString(record.Indexer) ?? nonEmptyString(record.Tracker);
+  const sizeBytes = finiteNumber(record.Size);
   return {
-    id: `${parser.id}:${nonEmptyString(record.Indexer) ?? ''}:${idSuffix(magnet ?? title)}`,
+    id: `${parser.id}:${indexer ?? ''}:${index}:${idSuffix(magnet ?? title)}`,
     parserId: parser.id,
     parserName: parser.name,
     title,
     magnet,
     canDownload: magnet !== null,
-    sizeBytes: finiteNumber(record.Size),
-    sizeLabel: nonEmptyString(record.Size),
+    sizeBytes,
+    sizeLabel:
+      nonEmptyString(record.Size) ??
+      (sizeBytes !== null ? formatSizeLabel(sizeBytes) : null),
     seeds: finiteNumber(record.Seeders),
     peers: finiteNumber(record.Peers),
-    date: nonEmptyString(record.PublicationDate),
-    indexer: nonEmptyString(record.Indexer),
+    date:
+      nonEmptyString(record.PublicationDate) ??
+      nonEmptyString(record.PublishDate),
+    indexer,
   };
 }
 
@@ -128,12 +159,14 @@ async function searchParser(
       throw new ParserSearchError('BAD_RESPONSE');
     }
     const results: TorrentResult[] = [];
-    for (const item of body.Results) {
-      const result = normalizeRecord(item, parser);
-      // Unusable records are skipped; a fully broken body is not a parser
-      // failure as long as Results is a valid array.
+    body.Results.forEach((item, index) => {
+      // index = position within the parser response (ids stay unique even
+      // when records between kept ones are skipped); unusable records are
+      // skipped, and a fully broken body is not a parser failure as long as
+      // Results is a valid array.
+      const result = normalizeRecord(item, parser, index);
       if (result !== null) results.push(result);
-    }
+    });
     return results;
   } finally {
     clearTimeout(timer);
