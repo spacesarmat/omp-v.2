@@ -1,0 +1,383 @@
+// parsersSearch service tests (mobile parsers-search task 1). Pure fetchFn-seam
+// tests (same pattern as billing.test.ts): scripted Response objects, real
+// state assertions, no mocks of the unit under test.
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ParserEntry } from './billing';
+import {
+  isBlankQuery,
+  searchParsers,
+  sortResults,
+  type TorrentResult,
+} from './parsersSearch';
+
+interface FetchCall {
+  url: string;
+  init?: RequestInit;
+}
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+/** Scripted responses consumed in call order (parsers are searched in
+ * registry order, so call order is deterministic). */
+function createFetchSpy(
+  responses: Array<Response | (() => Promise<Response>)>,
+) {
+  const calls: FetchCall[] = [];
+  const fetchFn = async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init });
+    const res = responses.shift();
+    if (res === undefined) throw new Error('no scripted response left');
+    return typeof res === 'function' ? res() : res;
+  };
+  return { calls, fetchFn: fetchFn as unknown as typeof fetch };
+}
+
+/** Fetch that never resolves but honours the AbortSignal (timeout test). */
+function createHangingFetch(onCall?: (url: string) => void) {
+  const calls: FetchCall[] = [];
+  const fetchFn = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(_input), init });
+    onCall?.(String(_input));
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal === undefined || signal === null) return; // never aborts -> test would hang
+      const onAbort = () => {
+        const error = new Error('This operation was aborted');
+        error.name = 'AbortError';
+        reject(error);
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }) as unknown as typeof fetch;
+  return { calls, fetchFn };
+}
+
+const ULOV: ParserEntry = {
+  id: 'ulov',
+  kind: 'ulov',
+  name: 'Ulov',
+  publicBaseUrl: 'http://192.168.1.191:8088/v1/parsers/ulov',
+  enabled: true,
+  status: 'healthy',
+};
+const JACKETT: ParserEntry = {
+  id: 'jackett',
+  kind: 'jackett',
+  name: 'Jackett',
+  publicBaseUrl: 'http://192.168.1.191:8088/v1/parsers/jackett',
+  enabled: true,
+  status: 'unknown',
+};
+const DISABLED: ParserEntry = { ...JACKETT, id: 'off', name: 'Off', enabled: false };
+
+/** Full Jackett-compatible record (spec §3: Title, Link, Details, Size,
+ * Seeders, Peers, PublicationDate, Indexer). */
+const FULL_RECORD = {
+  Title: 'Ubuntu 24.04 Live ISO',
+  Link: 'magnet:?xt=urn:btih:abc123def456',
+  Details: 'https://tracker.example/details/abc123def456',
+  Size: '1.5 GB',
+  Seeders: 42,
+  Peers: 7,
+  PublicationDate: '2026-12-01T10:00:00Z',
+  Indexer: 'ExampleIndexer',
+};
+
+function resultFixture(overrides: Partial<TorrentResult> = {}): TorrentResult {
+  return {
+    id: 'ulov:ExampleIndexer:abc',
+    parserId: 'ulov',
+    parserName: 'Ulov',
+    title: 'Ubuntu 24.04 Live ISO',
+    magnet: 'magnet:?xt=urn:btih:abc123def456',
+    canDownload: true,
+    sizeBytes: null,
+    sizeLabel: '1.5 GB',
+    seeds: 42,
+    peers: 7,
+    date: '2026-12-01T10:00:00Z',
+    indexer: 'ExampleIndexer',
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('searchParsers', () => {
+  it('queries enabled parsers at the Jackett results endpoint and normalizes a full record', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { calls, fetchFn } = createFetchSpy([
+      jsonResponse(200, { Results: [FULL_RECORD], jacred: true }),
+    ]);
+    const outcome = await searchParsers({
+      query: 'ubuntu 24.04',
+      parsers: [ULOV],
+      fetchFn,
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe(
+      `${ULOV.publicBaseUrl}/api/v2.0/indexers/all/results?query=ubuntu%2024.04`,
+    );
+    expect(calls[0]?.init?.headers).toMatchObject({
+      Accept: 'application/json',
+    });
+    expect(outcome.failedParsers).toEqual([]);
+    expect(outcome.results).toHaveLength(1);
+    const result = outcome.results[0];
+    expect(result).not.toBeNull();
+    expect(result).toMatchObject({
+      parserId: 'ulov',
+      parserName: 'Ulov',
+      title: 'Ubuntu 24.04 Live ISO',
+      magnet: 'magnet:?xt=urn:btih:abc123def456',
+      canDownload: true,
+      sizeBytes: null,
+      sizeLabel: '1.5 GB',
+      seeds: 42,
+      peers: 7,
+      date: '2026-12-01T10:00:00Z',
+      indexer: 'ExampleIndexer',
+    });
+    // id = parserId:indexer:hash-ish suffix (deterministic, no raw magnet).
+    expect(result?.id.startsWith('ulov:ExampleIndexer:')).toBe(true);
+    expect(result?.id).not.toContain('abc123def456');
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('a non-magnet Link (http://...torrent) yields magnet null and canDownload false', async () => {
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, {
+        Results: [{ ...FULL_RECORD, Link: 'https://tracker.example/dl/abc.torrent' }],
+      }),
+    ]);
+    const outcome = await searchParsers({ query: 'x', parsers: [ULOV], fetchFn });
+    expect(outcome.failedParsers).toEqual([]);
+    expect(outcome.results).toHaveLength(1);
+    expect(outcome.results[0]?.magnet).toBeNull();
+    expect(outcome.results[0]?.canDownload).toBe(false);
+  });
+
+  it('empty Results is not an error', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { fetchFn } = createFetchSpy([jsonResponse(200, { Results: [] })]);
+    const outcome = await searchParsers({ query: 'x', parsers: [ULOV], fetchFn });
+    expect(outcome.results).toEqual([]);
+    expect(outcome.failedParsers).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('missing optional fields degrade to nulls and the entry survives', async () => {
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, {
+        Results: [
+          {
+            Title: 'Only a title',
+            // no Link, Size, Seeders, Peers, PublicationDate, Indexer
+          },
+        ],
+      }),
+    ]);
+    const outcome = await searchParsers({ query: 'x', parsers: [ULOV], fetchFn });
+    expect(outcome.failedParsers).toEqual([]);
+    expect(outcome.results).toEqual([
+      {
+        id: expect.stringMatching(/^ulov::[a-z0-9]+$/),
+        parserId: 'ulov',
+        parserName: 'Ulov',
+        title: 'Only a title',
+        magnet: null,
+        canDownload: false,
+        sizeBytes: null,
+        sizeLabel: null,
+        seeds: null,
+        peers: null,
+        date: null,
+        indexer: null,
+      },
+    ]);
+  });
+
+  it('a numeric Size fills sizeBytes (string Size fills sizeLabel)', async () => {
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { Results: [{ ...FULL_RECORD, Size: 1610612736 }] }),
+    ]);
+    const outcome = await searchParsers({ query: 'x', parsers: [ULOV], fetchFn });
+    expect(outcome.results[0]?.sizeBytes).toBe(1610612736);
+    expect(outcome.results[0]?.sizeLabel).toBeNull();
+  });
+
+  it('disabled parsers are skipped entirely', async () => {
+    const { calls, fetchFn } = createFetchSpy([
+      jsonResponse(200, { Results: [] }),
+    ]);
+    const outcome = await searchParsers({
+      query: 'x',
+      parsers: [ULOV, DISABLED],
+      fetchFn,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toContain('/v1/parsers/ulov/');
+    expect(outcome.failedParsers).toEqual([]);
+  });
+
+  it('a throwing parser lands in failedParsers while others keep their results', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const fetchFn = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/parsers/ulov/')) throw new TypeError('fetch failed');
+      return jsonResponse(200, { Results: [FULL_RECORD] });
+    }) as unknown as typeof fetch;
+    const outcome = await searchParsers({
+      query: 'x',
+      parsers: [ULOV, JACKETT],
+      fetchFn,
+    });
+    expect(outcome.failedParsers).toEqual(['ulov']);
+    expect(outcome.results).toHaveLength(1);
+    expect(outcome.results[0]?.parserId).toBe('jackett');
+    const logged = warn.mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(logged).toContain('[omp] parser search failed:');
+    expect(logged).toContain('ulov');
+    expect(logged).toContain('TypeError');
+    expect(logged).not.toContain('magnet');
+  });
+
+  it('a non-2xx parser lands in failedParsers (status tag, body never logged)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(500, { error: 'DO-NOT-LOG' }),
+      jsonResponse(200, { Results: [] }),
+    ]);
+    const outcome = await searchParsers({
+      query: 'x',
+      parsers: [ULOV, JACKETT],
+      fetchFn,
+    });
+    expect(outcome.failedParsers).toEqual(['ulov']);
+    expect(outcome.results).toEqual([]);
+    const logged = warn.mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(logged).toContain('[omp] parser search failed:');
+    expect(logged).toContain('ulov');
+    expect(logged).toContain('500');
+    expect(logged).not.toContain('DO-NOT-LOG');
+  });
+
+  it('a hanging fetch hits the AbortController timeout and lands in failedParsers', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { fetchFn } = createHangingFetch();
+    const outcome = await searchParsers({
+      query: 'x',
+      parsers: [ULOV],
+      fetchFn,
+      timeoutMs: 10,
+    });
+    expect(outcome.results).toEqual([]);
+    expect(outcome.failedParsers).toEqual(['ulov']);
+    const logged = warn.mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(logged).toContain('[omp] parser search failed:');
+    expect(logged).toContain('AbortError');
+  });
+
+  it('a malformed 200 body lands in failedParsers with the fixed BAD_RESPONSE tag', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { fetchFn } = createFetchSpy([jsonResponse(200, { Results: 'DO-NOT-LOG' })]);
+    const outcome = await searchParsers({ query: 'x', parsers: [ULOV], fetchFn });
+    expect(outcome.failedParsers).toEqual(['ulov']);
+    const logged = warn.mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(logged).toContain('BAD_RESPONSE');
+    expect(logged).not.toContain('DO-NOT-LOG');
+  });
+});
+
+describe('sortResults', () => {
+  it('seeds desc orders by seeds with nulls last', () => {
+    const input = [
+      resultFixture({ title: 'a', seeds: 1 }),
+      resultFixture({ title: 'b', seeds: null }),
+      resultFixture({ title: 'c', seeds: 5 }),
+    ];
+    const sorted = sortResults(input, 'seeds', 'desc');
+    expect(sorted.map((r) => r.title)).toEqual(['c', 'a', 'b']);
+  });
+
+  it('date desc/asc flips order and keeps nulls last regardless of dir', () => {
+    const input = [
+      resultFixture({ title: 'old', date: '2026-01-01T00:00:00Z' }),
+      resultFixture({ title: 'nodate', date: null }),
+      resultFixture({ title: 'new', date: '2026-12-01T00:00:00Z' }),
+    ];
+    expect(sortResults(input, 'date', 'desc').map((r) => r.title)).toEqual([
+      'new',
+      'old',
+      'nodate',
+    ]);
+    expect(sortResults(input, 'date', 'asc').map((r) => r.title)).toEqual([
+      'old',
+      'new',
+      'nodate',
+    ]);
+  });
+
+  it('size asc orders by sizeBytes with nulls last', () => {
+    const input = [
+      resultFixture({ title: 'big', sizeBytes: 500 }),
+      resultFixture({ title: 'nosize', sizeBytes: null }),
+      resultFixture({ title: 'small', sizeBytes: 100 }),
+    ];
+    expect(sortResults(input, 'size', 'asc').map((r) => r.title)).toEqual([
+      'small',
+      'big',
+      'nosize',
+    ]);
+    expect(sortResults(input, 'size', 'desc').map((r) => r.title)).toEqual([
+      'big',
+      'small',
+      'nosize',
+    ]);
+  });
+
+  it('peers key sorts and dir flips', () => {
+    const input = [
+      resultFixture({ title: 'a', peers: 3 }),
+      resultFixture({ title: 'b', peers: 9 }),
+    ];
+    expect(sortResults(input, 'peers', 'asc').map((r) => r.title)).toEqual([
+      'a',
+      'b',
+    ]);
+    expect(sortResults(input, 'peers', 'desc').map((r) => r.title)).toEqual([
+      'b',
+      'a',
+    ]);
+  });
+
+  it('does not mutate the input array', () => {
+    const input = [
+      resultFixture({ title: 'a', seeds: 1 }),
+      resultFixture({ title: 'b', seeds: 5 }),
+    ];
+    const sorted = sortResults(input, 'seeds', 'desc');
+    expect(input.map((r) => r.title)).toEqual(['a', 'b']);
+    expect(sorted).not.toBe(input);
+  });
+});
+
+describe('isBlankQuery', () => {
+  it('blank queries are true, real queries are false', () => {
+    expect(isBlankQuery('')).toBe(true);
+    expect(isBlankQuery('  ')).toBe(true);
+    expect(isBlankQuery('\t\n')).toBe(true);
+    expect(isBlankQuery('x')).toBe(false);
+    expect(isBlankQuery(' ubuntu ')).toBe(false);
+  });
+});
