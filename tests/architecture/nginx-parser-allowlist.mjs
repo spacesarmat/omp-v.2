@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // OMP v.2 - regression test: nginx parser allowlist (Greptile finding, PR #87;
-// hardened per Greptile + CodeRabbit findings on PR #88).
+// hardened per Greptile + CodeRabbit findings on PR #88; hardened per Greptile
+// findings on PR #89 - Round 2: nginx location modifiers incl. `^~`, inline
+// comments stripped before structural checks, unconditional `return` rejected).
 //
 // WHAT IT GUARDS: infrastructure/docker/nginx/templates/omp.conf.template
 // exposes Ulov and Jackett ONLY through an explicit allowlist of regex
@@ -14,9 +16,11 @@
 //      (the official nginx image entrypoint runs envsubst over the template at
 //      container start; ${...} braced env vars are the only substituted form -
 //      nginx runtime vars like $host/$1 have no braces and stay untouched).
-//   2. Strip full-line comments (`^\s*#`) before any structural matching: a
-//      commented-out `location ... { return 403; }` must NOT satisfy the
-//      catch-all/handler checks (Greptile + CodeRabbit, PR #88).
+//   2. Strip comments before any structural matching: full-line comments
+//      (`^\s*#`) and inline `#...` comments (to end of line, honoring quotes -
+//      a commented-out `location ... { return 403; }` or a
+//      `return 404; # proxy_pass ...` body must NOT satisfy the
+//      catch-all/handler checks; Greptile + CodeRabbit PR #88, Greptile PR #89).
 //   3. Extract the two `location ~ ^/v1/parsers/<name>/(...)$ {` regex sources
 //      verbatim and use them as JS RegExp objects. The patterns only use
 //      literals, \. escapes, [^/]+, groups, ?, alternation and anchors - a
@@ -27,20 +31,27 @@
 //   4. Data-driven table: every listed route must be allowed (regex matches ->
 //      proxied) or denied (regex does NOT match -> 403 catch-all).
 //   5. Handler check (CodeRabbit, PR #88: regex membership alone does not
-//      establish routing): each allowlist block MUST contain its parser's
-//      `proxy_pass http://<parser>:9117` and NO `return 403`.
+//      establish routing; Greptile, PR #89: comments must not count as
+//      working proxies): each allowlist block MUST contain its parser's
+//      complete active `proxy_pass <upstream>;` directive (inline comments
+//      stripped first) and NO unconditional `return <code>;` directive -
+//      any return prevents forwarding on every request in the block.
 //   6. No-extra-location check (CodeRabbit, PR #88): under each parser prefix
 //      there must be EXACTLY two location blocks - the allowlist regex and the
 //      prefix catch-all. An injected `location = /v1/parsers/<name>/settings
-//      { proxy_pass ... }` (exact match outranks regex + prefix) would proxy a
+//      { proxy_pass ... }` (exact match outranks regex + prefix) or
+//      `location ^~ ... { proxy_pass ... }` (Greptile, PR #89: modifier
+//      locations must be recognized, not parsed as paths) would proxy a
 //      denied route while the regex table still passes; it MUST fail here.
 //   7. Structural check: each parser prefix keeps its `return 403` catch-all
 //      (evaluated on comment-free lines).
 //
 // MUTATION PROOFS (each MUST fail this test; verified 2026-12-27):
-//   - comment out a prefix catch-all (active block replaced by return 404);
-//   - replace an allowlist `proxy_pass http://<parser>:9117;` with `return 403;`;
-//   - add `location = /v1/parsers/<name>/settings { proxy_pass ...; }`.
+//   M1: comment out a prefix catch-all (active block replaced by return 404);
+//   M2: replace an allowlist `proxy_pass http://<parser>:9117;` with `return 403;`;
+//   M3: add `location = /v1/parsers/<name>/settings { proxy_pass ...; }`;
+//   M4: add `location ^~ /v1/parsers/<name>/settings { proxy_pass ...; }` (Greptile PR #89);
+//   M5: allowlist body `return 404; # proxy_pass http://<parser>:9117;` (Greptile PR #89).
 //
 // Run from anywhere: node tests/architecture/nginx-parser-allowlist.mjs
 
@@ -81,13 +92,31 @@ try {
 // template. A dummy keeps the test independent of the real key value.
 conf = conf.replace(/\$\{JACKETT_API_KEY\}/g, 'TEST_API_KEY');
 
-// --- Step 2: strip full-line comments -----------------------------------------
-// Greptile + CodeRabbit (PR #88): commented-out directives must not satisfy
-// structural checks. Each full-line comment becomes an empty line (positions
-// preserved; `\s*` gaps between directives still match across lines).
+// --- Step 2: strip comments ----------------------------------------------------
+// Greptile + CodeRabbit (PR #88, Greptile PR #89): commented-out directives
+// must not satisfy structural checks. Full-line comments become empty lines
+// (positions preserved; `\s*` gaps between directives still match across
+// lines). Inline `#...` comments are cut to end of line, honoring single/
+// double quotes so a `#` inside a quoted string stays literal (this template
+// has no quoted `#` on relevant lines, so quote tracking is a conservative
+// guard only, not load-bearing here).
+function stripInlineComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
 const codeLines = conf
   .split(/\r?\n/)
-  .map((line) => (/^\s*#/.test(line) ? '' : line));
+  .map((line) => (/^\s*#/.test(line) ? '' : stripInlineComment(line)));
 const code = codeLines.join('\n');
 
 // --- Step 3: extract the parser allowlist regexes -----------------------------
@@ -193,31 +222,40 @@ if (tableRan === CASES.length) {
   ok(`route table: ${allowedCount} allowed + ${deniedCount} denied route(s) behave as specified`);
 }
 
-// --- Step 5: allowlist blocks must actually proxy (CodeRabbit, PR #88) --------
+// --- Step 5: allowlist blocks must actually proxy (CodeRabbit PR #88, Greptile PR #89) ---
 // Regex membership alone does not establish routing: the block could deny or
-// bypass. Each allowlist block must contain its parser's proxy_pass upstream
-// and must NOT contain `return 403`.
+// bypass. Each allowlist block (comment-free lines) must contain its parser's
+// COMPLETE active `proxy_pass <upstream>;` directive and NO unconditional
+// `return <code>;` directive - any return in a location block is executed
+// unconditionally and prevents forwarding (Greptile PR #89: `return 404;
+// # proxy_pass ...` must not pass; inline comments are already stripped in
+// step 2, so commented text cannot satisfy the proxy check).
 for (const [parser, upstream] of Object.entries(PARSERS)) {
   const entry = allowlists[parser];
   if (!entry) continue; // extraction already failed; reported in step 3
-  const hasProxy = entry.body.includes(`proxy_pass ${upstream}`);
-  const hasReturn403 = /return\s+403\s*;/.test(entry.body);
-  if (hasProxy && !hasReturn403) {
-    ok(`parser "${parser}": allowlist block proxies to ${upstream} (no return 403)`);
+  const proxyRe = new RegExp(`^\\s*proxy_pass\\s+${upstream.replace(/\./g, '\\.')}\\s*;`, 'm');
+  const hasProxy = proxyRe.test(entry.body);
+  const hasReturn = /\breturn\s+\d+\s*;/.test(entry.body);
+  if (hasProxy && !hasReturn) {
+    ok(`parser "${parser}": allowlist block proxies to ${upstream} (no unconditional return)`);
   } else {
     fail(
-      `parser "${parser}": allowlist block must contain "proxy_pass ${upstream};" and no "return 403;" ` +
-        `(proxy_pass found: ${hasProxy}, return 403 found: ${hasReturn403})`,
+      `parser "${parser}": allowlist block must contain an active "proxy_pass ${upstream};" directive ` +
+        `and no unconditional "return <code>;" directive ` +
+        `(proxy_pass found: ${hasProxy}, return found: ${hasReturn})`,
     );
   }
 }
 
 // --- Step 6: no extra location blocks under the parser prefixes ---------------
 // An injected `location = /v1/parsers/<name>/settings { proxy_pass ... }`
-// (exact match outranks regex + prefix locations) would proxy a denied route
-// while the regex table still passes. Under each parser prefix there must be
-// EXACTLY two location blocks: the allowlist regex and the prefix catch-all.
-const LOCATION_LINE = /^\s*location\s+(?:(=|~\*?|!~\*?)\s+)?(\S+)/;
+// (exact match outranks regex + prefix locations) or `location ^~ ...`
+// (Greptile PR #89: prefix modifier, also outranks regex locations) would
+// proxy a denied route while the regex table still passes. Under each parser
+// prefix there must be EXACTLY two location blocks: the allowlist regex and
+// the prefix catch-all. All nginx location modifiers (=, ^~, ~, ~*, and the
+// non-standard !~ variants) are recognized so none can hide as a "path".
+const LOCATION_LINE = /^\s*location\s+(?:(=|\^~|~\*?|!~\*?)\s+)?(\S+)/;
 for (const parser of Object.keys(PARSERS)) {
   const entry = allowlists[parser];
   if (!entry) continue; // extraction already failed; reported in step 3
