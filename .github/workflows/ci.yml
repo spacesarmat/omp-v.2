@@ -27,6 +27,14 @@ jobs:
       - name: Run architecture checks
         run: node tools/ci/architecture-checks.mjs
 
+      # Greptile PR #87 regression guard: the nginx parser allowlist (Ulov /
+      # Jackett location regexes) must keep every search/health route listed
+      # in tests/architecture/nginx-parser-allowlist.mjs. Plain node, no
+      # dependencies - cheapest wiring in this job (checkout + Node already
+      # above; the `test` job would need a full pnpm install + build).
+      - name: Nginx parser allowlist regression
+        run: node tests/architecture/nginx-parser-allowlist.mjs
+
   test:
     runs-on: ubuntu-latest
     steps:
