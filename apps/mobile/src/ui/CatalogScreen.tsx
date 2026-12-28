@@ -608,10 +608,13 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
   // Senior follow-up (device-smoke ruling): rows EXCLUDE the hero chips —
   // dedupe by key against the same first-5 set HeroCarousel shows, so row 1
   // does not repeat hero titles. pickHeroChips (Task 1) reused unchanged.
+  // CodeRabbit PR #93 C4: trending renders only hero + rows, so a dropped
+  // short tail would be unreachable once pagination ends (hasMore ===
+  // false) — keepShortTail retains it then.
   const heroKeys = new Set(pickHeroChips(chips, HERO_CHIP_COUNT).map((chip) => chip.key));
   const heroRows =
     mode === 'trending'
-      ? buildRows(chips.filter((chip) => !heroKeys.has(chip.key)), ROW_SIZE)
+      ? buildRows(chips.filter((chip) => !heroKeys.has(chip.key)), ROW_SIZE, !hasMore)
       : [];
 
   const footer =
@@ -962,6 +965,9 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                   <Pressable
                     key={chip.key}
                     onPress={() => setDetailChip(chip)}
+                    // CodeRabbit PR #93 C5: poster-only tiles carry no text
+                    // (Image or empty fallback View) — name them for a11y.
+                    accessibilityLabel={chip.title}
                     // Greptile PR #93 P2 (F6) rework: scale-only style; the
                     // accent ring is an absolute overlay (radius.md, matching
                     // the poster corners) — tile outer stays 52×76, row pitch

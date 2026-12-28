@@ -34,16 +34,22 @@ export function nextHeroIndex(current: number, length: number): number {
 }
 
 // Group chips into full rows of `rowSize`. A trailing partial row is kept
-// only when it has >= rowSize/2 chips; smaller tails are dropped.
-export function buildRows(chips: Chip[], rowSize: number): Chip[][] {
+// only when it has >= rowSize/2 chips; smaller tails are dropped. When
+// `keepShortTail` is true (caller knows pagination ended), a below-threshold
+// tail is kept too, pushed once as the final row.
+export function buildRows(
+  chips: Chip[],
+  rowSize: number,
+  keepShortTail = false,
+): Chip[][] {
   if (rowSize <= 0) {
     return [];
   }
   const rows: Chip[][] = [];
   for (let start = 0; start < chips.length; start += rowSize) {
     const row = chips.slice(start, start + rowSize);
-    if (row.length < rowSize && row.length * 2 < rowSize) {
-      break; // tail below the 50% threshold: drop it
+    if (row.length < rowSize && row.length * 2 < rowSize && !keepShortTail) {
+      break; // tail below the 50% threshold: drop it (keep when pagination ended)
     }
     rows.push(row);
   }

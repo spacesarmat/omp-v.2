@@ -106,4 +106,44 @@ describe('buildRows', () => {
   it('returns [] for a non-positive rowSize (guard, no rows possible)', () => {
     expect(buildRows(chips('movie:1'), 0)).toEqual([]);
   });
+
+  it('keepShortTail=true keeps a below-threshold tail exactly once', () => {
+    // 13 chips, rowSize 4 -> 4+4+4+1; tail 1 < 2 would be dropped by
+    // default, keepShortTail keeps it once (loop ends after the slice).
+    const many = chips(
+      ...Array.from({ length: 13 }, (_, i) => 'movie:' + String(i)),
+    );
+    expect(buildRows(many, 4, true)).toEqual([
+      chips('movie:0', 'movie:1', 'movie:2', 'movie:3'),
+      chips('movie:4', 'movie:5', 'movie:6', 'movie:7'),
+      chips('movie:8', 'movie:9', 'movie:10', 'movie:11'),
+      chips('movie:12'),
+    ]);
+  });
+
+  it('keepShortTail=true with an above-threshold tail matches the default', () => {
+    // 11 chips, rowSize 4 -> 4+4+3; tail 3 >= 2 is kept either way, and
+    // the kept-tail branch must not duplicate it.
+    const many = chips(
+      ...Array.from({ length: 11 }, (_, i) => 'movie:' + String(i)),
+    );
+    expect(buildRows(many, 4, true)).toEqual([
+      chips('movie:0', 'movie:1', 'movie:2', 'movie:3'),
+      chips('movie:4', 'movie:5', 'movie:6', 'movie:7'),
+      chips('movie:8', 'movie:9', 'movie:10'),
+    ]);
+  });
+
+  it('keepShortTail=false reproduces the default drop behaviour', () => {
+    // Explicit false must equal the existing default path (13 chips,
+    // rowSize 4 -> tail 1 dropped, 3 full rows).
+    const many = chips(
+      ...Array.from({ length: 13 }, (_, i) => 'movie:' + String(i)),
+    );
+    expect(buildRows(many, 4, false)).toEqual([
+      chips('movie:0', 'movie:1', 'movie:2', 'movie:3'),
+      chips('movie:4', 'movie:5', 'movie:6', 'movie:7'),
+      chips('movie:8', 'movie:9', 'movie:10', 'movie:11'),
+    ]);
+  });
 });
