@@ -37,6 +37,10 @@ export function ModeSegments({ modes, active, onPress }: ModeSegmentsProps) {
             key={mode.id}
             style={[styles.segment, isActive ? styles.segmentActive : null]}
             onPress={() => onPress(mode.id)}
+            // Mobile UI audit FIX-7: segment selection exposed to screen
+            // readers (e3c0652 pattern: role button + selected state).
+            accessibilityRole="button"
+            accessibilityState={{ selected: isActive }}
           >
             <Text style={[styles.label, isActive ? styles.labelActive : null]}>
               {mode.label}

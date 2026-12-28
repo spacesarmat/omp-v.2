@@ -524,10 +524,14 @@ export function App() {
             onPress={() => {
               if (smokeRunning) return;
               setSmokeRunning(true);
-              void runLifecycleSmoke().then((report) => {
-                setReport(report);
-                setSmokeRunning(false);
-              });
+              // Mobile UI audit FIX-6: a rejected smoke must not leave the
+              // dev buttons permanently disabled (finally) nor become an
+              // unhandled rejection (catch); the report stays null on
+              // rejection so no stale «smoke ok» text renders.
+              void runLifecycleSmoke()
+                .then((report) => setReport(report))
+                .catch(() => undefined)
+                .finally(() => setSmokeRunning(false));
             }}
             hitSlop={8}
           >
@@ -539,10 +543,10 @@ export function App() {
             onPress={() => {
               if (smokeRunning) return;
               setSmokeRunning(true);
-              void runRestoreSmoke().then((report) => {
-                setReport(report);
-                setSmokeRunning(false);
-              });
+              void runRestoreSmoke()
+                .then((report) => setReport(report))
+                .catch(() => undefined)
+                .finally(() => setSmokeRunning(false));
             }}
             hitSlop={8}
           >
@@ -552,10 +556,10 @@ export function App() {
             onPress={() => {
               if (smokeRunning) return;
               setSmokeRunning(true);
-              void runSustainedSmoke().then((report) => {
-                setReport(report);
-                setSmokeRunning(false);
-              });
+              void runSustainedSmoke()
+                .then((report) => setReport(report))
+                .catch(() => undefined)
+                .finally(() => setSmokeRunning(false));
             }}
             hitSlop={8}
           >

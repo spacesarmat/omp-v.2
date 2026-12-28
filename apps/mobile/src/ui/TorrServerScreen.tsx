@@ -53,6 +53,7 @@ import type { StorageLike } from '../services/backendAuth';
 import { AuthError, type BackendAuth } from '../services/backendAuth';
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
+import { RESULT_RENDER_CAP, visibleResults } from '../services/detailWatch';
 import { writeHandoffSelection, type HandoffSelectionRef } from '../services/handoffSelection';
 import type { NetworkBinding, NetworkBindings } from '../services/networkBindings';
 import {
@@ -254,6 +255,10 @@ export function TorrServerScreen({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [nsdDenied, setNsdDenied] = useState(false);
+  // Mobile UI audit FIX-2: select re-entry guard (mirrors searchBusy/
+  // localBusy) — a double tap on «Выбрать» must not run discovery.select
+  // twice nor double-open onRequireAuth/openTrustPrompt.
+  const [selectBusy, setSelectBusy] = useState(false);
   const [manualUrl, setManualUrl] = useState('');
   const [manualError, setManualError] = useState(false);
   const [update, setUpdate] = useState<TorrServerRelease | null>(null);
@@ -306,6 +311,11 @@ export function TorrServerScreen({
   // error) is NOT an empty search - a distinct retryable error shows while
   // the previous results stay visible.
   const [searchError, setSearchError] = useState(false);
+  // Mobile UI audit FIX-9: parser-search results are capped like the
+  // WatchSheet list (RESULT_RENDER_CAP steps via «Показать ещё») — up to
+  // 200 rows per parser × N parsers used to all mount at once. Reset on
+  // every new result set (onSearch).
+  const [resultsShown, setResultsShown] = useState(RESULT_RENDER_CAP);
   // CodeRabbit PR #91: the default sort is derived from the result set
   // (date desc; seeds desc when every result is undated - spec §4); an
   // explicit chip choice overrides the default and is kept while results
@@ -334,6 +344,23 @@ export function TorrServerScreen({
   // Greptile PR #91 P1: the mount effect resumes a retained 401 download at
   // most once per mount (see pendingDownload above).
   const resumeTriedRef = useRef(false);
+  // Mobile UI audit FIX-13: the 401-resume effect below must NOT re-run when
+  // the rows list reloads (loadAll lands right after mount, and the App
+  // re-renders pass a fresh onRequireAuth identity) — that used to run the
+  // effect cleanup mid-resume and discard the success feedback for a magnet
+  // that already dispatched. Rows and the App-injected callback are read
+  // lazily through refs instead; the effect deps stay wiring-only, so
+  // cancellation happens on unmount / wiring change (selection changes are
+  // checked against selectionRef before dispatch).
+  const rowsRef = useRef<TorrServerRow[]>([]);
+  rowsRef.current = rows;
+  const onRequireAuthRef = useRef(onRequireAuth);
+  onRequireAuthRef.current = onRequireAuth;
+  // Mobile UI audit FIX-3: synchronous busy guards for the two store-
+  // mutating handlers (same ref pattern as loadInFlight above); a double
+  // tap must not double-add a manual source nor double-rename.
+  const addBusyRef = useRef(false);
+  const saveEditBusyRef = useRef(false);
 
   // CodeRabbit PR #91: derived default sort (date desc; seeds desc when every
   // result is undated - spec §4) unless an explicit chip choice exists.
@@ -341,6 +368,12 @@ export function TorrServerScreen({
     sortChoice?.key ??
     (searchOutcome !== null ? defaultSortKey(searchOutcome.results) : 'date');
   const effectiveSortDir: SortDir = sortChoice?.dir ?? 'desc';
+  // FIX-9: sorted results computed once; the cap slice (visibleResults)
+  // applies at render time, keeping sort chips and row rendering intact.
+  const sortedResults =
+    searchOutcome === null
+      ? []
+      : sortResults(searchOutcome.results, effectiveSortKey, effectiveSortDir);
 
   // Registry client: the injected Wiring instance when the composition root
   // passes one (same pattern as discovery/auth/bindings); the client is
@@ -675,9 +708,11 @@ export function TorrServerScreen({
           setDownloadFeedback({ id: pending.resultId, status: 'added' });
         } else if (outcome.status === 'auth_failed') {
           // Credentials still rejected: reopen the credentials modal.
-          onRequireAuth(
+          // FIX-13: rows read via the ref (lazy) — a list reload during the
+          // resume must not cancel this run.
+          onRequireAuthRef.current(
             pending.sourceId,
-            rows.find((row) => row.sourceId === pending.sourceId)?.title ??
+            rowsRef.current.find((row) => row.sourceId === pending.sourceId)?.title ??
               pending.sourceId,
           );
         } else {
@@ -696,14 +731,10 @@ export function TorrServerScreen({
     return () => {
       cancelled = true;
     };
-  }, [
-    discovery,
-    localEngine,
-    ensureStorage,
-    ensureSecrets,
-    onRequireAuth,
-    rows,
-  ]);
+    // FIX-13: deps stay wiring-only — rows/onRequireAuth are read via refs
+    // (see rowsRef above), so a rows reload or an App re-render cannot
+    // cancel an in-flight resume; only unmount / wiring change invalidates.
+  }, [discovery, localEngine, ensureStorage, ensureSecrets]);
 
   // Task 14: bind the ACTIVE source to the current SSID («Привязать к
   // текущей сети»); hidden without an SSID or an active row (ADR-018: the
@@ -776,7 +807,8 @@ export function TorrServerScreen({
   // writes tlsFingerprint and retries through the trusted transport); other
   // rows go Home.
   function onSelect(row: TorrServerRow) {
-    if (discovery === undefined) return;
+    if (discovery === undefined || selectBusy) return;
+    setSelectBusy(true);
     void (async () => {
       try {
         // CodeRabbit PR #85: advance the user-selection generation BEFORE the
@@ -800,7 +832,7 @@ export function TorrServerScreen({
       } else {
         onConnected(row.sourceId);
       }
-    })();
+    })().finally(() => setSelectBusy(false));
   }
 
   // Task 13: probe the peer certificate and show it for confirmation. A null
@@ -920,7 +952,7 @@ export function TorrServerScreen({
   // URL and rejects unknown ids) -> list reload; a rejected edit keeps the
   // form open with the error text (same pattern as manual add).
   function onSaveEdit() {
-    if (discovery === undefined || editing === null) return;
+    if (discovery === undefined || editing === null || saveEditBusyRef.current) return;
     const target = editing;
     const instanceName = target.instanceName.trim();
     const baseUrl = target.baseUrl.trim();
@@ -930,6 +962,7 @@ export function TorrServerScreen({
       setEditMissing(true);
       return;
     }
+    saveEditBusyRef.current = true;
     void (async () => {
       try {
         await discovery.renameSource(target.sourceId, { instanceName, baseUrl });
@@ -939,6 +972,8 @@ export function TorrServerScreen({
         await loadAll();
       } catch {
         setEditError(true);
+      } finally {
+        saveEditBusyRef.current = false;
       }
     })();
   }
@@ -981,6 +1016,8 @@ export function TorrServerScreen({
           return;
         }
         setSearchOutcome(await searchParsers({ query, parsers }));
+        // FIX-9: a new result set restarts the rendered-row cap.
+        setResultsShown(RESULT_RENDER_CAP);
       } catch {
         // Defensive net: both callees are contractually fail-safe (never
         // throw); a broken contract reads as the same registry error and
@@ -1100,9 +1137,10 @@ export function TorrServerScreen({
   }
 
   function onAddManual() {
-    if (discovery === undefined) return;
+    if (discovery === undefined || addBusyRef.current) return;
     const baseUrl = manualUrl.trim();
     if (baseUrl === '') return;
+    addBusyRef.current = true;
     void (async () => {
       try {
         await discovery.addManual({ baseUrl });
@@ -1112,6 +1150,8 @@ export function TorrServerScreen({
       } catch {
         // store.addManual rejects invalid URLs (parseBaseUrl).
         setManualError(true);
+      } finally {
+        addBusyRef.current = false;
       }
     })();
   }
@@ -1125,7 +1165,13 @@ export function TorrServerScreen({
       style={styles.container}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+      {/* Mobile UI audit FIX-10: taps on controls behind the soft keyboard
+          reach their handlers instead of only dismissing the keyboard. */}
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+      >
       <Text style={styles.title}>TorrServer</Text>
 
       {loading ? <Text style={styles.hint}>{t('torrserver.loading')}</Text> : null}
@@ -1430,6 +1476,10 @@ export function TorrServerScreen({
                       styles.sortChip,
                       key === effectiveSortKey ? styles.sortChipActive : null,
                     ]}
+                    // Mobile UI audit FIX-7: active sort chip exposed to
+                    // screen readers (e3c0652 pattern: role + selected).
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: key === effectiveSortKey }}
                   >
                     <Text
                       style={[
@@ -1442,7 +1492,7 @@ export function TorrServerScreen({
                   </Pressable>
                 ))}
               </View>
-              {sortResults(searchOutcome.results, effectiveSortKey, effectiveSortDir).map((result) => (
+              {visibleResults(sortedResults, resultsShown).map((result) => (
                 <View key={result.id} style={styles.resultRow}>
                   <Text style={styles.resultTitle} numberOfLines={2}>
                     {result.title}
@@ -1484,6 +1534,16 @@ export function TorrServerScreen({
                   ) : null}
                 </View>
               ))}
+              {/* Mobile UI audit FIX-9: cap control (WatchSheet pattern) —
+                  hidden while a handoff is in flight (downloadBusyId). */}
+              {downloadBusyId === null && sortedResults.length > resultsShown ? (
+                <OmpButton
+                  label={`Показать ещё (${String(sortedResults.length - resultsShown)})`}
+                  padHorizontal={16}
+                  radiusOverride={radius.pill}
+                  onPress={() => setResultsShown((shown) => shown + RESULT_RENDER_CAP)}
+                />
+              ) : null}
             </>
           )}
         </View>
@@ -1622,7 +1682,14 @@ export function TorrServerScreen({
 
       <Text style={styles.label}>Аккаунт</Text>
       <Text style={styles.accountText}>Telegram: не привязан</Text>
-      <OmpButton label="Привязать Telegram" radiusOverride={radius.sm} />
+      {/* Mobile UI audit FIX-8: placeholder until the Telegram account
+          binding feature lands — disabled + dimmed so the control reads as
+          inert. OmpButton has no disabled prop, so this Pressable mirrors
+          the primary button geometry (the old radiusOverride was radius.sm),
+          same pattern as downloadButton above. */}
+      <Pressable disabled style={styles.telegramPlaceholderButton}>
+        <Text style={styles.telegramPlaceholderText}>Привязать Telegram</Text>
+      </Pressable>
       <OmpButton label="Сохранить" onPress={() => onConnected('demo')} />
       </ScrollView>
 
@@ -1891,6 +1958,23 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: fontSize.lg,
     fontWeight: fontWeight.regular,
+  },
+  // Mobile UI audit FIX-8: placeholder «Привязать Telegram» — primary-button
+  // geometry (radius.sm per the old radiusOverride) dimmed to 0.45 so the
+  // inert control reads as disabled until the feature lands.
+  telegramPlaceholderButton: {
+    height: 44,
+    backgroundColor: colors.accent,
+    borderRadius: radius.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+    opacity: 0.45,
+  },
+  telegramPlaceholderText: {
+    color: colors.onAccent,
+    fontSize: fontSize.xl,
+    fontWeight: fontWeight.semibold,
   },
   // Update modal — same overlay/card pattern as AuthModal (owner 2026-12-25).
   overlay: {

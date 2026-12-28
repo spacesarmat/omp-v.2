@@ -48,6 +48,7 @@ import {
   emptySearchMessage,
   handoffOutcomeMessage,
   noParsersSearchMessage,
+  HANDOFF_ADDED_MESSAGE,
   RESULT_RENDER_CAP,
 } from '../services/detailWatch';
 import {
@@ -254,6 +255,12 @@ export function CatalogDetailScreen(props: {
     // pending TLS wait returns to the starting value, which the old value
     // comparison read as "unchanged" and dispatched anyway.
     const controller = new AbortController();
+    // Mobile UI audit FIX-4: abort the PREVIOUS in-flight attempt's controller
+    // before assigning this attempt's — a two-finger double-«Скачать» could
+    // start a second attempt before the first setWatch landed (the handingoff
+    // guard reads state); without this the loser's addMagnetToSource keeps
+    // running to its final dispatch.
+    handoffControllerRef.current?.abort();
     handoffControllerRef.current = controller;
     const startedGeneration = deps.selection.generation;
     const cancellation: HandoffCancellation = {
@@ -454,7 +461,7 @@ export function CatalogDetailScreen(props: {
               {handoffMessage !== '' ? (
                 <Text
                   style={
-                    handoffMessage === 'Добавлено в TorrServer'
+                    handoffMessage === HANDOFF_ADDED_MESSAGE
                       ? styles.watchOk
                       : styles.watchError
                   }
@@ -520,10 +527,12 @@ const styles = StyleSheet.create({
   headerTitle: { flex: 1, color: colors.text, fontSize: fontSize.xxl, fontWeight: fontWeight.semibold },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
   scroll: { flex: 1 },
-  // Plan 2026-12-28 (device smoke): the HomeScreen bottom bar renders ABOVE
-  // this overlay and covers the bottom ~203 px; without the padding the
-  // «Смотреть» action lands in the overlap zone where taps are ambiguous
-  // (tab buttons consume them). 260 keeps the last content above the bar.
+  // Plan 2026-12-28 (device smoke): the HomeScreen bottom bar is 64 px tall
+  // at the screen bottom and renders ABOVE this overlay; without the padding
+  // the «Смотреть» action lands in the bar/gesture overlap zone where taps
+  // are ambiguous (tab buttons consume them). 260 px is the device-smoke
+  // verified clearance over the 64 px bar plus the Android gesture area —
+  // keep the value; do not shrink it.
   scrollContent: { paddingBottom: 260 },
   backdrop: { width: '100%', height: 200 },
   // Gradient-to-content dimming without LinearGradient: a plain overlay View

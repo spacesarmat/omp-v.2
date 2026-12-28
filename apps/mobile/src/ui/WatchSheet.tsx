@@ -21,7 +21,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton } from './components';
 import type { TorrentResult } from '../services/parsersSearch';
-import { visibleResults } from '../services/detailWatch';
+import { HANDOFF_ADDED_MESSAGE, visibleResults } from '../services/detailWatch';
 
 interface WatchSheetProps {
   /** Combined parser results (already sorted by the parent). */
@@ -56,8 +56,15 @@ export function WatchSheet({
   return (
     <View style={styles.overlay}>
       {/* Outside tap closes the sheet; the panel lives inside the box-none
-          panelZone, so taps there still reach the scrim underneath. */}
-      <Pressable style={styles.scrim} onPress={onClose} />
+          panelZone, so taps there still reach the scrim underneath.
+          Mobile UI audit FIX-7: the scrim is a full-screen tap target — name
+          it for screen readers (same pattern as the «×» button). */}
+      <Pressable
+        style={styles.scrim}
+        onPress={onClose}
+        accessibilityRole="button"
+        accessibilityLabel="Закрыть"
+      />
       <View style={styles.panelZone}>
         <View style={styles.panel}>
           <View style={styles.grab} />
@@ -112,7 +119,7 @@ export function WatchSheet({
             {message !== null && message !== '' ? (
               <Text
                 style={
-                  message === 'Добавлено в TorrServer' ? styles.messageOk : styles.message
+                  message === HANDOFF_ADDED_MESSAGE ? styles.messageOk : styles.message
                 }
               >
                 {message}
@@ -154,12 +161,16 @@ const styles = StyleSheet.create({
     bottom: 0,
   },
   // Greptile PR #93 round 3 (panel overflow): the zone spans the full width
-  // from the overlay top down to the 260 px bottom-bar offset — exactly the
-  // space available to the panel. On screens shorter than ~578 dp the old
-  // bottom:260 + height:'55%' (of the FULL screen) pushed the panel top to
-  // 0.45H - 260 < 0, i.e. ABOVE the overlay — the heading and «×» left the
-  // tappable area. Inside the zone the panel's 55% is measured against the
-  // available space (H - 260), so its top is clamped to >= 0 everywhere.
+  // from the overlay top down to the 260 px bottom offset — exactly the
+  // space available to the panel. Mobile UI audit FIX-11: 260 is NOT the bar
+  // height — the HomeScreen bar is 64 px; 260 is the device-smoke verified
+  // clearance over the 64 px bar plus the Android gesture area (same
+  // rationale as CatalogDetailScreen scrollContent). On screens shorter than
+  // ~578 dp the old bottom:260 + height:'55%' (of the FULL screen) pushed the
+  // panel top to 0.45H - 260 < 0, i.e. ABOVE the overlay — the heading and
+  // «×» left the tappable area. Inside the zone the panel's 55% is measured
+  // against the available space (H - 260), so its top is clamped to >= 0
+  // everywhere.
   // pointerEvents 'box-none': the zone itself never intercepts touches, so
   // taps outside the panel still reach the scrim Pressable underneath
   // (outside-tap dismissal intact); the panel child keeps its own touches.

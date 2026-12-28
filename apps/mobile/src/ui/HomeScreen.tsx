@@ -155,6 +155,10 @@ export function HomeScreen({ onOpenTorrServer, detailDeps }: Props) {
               key={label}
               style={styles.bottomItem}
               onPress={() => setActiveTab(label)}
+              // Mobile UI audit FIX-7: tab selection exposed to screen
+              // readers (e3c0652 pattern: role button + selected state).
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
             >
               {/* Owner 2026-12-25 (rev): active tab changes ICON COLOR only,
                   never swaps the icon; «Моё» keeps the logo as its own icon. */}
@@ -469,12 +473,13 @@ const styles = StyleSheet.create({
   },
   bottomLabel: {
     color: colors.muted,
-    fontSize: fontSize.xs * 1.15,
+    // Mobile UI audit FIX-14: named token (fontSize.xs * 1.15 inline before).
+    fontSize: fontSize.tabLabel,
     fontWeight: fontWeight.regular,
   },
   bottomLabelActive: {
     color: colors.accent,
-    fontSize: fontSize.xs * 1.15,
+    fontSize: fontSize.tabLabel,
     fontWeight: fontWeight.semibold,
   },
 });

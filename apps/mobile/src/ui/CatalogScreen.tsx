@@ -17,6 +17,7 @@ import {
   Dimensions,
   FlatList,
   Image,
+  KeyboardAvoidingView,
   Linking,
   Pressable,
   ScrollView,
@@ -85,7 +86,10 @@ const DECADES: number[] = [2020, 2010, 2000, 1990, 1980, 1970];
 
 const GRID_PADDING = 16;
 const GRID_GAP = 8;
-const WINDOW_WIDTH = Dimensions.get('window').width;
+// Mobile UI audit FIX-15: the window width is read per render inside the
+// component below — a module-load Dimensions constant goes stale on window
+// resize. No subscription added (phone grids never resize; the read simply
+// follows any orientation/size change).
 
 // Redesign Task 3 (brief 2026-12-28): trending layout = hero + rows of
 // ROW_SIZE chips (buildRows, Task 1). Row tiles are the spec's 52×76
@@ -175,10 +179,12 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
   const genreReqRef = useRef(0);
 
   // Layout metrics per grid mode (owner grid task 2026-12-25).
+  // FIX-15: width read at render time (see the note above GRID_PADDING).
+  const windowWidth = Dimensions.get('window').width;
   const columns = gridMode === 'cols2' ? 2 : gridMode === 'cols3' ? 3 : 1;
   const cardWidth =
     gridMode === 'cols2' || gridMode === 'cols3'
-      ? (WINDOW_WIDTH - GRID_PADDING * 2 - GRID_GAP * (columns - 1)) / columns
+      ? (windowWidth - GRID_PADDING * 2 - GRID_GAP * (columns - 1)) / columns
       : 0;
   const posterHeight = cardWidth === 0 ? 0 : Math.round(cardWidth * 1.5);
   const showImages = gridMode === 'cols2' || gridMode === 'cols3' || gridMode === 'detailed';
@@ -301,6 +307,14 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       appendPeople(res.cards);
       setPeoplePage(pageToLoad);
       setPeopleHasMore(res.hasMore);
+      // Mobile UI audit FIX-1: a successful first page clears the people
+      // error flag — the render order puts the peopleError branch BEFORE the
+      // data branches, so a stale «Не удалось загрузить людей» overlay would
+      // otherwise render over successfully loaded people rows (e.g. after a
+      // retry that succeeded).
+      if (pageToLoad === 1) {
+        setPeopleError(false);
+      }
       return true;
     } catch (error) {
       void error;
@@ -318,8 +332,17 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     }
   }
 
+  // Mobile UI audit FIX-12: synchronous re-entry guard for loadMore — the
+  // loadingMore STATE alone can miss a same-flush re-entry (two onEndReached
+  // calls landing before the state update renders); the ref is set before the
+  // first await and cleared in finally.
+  const loadInFlightRef = useRef(false);
+
   async function loadMore() {
     if (loadingMore) {
+      return;
+    }
+    if (loadInFlightRef.current) {
       return;
     }
     // Generation guard (Greptile PR #79): capture the feed generation this
@@ -331,11 +354,13 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       if (!peopleHasMore) {
         return;
       }
+      loadInFlightRef.current = true;
       setLoadingMore(true);
       setMoreError(false);
       try {
         await loadPeople(peoplePage + 1);
       } finally {
+        loadInFlightRef.current = false;
         setLoadingMore(false);
       }
       return;
@@ -344,6 +369,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     if (client === null || !hasMore) {
       return;
     }
+    loadInFlightRef.current = true;
     setLoadingMore(true);
     setMoreError(false);
     try {
@@ -372,6 +398,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       }
       setMoreError(true);
     } finally {
+      loadInFlightRef.current = false;
       setLoadingMore(false);
     }
   }
@@ -638,7 +665,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
   const skeleton = (
     <View style={styles.skeletonWrap}>
       {Array.from({ length: 6 }).map((_, i) => (
-        <View key={i} style={{ width: cardWidth === 0 ? WINDOW_WIDTH - 32 : cardWidth }}>
+        <View key={i} style={{ width: cardWidth === 0 ? windowWidth - 32 : cardWidth }}>
           <View
             style={{
               height: posterHeight === 0 ? 165 : posterHeight,
@@ -700,7 +727,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     let content: ReactElement;
     if (gridMode === 'detailed') {
       content = (
-        <View style={styles.rowItem}>
+        <View style={[styles.rowItem, { width: windowWidth - 32 }]}>
           {showImages ? posterBlock(photo, thumbWidth, thumbHeight, radius.md) : null}
           <View style={styles.rowInfo}>
             <Text style={styles.rowTitle} numberOfLines={2}>
@@ -712,7 +739,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       );
     } else if (gridMode === 'simple') {
       content = (
-        <View style={styles.simpleRow}>
+        <View style={[styles.simpleRow, { width: windowWidth - 32 }]}>
           <Text style={styles.rowTitle} numberOfLines={1}>
             {title}
           </Text>
@@ -771,13 +798,20 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
           cast back to Mode is safe. */}
       <ModeSegments modes={MODES} active={mode} onPress={(id) => onModePress(id as Mode)} />
       <View style={styles.filterRow}>
-        <Pressable style={styles.filterChip} onPress={undefined}>
+        {/* Mobile UI audit FIX-8: placeholder until the search variant lands
+            (owner 2026-12-25: no-op) — disabled + dimmed so the control reads
+            as inert instead of dead. */}
+        <Pressable style={[styles.filterChip, styles.filterChipDisabled]} disabled>
           <Text style={styles.filterText}>Поиск</Text>
         </Pressable>
         {/* Sort/genres are discover-only; the trending feed has neither. */}
         {mode === 'films' || mode === 'series' ? (
           <>
-            <Pressable style={styles.filterChip} onPress={onSortPress}>
+            <Pressable
+              style={styles.filterChip}
+              onPress={onSortPress}
+              accessibilityRole="button"
+            >
               <Text style={styles.filterText}>Сорт: {SORT_LABELS[sortId]}</Text>
             </Pressable>
             <Pressable
@@ -788,6 +822,10 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                   : null,
               ]}
               onPress={onFilterToggle}
+              accessibilityRole="button"
+              accessibilityState={{
+                selected: filterOpen || selectedGenre !== null || decade !== null,
+              }}
             >
               <Text
                 style={[
@@ -806,7 +844,11 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
             hero + snap rows with fixed tile sizes — it ignores gridMode, so
             the «Сетка» chip would be a visible no-op in the default mode. */}
         {mode !== 'trending' ? (
-          <Pressable style={styles.filterChip} onPress={onGridPress}>
+          <Pressable
+            style={styles.filterChip}
+            onPress={onGridPress}
+            accessibilityRole="button"
+          >
             <Text style={styles.filterText}>Сетка: {GRID_LABELS[gridMode]}</Text>
           </Pressable>
         ) : null}
@@ -822,6 +864,8 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
             <Pressable
               style={[styles.genreChip, selectedGenre === null ? styles.filterChipActive : null]}
               onPress={() => onGenrePress(null)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: selectedGenre === null }}
             >
               <Text
                 style={[styles.filterText, selectedGenre === null ? styles.filterTextActive : null]}
@@ -834,6 +878,8 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                 key={g.id}
                 style={[styles.genreChip, selectedGenre === g.id ? styles.filterChipActive : null]}
                 onPress={() => onGenrePress(g.id)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: selectedGenre === g.id }}
               >
                 <Text style={[styles.filterText, selectedGenre === g.id ? styles.filterTextActive : null]}>
                   {g.name}
@@ -850,6 +896,8 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
             <Pressable
               style={[styles.genreChip, decade === null ? styles.filterChipActive : null]}
               onPress={() => onDecadePress(null)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: decade === null }}
             >
               <Text
                 style={[styles.filterText, decade === null ? styles.filterTextActive : null]}
@@ -862,6 +910,8 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                 key={d}
                 style={[styles.genreChip, decade === d ? styles.filterChipActive : null]}
                 onPress={() => onDecadePress(d)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: decade === d }}
               >
                 <Text style={[styles.filterText, decade === d ? styles.filterTextActive : null]}>
                   {d}-е
@@ -873,32 +923,41 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       ) : null}
 
       {phase.name === 'noKey' ? (
-        <View style={styles.noKeyBlock}>
-          <Text style={styles.noKeyTitle}>Нет ключа TMDB</Text>
-          <Text style={styles.noKeyHint}>
-            Бесплатный ключ: themoviedb.org → Settings → API
-          </Text>
-          <OmpButton
-            label="Зарегистрироваться и получить ключ"
-            padHorizontal={8}
-            onPress={() => {
-              Linking.openURL(TMDB_SIGNUP_URL).catch(() => undefined);
-            }}
-          />
-          <OmpInput
-            placeholder="API key"
-            value={keyDraft}
-            onChangeText={(text) => {
-              setKeyDraft(text);
-              if (formError !== '') {
-                setFormError('');
-              }
-            }}
-          />
-          <OmpButton label="Сохранить" onPress={() => void onSaveKey()} />
-          {formError !== '' ? <Text style={styles.formError}>{formError}</Text> : null}
-          <Text style={styles.attribution}>{TMDB_ATTRIBUTION}</Text>
-        </View>
+        // Mobile UI audit FIX-10: scrollable + keyboard-avoiding wrapper so
+        // «Сохранить» stays reachable when the soft keyboard is open on
+        // Android edge-to-edge (padding behavior); content itself unchanged.
+        <KeyboardAvoidingView behavior="padding" style={styles.keyboardWrap}>
+          <ScrollView
+            contentContainerStyle={styles.noKeyBlock}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
+            <Text style={styles.noKeyTitle}>Нет ключа TMDB</Text>
+            <Text style={styles.noKeyHint}>
+              Бесплатный ключ: themoviedb.org → Settings → API
+            </Text>
+            <OmpButton
+              label="Зарегистрироваться и получить ключ"
+              padHorizontal={8}
+              onPress={() => {
+                Linking.openURL(TMDB_SIGNUP_URL).catch(() => undefined);
+              }}
+            />
+            <OmpInput
+              placeholder="API key"
+              value={keyDraft}
+              onChangeText={(text) => {
+                setKeyDraft(text);
+                if (formError !== '') {
+                  setFormError('');
+                }
+              }}
+            />
+            <OmpButton label="Сохранить" onPress={() => void onSaveKey()} />
+            {formError !== '' ? <Text style={styles.formError}>{formError}</Text> : null}
+            <Text style={styles.attribution}>{TMDB_ATTRIBUTION}</Text>
+          </ScrollView>
+        </KeyboardAvoidingView>
       ) : phase.name === 'error' ? (
         <View style={styles.centerBlock}>
           <Text style={styles.noKeyHint}>Не удалось загрузить каталог</Text>
@@ -1050,6 +1109,10 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: colors.surface,
   },
+  // Mobile UI audit FIX-8: dimmed look for the inert placeholder chip.
+  filterChipDisabled: {
+    opacity: 0.45,
+  },
   filterChipActive: {
     backgroundColor: colors.accent,
   },
@@ -1079,6 +1142,11 @@ const styles = StyleSheet.create({
   noKeyBlock: {
     marginHorizontal: 16,
     gap: 12,
+  },
+  // Mobile UI audit FIX-10: flex wrapper so the scrollable key form fills the
+  // screen inside the keyboard-avoiding view.
+  keyboardWrap: {
+    flex: 1,
   },
   noKeyTitle: {
     color: colors.text,
@@ -1140,7 +1208,8 @@ const styles = StyleSheet.create({
   rowItem: {
     flexDirection: 'row',
     gap: 10,
-    width: WINDOW_WIDTH - 32,
+    // FIX-15: width applied inline per render (windowWidth - 32), was a
+    // module-load WINDOW_WIDTH constant.
   },
   rowInfo: {
     flex: 1,
@@ -1161,7 +1230,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    width: WINDOW_WIDTH - 32,
+    // FIX-15: width applied inline per render (windowWidth - 32), was a
+    // module-load WINDOW_WIDTH constant.
     paddingVertical: 8,
     borderBottomWidth: 1,
     borderBottomColor: colors.surface,
