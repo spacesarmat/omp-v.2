@@ -12,10 +12,13 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { Logo } from './Logo';
 import { CatalogScreen } from './CatalogScreen';
+import type { DetailDeps } from './CatalogDetailScreen';
 
 interface Props {
   /** Task 16 (spec §6): opens the TorrServer screen from the settings tab. */
   onOpenTorrServer: () => void;
+  /** Plan 2026-12-28: watch-flow dependencies for the catalog detail window. */
+  detailDeps: DetailDeps;
 }
 
 interface Poster {
@@ -94,7 +97,7 @@ function TabIcon({ tab, active }: { tab: string; active?: boolean }) {
   );
 }
 
-export function HomeScreen({ onOpenTorrServer }: Props) {
+export function HomeScreen({ onOpenTorrServer, detailDeps }: Props) {
   const [activeTab, setActiveTab] = useState(ACTIVE_TAB);
   return (
     <View style={styles.container}>
@@ -115,7 +118,7 @@ export function HomeScreen({ onOpenTorrServer }: Props) {
       </View>
 
       {activeTab === 'Каталог' ? (
-        <CatalogScreen />
+        <CatalogScreen detailDeps={detailDeps} />
       ) : activeTab === 'Настройки' ? (
         // Task 16 (spec §6): «Экран всегда доступен из HomeScreen» - the
         // TorrServer entry lives in the settings tab (builder's pick).

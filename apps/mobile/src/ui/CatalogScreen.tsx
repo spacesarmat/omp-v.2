@@ -12,7 +12,7 @@
  * a key exists and data loads; error offers retry; empty when the feed
  * returns nothing.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactElement } from 'react';
 import {
   Dimensions,
   FlatList,
@@ -40,6 +40,7 @@ import {
 import type { GenreOption, SortId } from '../data/tmdb-discover';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
+import { CatalogDetailScreen, type DetailDeps } from './CatalogDetailScreen';
 
 type Phase =
   | { name: 'boot' }
@@ -95,8 +96,16 @@ function kindForMode(mode: Mode): MediaKind | null {
   return null;
 }
 
-export function CatalogScreen() {
+interface CatalogProps {
+  /** Plan 2026-12-28: watch-flow dependencies for the detail window,
+   * threaded from the App composition root. */
+  detailDeps: DetailDeps;
+}
+
+export function CatalogScreen({ detailDeps }: CatalogProps) {
   const [phase, setPhase] = useState<Phase>({ name: 'boot' });
+  // Plan 2026-12-28: the open material detail window (null = closed).
+  const [detailChip, setDetailChip] = useState<Chip | null>(null);
   const [mode, setMode] = useState<Mode>('trending');
   const [gridMode, setGridMode] = useState<GridMode>('cols3');
   const [sortId, setSortId] = useState<SortId>('popularity');
@@ -657,8 +666,9 @@ export function CatalogScreen() {
           ? item.chip.year
           : item.chip.year + ' • ' + item.chip.rating
         : '';
+    let content: ReactElement;
     if (gridMode === 'detailed') {
-      return (
+      content = (
         <View style={styles.rowItem}>
           {showImages ? posterBlock(photo, thumbWidth, thumbHeight, radius.md) : null}
           <View style={styles.rowInfo}>
@@ -669,9 +679,8 @@ export function CatalogScreen() {
           </View>
         </View>
       );
-    }
-    if (gridMode === 'simple') {
-      return (
+    } else if (gridMode === 'simple') {
+      content = (
         <View style={styles.simpleRow}>
           <Text style={styles.rowTitle} numberOfLines={1}>
             {title}
@@ -679,16 +688,27 @@ export function CatalogScreen() {
           {meta !== '' ? <Text style={styles.rowMeta}>{meta}</Text> : null}
         </View>
       );
+    } else {
+      content = (
+        <View style={[styles.card, { width: cardWidth }]}>
+          {showImages ? posterBlock(photo, cardWidth, posterHeight, radius.md) : null}
+          <Text style={styles.cardTitle} numberOfLines={1}>
+            {title}
+          </Text>
+          {meta !== '' ? <Text style={styles.cardMeta}>{meta}</Text> : null}
+        </View>
+      );
     }
-    return (
-      <View style={[styles.card, { width: cardWidth }]}>
-        {showImages ? posterBlock(photo, cardWidth, posterHeight, radius.md) : null}
-        <Text style={styles.cardTitle} numberOfLines={1}>
-          {title}
-        </Text>
-        {meta !== '' ? <Text style={styles.cardMeta}>{meta}</Text> : null}
-      </View>
-    );
+    if (item.kind === 'chip') {
+      // Plan 2026-12-28: tapping a card opens the material detail window
+      // (people cards stay inert until the person card lands).
+      return (
+        <Pressable onPress={() => setDetailChip(item.chip)}>
+          {content}
+        </Pressable>
+      );
+    }
+    return content;
   }
 
   return (
@@ -884,6 +904,18 @@ export function CatalogScreen() {
           renderItem={({ item }) => renderItem(item)}
         />
       )}
+
+      {/* Plan 2026-12-28: the detail window covers the catalog while open. */}
+      {detailChip !== null && clientRef.current !== null ? (
+        <View style={styles.detailOverlay}>
+          <CatalogDetailScreen
+            chip={detailChip}
+            client={clientRef.current}
+            deps={detailDeps}
+            onClose={() => setDetailChip(null)}
+          />
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -1050,5 +1082,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     marginVertical: 8,
+  },
+  detailOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: colors.bg,
   },
 });

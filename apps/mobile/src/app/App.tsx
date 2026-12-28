@@ -462,6 +462,12 @@ export function App() {
       ) : (
         <HomeScreen
           onOpenTorrServer={() => navigate('torr')}
+          detailDeps={{
+            billing: wiring?.billing ?? null,
+            ensureStorage,
+            ensureSecrets,
+            discovery: wiring?.discovery ?? null,
+          }}
         />
       )}
 
