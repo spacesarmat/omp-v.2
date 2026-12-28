@@ -467,6 +467,9 @@ export function App() {
             ensureStorage,
             ensureSecrets,
             discovery: wiring?.discovery ?? null,
+            // Greptile PR #92 P1: the detail handoff must respect the same
+            // engine/HTTP selection the TorrServer screen tracks.
+            localEngine,
           }}
         />
       )}

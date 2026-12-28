@@ -3,8 +3,9 @@
  * «материал» window opened by tapping a catalog card: TMDB-style description
  * (backdrop, titles, year/date, rating, genres, overview, runtime/seasons,
  * top-10 cast) plus the «Смотреть» action: parsersSearch fan-out over the
- * billing registry -> inline torrent list -> magnet handoff into the active
- * TorrServer source (torrentHandoff.addMagnetToSource).
+ * billing registry -> inline torrent list -> magnet handoff into the SELECTED
+ * TorrServer source (torrentHandoff.addMagnetToSource; the local-engine
+ * selection wins over the saved HTTP source, Greptile PR #92 P1).
  *
  * Full-screen overlay rendered by CatalogScreen; closed by the header button
  * and the Android hardware back button (BackHandler, registered while mounted).
@@ -34,12 +35,29 @@ import type { StorageLike } from '../services/backendAuth';
 import type { MobileDiscovery } from '../services/torrserverDiscovery';
 import {
   defaultSortKey,
+  isValidParserBaseUrl,
   searchParsers,
   sortResults,
   type TorrentResult,
 } from '../services/parsersSearch';
 import { addMagnetToSource } from '../services/torrentHandoff';
-import { emptySearchMessage, handoffOutcomeMessage } from '../services/detailWatch';
+import {
+  emptySearchMessage,
+  handoffOutcomeMessage,
+  noParsersSearchMessage,
+  RESULT_RENDER_CAP,
+  visibleResults,
+} from '../services/detailWatch';
+
+/** Minimal local-engine selection seam — the shape of app/engine.ts
+ * LocalEngineControl.isActive(). Greptile PR #92 P1: the handoff must respect
+ * the SAME current selection TorrServerScreen tracks (CodeRabbit/Greptile PR
+ * #91 selectedTargetRef): the engine being selected wins over the saved HTTP
+ * source (fail-closed, same rule as the TorrServerScreen seed effect), so a
+ * magnet never reaches a stale server after the engine was chosen. */
+export interface LocalEngineSelection {
+  isActive(): boolean;
+}
 
 /** Watch-flow dependencies threaded from the App composition root (billing
  * client + the memoized storage/secrets seams + discovery); null entries mean
@@ -49,6 +67,9 @@ export interface DetailDeps {
   ensureStorage: () => Promise<StorageLike>;
   ensureSecrets: () => Promise<SecretStore>;
   discovery: MobileDiscovery | null;
+  /** Greptile PR #92 P1: the local-engine selection state shared with the
+   * TorrServer screen's handoff target (LocalEngineControl, app/engine.ts). */
+  localEngine: LocalEngineSelection;
 }
 
 type DetailPhase =
@@ -73,6 +94,10 @@ export function CatalogDetailScreen(props: {
   const [watch, setWatch] = useState<WatchPhase>({ name: 'idle' });
   const [watchError, setWatchError] = useState('');
   const [handoffMessage, setHandoffMessage] = useState('');
+  // Greptile PR #92 P2: rendered-row cap for the combined results list (up to
+  // 200 rows per parser); «показать ещё» raises it in RESULT_RENDER_CAP
+  // steps. Reset on every new result set (onSearch).
+  const [resultsShown, setResultsShown] = useState(RESULT_RENDER_CAP);
   // Image URLs that failed to load fall back to the empty-image placeholder
   // (CatalogScreen posterBlock pattern).
   const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(new Set());
@@ -133,12 +158,26 @@ export function CatalogDetailScreen(props: {
       setWatchError('Реестр парсеров недоступен');
       return;
     }
+    // Greptile PR #92 P2: a registry with no runnable parser (empty list, or
+    // every parser disabled/invalid) never starts the search — show the setup
+    // message instead of «ничего не найдено». Same availability rule as
+    // searchParsers (enabled + valid base URL; shared isValidParserBaseUrl,
+    // one definition).
+    const runnable = parsers.filter(
+      (parser) => parser.enabled === true && isValidParserBaseUrl(parser.publicBaseUrl),
+    );
+    if (runnable.length === 0) {
+      setWatch({ name: 'idle' });
+      setWatchError(noParsersSearchMessage());
+      return;
+    }
     const outcome = await searchParsers({ query: phase.detail.searchQuery, parsers });
     if (outcome.results.length === 0) {
       setWatch({ name: 'idle' });
       setWatchError(emptySearchMessage(outcome.failedParsers.length));
       return;
     }
+    setResultsShown(RESULT_RENDER_CAP);
     setWatch({
       name: 'results',
       results: sortResults(outcome.results, defaultSortKey(outcome.results), 'desc'),
@@ -151,6 +190,15 @@ export function CatalogDetailScreen(props: {
     setWatch({ name: 'handingoff', results });
     setHandoffMessage('');
     try {
+      // Greptile PR #92 P1: respect the SAME current selection the TorrServer
+      // screen tracks (CodeRabbit/Greptile PR #91 selectedTargetRef) — the
+      // local engine being selected wins over the saved HTTP source
+      // (fail-closed, same rule as the TorrServerScreen seed effect): the
+      // magnet must never reach a stale server after the engine was chosen.
+      if (deps.localEngine.isActive()) {
+        setHandoffMessage(handoffOutcomeMessage({ status: 'no_source' }));
+        return;
+      }
       if (deps.discovery === null) {
         setHandoffMessage('Нет активного TorrServer-источника');
         return;
@@ -295,7 +343,10 @@ export function CatalogDetailScreen(props: {
               ) : null}
               {watch.name === 'results' || watch.name === 'handingoff' ? (
                 <View style={styles.resultsWrap}>
-                  {watch.results.map((result) => {
+                  {/* Greptile PR #92 P2: cap the mounted rows (the combined
+                      list can reach 200 per parser); «показать ещё» raises the
+                      cap — off-screen rows stay unmounted. */}
+                  {visibleResults(watch.results, resultsShown).map((result) => {
                     const disabled = result.magnet === null || watch.name === 'handingoff';
                     return (
                       <Pressable
@@ -323,6 +374,13 @@ export function CatalogDetailScreen(props: {
                       </Pressable>
                     );
                   })}
+                  {watch.name === 'results' && watch.results.length > resultsShown ? (
+                    <OmpButton
+                      label={`Показать ещё (${String(watch.results.length - resultsShown)})`}
+                      padHorizontal={16}
+                      onPress={() => setResultsShown((shown) => shown + RESULT_RENDER_CAP)}
+                    />
+                  ) : null}
                 </View>
               ) : null}
               {watch.name === 'handingoff' ? (
