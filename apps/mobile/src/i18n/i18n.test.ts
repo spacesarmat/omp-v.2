@@ -114,6 +114,7 @@ describe('catalogs', () => {
       'torrserver.search.pending',
       'torrserver.search.added',
       'torrserver.search.error',
+      'torrserver.search.registryError',
     ];
     for (const locale of ['ru', 'en'] as const) {
       for (const key of required) {

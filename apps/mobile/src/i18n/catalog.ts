@@ -137,6 +137,10 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.search.pending': 'Ищем…',
     'torrserver.search.added': 'Раздача отправлена в TorrServer',
     'torrserver.search.error': 'Не удалось отправить раздачу',
+    // Greptile/CodeRabbit PR #91: registry unavailable is a distinct
+    // retryable state, not an empty search.
+    'torrserver.search.registryError':
+      'Реестр парсеров недоступен - повторите поиск.',
   },
   en: {
     'torrserver.search': 'Find on network',
@@ -254,5 +258,6 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.search.pending': 'Searching…',
     'torrserver.search.added': 'Sent to TorrServer',
     'torrserver.search.error': 'Could not send the torrent',
+    'torrserver.search.registryError': 'Parser registry unavailable - search again.',
   },
 };

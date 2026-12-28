@@ -13,8 +13,10 @@
 
 import {
   MemoryFingerprintTrustStore,
+  SelfSignedUntrustedError,
   TorrServerApiClient,
   TorrServerAuthError,
+  TorrServerNetworkError,
   type BasicCredentials,
   type FingerprintTrustStore,
   type HttpTransport,
@@ -63,6 +65,17 @@ function defaultClientFactory(opts: HandoffClientOptions): HandoffClient {
  * transport construction (credentials from the SecretStore, trust seeded from
  * the confirmed fingerprint). An empty magnet is rejected client-side so it
  * never reaches the network; unknown sources map to `no_source`.
+ *
+ * CodeRabbit PR #91 Major (ADR-018 Security): the handoff is a state-changing
+ * request, so for https sources the observed peer fingerprint must match the
+ * stored confirmed fingerprint BEFORE the magnet is dispatched - with or
+ * without Basic credentials (the shared transport gate only checks stored
+ * fingerprints when credentials ride along). Missing trust, a mismatch and an
+ * https probe failure all map to `failed` without any network dispatch; the
+ * unauthenticated probing exception stays with the probe flows, not here.
+ * CodeRabbit PR #91 Minor: the credential read lives INSIDE the try block, so
+ * a rejecting SecretStore maps to the documented `failed` outcome instead of
+ * rejecting addMagnetToSource itself.
  */
 export async function addMagnetToSource(
   input: TrustFlowInput,
@@ -81,16 +94,34 @@ export async function addMagnetToSource(
     console.warn('[omp] magnet handoff: unknown source');
     return { status: 'no_source' };
   }
-  const credentials: BasicCredentials | null = await getBasicCredentials(
-    input.secrets,
-    input.storage,
-    sourceId,
-  );
   try {
+    const url = new URL(source.baseUrl);
+    if (url.protocol === 'https:') {
+      const stored = getTlsFingerprint(input.storage, sourceId);
+      if (stored === null) {
+        throw new SelfSignedUntrustedError(
+          'https handoff requires a user-confirmed fingerprint',
+        );
+      }
+      const observed = await input.platform.getPeerFingerprint(source.baseUrl);
+      if (observed === null) {
+        throw new TorrServerNetworkError('peer fingerprint probe failed');
+      }
+      if (observed !== stored) {
+        throw new SelfSignedUntrustedError(
+          'peer fingerprint does not match the stored confirmed fingerprint',
+        );
+      }
+    }
+    const credentials: BasicCredentials | null = await getBasicCredentials(
+      input.secrets,
+      input.storage,
+      sourceId,
+    );
     const trust = new MemoryFingerprintTrustStore();
     const fingerprint = getTlsFingerprint(input.storage, sourceId);
     if (fingerprint !== null) {
-      trust.trust(new URL(source.baseUrl).hostname, fingerprint);
+      trust.trust(url.hostname, fingerprint);
     }
     const client = clientFactory({
       baseUrl: source.baseUrl,

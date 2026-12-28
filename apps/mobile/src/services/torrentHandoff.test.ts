@@ -52,13 +52,17 @@ function createMemorySecrets(): SecretStore & { dump(): Map<string, string> } {
   };
 }
 
-function seedSource(storage: StorageLike, fingerprint?: string): void {
+function seedSource(
+  storage: StorageLike,
+  fingerprint?: string,
+  baseUrl: string = BASE_URL,
+): void {
   storage.setItem(
     TORRSERVER_SOURCES_STORAGE_KEY,
     JSON.stringify([
       {
         sourceId: 'src-1',
-        baseUrl: BASE_URL,
+        baseUrl,
         instanceName: 'test-instance',
         discovery: 'manual',
         kind: 'lan',
@@ -71,15 +75,22 @@ function seedSource(storage: StorageLike, fingerprint?: string): void {
 
 interface FakePlatformState {
   transportCalls: number;
+  probeCalls: number;
 }
 
-function createFakePlatform(): {
+/** `observed` overrides the peer fingerprint the platform probe returns
+ * (null simulates a probe failure); default matches FINGERPRINT. */
+function createFakePlatform(options: { observed?: string | null } = {}): {
   platform: TrustFlowPlatform;
   state: FakePlatformState;
 } {
-  const state: FakePlatformState = { transportCalls: 0 };
+  const observed = options.observed === undefined ? FINGERPRINT : options.observed;
+  const state: FakePlatformState = { transportCalls: 0, probeCalls: 0 };
   const platform: TrustFlowPlatform = {
-    getPeerFingerprint: async () => FINGERPRINT,
+    getPeerFingerprint: async () => {
+      state.probeCalls += 1;
+      return observed;
+    },
     createTransport: () => {
       state.transportCalls += 1;
       return {
@@ -129,7 +140,9 @@ describe('addMagnetToSource', () => {
   it('adds the magnet through the trust-flow construction (added outcome)', async () => {
     const storage = createMemoryStorage();
     const secrets = createMemorySecrets();
-    seedSource(storage);
+    // CodeRabbit PR #91 Major: an https handoff requires the stored confirmed
+    // fingerprint (the fake probe returns the same one), with no credentials.
+    seedSource(storage, FINGERPRINT);
     const { platform, state } = createFakePlatform();
     const fake = createFakeFactory({ result: INFO });
 
@@ -145,9 +158,9 @@ describe('addMagnetToSource', () => {
     expect(fake.calls).toEqual([MAGNET]);
     expect(fake.captured()?.baseUrl).toBe(BASE_URL);
     expect(state.transportCalls).toBe(1);
-    // No stored credentials and no stored fingerprint: both stay empty.
+    // No stored credentials; the fingerprint was stored and probe-confirmed.
     expect(fake.captured()?.credentials).toBeNull();
-    expect(fake.captured()?.trust?.isTrusted(HOST, FINGERPRINT)).toBe(false);
+    expect(fake.captured()?.trust?.isTrusted(HOST, FINGERPRINT)).toBe(true);
   });
 
   it('passes stored credentials and seeds the trust store from the fingerprint', async () => {
@@ -202,7 +215,9 @@ describe('addMagnetToSource', () => {
   it('maps TorrServerAuthError to auth_failed (UI opens the credentials modal)', async () => {
     const storage = createMemoryStorage();
     const secrets = createMemorySecrets();
-    seedSource(storage);
+    // Stored fingerprint so the https trust gate passes and the factory's
+    // throw is what gets mapped (CodeRabbit PR #91 enforcement).
+    seedSource(storage, FINGERPRINT);
     const { platform } = createFakePlatform();
     const fake = createFakeFactory({ throws: new TorrServerAuthError() });
     // Task-2 review (Minor): silence the expected warn tag (test 6 pattern).
@@ -226,7 +241,9 @@ describe('addMagnetToSource', () => {
   it('maps a plain error to failed with its message', async () => {
     const storage = createMemoryStorage();
     const secrets = createMemorySecrets();
-    seedSource(storage);
+    // Stored fingerprint so the https trust gate passes and the factory's
+    // throw is what gets mapped (CodeRabbit PR #91 enforcement).
+    seedSource(storage, FINGERPRINT);
     const { platform } = createFakePlatform();
     const fake = createFakeFactory({ throws: new Error('upstream boom') });
     // Task-2 review (Minor): silence the expected warn tag (test 6 pattern).
@@ -263,6 +280,133 @@ describe('addMagnetToSource', () => {
       );
 
       expect(outcome.status).toBe('failed');
+      expect(fake.calls).toEqual([]);
+      expect(state.transportCalls).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // CodeRabbit PR #91 Major (ADR-018): the https fingerprint trust is enforced
+  // BEFORE dispatch, with or without credentials - a substituted peer must
+  // never receive the magnet.
+  it('rejects an https handoff without a stored fingerprint (no dispatch)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    seedSource(storage); // https, no tlsFingerprint
+    const { platform, state } = createFakePlatform();
+    const fake = createFakeFactory();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const outcome = await addMagnetToSource(
+        { storage, secrets, platform },
+        'src-1',
+        MAGNET,
+        fake.factory,
+      );
+
+      expect(outcome.status).toBe('failed');
+      expect(fake.calls).toEqual([]);
+      expect(state.transportCalls).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('rejects an https handoff when the observed fingerprint mismatches (no dispatch)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    seedSource(storage, FINGERPRINT);
+    const { platform, state } = createFakePlatform({ observed: 'FF:EE' });
+    const fake = createFakeFactory();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const outcome = await addMagnetToSource(
+        { storage, secrets, platform },
+        'src-1',
+        MAGNET,
+        fake.factory,
+      );
+
+      expect(outcome.status).toBe('failed');
+      expect(fake.calls).toEqual([]);
+      expect(state.transportCalls).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('rejects an https handoff when the fingerprint probe fails (no dispatch)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    seedSource(storage, FINGERPRINT);
+    const { platform, state } = createFakePlatform({ observed: null });
+    const fake = createFakeFactory();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const outcome = await addMagnetToSource(
+        { storage, secrets, platform },
+        'src-1',
+        MAGNET,
+        fake.factory,
+      );
+
+      expect(outcome.status).toBe('failed');
+      expect(fake.calls).toEqual([]);
+      expect(state.transportCalls).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('hands off a plaintext http source without fingerprint enforcement', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    seedSource(storage, undefined, 'http://192.168.1.50:5665');
+    const { platform, state } = createFakePlatform();
+    const fake = createFakeFactory({ result: INFO });
+
+    const outcome = await addMagnetToSource(
+      { storage, secrets, platform },
+      'src-1',
+      MAGNET,
+      fake.factory,
+    );
+
+    expect(outcome).toEqual({ status: 'added', info: INFO });
+    expect(fake.calls).toEqual([MAGNET]);
+    expect(state.transportCalls).toBe(1);
+    // No TLS to trust: the fingerprint probe is not consulted for http.
+    expect(state.probeCalls).toBe(0);
+  });
+
+  // CodeRabbit PR #91 Minor: a rejecting SecretStore must map to the
+  // documented `failed` outcome, not reject addMagnetToSource itself.
+  it('maps a rejecting SecretStore to failed without dispatch', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecrets();
+    seedSource(storage, FINGERPRINT);
+    await saveBasicCredentials(secrets, storage, 'src-1', 'admin', PASSWORD);
+    const brokenSecrets = {
+      ...secrets,
+      get: () => Promise.reject(new Error('keystore down')),
+    };
+    const { platform, state } = createFakePlatform();
+    const fake = createFakeFactory();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const outcome = await addMagnetToSource(
+        { storage, secrets: brokenSecrets, platform },
+        'src-1',
+        MAGNET,
+        fake.factory,
+      );
+
+      expect(outcome).toEqual({ status: 'failed', message: 'keystore down' });
       expect(fake.calls).toEqual([]);
       expect(state.transportCalls).toBe(0);
     } finally {

@@ -39,6 +39,33 @@ export type SortDir = 'asc' | 'desc';
 /** Spec §3: ~20s per parser (Ulov CF-resolve can be slow). */
 export const DEFAULT_TIMEOUT_MS = 20_000;
 
+/** CodeRabbit/Greptile PR #91 (giant response): parser endpoints and the
+ * registry are unauthenticated plain HTTP on the LAN, so a spoofed parser can
+ * return a huge Results array. Only the first N records are normalized per
+ * parser (the UI shows a manageable list; pagination is a follow-up ledger
+ * item) - the rest of the body is never touched. */
+export const MAX_RESULTS_PER_PARSER = 200;
+
+/**
+ * CodeRabbit/Greptile PR #91 (unvalidated registry URL): the registry is open
+ * plain HTTP on the LAN, so a spoofed registry entry could point a search at
+ * an attacker host and collect the typed query. Validate publicBaseUrl like
+ * the billing crate's valid_base_url rule (parseable URL, http/https scheme,
+ * non-empty host) BEFORE fetching; malformed entries are skipped (no fetch,
+ * no failedParsers entry - the entry never ran).
+ */
+export function isValidParserBaseUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === 'http:' || url.protocol === 'https:') &&
+      url.hostname !== ''
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Pure guard for the UI (exported so screens share one definition). */
 export function isBlankQuery(q: string): boolean {
   return q.trim().length === 0;
@@ -111,8 +138,13 @@ function normalizeRecord(
   if (!isRecord(record)) return null;
   const title = nonEmptyString(record.Title);
   if (title === null) return null;
-  const link = nonEmptyString(record.Link) ?? nonEmptyString(record.MagnetUri);
-  const magnet = link !== null && link.startsWith('magnet:') ? link : null;
+  // CodeRabbit PR #91: Jackett-style records can carry BOTH Link (an HTTP
+  // .torrent URL) and MagnetUri; take the first candidate that IS a magnet
+  // instead of rejecting MagnetUri when Link is a non-magnet URL.
+  const candidates = [nonEmptyString(record.Link), nonEmptyString(record.MagnetUri)];
+  const magnet =
+    candidates.find((c): c is string => c !== null && c.startsWith('magnet:')) ??
+    null;
   const indexer =
     nonEmptyString(record.Indexer) ?? nonEmptyString(record.Tracker);
   const sizeBytes = finiteNumber(record.Size);
@@ -145,7 +177,11 @@ async function searchParser(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const url = `${parser.publicBaseUrl}/api/v2.0/indexers/all/results?query=${encodeURIComponent(query)}`;
+    // CodeRabbit PR #91: the billing contract does not normalize the value
+    // (valid_base_url accepts a trailing slash), so strip trailing slashes
+    // before joining - otherwise the nginx allowlist 403s on `//api/v2.0`.
+    const base = parser.publicBaseUrl.replace(/\/+$/, '');
+    const url = `${base}/api/v2.0/indexers/all/results?query=${encodeURIComponent(query)}`;
     const res = await fetchFn(url, {
       headers: { Accept: 'application/json' },
       signal: controller.signal,
@@ -159,14 +195,18 @@ async function searchParser(
       throw new ParserSearchError('BAD_RESPONSE');
     }
     const results: TorrentResult[] = [];
-    body.Results.forEach((item, index) => {
+    // CodeRabbit/Greptile PR #91: cap the kept results per parser (a spoofed
+    // endpoint can return tens of thousands of records); records past the cap
+    // are never normalized or rendered.
+    const limit = Math.min(body.Results.length, MAX_RESULTS_PER_PARSER);
+    for (let index = 0; index < limit; index += 1) {
       // index = position within the parser response (ids stay unique even
       // when records between kept ones are skipped); unusable records are
       // skipped, and a fully broken body is not a parser failure as long as
       // Results is a valid array.
-      const result = normalizeRecord(item, parser, index);
+      const result = normalizeRecord(body.Results[index], parser, index);
       if (result !== null) results.push(result);
-    });
+    }
     return results;
   } finally {
     clearTimeout(timer);
@@ -181,7 +221,16 @@ export async function searchParsers(opts: {
 }): Promise<SearchOutcome> {
   const fetchFn = opts.fetchFn ?? globalThis.fetch;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const enabled = opts.parsers.filter((parser) => parser.enabled === true);
+  // CodeRabbit/Greptile PR #91: skip registry entries whose publicBaseUrl is
+  // not a valid http/https URL BEFORE fetching (a spoofed registry entry must
+  // not collect the typed query on an attacker host); skipped entries are not
+  // search failures and stay out of failedParsers.
+  const enabled = opts.parsers.filter((parser) => {
+    if (parser.enabled !== true) return false;
+    if (isValidParserBaseUrl(parser.publicBaseUrl)) return true;
+    console.warn('[omp] parser search: skipped invalid registry url:', parser.id);
+    return false;
+  });
   const settled = await Promise.allSettled(
     enabled.map((parser) => searchParser(parser, opts.query, fetchFn, timeoutMs)),
   );
@@ -217,6 +266,16 @@ function sortValue(result: TorrentResult, key: SortKey): number | string | null 
   }
 }
 
+/** Spec §4 (CodeRabbit/Greptile PR #91): the default sort is date desc; when
+ * NO result carries a date, fall back to seeds desc (an all-null date set
+ * would otherwise keep parser response order). The screen keeps an explicit
+ * sort-chip choice instead of re-deriving the default on every result set. */
+export function defaultSortKey(results: TorrentResult[]): SortKey {
+  return results.length > 0 && results.every((r) => r.date === null)
+    ? 'seeds'
+    : 'date';
+}
+
 /** Pure client-side sort (spec §4). Nulls ALWAYS sort last, independent of
  * dir; dir only flips the order of present values. Input is not mutated. */
 export function sortResults(
@@ -234,9 +293,19 @@ export function sortResults(
     if (typeof av === 'number' && typeof bv === 'number') {
       cmp = av - bv;
     } else {
-      const as = String(av);
-      const bs = String(bv);
-      cmp = as < bs ? -1 : as > bs ? 1 : 0;
+      // CodeRabbit PR #91: compare as time values when parseable - the date
+      // field is a PublicationDate/PublishDate passthrough, so formats and
+      // offsets can differ (string compare would misorder e.g. "…T00:00:00Z"
+      // vs "…T00:00:00.100Z"). Fall back to string compare on NaN.
+      const at = Date.parse(String(av));
+      const bt = Date.parse(String(bv));
+      if (Number.isFinite(at) && Number.isFinite(bt)) {
+        cmp = at - bt;
+      } else {
+        const as = String(av);
+        const bs = String(bv);
+        cmp = as < bs ? -1 : as > bs ? 1 : 0;
+      }
     }
     return dir === 'asc' ? cmp : -cmp;
   });

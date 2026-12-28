@@ -5,7 +5,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ParserEntry } from './billing';
 import {
+  defaultSortKey,
   isBlankQuery,
+  MAX_RESULTS_PER_PARSER,
   searchParsers,
   sortResults,
   type TorrentResult,
@@ -168,6 +170,24 @@ describe('searchParsers', () => {
     expect(outcome.results[0]?.canDownload).toBe(false);
   });
 
+  it('a non-magnet Link does not mask a MagnetUri magnet (CodeRabbit PR #91)', async () => {
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, {
+        Results: [
+          {
+            ...FULL_RECORD,
+            Link: 'https://tracker.example/dl/abc.torrent',
+            MagnetUri: 'magnet:?xt=urn:btih:ulovalias',
+          },
+        ],
+      }),
+    ]);
+    const outcome = await searchParsers({ query: 'x', parsers: [ULOV], fetchFn });
+    expect(outcome.failedParsers).toEqual([]);
+    expect(outcome.results[0]?.magnet).toBe('magnet:?xt=urn:btih:ulovalias');
+    expect(outcome.results[0]?.canDownload).toBe(true);
+  });
+
   it('empty Results is not an error', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { fetchFn } = createFetchSpy([jsonResponse(200, { Results: [] })]);
@@ -299,6 +319,65 @@ describe('searchParsers', () => {
     expect(logged).toContain('BAD_RESPONSE');
     expect(logged).not.toContain('DO-NOT-LOG');
   });
+
+  it('normalizes a trailing slash in publicBaseUrl before joining the path (CodeRabbit PR #91)', async () => {
+    const { calls, fetchFn } = createFetchSpy([
+      jsonResponse(200, { Results: [] }),
+    ]);
+    const outcome = await searchParsers({
+      query: 'x',
+      parsers: [{ ...ULOV, publicBaseUrl: `${ULOV.publicBaseUrl}/` }],
+      fetchFn,
+    });
+    expect(outcome.failedParsers).toEqual([]);
+    expect(calls[0]?.url).toBe(
+      `${ULOV.publicBaseUrl}/api/v2.0/indexers/all/results?query=x`,
+    );
+  });
+
+  it('skips registry entries with an invalid publicBaseUrl without fetching (CodeRabbit PR #91)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { calls, fetchFn } = createFetchSpy([]);
+    const outcome = await searchParsers({
+      query: 'secret query',
+      parsers: [
+        { ...ULOV, publicBaseUrl: 'not a url' },
+        { ...JACKETT, publicBaseUrl: 'ftp://192.168.1.191/x' },
+      ],
+      fetchFn,
+    });
+    // No fetch at all: the query never leaves the device for a spoofed host,
+    // and a skipped entry is not a search failure.
+    expect(calls).toHaveLength(0);
+    expect(outcome.results).toEqual([]);
+    expect(outcome.failedParsers).toEqual([]);
+    const logged = warn.mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(logged).toContain('skipped invalid registry url');
+    expect(logged).not.toContain('secret query');
+    warn.mockRestore();
+  });
+
+  it('caps the kept results per parser against a giant Results array (CodeRabbit PR #91)', async () => {
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(
+        200,
+        {
+          Results: Array.from({ length: 1000 }, (_unused, i) => ({
+            Title: `T${i}`,
+            Link: `magnet:?xt=urn:btih:${i}`,
+          })),
+        },
+      ),
+    ]);
+    const outcome = await searchParsers({ query: 'x', parsers: [ULOV], fetchFn });
+    expect(outcome.failedParsers).toEqual([]);
+    expect(outcome.results).toHaveLength(MAX_RESULTS_PER_PARSER);
+    // The cap keeps the FIRST records (response order), ids stay unique.
+    expect(outcome.results[0]?.title).toBe('T0');
+    expect(outcome.results[MAX_RESULTS_PER_PARSER - 1]?.title).toBe(
+      `T${MAX_RESULTS_PER_PARSER - 1}`,
+    );
+  });
 });
 
 describe('Ulov live shape (smoke F1/F2)', () => {
@@ -422,6 +501,52 @@ describe('sortResults', () => {
       'b',
       'a',
     ]);
+  });
+
+  it('date sort compares parsed time values across formats and offsets (CodeRabbit PR #91)', () => {
+    const input = [
+      // Same instant, finer precision: 100 ms later than `plain`.
+      resultFixture({ title: 'ms', date: '2026-12-01T00:00:00.100Z' }),
+      resultFixture({ title: 'plain', date: '2026-12-01T00:00:00Z' }),
+      // +03:00 offset: 02:00Z, genuinely later than both.
+      resultFixture({ title: 'offset', date: '2026-12-01T05:00:00+03:00' }),
+    ];
+    expect(sortResults(input, 'date', 'desc').map((r) => r.title)).toEqual([
+      'offset',
+      'ms',
+      'plain',
+    ]);
+    expect(sortResults(input, 'date', 'asc').map((r) => r.title)).toEqual([
+      'plain',
+      'ms',
+      'offset',
+    ]);
+  });
+
+  it('falls back to string compare when a date does not parse', () => {
+    const input = [
+      resultFixture({ title: 'unparseable', date: 'not a date' }),
+      resultFixture({ title: 'dated', date: '2026-01-01T00:00:00Z' }),
+    ];
+    // '2026-01-01...' < 'not a date' as strings -> desc puts the text first.
+    expect(sortResults(input, 'date', 'desc').map((r) => r.title)).toEqual([
+      'unparseable',
+      'dated',
+    ]);
+  });
+
+  it('defaultSortKey falls back to seeds when every result is undated (spec §4)', () => {
+    const undated = [
+      resultFixture({ title: 'a', date: null }),
+      resultFixture({ title: 'b', date: null }),
+    ];
+    expect(defaultSortKey(undated)).toBe('seeds');
+    const mixed = [
+      resultFixture({ title: 'a', date: null }),
+      resultFixture({ title: 'b', date: '2026-01-01T00:00:00Z' }),
+    ];
+    expect(defaultSortKey(mixed)).toBe('date');
+    expect(defaultSortKey([])).toBe('date');
   });
 
   it('does not mutate the input array', () => {
