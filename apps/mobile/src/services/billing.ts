@@ -22,6 +22,13 @@ import { errorTag } from './errorTag';
 /** Owner decision 2026-12-26: ZimaOS/nginx proxy (OMP_PROXY_PORT). */
 export const BILLING_BASE_URL = 'http://192.168.1.191:8088';
 
+/** CodeRabbit PR #92 (Minor): registry-request deadline. React Native's fetch
+ * has no default timeout, so a registry that connects but never responds left
+ * getParsers() pending forever («Смотреть» stuck in «Ищу…» with no in-screen
+ * recovery). Same value/pattern as parsersSearch.DEFAULT_TIMEOUT_MS; the abort
+ * degrades to the documented fail-safe null. */
+export const REGISTRY_TIMEOUT_MS = 20_000;
+
 /** One open-registry entry (crate ParserView, camelCase; no keys). */
 export interface ParserEntry {
   id: string;
@@ -78,11 +85,20 @@ function parseParser(value: unknown): ParserEntry | null {
 
 export function createBillingClient(
   fetchFn: typeof fetch = globalThis.fetch,
+  timeoutMs: number = REGISTRY_TIMEOUT_MS,
 ): BillingClient {
   async function getParsers(): Promise<ParserEntry[] | null> {
+    // CodeRabbit PR #92 (Minor): bound the request with an AbortController
+    // deadline (parsersSearch.searchParser pattern) - the timer covers the
+    // fetch AND the body read, and is always cleared on settle; an abort
+    // rejects through the catch below and degrades to null (fail-safe
+    // contract, UI shows the registry-unavailable message).
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetchFn(`${BILLING_BASE_URL}/v1/billing/parsers`, {
         headers: { Accept: 'application/json' },
+        signal: controller.signal,
       });
       if (!res.ok) {
         // Status code only - never the response body.
@@ -112,6 +128,8 @@ export function createBillingClient(
       // Fail-safe: code/name ONLY (never the response body / request data).
       console.warn('[omp] billing parsers fetch failed:', errorTag(error));
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
   return { getParsers };

@@ -53,6 +53,7 @@ import type { StorageLike } from '../services/backendAuth';
 import { AuthError, type BackendAuth } from '../services/backendAuth';
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
+import { writeHandoffSelection, type HandoffSelectionRef } from '../services/handoffSelection';
 import type { NetworkBinding, NetworkBindings } from '../services/networkBindings';
 import {
   defaultSortKey,
@@ -126,6 +127,16 @@ interface Props {
    * stays hidden (same pattern as discovery/auth/bindings).
    */
   localEngine?: LocalEngineControl;
+  /**
+   * Greptile PR #92 P1 (r2): the App-owned latest-selection ref shared with
+   * the catalog detail handoff (services/handoffSelection.ts). The screen
+   * writes its selections here (engine select / HTTP select / mount seed) and
+   * reads the download target from it; App ownership lets the choice survive
+   * screen switches instead of dying with this screen's state. CodeRabbit PR
+   * #92 follow-up: every write goes through writeHandoffSelection, advancing
+   * the sticky generation in-flight catalog handoffs compare against.
+   */
+  selectionRef: HandoffSelectionRef;
 }
 
 const t = createTranslator(DEFAULT_LANGUAGE);
@@ -237,6 +248,7 @@ export function TorrServerScreen({
   billing,
   currentSsid,
   localEngine,
+  selectionRef,
 }: Props) {
   const [rows, setRows] = useState<TorrServerRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -309,13 +321,16 @@ export function TorrServerScreen({
     id: string;
     status: 'added' | 'failed' | 'no_source';
   } | null>(null);
-  // CodeRabbit PR #91 Major / Greptile PR #91 P1: the most recent user
-  // selection is the handoff target ('local' = the rust engine, string =
-  // HTTP sourceId, null = nothing selected yet). discovery.getActive() alone
-  // is NOT enough: selecting the local engine does not clear the saved HTTP
-  // source, and localEngine.isActive() alone is not enough either (selecting
-  // an HTTP source does not clear the engine state).
-  const selectedTargetRef = useRef<'local' | string | null>(null);
+  // CodeRabbit PR #91 Major / Greptile PR #91 P1 / Greptile PR #92 P1 (r2):
+  // the most recent user selection is the handoff target ('local' = the rust
+  // engine, string = HTTP sourceId, null = nothing selected yet). The ref is
+  // App-owned (services/handoffSelection.ts) and shared with the catalog
+  // detail handoff, so the choice survives screen switches.
+  // discovery.getActive() alone is NOT enough: selecting the local engine
+  // does not clear the saved HTTP source, and localEngine.isActive() alone
+  // is not enough either (selecting an HTTP source does not clear the engine
+  // state) - Greptile PR #92 P1 (r2): engine state over-blocks the latest
+  // selection, so the ref, not the engine, is the target.
   // Greptile PR #91 P1: the mount effect resumes a retained 401 download at
   // most once per mount (see pendingDownload above).
   const resumeTriedRef = useRef(false);
@@ -412,11 +427,18 @@ export function TorrServerScreen({
     setLocalError(false);
     void (async () => {
       try {
+        // CodeRabbit PR #85 pattern (Greptile PR #92 P1): advance the
+        // user-selection generation BEFORE the select lands, so a pending
+        // SSID auto-switch resolver run is superseded and cannot overwrite
+        // the engine choice with its bound source at the final write.
+        onUserSelect?.();
         await localEngine.select();
         // CodeRabbit PR #91 Major: the local engine becomes the tracked
         // handoff target - downloads then show the choose-server hint
-        // (spec §4) instead of hitting a stale saved HTTP source.
-        selectedTargetRef.current = 'local';
+        // (spec §4) instead of hitting a stale saved HTTP source. Written via
+        // writeHandoffSelection (CodeRabbit PR #92 follow-up) so the sticky
+        // generation advances for any in-flight catalog handoff.
+        writeHandoffSelection(selectionRef, 'local');
         onConnected('rust-local');
       } catch {
         setLocalError(true);
@@ -614,14 +636,16 @@ export function TorrServerScreen({
     if (resumeTriedRef.current) return;
     let cancelled = false;
     void (async () => {
-      if (selectedTargetRef.current === null) {
+      if (selectionRef.current === null) {
         if (localEngine !== undefined && localEngine.isActive()) {
-          selectedTargetRef.current = 'local';
+          // Seed writes go through writeHandoffSelection (CodeRabbit PR #92
+          // follow-up) so the sticky generation advances like any other write.
+          writeHandoffSelection(selectionRef, 'local');
         } else if (discovery !== undefined) {
           try {
             const active = await discovery.getActive();
             if (!cancelled && active !== undefined) {
-              selectedTargetRef.current = active.sourceId;
+              writeHandoffSelection(selectionRef, active.sourceId);
             }
           } catch {
             // Seed stays null: download shows the choose-server hint.
@@ -633,7 +657,7 @@ export function TorrServerScreen({
       if (pending === null) return;
       resumeTriedRef.current = true;
       pendingDownload = null;
-      if (selectedTargetRef.current !== pending.sourceId) return;
+      if (selectionRef.current !== pending.sourceId) return;
       try {
         const [storage, secrets] = await Promise.all([
           ensureStorage(),
@@ -761,7 +785,9 @@ export function TorrServerScreen({
         await discovery.select(row.sourceId);
         // CodeRabbit PR #91 Major: this HTTP source is now the tracked
         // handoff target (supersedes a previous local-engine selection).
-        selectedTargetRef.current = row.sourceId;
+        // Written via writeHandoffSelection (CodeRabbit PR #92 follow-up) so
+        // the sticky generation advances for any in-flight catalog handoff.
+        writeHandoffSelection(selectionRef, row.sourceId);
       } catch {
         // Unknown source (removed since render): resync the list.
         await loadAll();
@@ -992,7 +1018,7 @@ export function TorrServerScreen({
   function onDownload(result: TorrentResult) {
     if (!result.canDownload || result.magnet === null) return;
     if (downloadBusyId !== null) return;
-    const target = selectedTargetRef.current;
+    const target = selectionRef.current;
     if (target === null || target === 'local') {
       // Nothing selected or the local engine is selected: spec §4 hint.
       setDownloadFeedback({ id: result.id, status: 'no_source' });
@@ -1026,7 +1052,7 @@ export function TorrServerScreen({
           // CodeRabbit PR #91 Major: a late auth failure must not replace an
           // ongoing auth flow for another source - open the modal only while
           // this source is still the selected target.
-          if (selectedTargetRef.current !== sourceId) {
+          if (selectionRef.current !== sourceId) {
             setDownloadFeedback({ id, status: 'failed' });
             return;
           }

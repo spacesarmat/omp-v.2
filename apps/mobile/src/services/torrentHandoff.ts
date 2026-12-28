@@ -45,6 +45,18 @@ export interface HandoffClientOptions {
 /** Builds the client for one handoff attempt; tests inject a fake. */
 export type HandoffClientFactory = (opts: HandoffClientOptions) => HandoffClient;
 
+/** CodeRabbit PR #92 (Minor): cancellation seam for ONE handoff attempt. The
+ * caller creates one attempt-scoped token and invalidates it when the attempt
+ * is superseded (detail overlay closed/unmounted, handoff target changed);
+ * addMagnetToSource honors it at the FINAL dispatch, after every await inside
+ * the service (TLS fingerprint probe, credential read) - a check only before
+ * calling the service cannot cover those waits. A cancelled attempt maps to
+ * the documented `failed` outcome (fixed string in the UI, ADR-023) without
+ * any network dispatch. */
+export interface HandoffCancellation {
+  isCancelled(): boolean;
+}
+
 export type HandoffOutcome =
   | { status: 'added'; info: unknown }
   | { status: 'failed'; message: string }
@@ -76,13 +88,24 @@ function defaultClientFactory(opts: HandoffClientOptions): HandoffClient {
  * CodeRabbit PR #91 Minor: the credential read lives INSIDE the try block, so
  * a rejecting SecretStore maps to the documented `failed` outcome instead of
  * rejecting addMagnetToSource itself.
+ * CodeRabbit PR #92 Minor: the optional `cancellation` token is honored at the
+ * final dispatch (after the TLS probe and credential waits) so a superseded
+ * attempt never sends the magnet; a cancelled attempt maps to `failed`
+ * (message `superseded`, log-only - the UI shows fixed strings).
  */
 export async function addMagnetToSource(
   input: TrustFlowInput,
   sourceId: string,
   magnet: string,
   clientFactory: HandoffClientFactory = defaultClientFactory,
+  cancellation?: HandoffCancellation,
 ): Promise<HandoffOutcome> {
+  if (cancellation?.isCancelled() === true) {
+    // Fail fast on an already-superseded attempt: no storage, probe or
+    // credential work, and certainly no dispatch.
+    console.warn('[omp] magnet handoff: superseded before start');
+    return { status: 'failed', message: 'superseded' };
+  }
   if (magnet.trim() === '') {
     // Client-side guard: the module client would reject an empty link as
     // BAD_REQUEST anyway; fail before touching storage or the network.
@@ -118,6 +141,16 @@ export async function addMagnetToSource(
       input.storage,
       sourceId,
     );
+    // CodeRabbit PR #92 (Minor): honor the cancellation token HERE, at the
+    // final dispatch - after the TLS fingerprint probe and the credential
+    // read, i.e. after every await inside the service, and before any
+    // dispatch-related construction. The screen invalidates the token when
+    // the detail overlay closes/unmounts or the handoff target changes, so a
+    // superseded attempt must never reach the old source.
+    if (cancellation?.isCancelled() === true) {
+      console.warn('[omp] magnet handoff: superseded before dispatch');
+      return { status: 'failed', message: 'superseded' };
+    }
     const trust = new MemoryFingerprintTrustStore();
     const fingerprint = getTlsFingerprint(input.storage, sourceId);
     if (fingerprint !== null) {
