@@ -1,0 +1,238 @@
+/**
+ * Hero carousel for the catalog redesign (plan 2026-12-28-catalog-redesign,
+ * Task 2) — the Apple-TV-style hero block: a 16:9 backdrop with title +
+ * ★ rating, a «▶ Смотреть» accent-pill CTA and dot indicators. Auto-rotates
+ * through the hero chips every 4 s; rotation pauses briefly on any touch
+ * interaction (backdrop/CTA/dot press) so it never fights the user, and a
+ * restrained opacity fade marks each slide change (no parallax, per brief).
+ *
+ * Rotation logic is REUSED from Task 1 (catalog-hero.ts): pickHeroChips
+ * (dedupe + cap 5) and nextHeroIndex (wrap-around) — not reimplemented here.
+ * Image fallback mirrors CatalogDetailScreen.imageBlock (failed-image set ->
+ * surface placeholder). Colors/radii only from tokens.ts; an empty hero set
+ * renders nothing (the parent owns the empty/error states).
+ */
+import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { Animated, Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import { colors, fontSize, fontWeight, radius } from './tokens';
+import { OmpButton } from './components';
+import { nextHeroIndex, pickHeroChips } from './catalog-hero';
+import type { Chip } from '../../../client/src/tmdb/catalog';
+
+// Hero shows at most 5 chips (redesign brief; pickHeroChips caps internally).
+const HERO_CHIP_COUNT = 5;
+// Auto-rotation period (brief: 4 s).
+const ROTATION_MS = 4000;
+// Rotation stays paused this long after a touch interaction, then resumes
+// (bounded pause — it can never stick paused forever).
+const RESUME_MS = 5000;
+// Restrained slide-change fade (opacity only, per the brief's animation rule).
+const FADE_MS = 250;
+
+interface HeroCarouselProps {
+  /** Full chip feed; the first HERO_CHIP_COUNT (deduped) chips become the hero. */
+  chips: Chip[];
+  /** Open the pressed material (backdrop/CTA tap) — parent decides where. */
+  onPress: (chip: Chip) => void;
+}
+
+export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElement | null {
+  const hero = useMemo(() => pickHeroChips(chips, HERO_CHIP_COUNT), [chips]);
+  const [index, setIndex] = useState(0);
+  // Backdrop URLs that failed to load fall back to the surface placeholder.
+  const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(new Set());
+  // Rotation pause state: set on touch, auto-cleared by the resume timer.
+  const pausedRef = useRef(false);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fade = useRef(new Animated.Value(1)).current;
+  // Clamp-safe read: a stale index (feed shrank) falls back to the first chip.
+  const current = hero[index] ?? hero[0];
+
+  // Keep the index in range when the hero set shrinks (mode switch / retry).
+  useEffect(() => {
+    setIndex((value) => (value >= hero.length ? 0 : value));
+  }, [hero.length]);
+
+  // Auto-rotation: advance every ROTATION_MS while no touch pause is active.
+  useEffect(() => {
+    if (hero.length <= 1) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (pausedRef.current) {
+        return;
+      }
+      setIndex((value) => nextHeroIndex(value, hero.length));
+    }, ROTATION_MS);
+    return () => clearInterval(timer);
+  }, [hero.length]);
+
+  // Clear a pending resume timer on unmount (no stray timer after navigation).
+  useEffect(
+    () => () => {
+      if (resumeTimerRef.current !== null) {
+        clearTimeout(resumeTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  // Restrained opacity fade-in on every slide change (index or chip swap).
+  useEffect(() => {
+    fade.setValue(0);
+    Animated.timing(fade, {
+      toValue: 1,
+      duration: FADE_MS,
+      useNativeDriver: true,
+    }).start();
+  }, [index, current?.key, fade]);
+
+  if (current === undefined) {
+    // Empty hero set: render nothing (parent owns the empty/error states).
+    return null;
+  }
+  // Narrowed alias: TS does not flow the guard above into the closures below.
+  const chip: Chip = current;
+
+  // Pause auto-rotation on interaction; resume after RESUME_MS.
+  function pauseRotation() {
+    pausedRef.current = true;
+    if (resumeTimerRef.current !== null) {
+      clearTimeout(resumeTimerRef.current);
+    }
+    resumeTimerRef.current = setTimeout(() => {
+      pausedRef.current = false;
+    }, RESUME_MS);
+  }
+
+  function openChip() {
+    pauseRotation();
+    onPress(chip);
+  }
+
+  function imageBlock(url: string | null, style: object): ReactElement {
+    if (url !== null && !failedImages.has(url)) {
+      return (
+        <Image
+          source={{ uri: url }}
+          style={style}
+          resizeMode="cover"
+          onError={() =>
+            setFailedImages((prev) => {
+              const next = new Set(prev);
+              next.add(url);
+              return next;
+            })
+          }
+        />
+      );
+    }
+    return <View style={[StyleSheet.flatten(style), styles.imageFallback]} />;
+  }
+
+  return (
+    <View style={styles.container}>
+      <Pressable
+        onPress={openChip}
+        style={({ pressed }) => [styles.backdrop, pressed ? styles.backdropPressed : null]}
+      >
+        <Animated.View style={[StyleSheet.absoluteFill, { opacity: fade }]}>
+          {imageBlock(chip.poster, StyleSheet.absoluteFill)}
+        </Animated.View>
+        <View style={styles.info}>
+          <Text style={styles.title} numberOfLines={1}>
+            {chip.title}
+          </Text>
+          <View style={styles.ctaRow}>
+            {chip.rating !== '' ? <Text style={styles.rating}>★ {chip.rating}</Text> : null}
+            <View style={styles.ctaWrap}>
+              <OmpButton
+                label="▶ Смотреть"
+                radiusOverride={radius.pill}
+                padHorizontal={20}
+                onPress={openChip}
+              />
+            </View>
+          </View>
+        </View>
+      </Pressable>
+      {hero.length > 1 ? (
+        <View style={styles.dots}>
+          {hero.map((item, dotIndex) => (
+            <Pressable
+              key={item.key}
+              hitSlop={8}
+              onPress={() => {
+                pauseRotation();
+                setIndex(dotIndex);
+              }}
+            >
+              <View style={[styles.dot, dotIndex === index ? styles.dotActive : null]} />
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    marginHorizontal: 16,
+  },
+  backdrop: {
+    width: '100%',
+    aspectRatio: 16 / 9,
+    borderRadius: radius.lg,
+    overflow: 'hidden',
+    backgroundColor: colors.surface,
+  },
+  backdropPressed: {
+    opacity: 0.9,
+  },
+  imageFallback: {
+    backgroundColor: colors.surface,
+  },
+  info: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: colors.overlay,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  title: {
+    color: colors.text,
+    fontSize: fontSize.title,
+    fontWeight: fontWeight.bold,
+  },
+  ctaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  rating: {
+    color: colors.accent,
+    fontSize: fontSize.lg,
+    fontWeight: fontWeight.semibold,
+  },
+  ctaWrap: {
+    marginLeft: 'auto',
+  },
+  dots: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    gap: 6,
+    marginTop: 8,
+  },
+  dot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: colors.muted,
+  },
+  dotActive: {
+    backgroundColor: colors.accent,
+  },
+});
