@@ -425,6 +425,11 @@ export function TorrServerScreen({
     setLocalError(false);
     void (async () => {
       try {
+        // CodeRabbit PR #85 pattern (Greptile PR #92 P1): advance the
+        // user-selection generation BEFORE the select lands, so a pending
+        // SSID auto-switch resolver run is superseded and cannot overwrite
+        // the engine choice with its bound source at the final write.
+        onUserSelect?.();
         await localEngine.select();
         // CodeRabbit PR #91 Major: the local engine becomes the tracked
         // handoff target - downloads then show the choose-server hint

@@ -413,4 +413,98 @@ describe('addMagnetToSource', () => {
       warn.mockRestore();
     }
   });
+
+  // CodeRabbit PR #92 (Minor): the cancellation token is honored at the FINAL
+  // dispatch - after every await inside the service (TLS fingerprint probe,
+  // credential read). A superseded attempt (overlay closed / target changed
+  // while the waits were pending) must never send the magnet.
+  describe('cancellation', () => {
+    it('does not dispatch when the attempt is cancelled during the TLS fingerprint wait', async () => {
+      const storage = createMemoryStorage();
+      const secrets = createMemorySecrets();
+      seedSource(storage, FINGERPRINT); // https + stored fingerprint -> probe path
+      let cancelled = false;
+      const state: FakePlatformState = { transportCalls: 0, probeCalls: 0 };
+      const platform: TrustFlowPlatform = {
+        getPeerFingerprint: async () => {
+          state.probeCalls += 1;
+          // The screen closed / the target changed WHILE the probe was
+          // pending: the probe still returns a matching fingerprint, but the
+          // final dispatch must be blocked by the token.
+          cancelled = true;
+          return FINGERPRINT;
+        },
+        createTransport: () => {
+          state.transportCalls += 1;
+          return {
+            request: async () => ({ status: 200, headers: {}, body: '1.3.2' }),
+          };
+        },
+      };
+      const fake = createFakeFactory();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      try {
+        const outcome = await addMagnetToSource(
+          { storage, secrets, platform },
+          'src-1',
+          MAGNET,
+          fake.factory,
+          { isCancelled: () => cancelled },
+        );
+
+        expect(outcome).toEqual({ status: 'failed', message: 'superseded' });
+        expect(fake.calls).toEqual([]);
+        expect(state.transportCalls).toBe(0);
+        expect(state.probeCalls).toBe(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('skips all work when the attempt is already cancelled at start', async () => {
+      const storage = createMemoryStorage();
+      const secrets = createMemorySecrets();
+      seedSource(storage, FINGERPRINT);
+      const { platform, state } = createFakePlatform();
+      const fake = createFakeFactory();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      try {
+        const outcome = await addMagnetToSource(
+          { storage, secrets, platform },
+          'src-1',
+          MAGNET,
+          fake.factory,
+          { isCancelled: () => true },
+        );
+
+        expect(outcome).toEqual({ status: 'failed', message: 'superseded' });
+        expect(fake.calls).toEqual([]);
+        expect(state.transportCalls).toBe(0);
+        expect(state.probeCalls).toBe(0);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('dispatches normally when the cancellation never fires', async () => {
+      const storage = createMemoryStorage();
+      const secrets = createMemorySecrets();
+      seedSource(storage, FINGERPRINT);
+      const { platform } = createFakePlatform();
+      const fake = createFakeFactory({ result: INFO });
+
+      const outcome = await addMagnetToSource(
+        { storage, secrets, platform },
+        'src-1',
+        MAGNET,
+        fake.factory,
+        { isCancelled: () => false },
+      );
+
+      expect(outcome).toEqual({ status: 'added', info: INFO });
+      expect(fake.calls).toEqual([MAGNET]);
+    });
+  });
 });

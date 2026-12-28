@@ -30,6 +30,27 @@ function createFetchSpy(
   return { calls, fetchFn: fetchFn as unknown as typeof fetch };
 }
 
+/** Fetch that never resolves but honours the AbortSignal (deadline test,
+ * same pattern as parsersSearch.test.ts createHangingFetch). */
+function createHangingFetch() {
+  const calls: FetchCall[] = [];
+  const fetchFn = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(_input), init });
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal === undefined || signal === null) return; // never aborts -> test would hang
+      const onAbort = () => {
+        const error = new Error('This operation was aborted');
+        error.name = 'AbortError';
+        reject(error);
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }) as unknown as typeof fetch;
+  return { calls, fetchFn };
+}
+
 /** Crate contract fixture (task-billing-crate-report.md §5): camelCase
  * ParserView, epoch-ms timestamps, internalBaseUrl present (mobile drops it). */
 const ULVOV = {
@@ -168,5 +189,34 @@ describe('createBillingClient', () => {
     expect(parsers).toHaveLength(1);
     expect(parsers?.[0]?.createdAt).toBeUndefined();
     expect(parsers?.[0]?.id).toBe('ulov');
+  });
+
+  // CodeRabbit PR #92 (Minor): the registry request has a deadline - RN fetch
+  // has no default timeout, so a connected-but-unresponsive registry used to
+  // leave getParsers() pending forever («Смотреть» stuck in «Ищу…»).
+  it('a hanging registry fetch hits the deadline and degrades to null', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { calls, fetchFn } = createHangingFetch();
+    await expect(
+      createBillingClient(fetchFn, 10).getParsers(),
+    ).resolves.toBeNull();
+    expect(calls).toHaveLength(1);
+    // The deadline is wired as a real AbortSignal on the request.
+    expect(calls[0]?.init?.signal).toBeDefined();
+    const logged = warn.mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(logged).toContain('AbortError');
+  });
+
+  it('the deadline timer is cleared when the request settles', async () => {
+    vi.useFakeTimers();
+    try {
+      const { fetchFn } = createFetchSpy([jsonResponse(200, { parsers: [] })]);
+      await createBillingClient(fetchFn).getParsers();
+      // No leaked deadline timer after a successful settle (the finally
+      // block is unconditional, so failures clear it too).
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

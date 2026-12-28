@@ -41,7 +41,7 @@ import {
   sortResults,
   type TorrentResult,
 } from '../services/parsersSearch';
-import { addMagnetToSource } from '../services/torrentHandoff';
+import { addMagnetToSource, type HandoffCancellation } from '../services/torrentHandoff';
 import {
   emptySearchMessage,
   handoffOutcomeMessage,
@@ -113,6 +113,13 @@ export function CatalogDetailScreen(props: {
   const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(new Set());
   // A chip with an unparseable key can never open: close once on mount.
   const closedRef = useRef(false);
+  // CodeRabbit PR #92 (Minor): the in-flight handoff's abort controller, so
+  // closing/unmounting the overlay invalidates the pending attempt (the
+  // service re-checks the token at its final dispatch, after its TLS and
+  // credential waits).
+  const handoffControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => handoffControllerRef.current?.abort(), []);
 
   // Memoized: chipRefFromKey returns a fresh object per call, and an unstable
   // `ref` would re-run the load/effect deps on every render (Maximum update
@@ -199,6 +206,19 @@ export function CatalogDetailScreen(props: {
     const results = watch.name === 'results' ? watch.results : [];
     setWatch({ name: 'handingoff', results });
     setHandoffMessage('');
+    // CodeRabbit PR #92 (Minor): one cancellation token per attempt — the
+    // unmount cleanup above aborts it when the overlay closes, and the
+    // predicate also fires when the user's selection changes mid-flight (the
+    // target was resolved once at attempt start). addMagnetToSource honors it
+    // at its final dispatch, after the TLS/credential waits inside the
+    // service, so a superseded attempt never reaches the old source.
+    const controller = new AbortController();
+    handoffControllerRef.current = controller;
+    const startedSelection = deps.selection.current;
+    const cancellation: HandoffCancellation = {
+      isCancelled: () =>
+        controller.signal.aborted || deps.selection.current !== startedSelection,
+    };
     try {
       // Greptile PR #92 P1 (r2): the target is the user's LATEST selection
       // (the App-shared ref both handoff screens write), NOT the engine state:
@@ -229,6 +249,8 @@ export function CatalogDetailScreen(props: {
         { storage, secrets, platform },
         target.sourceId,
         result.magnet,
+        undefined,
+        cancellation,
       );
       setHandoffMessage(handoffOutcomeMessage(outcome));
     } catch {
