@@ -369,7 +369,12 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     height: 64,
+    // Task 5 (catalog redesign): frosted-look bar — solid surface token (no
+    // semi-transparency token exists) + 1px white hairline on top. The
+    // rgba literal is the single sanctioned exception to tokens-only.
     backgroundColor: colors.surface,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255, 255, 255, 0.06)',
     // Owner 2026-12-25: no rounded top corners.
     // Owner 2026-12-25 (fix): tabs were packed left (gap only); spread them
     // evenly across the bar so the set is visually centered.

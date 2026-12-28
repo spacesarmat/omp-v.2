@@ -41,6 +41,9 @@ import type { GenreOption, SortId } from '../data/tmdb-discover';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { CatalogDetailScreen, type DetailDeps } from './CatalogDetailScreen';
+import { ModeSegments } from './ModeSegments';
+import { HeroCarousel } from './HeroCarousel';
+import { buildRows, pickHeroChips } from './catalog-hero';
 
 type Phase =
   | { name: 'boot' }
@@ -83,6 +86,19 @@ const DECADES: number[] = [2020, 2010, 2000, 1990, 1980, 1970];
 const GRID_PADDING = 16;
 const GRID_GAP = 8;
 const WINDOW_WIDTH = Dimensions.get('window').width;
+
+// Redesign Task 3 (brief 2026-12-28): trending layout = hero + rows of
+// ROW_SIZE chips (buildRows, Task 1). Row tiles are the spec's 52×76
+// posters; the snap step is tile + gap. Focus style (Step 3): accent ring
+// + scale 1.05 while pressed.
+// Hero chip count — mirrors HeroCarousel's internal cap (pickHeroChips caps
+// at 5 too); used to dedupe the hero chips out of the rows.
+const HERO_CHIP_COUNT = 5;
+const ROW_SIZE = 8;
+const ROW_TILE_WIDTH = 52;
+const ROW_TILE_HEIGHT = 76;
+const ROW_SNAP_STEP = ROW_TILE_WIDTH + GRID_GAP;
+const FOCUS_SCALE = 1.05;
 
 type GridItem = { kind: 'chip'; chip: Chip } | { kind: 'person'; person: PersonCard };
 
@@ -586,6 +602,21 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       ? people.map((person) => ({ kind: 'person', person }))
       : chips.map((chip) => ({ kind: 'chip', chip }));
 
+  // Redesign Task 3 Step 2: trending rows — 8 chips per row (buildRows,
+  // Task 1); loadMore appends into `chips`, so the rows recompute
+  // automatically (infinite scroll preserved).
+  // Senior follow-up (device-smoke ruling): rows EXCLUDE the hero chips —
+  // dedupe by key against the same first-5 set HeroCarousel shows, so row 1
+  // does not repeat hero titles. pickHeroChips (Task 1) reused unchanged.
+  // CodeRabbit PR #93 C4: trending renders only hero + rows, so a dropped
+  // short tail would be unreachable once pagination ends (hasMore ===
+  // false) — keepShortTail retains it then.
+  const heroKeys = new Set(pickHeroChips(chips, HERO_CHIP_COUNT).map((chip) => chip.key));
+  const heroRows =
+    mode === 'trending'
+      ? buildRows(chips.filter((chip) => !heroKeys.has(chip.key)), ROW_SIZE, !hasMore)
+      : [];
+
   const footer =
     loadingMore || moreError ? (
       loadingMore ? (
@@ -702,9 +733,27 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     if (item.kind === 'chip') {
       // Plan 2026-12-28: tapping a card opens the material detail window
       // (people cards stay inert until the person card lands).
+      // Redesign Task 3 Step 3: focus style — accent ring + scale 1.05
+      // while pressed (Pressable's pressed state is driven by the
+      // onPressIn/onPressOut pair).
       return (
-        <Pressable onPress={() => setDetailChip(item.chip)}>
-          {content}
+        <Pressable
+          onPress={() => setDetailChip(item.chip)}
+          // Greptile PR #93 P2 (F6) rework: scale-only Pressable style —
+          // transform never shifts layout; the accent ring is drawn as an
+          // ABSOLUTE overlay inside the tile (function-children), so the
+          // tile's outer size is constant in ALL modes (trending-row pitch
+          // 52+8=60 = ROW_SNAP_STEP, grid cardWidth formula and
+          // detailed/simple rows all preserved). pointerEvents="none"
+          // keeps taps passing through the ring.
+          style={({ pressed }) => (pressed ? { transform: [{ scale: FOCUS_SCALE }] } : undefined)}
+        >
+          {({ pressed }) => (
+            <>
+              {content}
+              {pressed ? <View style={styles.focusRing} pointerEvents="none" /> : null}
+            </>
+          )}
         </Pressable>
       );
     }
@@ -715,19 +764,13 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     <View style={styles.container}>
       {/* Owner 2026-12-25 (rev 2): control row in the old title spot —
           modes, search (no-op until variant chosen), sort cycle, genre
-          filter, grid layout cycle. */}
+          filter, grid layout cycle.
+          Redesign Task 3 Step 1: ModeSegments (Task 2) replaces the mode
+          tabs — same MODES ids/labels, people/search unchanged. Its
+          onPress is (id: string) => void; ids come from MODES only, so the
+          cast back to Mode is safe. */}
+      <ModeSegments modes={MODES} active={mode} onPress={(id) => onModePress(id as Mode)} />
       <View style={styles.filterRow}>
-        {MODES.map((m) => (
-          <Pressable
-            key={m.id}
-            style={[styles.filterChip, mode === m.id ? styles.filterChipActive : null]}
-            onPress={() => onModePress(m.id)}
-          >
-            <Text style={[styles.filterText, mode === m.id ? styles.filterTextActive : null]}>
-              {m.label}
-            </Text>
-          </Pressable>
-        ))}
         <Pressable style={styles.filterChip} onPress={undefined}>
           <Text style={styles.filterText}>Поиск</Text>
         </Pressable>
@@ -759,9 +802,14 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
             </Pressable>
           </>
         ) : null}
-        <Pressable style={styles.filterChip} onPress={onGridPress}>
-          <Text style={styles.filterText}>Сетка: {GRID_LABELS[gridMode]}</Text>
-        </Pressable>
+        {/* Review fix (whole-branch, IMPORTANT): the trending layout is
+            hero + snap rows with fixed tile sizes — it ignores gridMode, so
+            the «Сетка» chip would be a visible no-op in the default mode. */}
+        {mode !== 'trending' ? (
+          <Pressable style={styles.filterChip} onPress={onGridPress}>
+            <Text style={styles.filterText}>Сетка: {GRID_LABELS[gridMode]}</Text>
+          </Pressable>
+        ) : null}
       </View>
 
       {filterOpen && (mode === 'films' || mode === 'series') ? (
@@ -878,6 +926,69 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
           <Text style={styles.noKeyHint}>Не удалось загрузить людей</Text>
           <OmpButton label="Повторить" padHorizontal={24} onPress={retryPeople} />
         </View>
+      ) : mode === 'trending' && chips.length > 0 ? (
+        // Redesign Task 3 Step 2: hero (Task 2 HeroCarousel — first 5 chips,
+        // taps open the existing detailChip overlay) as the list header +
+        // snap-scroll rows of 8 chips. Infinite scroll preserved: the
+        // FlatList endReached feeds the existing loadMore path (ScrollView
+        // has no onEndReached in RN 0.89); appended chips recompute heroRows.
+        // Empty trending falls through to the shared empty state below
+        // (HeroCarousel renders null on an empty set — parent owns it).
+        <FlatList
+          data={heroRows}
+          keyExtractor={(_row, index) => `row-${index}`}
+          showsVerticalScrollIndicator={false}
+          onEndReached={() => void loadMore()}
+          onEndReachedThreshold={0.6}
+          contentContainerStyle={styles.trendingContent}
+          ListHeaderComponent={
+            <HeroCarousel chips={chips} onPress={(chip) => setDetailChip(chip)} />
+          }
+          renderItem={({ item: row, index }) => (
+            <View style={styles.rowWrap}>
+              {/* Senior follow-up (device-smoke ruling): first row carries
+                  the «Популярное» label; remaining rows stay unlabeled. */}
+              {index === 0 ? <Text style={styles.rowLabel}>Популярное</Text> : null}
+              <ScrollView
+                horizontal
+                style={styles.rowScroll}
+                showsHorizontalScrollIndicator={false}
+                // Fix round 1 (CRITICAL): tiles had zero gap, so tile i
+                // started at 52*i while snap targets were 60*k — every snap
+                // landed off. Gap makes the layout match ROW_SNAP_STEP (52+8).
+                contentContainerStyle={{ gap: GRID_GAP }}
+                snapToInterval={ROW_SNAP_STEP}
+                snapToAlignment="start"
+                decelerationRate="fast"
+              >
+                {row.map((chip) => (
+                  <Pressable
+                    key={chip.key}
+                    onPress={() => setDetailChip(chip)}
+                    // CodeRabbit PR #93 C5: poster-only tiles carry no text
+                    // (Image or empty fallback View) — name them for a11y.
+                    accessibilityLabel={chip.title}
+                    // Greptile PR #93 P2 (F6) rework: scale-only style; the
+                    // accent ring is an absolute overlay (radius.md, matching
+                    // the poster corners) — tile outer stays 52×76, row pitch
+                    // 52+8=60 = ROW_SNAP_STEP (snap alignment preserved).
+                    style={({ pressed }) => (pressed ? { transform: [{ scale: FOCUS_SCALE }] } : undefined)}
+                  >
+                    {({ pressed }) => (
+                      <>
+                        {posterBlock(chip.poster, ROW_TILE_WIDTH, ROW_TILE_HEIGHT, radius.md)}
+                        {pressed ? (
+                          <View style={styles.focusRingPoster} pointerEvents="none" />
+                        ) : null}
+                      </>
+                    )}
+                  </Pressable>
+                ))}
+              </ScrollView>
+            </View>
+          )}
+          ListFooterComponent={footer}
+        />
       ) : visibleItems.length === 0 ? (
         <View style={styles.centerBlock}>
           <Text style={styles.noKeyHint}>Пока нет данных</Text>
@@ -1054,6 +1165,45 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderBottomWidth: 1,
     borderBottomColor: colors.surface,
+  },
+  // Redesign Task 3: trending hero + rows layout.
+  trendingContent: {
+    paddingBottom: 76,
+    gap: 12,
+  },
+  rowWrap: {
+    paddingHorizontal: 16,
+  },
+  rowScroll: {
+    flexGrow: 0,
+  },
+  // Senior follow-up: first-row section label — small muted heading
+  // (tokens-only, catalog-screen muted-text convention).
+  rowLabel: {
+    color: colors.muted,
+    fontSize: fontSize.md,
+    fontWeight: fontWeight.semibold,
+    marginBottom: 6,
+  },
+  // Redesign Task 3 Step 3: focus style — yellow (accent) ring + scale.
+  // Greptile PR #93 P2 (F6) rework: the ring is an ABSOLUTE overlay drawn
+  // INSIDE the tile (Pressable function-children), NOT a borderWidth on the
+  // Pressable — any border on the Pressable grows the tile's outer size
+  // while pressed (trending-row pitch must stay 52+8=60 = ROW_SNAP_STEP;
+  // the grid cardWidth formula assumes no border). Overlay + scale never
+  // change layout; the render sites pass pointerEvents="none" so taps pass
+  // through. focusRing matches square-corner content (card/detailed/simple
+  // rows); focusRingPoster matches the poster's radius.md corners.
+  focusRing: {
+    ...StyleSheet.absoluteFill,
+    borderWidth: 2,
+    borderColor: colors.accent,
+  },
+  focusRingPoster: {
+    ...StyleSheet.absoluteFill,
+    borderWidth: 2,
+    borderColor: colors.accent,
+    borderRadius: radius.md,
   },
   skeletonWrap: {
     flexDirection: 'row',

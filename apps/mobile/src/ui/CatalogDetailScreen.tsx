@@ -3,9 +3,10 @@
  * «материал» window opened by tapping a catalog card: TMDB-style description
  * (backdrop, titles, year/date, rating, genres, overview, runtime/seasons,
  * top-10 cast) plus the «Смотреть» action: parsersSearch fan-out over the
- * billing registry -> inline torrent list -> magnet handoff into the SELECTED
- * TorrServer source (torrentHandoff.addMagnetToSource; the handoff target is
- * the user's LATEST selection — the App-shared selection ref, Greptile PR #92
+ * billing registry -> WatchSheet bottom list -> magnet handoff into the
+ * SELECTED TorrServer source (torrentHandoff.addMagnetToSource; the handoff
+ * target is the user's LATEST selection — the App-shared selection ref,
+ * Greptile PR #92
  * P1 r2 — seeded from persisted state when nothing was chosen this session).
  *
  * Full-screen overlay rendered by CatalogScreen; closed by the header button
@@ -28,6 +29,7 @@ import {
 import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton } from './components';
+import { WatchSheet } from './WatchSheet';
 import type { Chip } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { chipRefFromKey, fetchMediaDetail, type MediaDetail } from '../data/tmdb-details';
@@ -47,7 +49,6 @@ import {
   handoffOutcomeMessage,
   noParsersSearchMessage,
   RESULT_RENDER_CAP,
-  visibleResults,
 } from '../services/detailWatch';
 import {
   isSelectionStale,
@@ -103,6 +104,9 @@ export function CatalogDetailScreen(props: {
   const { chip, client, deps, onClose } = props;
   const [phase, setPhase] = useState<DetailPhase>({ name: 'loading' });
   const [watch, setWatch] = useState<WatchPhase>({ name: 'idle' });
+  // Plan 2026-12-28-catalog-redesign Task 4: the results list lives in the
+  // WatchSheet overlay (not inline); the sheet is open for results/handingoff.
+  const sheetOpen = watch.name === 'results' || watch.name === 'handingoff';
   const [watchError, setWatchError] = useState('');
   const [handoffMessage, setHandoffMessage] = useState('');
   // Greptile PR #92 P2: rendered-row cap for the combined results list (up to
@@ -119,6 +123,12 @@ export function CatalogDetailScreen(props: {
   // service re-checks the token at its final dispatch, after its TLS and
   // credential waits).
   const handoffControllerRef = useRef<AbortController | null>(null);
+  // Greptile PR #93 P1 (F2): monotonic attempt counter. Every async state
+  // write of an attempt (handoff messages + the finally setWatch) checks
+  // ownership first, so a stale attempt — user closed the sheet and started
+  // a SECOND handoff — can never clobber the running attempt's state with
+  // its captured results/messages.
+  const handoffAttemptRef = useRef(0);
 
   useEffect(() => () => handoffControllerRef.current?.abort(), []);
 
@@ -135,13 +145,34 @@ export function CatalogDetailScreen(props: {
       }
       return;
     }
-    // Hardware back closes ONLY this window while it is mounted.
+    // Hardware back closes ONLY this window while it is mounted; while the
+    // watch sheet is open it closes the sheet FIRST (one step per press).
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (sheetOpen) {
+        // Greptile PR #93 P1 (F1): the Back path applies the SAME abort rule
+        // as the sheet's onClose — closing the sheet with Back while a
+        // handoff is in flight invalidates the pending attempt through its
+        // controller, so the torrent can never dispatch after the user
+        // closed the sheet. `watch` is a dep so the handler always reads the
+        // LATEST phase (results -> handingoff keeps sheetOpen true).
+        if (watch.name === 'handingoff') {
+          handoffControllerRef.current?.abort();
+          // CodeRabbit PR #93 (round 2): dismissal also CLAIMS the next
+          // generation — abort alone does not invalidate ownership, so a stale
+          // attempt settling while the user already started a fresh SEARCH
+          // ('searching') would still pass ownsAttempt() and clobber it. The
+          // generation bump makes ownsAttempt() false for ALL its later
+          // writes, including finally and outcome/catch messages.
+          ++handoffAttemptRef.current;
+        }
+        setWatch({ name: 'idle' });
+        return true;
+      }
       onClose();
       return true;
     });
     return () => sub.remove();
-  }, [ref, onClose]);
+  }, [ref, onClose, sheetOpen, watch]);
 
   const load = useCallback(async () => {
     if (ref === null) return;
@@ -205,6 +236,10 @@ export function CatalogDetailScreen(props: {
   async function onHandoff(result: TorrentResult): Promise<void> {
     if (result.magnet === null || watch.name === 'handingoff') return;
     const results = watch.name === 'results' ? watch.results : [];
+    // Greptile PR #93 P1 (F2): claim attempt ownership BEFORE any write; all
+    // async writes below are guarded by ownsAttempt().
+    const attempt = ++handoffAttemptRef.current;
+    const ownsAttempt = () => handoffAttemptRef.current === attempt;
     setWatch({ name: 'handingoff', results });
     setHandoffMessage('');
     // CodeRabbit PR #92 (Minor): one cancellation token per attempt — the
@@ -245,7 +280,9 @@ export function CatalogDetailScreen(props: {
         activeSourceId,
       );
       if (target.kind === 'blocked') {
-        setHandoffMessage(handoffOutcomeMessage({ status: 'no_source' }));
+        if (ownsAttempt()) {
+          setHandoffMessage(handoffOutcomeMessage({ status: 'no_source' }));
+        }
         return;
       }
       const [storage, secrets] = await Promise.all([deps.ensureStorage(), deps.ensureSecrets()]);
@@ -258,12 +295,23 @@ export function CatalogDetailScreen(props: {
         undefined,
         cancellation,
       );
-      setHandoffMessage(handoffOutcomeMessage(outcome));
+      if (ownsAttempt()) {
+        setHandoffMessage(handoffOutcomeMessage(outcome));
+      }
     } catch {
       // Fixed string only (ADR-023): the thrown message is never shown.
-      setHandoffMessage('Не удалось добавить раздачу');
+      if (ownsAttempt()) {
+        setHandoffMessage('Не удалось добавить раздачу');
+      }
     } finally {
-      setWatch({ name: 'results', results });
+      // Review fix (round 1): if the sheet was closed mid-handoff (scrim/«×»/
+      // back -> idle), do NOT pop it back open when the attempt settles.
+      // Greptile PR #93 P1 (F2): combined with attempt ownership — only the
+      // OWNING attempt writes, so a stale finally can never clobber a
+      // running second attempt's handingoff state.
+      if (ownsAttempt()) {
+        setWatch((prev) => (prev.name === 'idle' ? prev : { name: 'results', results }));
+      }
     }
   }
 
@@ -296,7 +344,11 @@ export function CatalogDetailScreen(props: {
   return (
     <View style={styles.container}>
       <View style={styles.header}>
-        <Pressable onPress={onClose} hitSlop={8}>
+        <Pressable
+          onPress={onClose}
+          hitSlop={8}
+          style={({ pressed }) => [styles.backPill, pressed ? { opacity: 0.85 } : null]}
+        >
           <Text style={styles.back}>← Каталог</Text>
         </Pressable>
         <Text style={styles.headerTitle} numberOfLines={1}>
@@ -317,25 +369,51 @@ export function CatalogDetailScreen(props: {
         </View>
       ) : detail !== null ? (
         <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
-          {imageBlock(detail.backdrop, styles.backdrop)}
+          {/* Redesign (brief Task 4): backdrop dims into the content via a
+              plain overlay View on its lower half — no LinearGradient dep. */}
+          <View style={styles.backdropWrap}>
+            {imageBlock(detail.backdrop, styles.backdrop)}
+            <View style={styles.backdropDim} />
+          </View>
           <View style={styles.body}>
             <Text style={styles.title}>{detail.title}</Text>
             {detail.originalTitle !== detail.title ? (
               <Text style={styles.original}>{detail.originalTitle}</Text>
             ) : null}
-            <View style={styles.metaRow}>
-              <Text style={styles.meta}>
-                {[detail.year, detail.runtime, detail.seasons]
-                  .filter((part) => part !== '')
-                  .join(' · ')}
-              </Text>
+            {/* Meta chips in ONE row (surface pills): ★rating · year ·
+                runtime · seasons · genres; horizontal scroll when wide. */}
+            <ScrollView
+              horizontal
+              style={styles.metaScroll}
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.metaRow}
+            >
               {detail.rating !== '' ? (
-                <Text style={styles.rating}>★ {detail.rating}</Text>
+                <View style={styles.metaChip}>
+                  <Text style={styles.metaChipAccent}>★ {detail.rating}</Text>
+                </View>
               ) : null}
-            </View>
-            {detail.genres.length > 0 ? (
-              <Text style={styles.genres}>{detail.genres.join(' · ')}</Text>
-            ) : null}
+              {detail.year !== '' ? (
+                <View style={styles.metaChip}>
+                  <Text style={styles.metaChipText}>{detail.year}</Text>
+                </View>
+              ) : null}
+              {detail.runtime !== '' ? (
+                <View style={styles.metaChip}>
+                  <Text style={styles.metaChipText}>{detail.runtime}</Text>
+                </View>
+              ) : null}
+              {detail.seasons !== '' ? (
+                <View style={styles.metaChip}>
+                  <Text style={styles.metaChipText}>{detail.seasons}</Text>
+                </View>
+              ) : null}
+              {detail.genres.length > 0 ? (
+                <View style={styles.metaChip}>
+                  <Text style={styles.metaChipText}>{detail.genres.join(' · ')}</Text>
+                </View>
+              ) : null}
+            </ScrollView>
             {detail.overview !== '' ? (
               <Text style={styles.overview}>{detail.overview}</Text>
             ) : (
@@ -350,16 +428,14 @@ export function CatalogDetailScreen(props: {
                   data={detail.cast}
                   keyExtractor={(member) => member.name}
                   renderItem={({ item: member }) => (
+                    // Redesign (brief Task 4): round 64×64 avatar (borderRadius
+                    // 32), name under it numberOfLines 1 (mockup; the character
+                    // line was dropped).
                     <View style={styles.castItem}>
-                      {imageBlock(member.photo, styles.castPhoto)}
-                      <Text style={styles.castName} numberOfLines={2}>
+                      {imageBlock(member.photo, styles.castAvatar)}
+                      <Text style={styles.castName} numberOfLines={1}>
                         {member.name}
                       </Text>
-                      {member.character !== null ? (
-                        <Text style={styles.castCharacter} numberOfLines={1}>
-                          {member.character}
-                        </Text>
-                      ) : null}
                     </View>
                   )}
                 />
@@ -367,8 +443,11 @@ export function CatalogDetailScreen(props: {
             ) : null}
 
             <View style={styles.watchWrap}>
+              {/* Redesign (brief Task 4): the accent pill CTA opens the
+                  WatchSheet; results no longer render inline. */}
               <OmpButton
-                label={watch.name === 'searching' ? 'Ищу…' : 'Смотреть'}
+                label={watch.name === 'searching' ? 'Ищу…' : '▶ Смотреть'}
+                radiusOverride={radius.pill}
                 onPress={() => void onSearch()}
               />
               {watchError !== '' ? <Text style={styles.watchError}>{watchError}</Text> : null}
@@ -383,54 +462,39 @@ export function CatalogDetailScreen(props: {
                   {handoffMessage}
                 </Text>
               ) : null}
-              {watch.name === 'results' || watch.name === 'handingoff' ? (
-                <View style={styles.resultsWrap}>
-                  {/* Greptile PR #92 P2: cap the mounted rows (the combined
-                      list can reach 200 per parser); «показать ещё» raises the
-                      cap — off-screen rows stay unmounted. */}
-                  {visibleResults(watch.results, resultsShown).map((result) => {
-                    const disabled = result.magnet === null || watch.name === 'handingoff';
-                    return (
-                      <Pressable
-                        key={result.id}
-                        onPress={() => void onHandoff(result)}
-                        disabled={disabled}
-                        style={({ pressed }) => [
-                          styles.resultRow,
-                          disabled ? styles.resultDisabled : null,
-                          pressed ? { opacity: 0.85 } : null,
-                        ]}
-                      >
-                        <Text style={styles.resultTitle} numberOfLines={2}>
-                          {result.title}
-                        </Text>
-                        <Text style={styles.resultMeta} numberOfLines={1}>
-                          {[
-                            result.sizeLabel,
-                            result.seeds !== null ? 'сиды: ' + String(result.seeds) : null,
-                            result.parserName,
-                          ]
-                            .filter((part) => part !== null)
-                            .join(' · ')}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                  {watch.name === 'results' && watch.results.length > resultsShown ? (
-                    <OmpButton
-                      label={`Показать ещё (${String(watch.results.length - resultsShown)})`}
-                      padHorizontal={16}
-                      onPress={() => setResultsShown((shown) => shown + RESULT_RENDER_CAP)}
-                    />
-                  ) : null}
-                </View>
-              ) : null}
-              {watch.name === 'handingoff' ? (
-                <Text style={styles.muted}>Добавляю…</Text>
-              ) : null}
             </View>
           </View>
         </ScrollView>
+      ) : null}
+      {/* Task 4: parser results live in the bottom sheet (cap 50 + «показать
+          ещё» preserved via resultsShown/RESULT_RENDER_CAP). */}
+      {watch.name === 'results' || watch.name === 'handingoff' ? (
+        <WatchSheet
+          results={watch.results}
+          visibleCount={resultsShown}
+          onMore={() => setResultsShown((shown) => shown + RESULT_RENDER_CAP)}
+          onClose={() => {
+            // Review fix (whole-branch, MINOR): closing the sheet mid-handoff
+            // aborts the in-flight attempt through its per-attempt token, so a
+            // stale attempt cannot dispatch into the (possibly restarted) new
+            // attempt's state. The idle transition below is unchanged.
+            if (watch.name === 'handingoff') {
+              handoffControllerRef.current?.abort();
+              // CodeRabbit PR #93 (round 2): same dismissal-claims-generation
+              // rule as the hardware-Back path — the dismissed attempt's
+              // ownsAttempt() is false for all its later writes even if a
+              // fresh SEARCH has already started.
+              ++handoffAttemptRef.current;
+            }
+            setWatch({ name: 'idle' });
+          }}
+          onPick={(result) => void onHandoff(result)}
+          busy={watch.name === 'handingoff'}
+          // Greptile PR #93 P2 (F3): the outcome renders INSIDE the sheet
+          // (covered by the overlay at body level); the body-level message
+          // below stays for the closed-sheet case.
+          message={handoffMessage === '' ? null : handoffMessage}
+        />
       ) : null}
     </View>
   );
@@ -446,6 +510,13 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   back: { color: colors.accent, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
+  // Redesign (brief Task 4): «← Каталог» as a frosted surface pill.
+  backPill: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
   headerTitle: { flex: 1, color: colors.text, fontSize: fontSize.xxl, fontWeight: fontWeight.semibold },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
   scroll: { flex: 1 },
@@ -455,35 +526,45 @@ const styles = StyleSheet.create({
   // (tab buttons consume them). 260 keeps the last content above the bar.
   scrollContent: { paddingBottom: 260 },
   backdrop: { width: '100%', height: 200 },
+  // Gradient-to-content dimming without LinearGradient: a plain overlay View
+  // over the backdrop's lower half (brief-verbatim rgba value).
+  backdropWrap: { width: '100%', height: 200 },
+  backdropDim: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 100,
+    backgroundColor: 'rgba(0, 0, 0, 0.45)',
+  },
   imageFallback: { backgroundColor: colors.surface },
   body: { paddingHorizontal: 16, paddingTop: 12, gap: 8 },
   title: { color: colors.text, fontSize: fontSize.title, fontWeight: fontWeight.bold },
   original: { color: colors.muted, fontSize: fontSize.lg },
-  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  meta: { color: colors.muted, fontSize: fontSize.lg },
-  rating: { color: colors.accent, fontSize: fontSize.lg, fontWeight: fontWeight.semibold },
-  genres: { color: colors.muted, fontSize: fontSize.base },
+  metaScroll: { flexGrow: 0, marginVertical: 2 },
+  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  metaChip: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  metaChipText: { color: colors.muted, fontSize: fontSize.sm },
+  metaChipAccent: {
+    color: colors.accent,
+    fontSize: fontSize.sm,
+    fontWeight: fontWeight.semibold,
+  },
   overview: { color: colors.text, fontSize: fontSize.lg, lineHeight: 19 },
   muted: { color: colors.muted, fontSize: fontSize.lg },
   castWrap: { marginTop: 8, gap: 6 },
   sectionLabel: { color: colors.text, fontSize: fontSize.xl, fontWeight: fontWeight.semibold },
-  castItem: { width: 88, marginRight: 10, gap: 4 },
-  castPhoto: { width: 88, height: 132, borderRadius: radius.md },
-  castName: { color: colors.text, fontSize: fontSize.sm },
-  castCharacter: { color: colors.muted, fontSize: fontSize.xs },
+  castItem: { width: 64, marginRight: 10, gap: 4, alignItems: 'center' },
+  // Round avatars (brief Task 4): 64×64, borderRadius 32.
+  castAvatar: { width: 64, height: 64, borderRadius: 32 },
+  castName: { color: colors.text, fontSize: fontSize.sm, textAlign: 'center' },
   watchWrap: { marginTop: 16, gap: 8 },
   watchError: { color: colors.muted, fontSize: fontSize.lg },
   watchOk: { color: colors.ok, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
-  resultsWrap: { gap: 8 },
-  resultRow: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    gap: 4,
-  },
-  resultDisabled: { opacity: 0.5 },
-  resultTitle: { color: colors.text, fontSize: fontSize.base },
-  resultMeta: { color: colors.muted, fontSize: fontSize.sm },
   retryWrap: { marginTop: 12 },
 });
