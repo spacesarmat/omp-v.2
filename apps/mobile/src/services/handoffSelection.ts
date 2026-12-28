@@ -14,8 +14,40 @@
 export type HandoffSelection = 'local' | string | null;
 
 /** Mutable seam over the latest selection: App owns the useRef, the screens
- * write their selections into it and read the current target from it. */
-export type HandoffSelectionRef = { current: HandoffSelection };
+ * write their selections into it and read the current target from it.
+ * CodeRabbit PR #92 follow-up (sticky invalidation): `generation` is a
+ * monotonic counter advanced by EVERY selection write (user selects AND the
+ * SSID auto-switch), so an in-flight handoff detects ANY change of the
+ * target — including a change away and BACK (A -> B -> A during the pending
+ * TLS wait), which a value comparison of `current` cannot see. Writes MUST go
+ * through writeHandoffSelection so the counter never skips a write. */
+export type HandoffSelectionRef = {
+  current: HandoffSelection;
+  generation: number;
+};
+
+/** The ONLY way to write the shared selection: sets the value and advances
+ * the sticky-invalidation generation together (CodeRabbit PR #92 follow-up).
+ * Every selection-write site (TorrServerScreen engine/HTTP select + mount
+ * seed, App SSID auto-switch) goes through this helper. */
+export function writeHandoffSelection(
+  ref: HandoffSelectionRef,
+  selection: HandoffSelection,
+): void {
+  ref.current = selection;
+  ref.generation += 1;
+}
+
+/** CodeRabbit PR #92 follow-up: sticky staleness check for a handoff started
+ * at `startedGeneration` — true once ANY selection write landed since the
+ * capture (A -> B -> A included; the old value comparison returned false for
+ * that round-trip and dispatched to the stale starting target). */
+export function isSelectionStale(
+  ref: HandoffSelectionRef,
+  startedGeneration: number,
+): boolean {
+  return ref.generation !== startedGeneration;
+}
 
 /** Resolution of the handoff target: 'blocked' = no HTTP source to hand off
  * to (the UI shows the fixed no-source hint); 'source' = the sourceId that

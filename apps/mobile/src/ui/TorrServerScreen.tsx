@@ -53,7 +53,7 @@ import type { StorageLike } from '../services/backendAuth';
 import { AuthError, type BackendAuth } from '../services/backendAuth';
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
-import type { HandoffSelectionRef } from '../services/handoffSelection';
+import { writeHandoffSelection, type HandoffSelectionRef } from '../services/handoffSelection';
 import type { NetworkBinding, NetworkBindings } from '../services/networkBindings';
 import {
   defaultSortKey,
@@ -132,7 +132,9 @@ interface Props {
    * the catalog detail handoff (services/handoffSelection.ts). The screen
    * writes its selections here (engine select / HTTP select / mount seed) and
    * reads the download target from it; App ownership lets the choice survive
-   * screen switches instead of dying with this screen's state.
+   * screen switches instead of dying with this screen's state. CodeRabbit PR
+   * #92 follow-up: every write goes through writeHandoffSelection, advancing
+   * the sticky generation in-flight catalog handoffs compare against.
    */
   selectionRef: HandoffSelectionRef;
 }
@@ -433,8 +435,10 @@ export function TorrServerScreen({
         await localEngine.select();
         // CodeRabbit PR #91 Major: the local engine becomes the tracked
         // handoff target - downloads then show the choose-server hint
-        // (spec §4) instead of hitting a stale saved HTTP source.
-        selectionRef.current = 'local';
+        // (spec §4) instead of hitting a stale saved HTTP source. Written via
+        // writeHandoffSelection (CodeRabbit PR #92 follow-up) so the sticky
+        // generation advances for any in-flight catalog handoff.
+        writeHandoffSelection(selectionRef, 'local');
         onConnected('rust-local');
       } catch {
         setLocalError(true);
@@ -634,12 +638,14 @@ export function TorrServerScreen({
     void (async () => {
       if (selectionRef.current === null) {
         if (localEngine !== undefined && localEngine.isActive()) {
-          selectionRef.current = 'local';
+          // Seed writes go through writeHandoffSelection (CodeRabbit PR #92
+          // follow-up) so the sticky generation advances like any other write.
+          writeHandoffSelection(selectionRef, 'local');
         } else if (discovery !== undefined) {
           try {
             const active = await discovery.getActive();
             if (!cancelled && active !== undefined) {
-              selectionRef.current = active.sourceId;
+              writeHandoffSelection(selectionRef, active.sourceId);
             }
           } catch {
             // Seed stays null: download shows the choose-server hint.
@@ -779,7 +785,9 @@ export function TorrServerScreen({
         await discovery.select(row.sourceId);
         // CodeRabbit PR #91 Major: this HTTP source is now the tracked
         // handoff target (supersedes a previous local-engine selection).
-        selectionRef.current = row.sourceId;
+        // Written via writeHandoffSelection (CodeRabbit PR #92 follow-up) so
+        // the sticky generation advances for any in-flight catalog handoff.
+        writeHandoffSelection(selectionRef, row.sourceId);
       } catch {
         // Unknown source (removed since render): resync the list.
         await loadAll();

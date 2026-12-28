@@ -50,6 +50,7 @@ import {
   visibleResults,
 } from '../services/detailWatch';
 import {
+  isSelectionStale,
   resolveHandoffTarget,
   type HandoffSelectionRef,
 } from '../services/handoffSelection';
@@ -212,12 +213,17 @@ export function CatalogDetailScreen(props: {
     // target was resolved once at attempt start). addMagnetToSource honors it
     // at its final dispatch, after the TLS/credential waits inside the
     // service, so a superseded attempt never reaches the old source.
+    // CodeRabbit PR #92 follow-up (sticky invalidation): the selection check
+    // compares the GENERATION captured at attempt start, not the selection
+    // VALUE — an SSID auto-switch moving the target A -> B -> A during the
+    // pending TLS wait returns to the starting value, which the old value
+    // comparison read as "unchanged" and dispatched anyway.
     const controller = new AbortController();
     handoffControllerRef.current = controller;
-    const startedSelection = deps.selection.current;
+    const startedGeneration = deps.selection.generation;
     const cancellation: HandoffCancellation = {
       isCancelled: () =>
-        controller.signal.aborted || deps.selection.current !== startedSelection,
+        controller.signal.aborted || isSelectionStale(deps.selection, startedGeneration),
     };
     try {
       // Greptile PR #92 P1 (r2): the target is the user's LATEST selection

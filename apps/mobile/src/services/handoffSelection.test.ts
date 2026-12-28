@@ -5,7 +5,12 @@
 // proceeds through the persisted-state seed.
 
 import { describe, expect, it } from 'vitest';
-import { resolveHandoffTarget } from './handoffSelection';
+import {
+  isSelectionStale,
+  resolveHandoffTarget,
+  writeHandoffSelection,
+  type HandoffSelectionRef,
+} from './handoffSelection';
 
 describe('resolveHandoffTarget', () => {
   // Scenario 1: engine selected only -> blocked hint.
@@ -57,5 +62,51 @@ describe('resolveHandoffTarget', () => {
 
   it('blocks the null seed when no source exists', () => {
     expect(resolveHandoffTarget(null, false, null)).toEqual({ kind: 'blocked' });
+  });
+});
+
+// CodeRabbit PR #92 follow-up (sticky invalidation): the generation mechanism
+// behind the catalog handoff cancellation predicate. The old predicate
+// compared the selection VALUE against the starting value; an SSID auto-switch
+// A -> B -> A during the pending TLS wait returns to the starting value and
+// slipped through. The generation is monotonic, so ANY write invalidates.
+describe('writeHandoffSelection / isSelectionStale', () => {
+  it('advances the generation on every write and stores the value', () => {
+    const ref: HandoffSelectionRef = { current: null, generation: 0 };
+    writeHandoffSelection(ref, 'srv-1');
+    expect(ref.current).toBe('srv-1');
+    expect(ref.generation).toBe(1);
+    writeHandoffSelection(ref, 'local');
+    expect(ref.current).toBe('local');
+    expect(ref.generation).toBe(2);
+  });
+
+  it('A -> B -> A stays stale: the round-trip is caught where the value comparison misses it', () => {
+    // The exact CodeRabbit scenario: handoff started on 'srv-a'; an SSID
+    // auto-switch writes 'srv-b' and then back to 'srv-a' during the TLS wait.
+    const ref: HandoffSelectionRef = { current: 'srv-a', generation: 7 };
+    const startedGeneration = ref.generation;
+    writeHandoffSelection(ref, 'srv-b'); // auto-switch away
+    writeHandoffSelection(ref, 'srv-a'); // auto-switch back
+    // Value comparison (old predicate) would read "unchanged" here:
+    expect(ref.current).toBe('srv-a');
+    // The sticky generation still sees both writes:
+    expect(isSelectionStale(ref, startedGeneration)).toBe(true);
+  });
+
+  it('reports fresh while no write landed since the capture', () => {
+    const ref: HandoffSelectionRef = { current: 'srv-a', generation: 3 };
+    expect(isSelectionStale(ref, ref.generation)).toBe(false);
+    writeHandoffSelection(ref, null);
+    expect(isSelectionStale(ref, 3)).toBe(true);
+  });
+
+  it('invalidates on engine and seed writes too (every write site is sticky)', () => {
+    const ref: HandoffSelectionRef = { current: 'srv-a', generation: 0 };
+    const startedGeneration = ref.generation;
+    writeHandoffSelection(ref, 'local'); // engine select
+    expect(isSelectionStale(ref, startedGeneration)).toBe(true);
+    writeHandoffSelection(ref, 'srv-b'); // HTTP select
+    expect(isSelectionStale(ref, startedGeneration)).toBe(true);
   });
 });
