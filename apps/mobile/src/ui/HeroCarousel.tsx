@@ -116,8 +116,12 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
     }, RESUME_MS);
   }
 
+  // No pauseRotation() here: RN fires onPressOut BEFORE onPress, so a
+  // pauseRotation() in this completion path would clear the resume timer that
+  // onPressOut (scheduleResume) just scheduled — leaving pausedRef stuck true
+  // forever after every tap. The onPressIn gesture pause already covers the
+  // press; the bounded resume from onPressOut handles the rest.
   function openChip() {
-    pauseRotation();
     onPress(chip);
   }
 
@@ -185,12 +189,13 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
               key={item.key}
               hitSlop={8}
               // Greptile PR #93 P2 (F4) + CodeRabbit PR #93 round 2: pause on
-              // touch start, resume delay on release/cancel (onPressOut); the
-              // press-time pause below stays for the completed tap.
+              // touch start, resume delay on release/cancel (onPressOut). No
+              // pauseRotation() in onPress — RN fires onPressOut BEFORE onPress,
+              // so a pause here would clear the just-scheduled resume timer and
+              // stick pausedRef true forever (same reason openChip has none).
               onPressIn={pauseRotation}
               onPressOut={scheduleResume}
               onPress={() => {
-                pauseRotation();
                 setIndex(dotIndex);
               }}
             >

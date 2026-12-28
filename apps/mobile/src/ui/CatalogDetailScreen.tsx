@@ -157,6 +157,13 @@ export function CatalogDetailScreen(props: {
         // LATEST phase (results -> handingoff keeps sheetOpen true).
         if (watch.name === 'handingoff') {
           handoffControllerRef.current?.abort();
+          // CodeRabbit PR #93 (round 2): dismissal also CLAIMS the next
+          // generation — abort alone does not invalidate ownership, so a stale
+          // attempt settling while the user already started a fresh SEARCH
+          // ('searching') would still pass ownsAttempt() and clobber it. The
+          // generation bump makes ownsAttempt() false for ALL its later
+          // writes, including finally and outcome/catch messages.
+          ++handoffAttemptRef.current;
         }
         setWatch({ name: 'idle' });
         return true;
@@ -473,6 +480,11 @@ export function CatalogDetailScreen(props: {
             // attempt's state. The idle transition below is unchanged.
             if (watch.name === 'handingoff') {
               handoffControllerRef.current?.abort();
+              // CodeRabbit PR #93 (round 2): same dismissal-claims-generation
+              // rule as the hardware-Back path — the dismissed attempt's
+              // ownsAttempt() is false for all its later writes even if a
+              // fresh SEARCH has already started.
+              ++handoffAttemptRef.current;
             }
             setWatch({ name: 'idle' });
           }}
