@@ -9,6 +9,10 @@ import { colors, fontSize, fontWeight, radius } from './tokens';
 interface ButtonProps {
   label: string;
   onPress?: () => void;
+  /** Forwarded to Pressable (e.g. HeroCarousel's gesture-pause contract). */
+  onPressIn?: () => void;
+  /** Forwarded to Pressable; RN fires it on release/cancel. */
+  onPressOut?: () => void;
   variant?: 'primary' | 'ghost';
   radiusOverride?: number;
   padHorizontal?: number;
@@ -17,6 +21,8 @@ interface ButtonProps {
 export function OmpButton({
   label,
   onPress,
+  onPressIn,
+  onPressOut,
   variant = 'primary',
   radiusOverride,
   padHorizontal,
@@ -24,6 +30,8 @@ export function OmpButton({
   return (
     <Pressable
       onPress={onPress}
+      onPressIn={onPressIn}
+      onPressOut={onPressOut}
       style={({ pressed }) => [
         styles.button,
         variant === 'ghost' ? styles.buttonGhost : null,

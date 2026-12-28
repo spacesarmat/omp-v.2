@@ -94,9 +94,20 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
   // Narrowed alias: TS does not flow the guard above into the closures below.
   const chip: Chip = current;
 
-  // Pause auto-rotation on interaction; resume after RESUME_MS.
+  // Gesture-pause contract (CodeRabbit PR #93 round 2): rotation stays paused
+  // for the FULL gesture — pause on touch START (onPressIn), and the RESUME_MS
+  // delay only starts on release/cancel via scheduleResume() (onPressOut; RN
+  // Pressable fires onPressOut on release/cancel). A hold longer than RESUME_MS
+  // therefore can never let a tick rotate under the finger.
   function pauseRotation() {
     pausedRef.current = true;
+    if (resumeTimerRef.current !== null) {
+      clearTimeout(resumeTimerRef.current);
+    }
+  }
+
+  // Start the bounded resume delay (touch released/cancelled).
+  function scheduleResume() {
     if (resumeTimerRef.current !== null) {
       clearTimeout(resumeTimerRef.current);
     }
@@ -134,10 +145,11 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
     <View style={styles.container}>
       <Pressable
         onPress={openChip}
-        // Greptile PR #93 P2 (F4): pause on touch START — a hold/drag across
-        // the 4 s tick must not rotate under the finger; the existing
-        // openChip/dot pauses and the bounded RESUME_MS timer stay.
+        // Greptile PR #93 P2 (F4) + CodeRabbit PR #93 round 2: pause on touch
+        // START, resume delay starts on release/cancel (onPressOut) — a hold
+        // longer than RESUME_MS must not rotate under the finger.
         onPressIn={pauseRotation}
+        onPressOut={scheduleResume}
         style={({ pressed }) => [styles.backdrop, pressed ? styles.backdropPressed : null]}
       >
         <Animated.View style={[StyleSheet.absoluteFill, { opacity: fade }]}>
@@ -157,6 +169,10 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
                 radiusOverride={radius.pill}
                 padHorizontal={20}
                 onPress={openChip}
+                // CodeRabbit PR #93 round 2: pause the rotation for the full
+                // CTA gesture (a tick mid-press must not swap the title).
+                onPressIn={pauseRotation}
+                onPressOut={scheduleResume}
               />
             </View>
           </View>
@@ -168,9 +184,11 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
             <Pressable
               key={item.key}
               hitSlop={8}
-              // Greptile PR #93 P2 (F4): pause on touch start as well (the
-              // press-time pause below stays for the completed tap).
+              // Greptile PR #93 P2 (F4) + CodeRabbit PR #93 round 2: pause on
+              // touch start, resume delay on release/cancel (onPressOut); the
+              // press-time pause below stays for the completed tap.
               onPressIn={pauseRotation}
+              onPressOut={scheduleResume}
               onPress={() => {
                 pauseRotation();
                 setIndex(dotIndex);
