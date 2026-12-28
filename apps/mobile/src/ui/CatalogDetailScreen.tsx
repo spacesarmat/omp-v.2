@@ -272,7 +272,9 @@ export function CatalogDetailScreen(props: {
       // Fixed string only (ADR-023): the thrown message is never shown.
       setHandoffMessage('Не удалось добавить раздачу');
     } finally {
-      setWatch({ name: 'results', results });
+      // Review fix (round 1): if the sheet was closed mid-handoff (scrim/«×»/
+      // back -> idle), do NOT pop it back open when the attempt settles.
+      setWatch((prev) => (prev.name === 'idle' ? prev : { name: 'results', results }));
     }
   }
 
