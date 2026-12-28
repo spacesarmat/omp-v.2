@@ -51,8 +51,20 @@ import { DEFAULT_LANGUAGE, createTranslator } from '../i18n/i18n';
 import { ensureNsdPermission } from '../platform/nsd';
 import type { StorageLike } from '../services/backendAuth';
 import { AuthError, type BackendAuth } from '../services/backendAuth';
+import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
 import type { NetworkBinding, NetworkBindings } from '../services/networkBindings';
+import {
+  defaultSortKey,
+  isBlankQuery,
+  searchParsers,
+  sortResults,
+  type SearchOutcome,
+  type SortDir,
+  type SortKey,
+  type TorrentResult,
+} from '../services/parsersSearch';
+import { addMagnetToSource } from '../services/torrentHandoff';
 import {
   probePeerFingerprint,
   trustFingerprintAndRetry,
@@ -93,6 +105,14 @@ interface Props {
    * binding section stays hidden.
    */
   bindings?: NetworkBindings;
+  /**
+   * Task 3 parsers-search wiring: the omp-billing client from the
+   * composition root's Wiring bundle (same injection pattern as
+   * discovery/auth/bindings). The client is stateless (open registry); until
+   * the root passes the wired instance the screen lazily creates an
+   * equivalent one, so the search section works either way.
+   */
+  billing?: BillingClient;
   /**
    * Task 14 current WiFi SSID from the App-level listener (platform/wifi.ts);
    * null means unavailable (permission denied / iOS / no native module) -
@@ -170,6 +190,41 @@ const DEMO_SERVER_VERSION = 'MatriX.151';
 // the handoff button.
 const TORRSERVER_HANDOFF_URL = 'https://github.com/youROK/TorrServe/releases/latest';
 
+// Task 3 parsers-search (spec §4): client-side sort chips, rendered in this
+// order; the default selection is date desc, falling back to seeds desc when
+// every result is undated (defaultSortKey, spec §4 / CodeRabbit PR #91).
+const SORT_KEYS: SortKey[] = ['seeds', 'peers', 'date', 'size'];
+
+// Greptile PR #91 P1: a download interrupted by a 401 keeps its magnet here
+// (module scope on purpose - the App unmounts this screen on successful
+// sign-in via navigate('home'), so React state would drop the pending
+// magnet). The mount effect resumes the handoff once the source is selected
+// and holds stored credentials; a newer selection supersedes it.
+interface PendingDownload {
+  sourceId: string;
+  magnet: string;
+  resultId: string;
+}
+let pendingDownload: PendingDownload | null = null;
+
+// Task 3 result meta line: parser/indexer badge + size + seeds/peers + date.
+// Missing fields stay hidden; numbers/labels only (no localized template).
+function resultMeta(result: TorrentResult): string {
+  const parts: string[] = [
+    result.indexer === null
+      ? result.parserName
+      : `${result.parserName} · ${result.indexer}`,
+  ];
+  if (result.sizeLabel !== null) parts.push(result.sizeLabel);
+  // CodeRabbit PR #91: seeds and peers are shown independently - a result
+  // with seeds but no peers still prints its seeds (42/–).
+  if (result.seeds !== null || result.peers !== null) {
+    parts.push(`${result.seeds ?? '–'}/${result.peers ?? '–'}`);
+  }
+  if (result.date !== null) parts.push(result.date);
+  return parts.join(' · ');
+}
+
 export function TorrServerScreen({
   onConnected,
   onRequireAuth,
@@ -179,6 +234,7 @@ export function TorrServerScreen({
   discovery,
   auth,
   bindings,
+  billing,
   currentSsid,
   localEngine,
 }: Props) {
@@ -225,6 +281,63 @@ export function TorrServerScreen({
   // silently (the form looked dead). This flag makes the omission visible;
   // cleared as soon as both fields are corrected (see the input handlers).
   const [editMissing, setEditMissing] = useState(false);
+
+  // Task 3 parsers-search section (spec §4): inline search form over the
+  // billing registry; results sort client-side; «Скачать» hands the magnet to
+  // the selected TorrServer source. Inline-form pattern: the open button
+  // reveals the form; searchOutcome null = not searched yet.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchOutcome, setSearchOutcome] = useState<SearchOutcome | null>(null);
+  // Greptile/CodeRabbit PR #91: getParsers() === null (registry offline /
+  // error) is NOT an empty search - a distinct retryable error shows while
+  // the previous results stay visible.
+  const [searchError, setSearchError] = useState(false);
+  // CodeRabbit PR #91: the default sort is derived from the result set
+  // (date desc; seeds desc when every result is undated - spec §4); an
+  // explicit chip choice overrides the default and is kept while results
+  // change.
+  const [sortChoice, setSortChoice] = useState<{
+    key: SortKey;
+    dir: SortDir;
+  } | null>(null);
+  // Handoff feedback: busy id guards re-entrancy (one download at a time);
+  // per-result inline outcome text (added/error/no_source).
+  const [downloadBusyId, setDownloadBusyId] = useState<string | null>(null);
+  const [downloadFeedback, setDownloadFeedback] = useState<{
+    id: string;
+    status: 'added' | 'failed' | 'no_source';
+  } | null>(null);
+  // CodeRabbit PR #91 Major / Greptile PR #91 P1: the most recent user
+  // selection is the handoff target ('local' = the rust engine, string =
+  // HTTP sourceId, null = nothing selected yet). discovery.getActive() alone
+  // is NOT enough: selecting the local engine does not clear the saved HTTP
+  // source, and localEngine.isActive() alone is not enough either (selecting
+  // an HTTP source does not clear the engine state).
+  const selectedTargetRef = useRef<'local' | string | null>(null);
+  // Greptile PR #91 P1: the mount effect resumes a retained 401 download at
+  // most once per mount (see pendingDownload above).
+  const resumeTriedRef = useRef(false);
+
+  // CodeRabbit PR #91: derived default sort (date desc; seeds desc when every
+  // result is undated - spec §4) unless an explicit chip choice exists.
+  const effectiveSortKey: SortKey =
+    sortChoice?.key ??
+    (searchOutcome !== null ? defaultSortKey(searchOutcome.results) : 'date');
+  const effectiveSortDir: SortDir = sortChoice?.dir ?? 'desc';
+
+  // Registry client: the injected Wiring instance when the composition root
+  // passes one (same pattern as discovery/auth/bindings); the client is
+  // stateless, so the screen lazily creates an equivalent one until then.
+  const ownBillingRef = useRef<BillingClient | null>(null);
+  function getBillingClient(): BillingClient {
+    if (billing !== undefined) return billing;
+    if (ownBillingRef.current === null) {
+      ownBillingRef.current = createBillingClient();
+    }
+    return ownBillingRef.current;
+  }
 
   // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic — the
   // session is only loaded on mount via init() and the login flow is
@@ -300,6 +413,10 @@ export function TorrServerScreen({
     void (async () => {
       try {
         await localEngine.select();
+        // CodeRabbit PR #91 Major: the local engine becomes the tracked
+        // handoff target - downloads then show the choose-server hint
+        // (spec §4) instead of hitting a stale saved HTTP source.
+        selectedTargetRef.current = 'local';
         onConnected('rust-local');
       } catch {
         setLocalError(true);
@@ -486,6 +603,84 @@ export function TorrServerScreen({
     };
   }, [bindings]);
 
+  // CodeRabbit PR #91 Major / Greptile PR #91 P1: seed the tracked handoff
+  // target from persisted state (fail-closed: an active engine selection wins
+  // - a stale saved HTTP source must never receive the magnet after the
+  // engine was chosen), then resume a download retained across a 401
+  // sign-in (module-level pendingDownload) once its source is the selected
+  // target. The resume runs at most once per mount; a newer selection
+  // supersedes the retained download.
+  useEffect(() => {
+    if (resumeTriedRef.current) return;
+    let cancelled = false;
+    void (async () => {
+      if (selectedTargetRef.current === null) {
+        if (localEngine !== undefined && localEngine.isActive()) {
+          selectedTargetRef.current = 'local';
+        } else if (discovery !== undefined) {
+          try {
+            const active = await discovery.getActive();
+            if (!cancelled && active !== undefined) {
+              selectedTargetRef.current = active.sourceId;
+            }
+          } catch {
+            // Seed stays null: download shows the choose-server hint.
+          }
+        }
+      }
+      if (cancelled) return;
+      const pending = pendingDownload;
+      if (pending === null) return;
+      resumeTriedRef.current = true;
+      pendingDownload = null;
+      if (selectedTargetRef.current !== pending.sourceId) return;
+      try {
+        const [storage, secrets] = await Promise.all([
+          ensureStorage(),
+          ensureSecrets(),
+        ]);
+        const { createTrustFlowPlatform } =
+          await import('../platform/trustFlowPlatform');
+        const outcome = await addMagnetToSource(
+          { storage, secrets, platform: createTrustFlowPlatform(secrets) },
+          pending.sourceId,
+          pending.magnet,
+        );
+        if (cancelled) return;
+        if (outcome.status === 'added') {
+          setDownloadFeedback({ id: pending.resultId, status: 'added' });
+        } else if (outcome.status === 'auth_failed') {
+          // Credentials still rejected: reopen the credentials modal.
+          onRequireAuth(
+            pending.sourceId,
+            rows.find((row) => row.sourceId === pending.sourceId)?.title ??
+              pending.sourceId,
+          );
+        } else {
+          setDownloadFeedback({
+            id: pending.resultId,
+            status: outcome.status === 'no_source' ? 'no_source' : 'failed',
+          });
+        }
+      } catch (error) {
+        console.warn('[omp] download resume failed:', errorTag(error));
+        if (!cancelled) {
+          setDownloadFeedback({ id: pending.resultId, status: 'failed' });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    discovery,
+    localEngine,
+    ensureStorage,
+    ensureSecrets,
+    onRequireAuth,
+    rows,
+  ]);
+
   // Task 14: bind the ACTIVE source to the current SSID («Привязать к
   // текущей сети»); hidden without an SSID or an active row (ADR-018: the
   // tap is the only binding-writing action).
@@ -564,6 +759,9 @@ export function TorrServerScreen({
         // select lands, so an in-flight SSID resolver run is superseded.
         onUserSelect?.();
         await discovery.select(row.sourceId);
+        // CodeRabbit PR #91 Major: this HTTP source is now the tracked
+        // handoff target (supersedes a previous local-engine selection).
+        selectedTargetRef.current = row.sourceId;
       } catch {
         // Unknown source (removed since render): resync the list.
         await loadAll();
@@ -734,6 +932,130 @@ export function TorrServerScreen({
     : editMissing
       ? t('torrserver.edit.required')
       : undefined;
+
+  // Task 3: registry-driven search. getParsers() is fail-safe (null on any
+  // failure -> registry-unavailable error state, NOT an empty search:
+  // Greptile/CodeRabbit PR #91); searchParsers settles per parser (partial
+  // failures surface via failedParsers; enabled + valid-URL filtering is
+  // internal to the service). The isBlankQuery guard keeps a blank/whitespace
+  // query from ever firing.
+  function onSearch() {
+    if (searchBusy) return;
+    const query = searchQuery.trim();
+    if (isBlankQuery(query)) return;
+    setSearchBusy(true);
+    setSearchError(false);
+    void (async () => {
+      try {
+        const parsers = await getBillingClient().getParsers();
+        if (parsers === null) {
+          // Registry offline/error: keep the previous results visible and
+          // show a retryable error instead of "nothing found".
+          setSearchError(true);
+          return;
+        }
+        setSearchOutcome(await searchParsers({ query, parsers }));
+      } catch {
+        // Defensive net: both callees are contractually fail-safe (never
+        // throw); a broken contract reads as the same registry error and
+        // keeps the previous results.
+        setSearchError(true);
+      } finally {
+        setSearchBusy(false);
+      }
+    })();
+  }
+
+  // Sort chips: re-pressing the active chip flips direction; another chip
+  // activates with the default desc direction (spec §4). The choice is kept
+  // while results change (the derived default only applies without one).
+  function onSortChip(key: SortKey) {
+    if (key === effectiveSortKey) {
+      setSortChoice({ key, dir: effectiveSortDir === 'asc' ? 'desc' : 'asc' });
+    } else {
+      setSortChoice({ key, dir: 'desc' });
+    }
+  }
+
+  // «Скачать»: hand the magnet to the TRACKED selection target (CodeRabbit
+  // PR #91 Major / Greptile PR #91 P1: NOT discovery.getActive() - selecting
+  // the local engine does not clear the saved HTTP source, and the magnet must
+  // not reach a stale server; spec §4: engine selected / nothing selected ->
+  // «Выберите сервер TorrServer» hint). Outcomes: added -> inline success;
+  // auth_failed -> preserve the pending magnet and open the existing
+  // AuthModal pattern (onRequireAuth) - Greptile PR #91 P1: a successful
+  // sign-in resumes the handoff via the module-level pendingDownload (the App
+  // unmounts this screen on navigate('home')); CodeRabbit PR #91 Major: a late
+  // 401 must not replace another source's auth flow - the modal opens only
+  // while this source is still the selected target; no_source/failed ->
+  // inline text.
+  function onDownload(result: TorrentResult) {
+    if (!result.canDownload || result.magnet === null) return;
+    if (downloadBusyId !== null) return;
+    const target = selectedTargetRef.current;
+    if (target === null || target === 'local') {
+      // Nothing selected or the local engine is selected: spec §4 hint.
+      setDownloadFeedback({ id: result.id, status: 'no_source' });
+      return;
+    }
+    const disc = discovery;
+    if (disc === undefined) {
+      setDownloadFeedback({ id: result.id, status: 'no_source' });
+      return;
+    }
+    const magnet = result.magnet;
+    const id = result.id;
+    const sourceId = target;
+    setDownloadBusyId(id);
+    setDownloadFeedback(null);
+    void (async () => {
+      try {
+        const [storage, secrets] = await Promise.all([
+          ensureStorage(),
+          ensureSecrets(),
+        ]);
+        const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
+        const outcome = await addMagnetToSource(
+          { storage, secrets, platform: createTrustFlowPlatform(secrets) },
+          sourceId,
+          magnet,
+        );
+        if (outcome.status === 'added') {
+          setDownloadFeedback({ id, status: 'added' });
+        } else if (outcome.status === 'auth_failed') {
+          // CodeRabbit PR #91 Major: a late auth failure must not replace an
+          // ongoing auth flow for another source - open the modal only while
+          // this source is still the selected target.
+          if (selectedTargetRef.current !== sourceId) {
+            setDownloadFeedback({ id, status: 'failed' });
+            return;
+          }
+          // Greptile PR #91 P1: preserve the pending magnet so a successful
+          // sign-in resumes the handoff (the App unmounts this screen on
+          // navigate('home')).
+          pendingDownload = { sourceId, magnet, resultId: id };
+          setDownloadFeedback(null);
+          onRequireAuth(
+            sourceId,
+            rows.find((row) => row.sourceId === sourceId)?.title ?? sourceId,
+          );
+        } else if (outcome.status === 'no_source') {
+          // The source is gone from the store: nothing to resume later.
+          pendingDownload = null;
+          setDownloadFeedback({ id, status: 'no_source' });
+        } else {
+          setDownloadFeedback({ id, status: 'failed' });
+        }
+      } catch (error) {
+        // Trust-input construction errors: tag-only log (ADR-023 hygiene),
+        // inline error text (same pattern as onTrust).
+        console.warn('[omp] download handoff failed:', errorTag(error));
+        setDownloadFeedback({ id, status: 'failed' });
+      } finally {
+        setDownloadBusyId(null);
+      }
+    })();
+  }
 
   // Task 16 (spec §5): TorrServe APK handoff - open the official releases
   // page via Linking (no hardcoded version; OMP never downloads the APK).
@@ -1014,6 +1336,132 @@ export function TorrServerScreen({
       {/* §5.4 UI tweak: «Найти в сети» moved below the source list (owner
           decision): it refreshes the list the user is looking at. */}
       <OmpButton label={t('torrserver.search')} onPress={() => void loadAll()} />
+
+      {/* Task 3 parsers-search section (spec §4): billing registry -> enabled
+          parsers -> searchParsers; client-side sort chips (default date desc);
+          «Скачать» hands the magnet to the selected TorrServer source.
+          Inline-form pattern: the open button reveals the form. */}
+      {!searchOpen ? (
+        <OmpButton
+          label={t('torrserver.search.title')}
+          onPress={() => setSearchOpen(true)}
+        />
+      ) : (
+        <View style={styles.searchBlock}>
+          <View style={styles.inputRow}>
+            <View style={styles.inputFlex}>
+              <OmpInput
+                placeholder={t('torrserver.search.placeholder')}
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                onClear={() => setSearchQuery('')}
+              />
+            </View>
+            <View style={styles.addButton}>
+              <OmpButton
+                label={t('torrserver.search.submit')}
+                onPress={onSearch}
+                padHorizontal={8}
+              />
+            </View>
+          </View>
+          {searchBusy ? (
+            <Text style={styles.hint}>{t('torrserver.search.pending')}</Text>
+          ) : null}
+          {searchOutcome !== null && searchOutcome.failedParsers.length > 0 ? (
+            <Text style={styles.errorText}>{t('torrserver.search.partial')}</Text>
+          ) : null}
+          {searchError ? (
+            // Greptile/CodeRabbit PR #91: registry unavailable - retryable
+            // error (same row pattern as the probe-failed state); previous
+            // results stay visible above/below instead of "nothing found".
+            <View style={styles.probeFailedRow}>
+              <Text style={styles.errorText}>{t('torrserver.search.registryError')}</Text>
+              <OmpButton
+                label={t('torrserver.trust.retry')}
+                variant="ghost"
+                onPress={() => void onSearch()}
+                radiusOverride={radius.sm}
+                padHorizontal={8}
+              />
+            </View>
+          ) : null}
+          {searchOutcome === null ? null : searchOutcome.results.length === 0 ? (
+            // Completed search with an empty result set (a busy re-search
+            // keeps the previous state visible instead of flashing empty;
+            // a registry error shows its own banner, not "nothing found").
+            searchBusy || searchError ? null : (
+              <Text style={styles.hint}>{t('torrserver.search.empty')}</Text>
+            )
+          ) : (
+            <>
+              <View style={styles.sortRow}>
+                {SORT_KEYS.map((key) => (
+                  <Pressable
+                    key={key}
+                    onPress={() => onSortChip(key)}
+                    style={[
+                      styles.sortChip,
+                      key === effectiveSortKey ? styles.sortChipActive : null,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.sortChipText,
+                        key === effectiveSortKey ? styles.sortChipTextActive : null,
+                      ]}
+                    >
+                      {t(`torrserver.search.sort.${key}`)}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              {sortResults(searchOutcome.results, effectiveSortKey, effectiveSortDir).map((result) => (
+                <View key={result.id} style={styles.resultRow}>
+                  <Text style={styles.resultTitle} numberOfLines={2}>
+                    {result.title}
+                  </Text>
+                  <Text style={styles.resultMeta} numberOfLines={1}>
+                    {resultMeta(result)}
+                  </Text>
+                  {/* «Скачать» disabled look while the result has no magnet
+                      (!canDownload) or another handoff is in flight; the
+                      handler re-checks both (Pressable has no disabled). */}
+                  <Pressable
+                    onPress={() => onDownload(result)}
+                    style={({ pressed }) => [
+                      styles.downloadButton,
+                      result.canDownload && downloadBusyId === null
+                        ? null
+                        : styles.downloadButtonDisabled,
+                      pressed ? { opacity: 0.85 } : null,
+                    ]}
+                  >
+                    <Text style={styles.downloadButtonText}>
+                      {t('torrserver.search.download')}
+                    </Text>
+                  </Pressable>
+                  {downloadFeedback !== null && downloadFeedback.id === result.id ? (
+                    <Text
+                      style={
+                        downloadFeedback.status === 'added'
+                          ? styles.successText
+                          : styles.errorText
+                      }
+                    >
+                      {downloadFeedback.status === 'added'
+                        ? t('torrserver.search.added')
+                        : downloadFeedback.status === 'no_source'
+                          ? t('torrserver.search.noSource')
+                          : t('torrserver.search.error')}
+                    </Text>
+                  ) : null}
+                </View>
+              ))}
+            </>
+          )}
+        </View>
+      )}
 
       {bindings !== undefined ? (
         <View style={styles.bindBlock}>
@@ -1321,6 +1769,74 @@ const styles = StyleSheet.create({
   // Save/Cancel buttons) replacing the row actions while open.
   editBlock: {
     gap: 8,
+  },
+  // Task 3 parsers-search section: inline form + sort chips + result rows
+  // (same surface-row pattern as sourceRow/bindingRow).
+  searchBlock: {
+    gap: 8,
+  },
+  sortRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  sortChip: {
+    backgroundColor: colors.bg,
+    borderRadius: radius.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  sortChipActive: {
+    backgroundColor: colors.surface,
+  },
+  sortChipText: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.medium,
+  },
+  sortChipTextActive: {
+    color: colors.accent,
+  },
+  resultRow: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    padding: 12,
+    gap: 6,
+  },
+  resultTitle: {
+    color: colors.text,
+    fontSize: fontSize.lg,
+    fontWeight: fontWeight.medium,
+  },
+  resultMeta: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
+  },
+  successText: {
+    color: colors.ok,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.regular,
+    lineHeight: 14,
+  },
+  // «Скачать» per result: OmpButton primary geometry, but it needs a
+  // DISABLED look (!canDownload / another handoff busy) and OmpButton has no
+  // disabled prop, so this Pressable mirrors the button style + dimming.
+  downloadButton: {
+    height: 44,
+    backgroundColor: colors.accent,
+    borderRadius: radius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+  },
+  downloadButtonDisabled: {
+    opacity: 0.4,
+  },
+  downloadButtonText: {
+    color: colors.onAccent,
+    fontSize: fontSize.xl,
+    fontWeight: fontWeight.semibold,
   },
   authBlock: {
     gap: 8,

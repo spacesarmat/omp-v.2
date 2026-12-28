@@ -118,10 +118,41 @@ IP не нужен.
   биллинг не в критическом пути поиска (вариант 1 «реестр + статус»; шлюз и
   lifecycle-варианты отклонены — дизайн §4).
 
+## Mobile search consumer
+
+Мобильное приложение (`apps/mobile`, spec
+`docs/superpowers/specs/2026-12-28-mobile-parsers-search-design.md`) — первый
+публичный consumer поиска парсеров:
+
+- **Endpoint:** единый Jackett-совместимый путь для обоих парсеров —
+  `GET {publicBaseUrl}/api/v2.0/indexers/all/results?query=<q>`
+  (`all` = все indexers/трекеры сразу). Fan-out по **enabled**-парсерам
+  реестра: `src/services/parsersSearch.ts` (`searchParsers`) получает
+  записи из `src/services/billing.ts` (`getParsers()` → metadata +
+  `publicBaseUrl`; internal-адреса клиенту не светятся, PR #86).
+- **nginx:** allowlist уже покрывает этот путь для обоих парсеров
+  (regex-локации `api/v2\.0/indexers/[^/]+/results` в
+  `omp.conf.template`) — изменений инфраструктуры не потребовалось;
+  Jackett-apikey-инъекция работает как прежде.
+- **Fail-safe:** любой per-parser сбой (сеть/не-2xx/non-JSON/timeout
+  20 s) → `failedParsers` + tag-only лог (ADR-023, тела ответов не
+  логируются); частичный успех допустим — выжившие парсеры отдают
+  результаты; клиентская сортировка `sortResults` (seeds/peers/date/size,
+  nulls всегда последние).
+- **Handoff в TorrServer:** результат с magnet-ссылкой (`canDownload`)
+  можно отправить в выбранный TorrServer-источник —
+  `src/services/torrentHandoff.ts` (`addMagnetToSource`): credentials из
+  SecretStore + trust из подтверждённого fingerprint →
+  `@omp/torrserver` `addTorrent`; `TorrServerAuthError` (401) →
+  `auth_failed` → UI открывает credentials-модалку (trust-flow parity,
+  Greptile PR #85 F8). UI-секция «Поиск раздач» — в
+  `src/ui/TorrServerScreen.tsx`.
+
 ## Не реализовано (gates / separate ТЗ)
 
-- Поиск по парсерам в mobile-приложении — отдельное ТЗ (в этом задании только
-  коннект-обвязка: `services/billing.ts` + preload; UI-секции парсеров нет).
+- Поиск по парсерам в mobile-приложении — **реализован** (2026-12-28:
+  `services/parsersSearch.ts` + `services/torrentHandoff.ts` + секция
+  «Поиск раздач» в TorrServerScreen; см. «Mobile search consumer» выше).
 - Standalone flaresolverr-контейнер для Jackett CF-обхода — follow-up.
 - TLS-сертификаты — операционная задача (MVP — HTTP за прокси, ADR-032).
 

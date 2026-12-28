@@ -455,6 +455,7 @@ export function App() {
           discovery={wiring?.discovery}
           auth={wiring?.auth}
           bindings={wiring?.bindings}
+          billing={wiring?.billing}
           currentSsid={currentSsid}
           localEngine={localEngine}
         />

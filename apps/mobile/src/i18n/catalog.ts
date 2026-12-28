@@ -121,6 +121,26 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.edit.cancel': 'Отмена',
     'torrserver.edit.invalid': 'Некорректные данные источника',
     'torrserver.edit.required': 'Укажите название и адрес сервера',
+    // Mobile parsers-search task 3: search section (form, results, sort
+    // chips, handoff outcome feedback: pending/added/error).
+    'torrserver.search.title': 'Поиск раздач',
+    'torrserver.search.placeholder': 'Название раздачи',
+    'torrserver.search.submit': 'Искать',
+    'torrserver.search.empty': 'Ничего не найдено',
+    'torrserver.search.partial': 'Часть парсеров недоступна',
+    'torrserver.search.download': 'Скачать',
+    'torrserver.search.noSource': 'Выберите сервер TorrServer',
+    'torrserver.search.sort.seeds': 'Сиды',
+    'torrserver.search.sort.peers': 'Пиры',
+    'torrserver.search.sort.date': 'Дата',
+    'torrserver.search.sort.size': 'Размер',
+    'torrserver.search.pending': 'Ищем…',
+    'torrserver.search.added': 'Раздача отправлена в TorrServer',
+    'torrserver.search.error': 'Не удалось отправить раздачу',
+    // Greptile/CodeRabbit PR #91: registry unavailable is a distinct
+    // retryable state, not an empty search.
+    'torrserver.search.registryError':
+      'Реестр парсеров недоступен - повторите поиск.',
   },
   en: {
     'torrserver.search': 'Find on network',
@@ -222,5 +242,22 @@ export const catalogs: Record<Language, Catalog> = {
     'torrserver.edit.cancel': 'Cancel',
     'torrserver.edit.invalid': 'Invalid source data',
     'torrserver.edit.required': 'Enter a name and server address',
+    // Mobile parsers-search task 3: search section (form, results, sort
+    // chips, handoff outcome feedback: pending/added/error).
+    'torrserver.search.title': 'Torrent search',
+    'torrserver.search.placeholder': 'Torrent name',
+    'torrserver.search.submit': 'Search',
+    'torrserver.search.empty': 'Nothing found',
+    'torrserver.search.partial': 'Some parsers unavailable',
+    'torrserver.search.download': 'Download',
+    'torrserver.search.noSource': 'Select a TorrServer server',
+    'torrserver.search.sort.seeds': 'Seeds',
+    'torrserver.search.sort.peers': 'Peers',
+    'torrserver.search.sort.date': 'Date',
+    'torrserver.search.sort.size': 'Size',
+    'torrserver.search.pending': 'Searching…',
+    'torrserver.search.added': 'Sent to TorrServer',
+    'torrserver.search.error': 'Could not send the torrent',
+    'torrserver.search.registryError': 'Parser registry unavailable - search again.',
   },
 };
