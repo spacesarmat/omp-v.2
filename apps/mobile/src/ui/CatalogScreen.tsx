@@ -787,9 +787,14 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
             </Pressable>
           </>
         ) : null}
-        <Pressable style={styles.filterChip} onPress={onGridPress}>
-          <Text style={styles.filterText}>Сетка: {GRID_LABELS[gridMode]}</Text>
-        </Pressable>
+        {/* Review fix (whole-branch, IMPORTANT): the trending layout is
+            hero + snap rows with fixed tile sizes — it ignores gridMode, so
+            the «Сетка» chip would be a visible no-op in the default mode. */}
+        {mode !== 'trending' ? (
+          <Pressable style={styles.filterChip} onPress={onGridPress}>
+            <Text style={styles.filterText}>Сетка: {GRID_LABELS[gridMode]}</Text>
+          </Pressable>
+        ) : null}
       </View>
 
       {filterOpen && (mode === 'films' || mode === 'series') ? (

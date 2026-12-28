@@ -436,7 +436,16 @@ export function CatalogDetailScreen(props: {
           results={watch.results}
           visibleCount={resultsShown}
           onMore={() => setResultsShown((shown) => shown + RESULT_RENDER_CAP)}
-          onClose={() => setWatch({ name: 'idle' })}
+          onClose={() => {
+            // Review fix (whole-branch, MINOR): closing the sheet mid-handoff
+            // aborts the in-flight attempt through its per-attempt token, so a
+            // stale attempt cannot dispatch into the (possibly restarted) new
+            // attempt's state. The idle transition below is unchanged.
+            if (watch.name === 'handingoff') {
+              handoffControllerRef.current?.abort();
+            }
+            setWatch({ name: 'idle' });
+          }}
           onPick={(result) => void onHandoff(result)}
           busy={watch.name === 'handingoff'}
         />
