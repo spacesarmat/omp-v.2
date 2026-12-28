@@ -4,8 +4,9 @@
  * (backdrop, titles, year/date, rating, genres, overview, runtime/seasons,
  * top-10 cast) plus the «Смотреть» action: parsersSearch fan-out over the
  * billing registry -> inline torrent list -> magnet handoff into the SELECTED
- * TorrServer source (torrentHandoff.addMagnetToSource; the local-engine
- * selection wins over the saved HTTP source, Greptile PR #92 P1).
+ * TorrServer source (torrentHandoff.addMagnetToSource; the handoff target is
+ * the user's LATEST selection — the App-shared selection ref, Greptile PR #92
+ * P1 r2 — seeded from persisted state when nothing was chosen this session).
  *
  * Full-screen overlay rendered by CatalogScreen; closed by the header button
  * and the Android hardware back button (BackHandler, registered while mounted).
@@ -48,13 +49,18 @@ import {
   RESULT_RENDER_CAP,
   visibleResults,
 } from '../services/detailWatch';
+import {
+  resolveHandoffTarget,
+  type HandoffSelectionRef,
+} from '../services/handoffSelection';
 
 /** Minimal local-engine selection seam — the shape of app/engine.ts
- * LocalEngineControl.isActive(). Greptile PR #92 P1: the handoff must respect
- * the SAME current selection TorrServerScreen tracks (CodeRabbit/Greptile PR
- * #91 selectedTargetRef): the engine being selected wins over the saved HTTP
- * source (fail-closed, same rule as the TorrServerScreen seed effect), so a
- * magnet never reaches a stale server after the engine was chosen. */
+ * LocalEngineControl.isActive(). Greptile PR #92 P1 (r2): this is now ONLY
+ * the fallback seed for the null-selection case (an active engine wins over
+ * the saved HTTP source, fail-closed, same rule as the TorrServerScreen seed
+ * effect); the authoritative target is the App-shared latest-selection ref
+ * (services/handoffSelection.ts), so an HTTP source selected AFTER the engine
+ * is no longer over-blocked by the engine's state. */
 export interface LocalEngineSelection {
   isActive(): boolean;
 }
@@ -67,9 +73,13 @@ export interface DetailDeps {
   ensureStorage: () => Promise<StorageLike>;
   ensureSecrets: () => Promise<SecretStore>;
   discovery: MobileDiscovery | null;
-  /** Greptile PR #92 P1: the local-engine selection state shared with the
-   * TorrServer screen's handoff target (LocalEngineControl, app/engine.ts). */
+  /** Greptile PR #92 P1 (r2): the local-engine state used ONLY to seed the
+   * null-selection fallback (LocalEngineControl, app/engine.ts). */
   localEngine: LocalEngineSelection;
+  /** Greptile PR #92 P1 (r2): the App-owned latest-selection ref shared with
+   * TorrServerScreen (services/handoffSelection.ts) — the authoritative
+   * handoff target whenever an explicit selection exists. */
+  selection: HandoffSelectionRef;
 }
 
 type DetailPhase =
@@ -190,22 +200,26 @@ export function CatalogDetailScreen(props: {
     setWatch({ name: 'handingoff', results });
     setHandoffMessage('');
     try {
-      // Greptile PR #92 P1: respect the SAME current selection the TorrServer
-      // screen tracks (CodeRabbit/Greptile PR #91 selectedTargetRef) — the
-      // local engine being selected wins over the saved HTTP source
-      // (fail-closed, same rule as the TorrServerScreen seed effect): the
-      // magnet must never reach a stale server after the engine was chosen.
-      if (deps.localEngine.isActive()) {
+      // Greptile PR #92 P1 (r2): the target is the user's LATEST selection
+      // (the App-shared ref both handoff screens write), NOT the engine state:
+      // after selecting the engine the user can pick an HTTP TorrServer and
+      // the handoff proceeds to THAT source. A null selection (nothing chosen
+      // this session) falls back to persisted state through the same
+      // fail-closed rule as the TorrServerScreen seed: an active engine wins
+      // (blocked hint), otherwise the active HTTP source.
+      let activeSourceId: string | null = null;
+      if (deps.selection.current === null) {
+        const active =
+          deps.discovery === null ? undefined : await deps.discovery.getActive();
+        activeSourceId = active === undefined ? null : active.sourceId;
+      }
+      const target = resolveHandoffTarget(
+        deps.selection.current,
+        deps.localEngine.isActive(),
+        activeSourceId,
+      );
+      if (target.kind === 'blocked') {
         setHandoffMessage(handoffOutcomeMessage({ status: 'no_source' }));
-        return;
-      }
-      if (deps.discovery === null) {
-        setHandoffMessage('Нет активного TorrServer-источника');
-        return;
-      }
-      const active = await deps.discovery.getActive();
-      if (active === undefined) {
-        setHandoffMessage('Нет активного TorrServer-источника');
         return;
       }
       const [storage, secrets] = await Promise.all([deps.ensureStorage(), deps.ensureSecrets()]);
@@ -213,7 +227,7 @@ export function CatalogDetailScreen(props: {
       const platform = createTrustFlowPlatform(secrets);
       const outcome = await addMagnetToSource(
         { storage, secrets, platform },
-        active.sourceId,
+        target.sourceId,
         result.magnet,
       );
       setHandoffMessage(handoffOutcomeMessage(outcome));

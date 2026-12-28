@@ -36,6 +36,7 @@ import type { StorageLike } from '../services/backendAuth';
 import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../services/backendAuth';
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
+import type { HandoffSelection } from '../services/handoffSelection';
 import {
   NETWORK_BINDINGS_KEY,
   createNetworkBindings,
@@ -109,6 +110,14 @@ export function App() {
   // §9) and shared by the screen control (task 15 prop) and the startup gate.
   const [engine] = useState<AppEngine>(() => createAppEngine());
   const [localEngine] = useState(() => createLocalEngineControl(engine));
+
+  // Greptile PR #92 P1 (r2): the user's LATEST handoff selection ('local' |
+  // HTTP sourceId | null), App-owned so the choice survives screen switches.
+  // TorrServerScreen writes its selections into it (engine select / HTTP
+  // select / mount seed) and the catalog detail screen reads the target from
+  // it (services/handoffSelection.ts) - engine state alone over-blocks (the
+  // r2 defect: engine-then-HTTP selection must hand off to the HTTP source).
+  const selectionRef = useRef<HandoffSelection>(null);
 
   // Task 13 wiring seams (the task 16 composition root may replace the
   // internals): lazy + cached, so App loads without the platform secure store
@@ -320,6 +329,10 @@ export function App() {
         await discovery.select(action.sourceId);
         if (selectionGenRef.current !== selectionGen) return;
         if (generation !== switchGenRef.current) return;
+        // Greptile PR #92 P1 (r2): the auto-switched source is now the latest
+        // selection - recorded only after BOTH rechecks passed, so a newer
+        // explicit selection is never overwritten.
+        selectionRef.current = action.sourceId;
         navigate('home');
       } else if (action.kind === 'show-screen') {
         navigate('torr');
@@ -458,6 +471,7 @@ export function App() {
           billing={wiring?.billing}
           currentSsid={currentSsid}
           localEngine={localEngine}
+          selectionRef={selectionRef}
         />
       ) : (
         <HomeScreen
@@ -467,9 +481,13 @@ export function App() {
             ensureStorage,
             ensureSecrets,
             discovery: wiring?.discovery ?? null,
-            // Greptile PR #92 P1: the detail handoff must respect the same
-            // engine/HTTP selection the TorrServer screen tracks.
+            // Greptile PR #92 P1 (r2): fallback seed only - an active engine
+            // blocks the handoff when nothing was explicitly selected.
             localEngine,
+            // Greptile PR #92 P1 (r2): the App-owned latest-selection ref -
+            // the authoritative handoff target (engine-then-HTTP selection
+            // hands off to the HTTP source).
+            selection: selectionRef,
           }}
         />
       )}
