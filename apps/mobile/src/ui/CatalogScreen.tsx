@@ -933,6 +933,10 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                 horizontal
                 style={styles.rowScroll}
                 showsHorizontalScrollIndicator={false}
+                // Fix round 1 (CRITICAL): tiles had zero gap, so tile i
+                // started at 52*i while snap targets were 60*k — every snap
+                // landed off. Gap makes the layout match ROW_SNAP_STEP (52+8).
+                contentContainerStyle={{ gap: GRID_GAP }}
                 snapToInterval={ROW_SNAP_STEP}
                 snapToAlignment="start"
                 decelerationRate="fast"
