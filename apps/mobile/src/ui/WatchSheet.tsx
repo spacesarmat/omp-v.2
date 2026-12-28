@@ -11,9 +11,9 @@
  * handler closes the sheet first while it is open. Device-smoke fix (Task 6,
  * S21 2026-12-28): the panel gets an EXPLICIT height budget (a collapsed
  * auto-height panel + flex:1 ScrollView rendered zero rows) and sits 260 px
- * ABOVE the screen bottom (marginBottom) — outside the HomeScreen bottom-bar
- * overlap zone, so rows and «×» are visible and tappable (the old internal
- * paddingBottom 260 guard is removed as redundant).
+ * ABOVE the screen bottom (absolute bottom offset) — outside the HomeScreen
+ * bottom-bar overlap zone, so rows and «×» are visible and tappable (the old
+ * internal paddingBottom 260 guard is removed as redundant).
  *
  * Russian labels are hardcoded (CatalogScreen pattern; i18n not in scope).
  */
@@ -140,8 +140,27 @@ const styles = StyleSheet.create({
     bottom: 0,
     backgroundColor: colors.overlay,
   },
-  scrim: { flex: 1 },
+  // CodeRabbit PR #93 round 3 (R3): the scrim fills the WHOLE overlay behind
+  // the panel (absolute fill) — the old flex:1 scrim covered only the space
+  // ABOVE the panel, leaving the dimmed zone below it outside the scrim
+  // Pressable (outside taps there did not close the sheet).
+  scrim: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
   panel: {
+    // CodeRabbit PR #93 round 3 (R3): bottom-anchored sibling rendered AFTER
+    // the scrim, so it stays on top and panel taps never reach the scrim;
+    // bottom:260 replaces the old marginBottom:260 offset. The 260 px keeps
+    // the panel ABOVE the HomeScreen bottom bar (~192 px incl. gesture area
+    // on S21), so rows/«Скачать»/«×» never land in the tab-bar tap zone.
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 260,
     backgroundColor: colors.surface,
     borderTopLeftRadius: radius.lg,
     borderTopRightRadius: radius.lg,
@@ -150,10 +169,6 @@ const styles = StyleSheet.create({
     // flex:1 ScrollView collapsed to ~186 px and rendered no rows. 55% leaves
     // room for the 260 px bottom offset on every phone-sized screen.
     height: '55%',
-    // Sits ABOVE the HomeScreen bottom bar (~192 px incl. gesture area on
-    // S21): the 260 px offset reuses the detail overlay's overlap guard, so
-    // rows/«Скачать»/«×» never land in the tab-bar tap zone.
-    marginBottom: 260,
   },
   grab: {
     alignSelf: 'center',
@@ -173,7 +188,7 @@ const styles = StyleSheet.create({
   panelTitle: { color: colors.text, fontSize: fontSize.xl, fontWeight: fontWeight.semibold },
   close: { color: colors.muted, fontSize: fontSize.xxl, paddingHorizontal: 4 },
   list: { flex: 1, flexShrink: 1 },
-  // The panel itself sits above the bottom-bar zone (marginBottom 260), so
+  // The panel itself sits above the bottom-bar zone (bottom offset 260), so
   // no internal overlap padding is needed anymore.
   listContent: { paddingHorizontal: 16, paddingVertical: 8, gap: 8 },
   row: {

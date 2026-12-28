@@ -116,12 +116,17 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
     }, RESUME_MS);
   }
 
-  // No pauseRotation() here: RN fires onPressOut BEFORE onPress, so a
-  // pauseRotation() in this completion path would clear the resume timer that
-  // onPressOut (scheduleResume) just scheduled — leaving pausedRef stuck true
-  // forever after every tap. The onPressIn gesture pause already covers the
-  // press; the bounded resume from onPressOut handles the rest.
+  // CodeRabbit PR #93 round 3 (R2): RN 0.89 dispatches non-pointer
+  // (accessibility) activations straight to onPress WITHOUT onPressIn/
+  // onPressOut — an a11y activation would otherwise not pause rotation at
+  // all. The pairing (pauseRotation() then scheduleResume()) keeps the
+  // bounded resume timer armed on BOTH dispatch paths: for touch it is
+  // race-safe (onPressOut already armed a timer; re-pausing and re-arming
+  // nets out to paused + bounded resume — no stuck pause, no race), for
+  // a11y it supplies the missing pause.
   function openChip() {
+    pauseRotation();
+    scheduleResume();
     onPress(chip);
   }
 
@@ -188,14 +193,23 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
             <Pressable
               key={item.key}
               hitSlop={8}
-              // Greptile PR #93 P2 (F4) + CodeRabbit PR #93 round 2: pause on
-              // touch start, resume delay on release/cancel (onPressOut). No
-              // pauseRotation() in onPress — RN fires onPressOut BEFORE onPress,
-              // so a pause here would clear the just-scheduled resume timer and
-              // stick pausedRef true forever (same reason openChip has none).
+              // CodeRabbit PR #93 round 3 (R1): a bare dot View has no
+              // accessible name — expose the chip title and the selection
+              // state to screen readers.
+              accessibilityLabel={item.title}
+              accessibilityState={{ selected: dotIndex === index }}
+              // Greptile PR #93 P2 (F4) + CodeRabbit round 2: pause on touch
+              // START, resume delay on release/cancel (onPressOut).
               onPressIn={pauseRotation}
               onPressOut={scheduleResume}
+              // CodeRabbit PR #93 round 3 (R2): a11y clicks skip
+              // onPressIn/onPressOut (RN 0.89), so the onPress body pairs
+              // pauseRotation() + scheduleResume() itself — same pairing as
+              // openChip: race-safe for touch presses (net effect identical:
+              // paused + bounded resume armed), required for a11y dispatch.
               onPress={() => {
+                pauseRotation();
+                scheduleResume();
                 setIndex(dotIndex);
               }}
             >
