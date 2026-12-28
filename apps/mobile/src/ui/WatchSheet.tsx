@@ -8,9 +8,12 @@
  * cap control (RESULT_RENDER_CAP steps via detailWatch.visibleResults).
  *
  * Closes on outside tap (scrim) or the «×» button; the parent's hardware-back
- * handler closes the sheet first while it is open. The scroll content keeps
- * paddingBottom 260 — the HomeScreen bottom-bar overlap guard (same value as
- * the detail screen's scrollContent), so no row lands under the tab bar.
+ * handler closes the sheet first while it is open. Device-smoke fix (Task 6,
+ * S21 2026-12-28): the panel gets an EXPLICIT height budget (a collapsed
+ * auto-height panel + flex:1 ScrollView rendered zero rows) and sits 260 px
+ * ABOVE the screen bottom (marginBottom) — outside the HomeScreen bottom-bar
+ * overlap zone, so rows and «×» are visible and tappable (the old internal
+ * paddingBottom 260 guard is removed as redundant).
  *
  * Russian labels are hardcoded (CatalogScreen pattern; i18n not in scope).
  */
@@ -126,7 +129,14 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: radius.lg,
     borderTopRightRadius: radius.lg,
     paddingTop: 8,
-    maxHeight: '72%',
+    // Explicit height budget (device-smoke fix): an auto-height panel with a
+    // flex:1 ScrollView collapsed to ~186 px and rendered no rows. 55% leaves
+    // room for the 260 px bottom offset on every phone-sized screen.
+    height: '55%',
+    // Sits ABOVE the HomeScreen bottom bar (~192 px incl. gesture area on
+    // S21): the 260 px offset reuses the detail overlay's overlap guard, so
+    // rows/«Скачать»/«×» never land in the tab-bar tap zone.
+    marginBottom: 260,
   },
   grab: {
     alignSelf: 'center',
@@ -145,10 +155,10 @@ const styles = StyleSheet.create({
   },
   panelTitle: { color: colors.text, fontSize: fontSize.xl, fontWeight: fontWeight.semibold },
   close: { color: colors.muted, fontSize: fontSize.xxl, paddingHorizontal: 4 },
-  list: { flex: 1 },
-  // Bottom-bar overlap guard (HomeScreen bar covers the bottom ~203 px):
-  // 260 keeps every «Скачать» button tappable above the bar.
-  listContent: { paddingHorizontal: 16, paddingBottom: 260, gap: 8 },
+  list: { flex: 1, flexShrink: 1 },
+  // The panel itself sits above the bottom-bar zone (marginBottom 260), so
+  // no internal overlap padding is needed anymore.
+  listContent: { paddingHorizontal: 16, paddingVertical: 8, gap: 8 },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
