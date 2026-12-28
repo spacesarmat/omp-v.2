@@ -7,7 +7,7 @@
 // rating follows the mapChip rule (vote_count > 0 gate, catalog.ts:168).
 
 import type { MediaKind } from '../../../client/src/tmdb/catalog';
-import type { TmdbClient, TmdbResult } from '../../../client/src/tmdb/client';
+import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { TMDB_IMAGE_BASE } from '../../../client/src/tmdb/client';
 
 export interface DetailCastMember {
