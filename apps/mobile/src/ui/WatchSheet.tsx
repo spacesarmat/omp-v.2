@@ -55,77 +55,79 @@ export function WatchSheet({
 }: WatchSheetProps) {
   return (
     <View style={styles.overlay}>
-      {/* Outside tap closes the sheet; the panel is a sibling, so taps there
-          never reach the scrim. */}
+      {/* Outside tap closes the sheet; the panel lives inside the box-none
+          panelZone, so taps there still reach the scrim underneath. */}
       <Pressable style={styles.scrim} onPress={onClose} />
-      <View style={styles.panel}>
-        <View style={styles.grab} />
-        <View style={styles.panelHeader}>
-          <Text style={styles.panelTitle} numberOfLines={1}>
-            Раздачи
-          </Text>
-          <Pressable
-            onPress={onClose}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="Закрыть"
-          >
-            <Text style={styles.close}>×</Text>
-          </Pressable>
-        </View>
-        <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
-          {/* Greptile PR #92 P2 cap behaviour preserved: only the first
-              visibleCount rows are mounted; «показать ещё» raises the cap. */}
-          {visibleResults(results, visibleCount).map((result) => {
-            const disabled = result.magnet === null || busy;
-            return (
-              <View key={result.id} style={[styles.row, disabled ? styles.rowDisabled : null]}>
-                <View style={styles.rowText}>
-                  <Text style={styles.rowTitle} numberOfLines={1}>
-                    {result.title}
-                  </Text>
-                  <Text style={styles.rowMeta} numberOfLines={1}>
-                    {[
-                      result.sizeLabel,
-                      result.seeds !== null ? 'сиды: ' + String(result.seeds) : null,
-                      result.parserName,
-                    ]
-                      .filter((part) => part !== null)
-                      .join(' · ')}
-                  </Text>
-                </View>
-                <Pressable
-                  onPress={() => onPick(result)}
-                  disabled={disabled}
-                  style={({ pressed }) => [styles.pick, pressed ? { opacity: 0.85 } : null]}
-                >
-                  <Text style={styles.pickText}>Скачать</Text>
-                </Pressable>
-              </View>
-            );
-          })}
-          {busy ? <Text style={styles.busy}>Добавляю…</Text> : null}
-          {/* Greptile PR #93 P2 (F3): the outcome renders INSIDE the sheet —
-              the body-level message is covered by the panel while open. Same
-              ok/error rule as CatalogDetailScreen's body message. */}
-          {message !== null && message !== '' ? (
-            <Text
-              style={
-                message === 'Добавлено в TorrServer' ? styles.messageOk : styles.message
-              }
-            >
-              {message}
+      <View style={styles.panelZone}>
+        <View style={styles.panel}>
+          <View style={styles.grab} />
+          <View style={styles.panelHeader}>
+            <Text style={styles.panelTitle} numberOfLines={1}>
+              Раздачи
             </Text>
-          ) : null}
-          {!busy && results.length > visibleCount ? (
-            <OmpButton
-              label={`Показать ещё (${String(results.length - visibleCount)})`}
-              padHorizontal={16}
-              radiusOverride={radius.pill}
-              onPress={onMore}
-            />
-          ) : null}
-        </ScrollView>
+            <Pressable
+              onPress={onClose}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Закрыть"
+            >
+              <Text style={styles.close}>×</Text>
+            </Pressable>
+          </View>
+          <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
+            {/* Greptile PR #92 P2 cap behaviour preserved: only the first
+                visibleCount rows are mounted; «показать ещё» raises the cap. */}
+            {visibleResults(results, visibleCount).map((result) => {
+              const disabled = result.magnet === null || busy;
+              return (
+                <View key={result.id} style={[styles.row, disabled ? styles.rowDisabled : null]}>
+                  <View style={styles.rowText}>
+                    <Text style={styles.rowTitle} numberOfLines={1}>
+                      {result.title}
+                    </Text>
+                    <Text style={styles.rowMeta} numberOfLines={1}>
+                      {[
+                        result.sizeLabel,
+                        result.seeds !== null ? 'сиды: ' + String(result.seeds) : null,
+                        result.parserName,
+                      ]
+                        .filter((part) => part !== null)
+                        .join(' · ')}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => onPick(result)}
+                    disabled={disabled}
+                    style={({ pressed }) => [styles.pick, pressed ? { opacity: 0.85 } : null]}
+                  >
+                    <Text style={styles.pickText}>Скачать</Text>
+                  </Pressable>
+                </View>
+              );
+            })}
+            {busy ? <Text style={styles.busy}>Добавляю…</Text> : null}
+            {/* Greptile PR #93 P2 (F3): the outcome renders INSIDE the sheet —
+                the body-level message is covered by the panel while open. Same
+                ok/error rule as CatalogDetailScreen's body message. */}
+            {message !== null && message !== '' ? (
+              <Text
+                style={
+                  message === 'Добавлено в TorrServer' ? styles.messageOk : styles.message
+                }
+              >
+                {message}
+              </Text>
+            ) : null}
+            {!busy && results.length > visibleCount ? (
+              <OmpButton
+                label={`Показать ещё (${String(results.length - visibleCount)})`}
+                padHorizontal={16}
+                radiusOverride={radius.pill}
+                onPress={onMore}
+              />
+            ) : null}
+          </ScrollView>
+        </View>
       </View>
     </View>
   );
@@ -151,24 +153,38 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
   },
-  panel: {
-    // CodeRabbit PR #93 round 3 (R3): bottom-anchored sibling rendered AFTER
-    // the scrim, so it stays on top and panel taps never reach the scrim;
-    // bottom:260 replaces the old marginBottom:260 offset. The 260 px keeps
-    // the panel ABOVE the HomeScreen bottom bar (~192 px incl. gesture area
-    // on S21), so rows/«Скачать»/«×» never land in the tab-bar tap zone.
+  // Greptile PR #93 round 3 (panel overflow): the zone spans the full width
+  // from the overlay top down to the 260 px bottom-bar offset — exactly the
+  // space available to the panel. On screens shorter than ~578 dp the old
+  // bottom:260 + height:'55%' (of the FULL screen) pushed the panel top to
+  // 0.45H - 260 < 0, i.e. ABOVE the overlay — the heading and «×» left the
+  // tappable area. Inside the zone the panel's 55% is measured against the
+  // available space (H - 260), so its top is clamped to >= 0 everywhere.
+  // pointerEvents 'box-none': the zone itself never intercepts touches, so
+  // taps outside the panel still reach the scrim Pressable underneath
+  // (outside-tap dismissal intact); the panel child keeps its own touches.
+  // justifyContent 'flex-end' bottom-aligns the panel at screen bottom - 260.
+  panelZone: {
     position: 'absolute',
+    top: 0,
     left: 0,
     right: 0,
     bottom: 260,
+    pointerEvents: 'box-none',
+    justifyContent: 'flex-end',
+  },
+  panel: {
+    // Rendered inside panelZone (only child): position/left/right/bottom are
+    // handled by the zone; the panel only fills it. height '55%' keeps the
+    // device-smoke explicit budget (an auto-height panel with a flex:1
+    // ScrollView collapsed to ~186 px and rendered no rows); maxHeight '100%'
+    // guarantees it never exceeds the zone on short screens.
     backgroundColor: colors.surface,
     borderTopLeftRadius: radius.lg,
     borderTopRightRadius: radius.lg,
     paddingTop: 8,
-    // Explicit height budget (device-smoke fix): an auto-height panel with a
-    // flex:1 ScrollView collapsed to ~186 px and rendered no rows. 55% leaves
-    // room for the 260 px bottom offset on every phone-sized screen.
     height: '55%',
+    maxHeight: '100%',
   },
   grab: {
     alignSelf: 'center',
