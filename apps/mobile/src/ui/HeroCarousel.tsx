@@ -134,10 +134,16 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
     <View style={styles.container}>
       <Pressable
         onPress={openChip}
+        // Greptile PR #93 P2 (F4): pause on touch START — a hold/drag across
+        // the 4 s tick must not rotate under the finger; the existing
+        // openChip/dot pauses and the bounded RESUME_MS timer stay.
+        onPressIn={pauseRotation}
         style={({ pressed }) => [styles.backdrop, pressed ? styles.backdropPressed : null]}
       >
         <Animated.View style={[StyleSheet.absoluteFill, { opacity: fade }]}>
-          {imageBlock(chip.poster, StyleSheet.absoluteFill)}
+          {/* Greptile PR #93 P2 (F5): wide backdrop for the 16:9 frame; the
+              portrait poster is the fallback, then the placeholder chain. */}
+          {imageBlock(chip.backdrop ?? chip.poster, StyleSheet.absoluteFill)}
         </Animated.View>
         <View style={styles.info}>
           <Text style={styles.title} numberOfLines={1}>
@@ -162,6 +168,9 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
             <Pressable
               key={item.key}
               hitSlop={8}
+              // Greptile PR #93 P2 (F4): pause on touch start as well (the
+              // press-time pause below stays for the completed tap).
+              onPressIn={pauseRotation}
               onPress={() => {
                 pauseRotation();
                 setIndex(dotIndex);

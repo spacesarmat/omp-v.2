@@ -140,6 +140,10 @@ export interface Chip {
   watching: string;
   rating: string;
   poster: string | null;
+  // Greptile PR #93 P2 (F5): wide backdrop URL (null when TMDB has none);
+  // the hero frame prefers it over the portrait poster. Optional/additive —
+  // existing Chip literals stay valid.
+  backdrop?: string | null;
   gradient: string;
 }
 
@@ -170,6 +174,11 @@ export function mapChip(
   const poster = item.poster_path
     ? TMDB_IMAGE_BASE + item.poster_path
     : null;
+  // Greptile PR #93 P2 (F5): wide backdrop for the hero frame — same
+  // TMDB_IMAGE_BASE + path pattern as poster (no width helper exists).
+  const backdrop = item.backdrop_path
+    ? TMDB_IMAGE_BASE + item.backdrop_path
+    : null;
   const id = Math.abs(item.id);
   return {
     key: kind + ':' + item.id,
@@ -181,6 +190,7 @@ export function mapChip(
     watching: String(watchingCount(item)),
     rating,
     poster,
+    backdrop,
     gradient: 'g' + (1 + (id % 9)),
   };
 }

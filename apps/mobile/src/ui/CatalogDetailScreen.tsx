@@ -123,6 +123,12 @@ export function CatalogDetailScreen(props: {
   // service re-checks the token at its final dispatch, after its TLS and
   // credential waits).
   const handoffControllerRef = useRef<AbortController | null>(null);
+  // Greptile PR #93 P1 (F2): monotonic attempt counter. Every async state
+  // write of an attempt (handoff messages + the finally setWatch) checks
+  // ownership first, so a stale attempt — user closed the sheet and started
+  // a SECOND handoff — can never clobber the running attempt's state with
+  // its captured results/messages.
+  const handoffAttemptRef = useRef(0);
 
   useEffect(() => () => handoffControllerRef.current?.abort(), []);
 
@@ -143,6 +149,15 @@ export function CatalogDetailScreen(props: {
     // watch sheet is open it closes the sheet FIRST (one step per press).
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (sheetOpen) {
+        // Greptile PR #93 P1 (F1): the Back path applies the SAME abort rule
+        // as the sheet's onClose — closing the sheet with Back while a
+        // handoff is in flight invalidates the pending attempt through its
+        // controller, so the torrent can never dispatch after the user
+        // closed the sheet. `watch` is a dep so the handler always reads the
+        // LATEST phase (results -> handingoff keeps sheetOpen true).
+        if (watch.name === 'handingoff') {
+          handoffControllerRef.current?.abort();
+        }
         setWatch({ name: 'idle' });
         return true;
       }
@@ -150,7 +165,7 @@ export function CatalogDetailScreen(props: {
       return true;
     });
     return () => sub.remove();
-  }, [ref, onClose, sheetOpen]);
+  }, [ref, onClose, sheetOpen, watch]);
 
   const load = useCallback(async () => {
     if (ref === null) return;
@@ -214,6 +229,10 @@ export function CatalogDetailScreen(props: {
   async function onHandoff(result: TorrentResult): Promise<void> {
     if (result.magnet === null || watch.name === 'handingoff') return;
     const results = watch.name === 'results' ? watch.results : [];
+    // Greptile PR #93 P1 (F2): claim attempt ownership BEFORE any write; all
+    // async writes below are guarded by ownsAttempt().
+    const attempt = ++handoffAttemptRef.current;
+    const ownsAttempt = () => handoffAttemptRef.current === attempt;
     setWatch({ name: 'handingoff', results });
     setHandoffMessage('');
     // CodeRabbit PR #92 (Minor): one cancellation token per attempt — the
@@ -254,7 +273,9 @@ export function CatalogDetailScreen(props: {
         activeSourceId,
       );
       if (target.kind === 'blocked') {
-        setHandoffMessage(handoffOutcomeMessage({ status: 'no_source' }));
+        if (ownsAttempt()) {
+          setHandoffMessage(handoffOutcomeMessage({ status: 'no_source' }));
+        }
         return;
       }
       const [storage, secrets] = await Promise.all([deps.ensureStorage(), deps.ensureSecrets()]);
@@ -267,14 +288,23 @@ export function CatalogDetailScreen(props: {
         undefined,
         cancellation,
       );
-      setHandoffMessage(handoffOutcomeMessage(outcome));
+      if (ownsAttempt()) {
+        setHandoffMessage(handoffOutcomeMessage(outcome));
+      }
     } catch {
       // Fixed string only (ADR-023): the thrown message is never shown.
-      setHandoffMessage('Не удалось добавить раздачу');
+      if (ownsAttempt()) {
+        setHandoffMessage('Не удалось добавить раздачу');
+      }
     } finally {
       // Review fix (round 1): if the sheet was closed mid-handoff (scrim/«×»/
       // back -> idle), do NOT pop it back open when the attempt settles.
-      setWatch((prev) => (prev.name === 'idle' ? prev : { name: 'results', results }));
+      // Greptile PR #93 P1 (F2): combined with attempt ownership — only the
+      // OWNING attempt writes, so a stale finally can never clobber a
+      // running second attempt's handingoff state.
+      if (ownsAttempt()) {
+        setWatch((prev) => (prev.name === 'idle' ? prev : { name: 'results', results }));
+      }
     }
   }
 
@@ -448,6 +478,10 @@ export function CatalogDetailScreen(props: {
           }}
           onPick={(result) => void onHandoff(result)}
           busy={watch.name === 'handingoff'}
+          // Greptile PR #93 P2 (F3): the outcome renders INSIDE the sheet
+          // (covered by the overlay at body level); the body-level message
+          // below stays for the closed-sheet case.
+          message={handoffMessage === '' ? null : handoffMessage}
         />
       ) : null}
     </View>

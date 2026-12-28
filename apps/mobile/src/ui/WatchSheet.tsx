@@ -38,6 +38,10 @@ interface WatchSheetProps {
    * «Добавляю…» hint renders inside the sheet (the body hint is covered by
    * the overlay). Mirrors the old inline list's handingoff-disabled rule. */
   busy?: boolean;
+  /** Greptile PR #93 P2 (F3): the handoff outcome message, rendered inside
+   * the sheet next to the busy hint — at body level it would be covered by
+   * the overlay panel. null/'' renders nothing. */
+  message?: string | null;
 }
 
 export function WatchSheet({
@@ -47,6 +51,7 @@ export function WatchSheet({
   onClose,
   onPick,
   busy = false,
+  message = null,
 }: WatchSheetProps) {
   return (
     <View style={styles.overlay}>
@@ -100,6 +105,18 @@ export function WatchSheet({
             );
           })}
           {busy ? <Text style={styles.busy}>Добавляю…</Text> : null}
+          {/* Greptile PR #93 P2 (F3): the outcome renders INSIDE the sheet —
+              the body-level message is covered by the panel while open. Same
+              ok/error rule as CatalogDetailScreen's body message. */}
+          {message !== null && message !== '' ? (
+            <Text
+              style={
+                message === 'Добавлено в TorrServer' ? styles.messageOk : styles.message
+              }
+            >
+              {message}
+            </Text>
+          ) : null}
           {!busy && results.length > visibleCount ? (
             <OmpButton
               label={`Показать ещё (${String(results.length - visibleCount)})`}
@@ -180,4 +197,8 @@ const styles = StyleSheet.create({
   },
   pickText: { color: colors.onAccent, fontSize: fontSize.sm, fontWeight: fontWeight.semibold },
   busy: { color: colors.muted, fontSize: fontSize.lg },
+  // Greptile PR #93 P2 (F3): in-sheet outcome message — same palette rule as
+  // the detail body (ok for the success string, muted for everything else).
+  message: { color: colors.muted, fontSize: fontSize.lg },
+  messageOk: { color: colors.ok, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
 });

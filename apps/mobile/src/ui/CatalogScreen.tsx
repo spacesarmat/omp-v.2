@@ -736,9 +736,21 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       return (
         <Pressable
           onPress={() => setDetailChip(item.chip)}
-          style={({ pressed }) => [pressed ? styles.focusPressed : null]}
+          // Greptile PR #93 P2 (F6) rework: scale-only Pressable style —
+          // transform never shifts layout; the accent ring is drawn as an
+          // ABSOLUTE overlay inside the tile (function-children), so the
+          // tile's outer size is constant in ALL modes (trending-row pitch
+          // 52+8=60 = ROW_SNAP_STEP, grid cardWidth formula and
+          // detailed/simple rows all preserved). pointerEvents="none"
+          // keeps taps passing through the ring.
+          style={({ pressed }) => (pressed ? { transform: [{ scale: FOCUS_SCALE }] } : undefined)}
         >
-          {content}
+          {({ pressed }) => (
+            <>
+              {content}
+              {pressed ? <View style={styles.focusRing} pointerEvents="none" /> : null}
+            </>
+          )}
         </Pressable>
       );
     }
@@ -950,9 +962,20 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                   <Pressable
                     key={chip.key}
                     onPress={() => setDetailChip(chip)}
-                    style={({ pressed }) => [pressed ? styles.focusPressed : null]}
+                    // Greptile PR #93 P2 (F6) rework: scale-only style; the
+                    // accent ring is an absolute overlay (radius.md, matching
+                    // the poster corners) — tile outer stays 52×76, row pitch
+                    // 52+8=60 = ROW_SNAP_STEP (snap alignment preserved).
+                    style={({ pressed }) => (pressed ? { transform: [{ scale: FOCUS_SCALE }] } : undefined)}
                   >
-                    {posterBlock(chip.poster, ROW_TILE_WIDTH, ROW_TILE_HEIGHT, radius.md)}
+                    {({ pressed }) => (
+                      <>
+                        {posterBlock(chip.poster, ROW_TILE_WIDTH, ROW_TILE_HEIGHT, radius.md)}
+                        {pressed ? (
+                          <View style={styles.focusRingPoster} pointerEvents="none" />
+                        ) : null}
+                      </>
+                    )}
                   </Pressable>
                 ))}
               </ScrollView>
@@ -1157,10 +1180,24 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   // Redesign Task 3 Step 3: focus style — yellow (accent) ring + scale.
-  focusPressed: {
+  // Greptile PR #93 P2 (F6) rework: the ring is an ABSOLUTE overlay drawn
+  // INSIDE the tile (Pressable function-children), NOT a borderWidth on the
+  // Pressable — any border on the Pressable grows the tile's outer size
+  // while pressed (trending-row pitch must stay 52+8=60 = ROW_SNAP_STEP;
+  // the grid cardWidth formula assumes no border). Overlay + scale never
+  // change layout; the render sites pass pointerEvents="none" so taps pass
+  // through. focusRing matches square-corner content (card/detailed/simple
+  // rows); focusRingPoster matches the poster's radius.md corners.
+  focusRing: {
+    ...StyleSheet.absoluteFill,
     borderWidth: 2,
     borderColor: colors.accent,
-    transform: [{ scale: FOCUS_SCALE }],
+  },
+  focusRingPoster: {
+    ...StyleSheet.absoluteFill,
+    borderWidth: 2,
+    borderColor: colors.accent,
+    borderRadius: radius.md,
   },
   skeletonWrap: {
     flexDirection: 'row',

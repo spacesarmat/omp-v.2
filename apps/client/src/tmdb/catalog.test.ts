@@ -164,6 +164,18 @@ describe('mapChip', () => {
     expect(chip.date).toBe('');
   });
 
+  it('maps backdrop_path to the backdrop URL, null when absent (PR #93 F5)', () => {
+    const withBackdrop = mapChip(
+      { id: 1, title: 'T', poster_path: '/p.jpg', backdrop_path: '/bd.jpg' },
+      'movie',
+      'ru',
+    );
+    expect(withBackdrop.backdrop).toBe('https://image.tmdb.org/t/p/w342/bd.jpg');
+    expect(withBackdrop.poster).toBe('https://image.tmdb.org/t/p/w342/p.jpg');
+    const withoutBackdrop = mapChip({ id: 2, title: 'U' }, 'movie', 'ru');
+    expect(withoutBackdrop.backdrop).toBeNull();
+  });
+
   it('derives the watching placeholder deterministically from popularity', () => {
     expect(watchingCount({ id: 1, popularity: 0 })).toBe(0);
     expect(watchingCount({ id: 1, popularity: 1.5 })).toBe(56);
