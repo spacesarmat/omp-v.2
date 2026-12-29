@@ -6,28 +6,46 @@
 // precedent (data/tmdb-cache-storage.ts) with the same degradation policy:
 // reads never throw (missing keys read as "nothing stored"), writes are
 // best-effort. Passwords never pass through here (SecretStore only).
+//
+// CodeRabbit PR #94 (Major): a FAILED read must not be mistaken for a
+// genuinely empty key - for the favorites key that mistake let a failed
+// preload seed an empty collection whose next toggle overwrote the saved
+// list. Per-key reads are therefore isolated (one bad key no longer degrades
+// the whole preload) and failed keys are tracked and exposed via the optional
+// `preFailures` accessor below; callers that ignore it keep the old
+// best-effort degradation for their keys.
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { StorageLike } from '../services/backendAuth';
 
-export async function createAppStorage(keys: string[]): Promise<StorageLike> {
+export interface AppStorage extends StorageLike {
+  // True for keys whose preload read failed: getItem returns null for them,
+  // but "nothing stored" is NOT proven - callers must not persist over an
+  // empty seed until a trusted read hydrates them (services/favorites.ts).
+  preFailures?: (key: string) => boolean;
+}
+
+export async function createAppStorage(keys: string[]): Promise<AppStorage> {
   const memory = new Map<string, string>();
-  try {
-    // Per-key getItem (the repo precedent's API surface) instead of multiGet,
-    // which the installed AsyncStorage typings do not expose.
-    const values = await Promise.all(
-      keys.map(async (key) => [key, await AsyncStorage.getItem(key)] as const),
-    );
-    for (const [key, value] of values) {
-      if (value !== null) memory.set(key, value);
-    }
-  } catch {
-    // Degrade to empty: callers treat missing keys as "nothing stored".
-  }
+  const failedKeys = new Set<string>();
+  // Per-key getItem (the repo precedent's API surface) instead of multiGet,
+  // which the installed AsyncStorage typings do not expose. Each read fails
+  // independently: a rejection degrades only its own key, recorded below.
+  await Promise.all(
+    keys.map(async (key) => {
+      try {
+        const value = await AsyncStorage.getItem(key);
+        if (value !== null) memory.set(key, value);
+      } catch {
+        failedKeys.add(key);
+      }
+    }),
+  );
   return {
     getItem: (key: string) => memory.get(key) ?? null,
     setItem: (key: string, value: string) => {
       memory.set(key, value);
       void AsyncStorage.setItem(key, value).catch(() => undefined);
     },
+    preFailures: (key: string) => failedKeys.has(key),
   };
 }

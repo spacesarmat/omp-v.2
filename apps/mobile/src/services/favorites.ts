@@ -7,12 +7,20 @@
 // ADR-023 hygiene: storage errors are swallowed and logged as a tag only
 // (errorTag) - never the upstream message or payload.
 //
+// CodeRabbit PR #94 (Major): a failed preload read must never erase saved
+// favorites. When the favorites key's read fails (thrown) or the adapter
+// marks it failed (AppStorage.preFailures - a degraded null is NOT proof of
+// an empty list), the store stays unhydrated: toggles keep working in memory
+// but persistence is deferred until a trusted lazy re-read hydrates the
+// store, so an empty seed can never overwrite the saved list.
+//
 // StorageLike is reused from backendAuth.ts (same shape as
 // apps/client/src/settings/settings.ts; mobile stays self-contained, no
 // cross-app runtime imports - MediaKind below is type-only, same pattern as
 // data/tmdb-details.ts).
 
 import type { MediaKind } from '../../../client/src/tmdb/catalog';
+import type { AppStorage } from '../data/app-storage';
 import type { StorageLike } from './backendAuth';
 import { errorTag } from './errorTag';
 
@@ -30,6 +38,10 @@ export const STORAGE_KEY = 'omp.favorites.v1';
 
 let storage: StorageLike | null = null;
 let favorites: FavoriteRecord[] = [];
+// CodeRabbit PR #94: false while the seed came from a failed/untrusted preload
+// (or no trusted read has happened yet) - toggles mutate memory only until a
+// trusted read hydrates the store, so an empty seed never overwrites the list.
+let hydrated = true;
 const listeners = new Set<() => void>();
 
 function warnFailure(context: string, error?: unknown): void {
@@ -94,32 +106,66 @@ function persist(): void {
   }
 }
 
+// CodeRabbit PR #94: the adapter's optional preFailures marks keys whose
+// preload read failed; for those, getItem returning null is NOT proof of an
+// empty list. StorageLike-only callers (no preFailures) are trusted as-is.
+function preloadFailed(source: StorageLike): boolean {
+  return (source as AppStorage).preFailures?.(STORAGE_KEY) === true;
+}
+
+// Lazy re-read of a failed preload (PR #94): hydrate on the next access once
+// the read is trusted again; while it fails the store stays unhydrated and
+// persistence stays deferred.
+function hydrateIfTrusted(): void {
+  if (hydrated || storage === null) return;
+  if (preloadFailed(storage)) return;
+  try {
+    favorites = parseStored(storage.getItem(STORAGE_KEY));
+    hydrated = true;
+  } catch (error) {
+    warnFailure('lazy load failed', error);
+  }
+}
+
 export async function initFavorites(source: StorageLike): Promise<void> {
   storage = source;
   let raw: string | null = null;
+  let failed = false;
   try {
     raw = source.getItem(STORAGE_KEY);
   } catch (error) {
+    failed = true;
     warnFailure('load failed', error);
   }
   // Idempotent: repeated calls simply re-seed from storage (no duplicates,
-  // since the cache is replaced, not merged).
+  // since the cache is replaced, not merged). A failed preload (thrown read
+  // or adapter-marked failure) seeds nothing and defers persistence instead
+  // (PR #94): an empty seed must never become the stored list.
+  if (failed || preloadFailed(source)) {
+    hydrated = false;
+    return;
+  }
   favorites = parseStored(raw);
+  hydrated = true;
 }
 
 export function getFavorites(): FavoriteRecord[] {
+  hydrateIfTrusted();
   // Snapshot copy: [] before init, callers cannot mutate the cache.
   return favorites.slice();
 }
 
 export function toggleFavorite(record: FavoriteRecord): void {
+  hydrateIfTrusted();
   const index = favorites.findIndex((fav) => fav.key === record.key);
   if (index === -1) {
     favorites.push({ ...record });
   } else {
     favorites.splice(index, 1);
   }
-  persist();
+  // Defer persistence while unhydrated (PR #94): never write an empty/untrusted
+  // seed over the saved list; a trusted lazy read hydrates first when possible.
+  if (hydrated) persist();
   for (const listener of listeners) {
     // One broken listener must not block the others.
     try {

@@ -5,6 +5,7 @@
 // no mocks of the unit under test, real persisted state asserted in the fake.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { AppStorage } from '../data/app-storage';
 import type { StorageLike } from './backendAuth';
 import type { FavoriteRecord } from './favorites';
 
@@ -147,5 +148,83 @@ describe('favorites store', () => {
     for (const call of warn.mock.calls) {
       expect(String(call[0])).not.toContain('disk full');
     }
+  });
+
+  // CodeRabbit PR #94 (Major): a failed preload read must never erase saved
+  // favorites - an empty seed may not become the stored list.
+  it('failed preload: lazy re-read hydrates before the toggle, saved record survives', async () => {
+    const mod = await freshFavorites();
+    const saved = JSON.stringify([
+      record({ key: 'tv:100', kind: 'tv', id: 100, title: 'Saved' }),
+    ]);
+    const map = new Map<string, string>([[mod.STORAGE_KEY, saved]]);
+    let rejectedOnce = false;
+    const storage: StorageLike = {
+      getItem: (key: string) => {
+        if (key === mod.STORAGE_KEY && !rejectedOnce) {
+          rejectedOnce = true;
+          throw new Error('io error');
+        }
+        return map.get(key) ?? null;
+      },
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+    };
+    await mod.initFavorites(storage);
+
+    mod.toggleFavorite(record());
+    // The failed preload defers persistence; the toggle's lazy re-read
+    // hydrates the saved record first, so it survives next to the new one.
+    const persisted = JSON.parse(map.get(mod.STORAGE_KEY) ?? '[]') as FavoriteRecord[];
+    expect(persisted.map((fav) => fav.key)).toEqual(['tv:100', 'movie:550']);
+  });
+
+  it('failed preload: while the read keeps failing, toggles stay in memory and never persist', async () => {
+    const mod = await freshFavorites();
+    const saved = JSON.stringify([
+      record({ key: 'tv:100', kind: 'tv', id: 100, title: 'Saved' }),
+    ]);
+    const map = new Map<string, string>([[mod.STORAGE_KEY, saved]]);
+    const storage: StorageLike = {
+      getItem: () => {
+        throw new Error('io error');
+      },
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+    };
+    await mod.initFavorites(storage);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    mod.toggleFavorite(record());
+    expect(mod.getFavorites()).toHaveLength(1);
+    // Persistence deferred: the stored list is untouched.
+    expect(map.get(mod.STORAGE_KEY)).toBe(saved);
+    for (const call of warn.mock.calls) {
+      expect(String(call[0])).not.toContain('io error');
+    }
+  });
+
+  it('failed preload: adapter-marked failed key (preFailures) defers persistence', async () => {
+    const mod = await freshFavorites();
+    const saved = JSON.stringify([
+      record({ key: 'tv:100', kind: 'tv', id: 100, title: 'Saved' }),
+    ]);
+    const map = new Map<string, string>([[mod.STORAGE_KEY, saved]]);
+    // Mirrors the app-storage contract: reads return null for the failed key,
+    // but preFailures marks it untrusted - null is NOT proof of emptiness.
+    const storage: AppStorage = {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+      preFailures: (key: string) => key === mod.STORAGE_KEY,
+    };
+    await mod.initFavorites(storage);
+
+    mod.toggleFavorite(record());
+    expect(mod.getFavorites()).toHaveLength(1);
+    expect(map.get(mod.STORAGE_KEY)).toBe(saved);
   });
 });
