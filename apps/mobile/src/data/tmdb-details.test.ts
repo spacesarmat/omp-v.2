@@ -8,6 +8,8 @@ import {
   detailImageUrl,
   fetchMediaDetail,
   mapDetailInfo,
+  mapSimilarChips,
+  pickTrailerKey,
 } from './tmdb-details';
 
 describe('chipRefFromKey', () => {
@@ -98,6 +100,30 @@ describe('mapDetailInfo (movie)', () => {
     });
   });
 
+  it('maps trailerKey and similar, excluding the current id', () => {
+    const d = mapDetailInfo(
+      {
+        title: 'X',
+        videos: {
+          results: [
+            { site: 'YouTube', type: 'Clip', key: 'c1' },
+            { site: 'YouTube', type: 'Trailer', key: 't1' },
+          ],
+        },
+        similar: {
+          results: [
+            { id: 550, media_type: 'movie', title: 'Self' },
+            { id: 24, media_type: 'movie', title: 'Pulp Fiction' },
+          ],
+        },
+      },
+      'movie',
+      550,
+    );
+    expect(d.trailerKey).toBe('t1');
+    expect(d.similar.map((c) => c.key)).toEqual(['movie:24']);
+  });
+
   it('falls back to defaults on an empty object', () => {
     const d = mapDetailInfo({}, 'movie', 1);
     expect(d.title).toBe('—');
@@ -113,6 +139,8 @@ describe('mapDetailInfo (movie)', () => {
     expect(d.poster).toBeNull();
     expect(d.backdrop).toBeNull();
     expect(d.cast).toEqual([]);
+    expect(d.trailerKey).toBeNull();
+    expect(d.similar).toEqual([]);
     expect(d.searchQuery).toBe('—');
   });
 });
@@ -156,6 +184,122 @@ describe('mapDetailInfo (tv)', () => {
   });
 });
 
+describe('pickTrailerKey', () => {
+  it('prefers a YouTube Trailer over any other YouTube video, any order', () => {
+    expect(
+      pickTrailerKey([
+        { site: 'YouTube', type: 'Clip', key: 'c1' },
+        { site: 'YouTube', type: 'Trailer', key: 't1' },
+      ]),
+    ).toBe('t1');
+    expect(
+      pickTrailerKey([
+        { site: 'YouTube', type: 'Trailer', key: 't1' },
+        { site: 'YouTube', type: 'Clip', key: 'c2' },
+      ]),
+    ).toBe('t1');
+  });
+
+  it('falls back to the first YouTube video of any type', () => {
+    expect(
+      pickTrailerKey([
+        { site: 'Vimeo', type: 'Trailer', key: 'v1' },
+        { site: 'YouTube', type: 'Teaser', key: 'y1' },
+        { site: 'YouTube', type: 'Clip', key: 'y2' },
+      ]),
+    ).toBe('y1');
+  });
+
+  it('returns null on empty or garbage input', () => {
+    expect(pickTrailerKey([])).toBeNull();
+    expect(pickTrailerKey(null)).toBeNull();
+    expect(pickTrailerKey('videos')).toBeNull();
+    expect(pickTrailerKey({})).toBeNull();
+    expect(pickTrailerKey({ results: 'nope' })).toBeNull();
+    expect(pickTrailerKey([null, 42, 'x'])).toBeNull();
+    // No usable key -> skipped, even when site/type match.
+    expect(pickTrailerKey([{ site: 'YouTube', type: 'Trailer' }])).toBeNull();
+    expect(
+      pickTrailerKey([{ site: 'YouTube', type: 'Trailer', key: 7 }]),
+    ).toBeNull();
+  });
+});
+
+describe('mapSimilarChips', () => {
+  it('maps chips via mapChip: kind from media_type, title, poster', () => {
+    const chips = mapSimilarChips(
+      {
+        results: [
+          {
+            id: 7,
+            media_type: 'movie',
+            title: 'Матрица',
+            release_date: '1999-03-31',
+            poster_path: '/m.jpg',
+          },
+        ],
+      },
+      550,
+    );
+    expect(chips).toHaveLength(1);
+    expect(chips[0]?.key).toBe('movie:7');
+    expect(chips[0]?.kind).toBe('movie');
+    expect(chips[0]?.title).toBe('Матрица');
+    expect(chips[0]?.poster).toBe('https://image.tmdb.org/t/p/w342/m.jpg');
+  });
+
+  it('excludes the current id and dedupes by chip key', () => {
+    const chips = mapSimilarChips(
+      [
+        { id: 550, media_type: 'movie', title: 'Self' },
+        { id: 7, media_type: 'movie', title: 'A' },
+        { id: 7, media_type: 'movie', title: 'A dup' },
+      ],
+      550,
+    );
+    expect(chips.map((c) => c.key)).toEqual(['movie:7']);
+    expect(chips[0]?.title).toBe('A');
+  });
+
+  it('caps at 10 chips', () => {
+    const results = Array.from({ length: 12 }, (_, i) => ({
+      id: 100 + i,
+      media_type: 'movie',
+      title: 'T' + String(i),
+    }));
+    const chips = mapSimilarChips({ results }, 1);
+    expect(chips).toHaveLength(10);
+    expect(chips[9]?.key).toBe('movie:109');
+  });
+
+  it('falls back kind by field presence when media_type is absent', () => {
+    const chips = mapSimilarChips(
+      [
+        { id: 2, name: 'Тьма', first_air_date: '2017-09-01' },
+        { id: 3, title: 'Fight Club', release_date: '1999-10-15' },
+      ],
+      0,
+    );
+    expect(chips.map((c) => c.kind)).toEqual(['tv', 'movie']);
+  });
+
+  it('accepts a bare results array as well as an object wrapper', () => {
+    const wrapped = mapSimilarChips(
+      { results: [{ id: 8, media_type: 'movie', title: 'B' }] },
+      1,
+    );
+    const bare = mapSimilarChips([{ id: 8, media_type: 'movie', title: 'B' }], 1);
+    expect(bare.map((c) => c.key)).toEqual(wrapped.map((c) => c.key));
+  });
+
+  it('returns [] on garbage input', () => {
+    expect(mapSimilarChips(null, 1)).toEqual([]);
+    expect(mapSimilarChips('similar', 1)).toEqual([]);
+    expect(mapSimilarChips({}, 1)).toEqual([]);
+    expect(mapSimilarChips([null, 42, { id: 'x' }], 1)).toEqual([]);
+  });
+});
+
 describe('fetchMediaDetail', () => {
   function fakeClient(
     impl: (path: string, params?: Record<string, string | number>) => Promise<TmdbResult>,
@@ -171,13 +315,25 @@ describe('fetchMediaDetail', () => {
     return { client, calls };
   }
 
-  it('requests /{kind}/{id} with append_to_response=credits and maps the body', async () => {
-    const body = { title: 'X', release_date: '2000-01-01', vote_count: 5, vote_average: 7 };
+  it('requests /{kind}/{id} with append_to_response=credits,videos,similar and maps the body', async () => {
+    const body = {
+      title: 'X',
+      release_date: '2000-01-01',
+      vote_count: 5,
+      vote_average: 7,
+      videos: { results: [{ site: 'YouTube', type: 'Trailer', key: 't9' }] },
+      similar: { results: [{ id: 42, media_type: 'movie', title: 'Y' }] },
+    };
     const { client, calls } = fakeClient(async () => body as unknown as TmdbResult);
     const d = await fetchMediaDetail(client, 'movie', 550);
-    expect(calls[0]).toEqual({ path: '/movie/550', params: { append_to_response: 'credits' } });
+    expect(calls[0]).toEqual({
+      path: '/movie/550',
+      params: { append_to_response: 'credits,videos,similar' },
+    });
     expect(d.title).toBe('X');
     expect(d.rating).toBe('7.0');
+    expect(d.trailerKey).toBe('t9');
+    expect(d.similar.map((c) => c.key)).toEqual(['movie:42']);
   });
 
   it('propagates a rejected client', async () => {

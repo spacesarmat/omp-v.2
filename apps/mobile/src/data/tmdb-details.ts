@@ -1,14 +1,17 @@
 // Mobile TMDB detail module (plan 2026-12-28-catalog-detail Task 1): pure
 // mapping of the TMDB detail JSON (/movie/{id}, /tv/{id} with
-// append_to_response=credits) into MediaDetail, plus small pure helpers
-// (Chip.key parsing, sized image URLs). apps/client core stays untouched
-// (owner 2026-12-25): the TMDB id is recovered from Chip.key ('kind:id').
-// Field guards mirror parsersSearch.ts (isRecord/nonEmptyString/finiteNumber);
-// rating follows the mapChip rule (vote_count > 0 gate, catalog.ts:168).
+// append_to_response=credits,videos,similar) into MediaDetail, plus small
+// pure helpers (Chip.key parsing, sized image URLs). apps/client core stays
+// untouched (owner 2026-12-25): the TMDB id is recovered from Chip.key
+// ('kind:id'). Field guards mirror parsersSearch.ts (isRecord/
+// nonEmptyString/finiteNumber); rating follows the mapChip rule
+// (vote_count > 0 gate, catalog.ts:168). Trailer/similar mapping per spec
+// 2026-12-29-mobile-catalog-extension Task 2.
 
-import type { MediaKind } from '../../../client/src/tmdb/catalog';
-import type { TmdbClient } from '../../../client/src/tmdb/client';
+import { mapChip } from '../../../client/src/tmdb/catalog';
+import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import { TMDB_IMAGE_BASE } from '../../../client/src/tmdb/client';
+import type { TmdbClient, TmdbItem } from '../../../client/src/tmdb/client';
 
 export interface DetailCastMember {
   name: string;
@@ -35,12 +38,19 @@ export interface MediaDetail {
   poster: string | null;
   backdrop: string | null;
   cast: DetailCastMember[];
+  /** YouTube key of the first 'Trailer' video, else the first YouTube video
+   * of any type; null when there is none (the trailer button stays hidden). */
+  trailerKey: string | null;
+  /** TMDB «similar» titles: cap 10, current id excluded, deduped by chip key. */
+  similar: Chip[];
   /** Parser-search query: the original title (torrent releases match it), fallback the localized title. */
   searchQuery: string;
 }
 
 /** Owner-approved cap: top-10 cast row on the detail screen. */
 const DETAIL_CAST_LIMIT = 10;
+/** Owner-approved cap (spec 2026-12-29 builder decision): «Похожее» row. */
+const SIMILAR_LIMIT = 10;
 
 export function chipRefFromKey(
   key: string,
@@ -74,6 +84,71 @@ function nonEmptyString(value: unknown): string | null {
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** Trailer key priority (spec 2026-12-29 builder decision): first
+ * site==='YouTube' && type==='Trailer'; else the first YouTube video of any
+ * type; else null. Accepts the TMDB `videos` object ({results}) or a bare
+ * array; garbage-safe: every entry goes through the record guard. */
+export function pickTrailerKey(videos: unknown): string | null {
+  let list: unknown[];
+  if (Array.isArray(videos)) {
+    list = videos;
+  } else if (isRecord(videos) && Array.isArray(videos.results)) {
+    list = videos.results;
+  } else {
+    list = [];
+  }
+  let anyYouTube: string | null = null;
+  for (const entry of list) {
+    if (!isRecord(entry)) continue;
+    const key = nonEmptyString(entry.key);
+    if (key === null) continue;
+    if (entry.site !== 'YouTube') continue;
+    if (entry.type === 'Trailer') return key;
+    if (anyYouTube === null) anyYouTube = key;
+  }
+  return anyYouTube;
+}
+
+/** Kind for similar/person-credit entries (spec: kind from media_type,
+ * fallback by field presence — name/first_air_date mark a tv item). */
+function creditKind(entry: Record<string, unknown>): MediaKind {
+  if (entry.media_type === 'movie' || entry.media_type === 'tv') {
+    return entry.media_type;
+  }
+  return nonEmptyString(entry.name) !== null ||
+    nonEmptyString(entry.first_air_date) !== null
+    ? 'tv'
+    : 'movie';
+}
+
+/** «Похожее» chips from the appended `similar` body (object with `results`
+ * or a bare array): cap 10, dedupe by chip key, exclude the current id,
+ * mapped via the shared mapChip (same as the rails). Garbage-safe. */
+export function mapSimilarChips(raw: unknown, excludeId: number): Chip[] {
+  let list: unknown[];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (isRecord(raw) && Array.isArray(raw.results)) {
+    list = raw.results;
+  } else {
+    list = [];
+  }
+  const chips: Chip[] = [];
+  const seen: Record<string, boolean> = {};
+  for (const entry of list) {
+    if (chips.length >= SIMILAR_LIMIT) break;
+    if (!isRecord(entry)) continue;
+    const id = finiteNumber(entry.id);
+    if (id === null || id === excludeId) continue;
+    const kind = creditKind(entry);
+    const key = kind + ':' + id;
+    if (seen[key] === true) continue;
+    seen[key] = true;
+    chips.push(mapChip(entry as unknown as TmdbItem, kind, 'ru'));
+  }
+  return chips;
 }
 
 export function mapDetailInfo(
@@ -162,6 +237,8 @@ export function mapDetailInfo(
     poster: detailImageUrl(nonEmptyString(root.poster_path), 'w342'),
     backdrop: detailImageUrl(nonEmptyString(root.backdrop_path), 'w780'),
     cast,
+    trailerKey: pickTrailerKey(root.videos),
+    similar: mapSimilarChips(root.similar, id),
     searchQuery: originalTitle,
   };
 }
@@ -174,7 +251,7 @@ export async function fetchMediaDetail(
   // client.get returns the parsed JSON typed as TmdbResult; a single-item
   // detail body does not match that shape, so it is re-guarded in mapDetailInfo.
   const raw = (await client.get('/' + kind + '/' + id, {
-    append_to_response: 'credits',
+    append_to_response: 'credits,videos,similar',
   })) as unknown;
   return mapDetailInfo(raw, kind, id);
 }
