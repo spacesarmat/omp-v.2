@@ -11,6 +11,10 @@
  * decision 2026-12-25: no-key form WITHOUT skeleton grid; skeleton only while
  * a key exists and data loads; error offers retry; empty when the feed
  * returns nothing.
+ * Plan 2026-12-29 (Task 5): people tiles open PersonDetailScreen (spec §1);
+ * the detail overlay is a chip stack (catalog-stack helper) — «Похожее» and
+ * «Известно по» taps push, close pops one level (stack top first, person
+ * last).
  */
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import {
@@ -42,9 +46,11 @@ import type { GenreOption, SortId } from '../data/tmdb-discover';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { CatalogDetailScreen, type DetailDeps } from './CatalogDetailScreen';
+import { PersonDetailScreen } from './PersonDetailScreen';
 import { ModeSegments } from './ModeSegments';
 import { HeroCarousel } from './HeroCarousel';
 import { buildRows, pickHeroChips } from './catalog-hero';
+import { nextBackStack, type BackStackState } from './catalog-stack';
 
 type Phase =
   | { name: 'boot' }
@@ -124,8 +130,10 @@ interface CatalogProps {
 
 export function CatalogScreen({ detailDeps }: CatalogProps) {
   const [phase, setPhase] = useState<Phase>({ name: 'boot' });
-  // Plan 2026-12-28: the open material detail window (null = closed).
-  const [detailChip, setDetailChip] = useState<Chip | null>(null);
+  // Plan 2026-12-29 (Task 5, spec «Approaches» stack): the open overlay is a
+  // chip stack + the person behind it; every transition goes through the
+  // catalog-stack helper (empty stack + null person = closed).
+  const [backStack, setBackStack] = useState<BackStackState>({ stack: [], person: null });
   const [mode, setMode] = useState<Mode>('trending');
   const [gridMode, setGridMode] = useState<GridMode>('cols3');
   const [sortId, setSortId] = useState<SortId>('popularity');
@@ -209,6 +217,22 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     if (fresh.length > 0) {
       setPeople((prev) => prev.concat(fresh));
     }
+  }
+
+  /** Plan 2026-12-29 (Task 5): overlay transitions — chip tiles/hero/«Похожее»
+   * and «Известно по» push (consecutive dedupe inside the helper), person
+   * tiles replace the person behind the stack, close pops one level (stack
+   * top first, person last — catalog-stack helper owns the order). */
+  function openChip(chip: Chip) {
+    setBackStack((prev) => nextBackStack(prev, 'pushChip', chip));
+  }
+
+  function openPerson(person: PersonCard) {
+    setBackStack((prev) => nextBackStack(prev, 'pushPerson', person));
+  }
+
+  function popOverlay() {
+    setBackStack((prev) => nextBackStack(prev, 'pop'));
   }
 
   async function loadFeed(
@@ -629,6 +653,12 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       ? people.map((person) => ({ kind: 'person', person }))
       : chips.map((chip) => ({ kind: 'chip', chip }));
 
+  // Task 5 overlay derivation: the stack top (detail) renders over the person
+  // behind it; both null = nothing open.
+  const topChip = backStack.stack[backStack.stack.length - 1];
+  const overlayChip = topChip !== undefined ? topChip : null;
+  const overlayPerson = backStack.person;
+
   // Redesign Task 3 Step 2: trending rows — 8 chips per row (buildRows,
   // Task 1); loadMore appends into `chips`, so the rows recompute
   // automatically (infinite scroll preserved).
@@ -759,13 +789,13 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     }
     if (item.kind === 'chip') {
       // Plan 2026-12-28: tapping a card opens the material detail window
-      // (people cards stay inert until the person card lands).
+      // (Task 5: pushChip onto the detail stack).
       // Redesign Task 3 Step 3: focus style — accent ring + scale 1.05
       // while pressed (Pressable's pressed state is driven by the
       // onPressIn/onPressOut pair).
       return (
         <Pressable
-          onPress={() => setDetailChip(item.chip)}
+          onPress={() => openChip(item.chip)}
           // Greptile PR #93 P2 (F6) rework: scale-only Pressable style —
           // transform never shifts layout; the accent ring is drawn as an
           // ABSOLUTE overlay inside the tile (function-children), so the
@@ -784,7 +814,21 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
         </Pressable>
       );
     }
-    return content;
+    // Plan 2026-12-29 (spec §1): person tiles open the person overlay
+    // (catalog-stack pushPerson); same focus style as the chip tiles.
+    return (
+      <Pressable
+        onPress={() => openPerson(item.person)}
+        style={({ pressed }) => (pressed ? { transform: [{ scale: FOCUS_SCALE }] } : undefined)}
+      >
+        {({ pressed }) => (
+          <>
+            {content}
+            {pressed ? <View style={styles.focusRing} pointerEvents="none" /> : null}
+          </>
+        )}
+      </Pressable>
+    );
   }
 
   return (
@@ -987,7 +1031,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
         </View>
       ) : mode === 'trending' && chips.length > 0 ? (
         // Redesign Task 3 Step 2: hero (Task 2 HeroCarousel — first 5 chips,
-        // taps open the existing detailChip overlay) as the list header +
+        // taps open the detail overlay via stack push) as the list header +
         // snap-scroll rows of 8 chips. Infinite scroll preserved: the
         // FlatList endReached feeds the existing loadMore path (ScrollView
         // has no onEndReached in RN 0.89); appended chips recompute heroRows.
@@ -1001,7 +1045,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
           onEndReachedThreshold={0.6}
           contentContainerStyle={styles.trendingContent}
           ListHeaderComponent={
-            <HeroCarousel chips={chips} onPress={(chip) => setDetailChip(chip)} />
+            <HeroCarousel chips={chips} onPress={openChip} />
           }
           renderItem={({ item: row, index }) => (
             <View style={styles.rowWrap}>
@@ -1023,7 +1067,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                 {row.map((chip) => (
                   <Pressable
                     key={chip.key}
-                    onPress={() => setDetailChip(chip)}
+                    onPress={() => openChip(chip)}
                     // CodeRabbit PR #93 C5: poster-only tiles carry no text
                     // (Image or empty fallback View) — name them for a11y.
                     accessibilityLabel={chip.title}
@@ -1075,14 +1119,27 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
         />
       )}
 
-      {/* Plan 2026-12-28: the detail window covers the catalog while open. */}
-      {detailChip !== null && clientRef.current !== null ? (
+      {/* Plan 2026-12-28: the detail window covers the catalog while open.
+          Plan 2026-12-29 (Task 5): the overlay renders the stack top (detail)
+          or the person behind it; onClose pops one level via the
+          catalog-stack helper (stack first, person last). */}
+      {overlayChip !== null && clientRef.current !== null ? (
         <View style={styles.detailOverlay}>
           <CatalogDetailScreen
-            chip={detailChip}
+            chip={overlayChip}
             client={clientRef.current}
             deps={detailDeps}
-            onClose={() => setDetailChip(null)}
+            onOpenChip={openChip}
+            onClose={popOverlay}
+          />
+        </View>
+      ) : overlayPerson !== null && clientRef.current !== null ? (
+        <View style={styles.detailOverlay}>
+          <PersonDetailScreen
+            person={overlayPerson}
+            client={clientRef.current}
+            onOpenChip={openChip}
+            onClose={popOverlay}
           />
         </View>
       ) : null}

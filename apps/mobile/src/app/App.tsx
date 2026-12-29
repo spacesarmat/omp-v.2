@@ -21,6 +21,9 @@
  * (open parsers registry, hardcoded base URL per owner decision); the preload
  * effect fetches the registry once - fail-safe, no UI consumer yet (parser
  * search = separate ТЗ).
+ * Plan 2026-12-29 (Task 5): the favorites store is seeded from the storage
+ * seam at mount (initFavorites, fire-and-forget) so hearts and «Моё» are
+ * live from app start.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
@@ -36,6 +39,7 @@ import type { StorageLike } from '../services/backendAuth';
 import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../services/backendAuth';
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
+import { initFavorites } from '../services/favorites';
 import { writeHandoffSelection, type HandoffSelectionRef } from '../services/handoffSelection';
 import {
   NETWORK_BINDINGS_KEY,
@@ -227,6 +231,22 @@ export function App() {
     wiringPromiseRef.current = promise;
     return promise;
   }, [ensureStorage, ensureSecrets]);
+
+  // Plan 2026-12-29 (Task 5 senior scope carry): seed the favorites store
+  // from the App storage seam (Task 1 initFavorites) so heart seeding and
+  // the «Моё» tab are live from app start. Fire-and-forget with a tag-only
+  // catch (ADR-023); the once-ref keeps StrictMode/re-renders from re-seeding
+  // mid-session (initFavorites itself is idempotent).
+  const favoritesInitRef = useRef(false);
+  useEffect(() => {
+    if (favoritesInitRef.current) return;
+    favoritesInitRef.current = true;
+    void ensureStorage()
+      .then((storage) => initFavorites(storage))
+      .catch((error) => {
+        console.warn('[omp] favorites init failed:', errorTag(error));
+      });
+  }, [ensureStorage]);
 
   // Preload the wiring so the screen sections activate; a failure (e.g. the
   // platform secure store is unavailable) leaves the screen inert - the
