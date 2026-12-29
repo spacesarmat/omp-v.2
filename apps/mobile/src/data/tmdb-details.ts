@@ -145,10 +145,18 @@ export function mapSimilarChips(raw: unknown, excludeId: number): Chip[] {
     const kind = creditKind(entry);
     const key = kind + ':' + id;
     if (seen[key] === true) continue;
-    // CodeRabbit PR #94 F-B: mapChip gates the rating badge on vote_count > 0
-    // and calls vote_average.toFixed — a string vote_average there throws and
-    // would reject the whole detail load; skip the malformed optional item.
-    const voteCount = finiteNumber(entry.vote_count);
+    // CodeRabbit PR #94 F-B (follow-up 5088276426): mapChip gates the rating
+    // badge on vote_count > 0 and calls vote_average.toFixed — a string
+    // vote_average there throws and would reject the whole detail load; skip
+    // the malformed optional item. vote_count may also arrive as a numeric
+    // string ("1" passes mapChip's gate via coercion), so coerce it the same
+    // way before the finite-number check.
+    const voteCount =
+      finiteNumber(entry.vote_count) ??
+      (typeof entry.vote_count === 'string' &&
+      Number(entry.vote_count) > 0
+        ? Number(entry.vote_count)
+        : null);
     if (
       voteCount !== null &&
       voteCount > 0 &&

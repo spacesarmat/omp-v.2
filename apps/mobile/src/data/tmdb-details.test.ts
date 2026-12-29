@@ -298,6 +298,26 @@ describe('mapSimilarChips', () => {
     expect(mapSimilarChips({}, 1)).toEqual([]);
     expect(mapSimilarChips([null, 42, { id: 'x' }], 1)).toEqual([]);
   });
+
+  it('skips a string vote_count with string vote_average; keeps numeric and valid string counts', () => {
+    // CodeRabbit PR #94 follow-up 5088276426: vote_count "1" passes mapChip's
+    // gate via coercion and "8.4".toFixed throws; the guard must coerce too.
+    const chips = mapSimilarChips(
+      [
+        {
+          id: 7,
+          media_type: 'movie',
+          title: 'Bad',
+          vote_count: '1',
+          vote_average: '8.4',
+        },
+        { id: 8, media_type: 'movie', title: 'Num', vote_count: 2, vote_average: 6.6 },
+        { id: 9, media_type: 'movie', title: 'StrCount', vote_count: '3', vote_average: 5 },
+      ],
+      0,
+    );
+    expect(chips.map((c) => c.key)).toEqual(['movie:8', 'movie:9']);
+  });
 });
 
 describe('fetchMediaDetail', () => {
