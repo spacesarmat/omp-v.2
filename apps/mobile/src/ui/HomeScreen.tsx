@@ -6,13 +6,17 @@
  * Task 16 (spec §6): the TorrServer screen stays reachable from Home via the
  * «Настройки» tab entry (builder picks the entry point; `onOpenTorrServer`
  * is injected by the App composition root).
+ * Plan 2026-12-29 (Task 5, spec §4): «Моё» tab renders the real local
+ * favorites list (display-only cards, empty state «Пока пусто»); the other
+ * demo stubs stay untouched.
  */
-import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import { Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { Logo } from './Logo';
 import { CatalogScreen } from './CatalogScreen';
 import type { DetailDeps } from './CatalogDetailScreen';
+import { getFavorites, subscribeFavorites, type FavoriteRecord } from '../services/favorites';
 
 interface Props {
   /** Task 16 (spec §6): opens the TorrServer screen from the settings tab. */
@@ -128,6 +132,10 @@ export function HomeScreen({ onOpenTorrServer, detailDeps }: Props) {
             <Text style={styles.settingsRowText}>TorrServer</Text>
           </Pressable>
         </View>
+      ) : activeTab === 'Моё' ? (
+        // Plan 2026-12-29 (spec §4): the demo «Моё» stub is replaced by the
+        // real local favorites list (other demo stubs untouched).
+        <FavoritesTab />
       ) : (
         <>
           <View style={styles.tabs}>
@@ -155,6 +163,10 @@ export function HomeScreen({ onOpenTorrServer, detailDeps }: Props) {
               key={label}
               style={styles.bottomItem}
               onPress={() => setActiveTab(label)}
+              // Mobile UI audit FIX-7: tab selection exposed to screen
+              // readers (e3c0652 pattern: role button + selected state).
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
             >
               {/* Owner 2026-12-25 (rev): active tab changes ICON COLOR only,
                   never swaps the icon; «Моё» keeps the logo as its own icon. */}
@@ -203,6 +215,57 @@ function Section({ title, items }: { title: string; items: Poster[] }) {
         ))}
       </ScrollView>
     </View>
+  );
+}
+
+/**
+ * Plan 2026-12-29 (spec §4): «Моё» tab — the real list from the local
+ * favorites store (Task 1 records carry display fields next to the key, so
+ * the tab paints offline without a TMDB key and no batch-fetch on render).
+ * Cards are DISPLAY-ONLY (owner ruling: not Pressable — no dead taps);
+ * empty state «Пока пусто».
+ */
+function FavoritesTab() {
+  const [favorites, setFavorites] = useState<FavoriteRecord[]>(() => getFavorites());
+
+  // Re-render on every toggle (the detail-screen heart writes the store).
+  useEffect(() => subscribeFavorites(() => setFavorites(getFavorites())), []);
+
+  if (favorites.length === 0) {
+    return (
+      <View style={styles.favoritesEmpty}>
+        <Text style={styles.favoritesEmptyText}>Пока пусто</Text>
+      </View>
+    );
+  }
+
+  return (
+    <ScrollView style={styles.scroll} showsVerticalScrollIndicator={false}>
+      <View style={styles.favoritesSection}>
+        <Text style={styles.sectionTitle}>Моё</Text>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.rowScroll}
+          contentContainerStyle={styles.rowContent}
+        >
+          {favorites.map((fav) => (
+            <View key={fav.key} style={styles.card}>
+              {fav.poster !== null ? (
+                <Image source={{ uri: fav.poster }} style={styles.posterImage} resizeMode="cover" />
+              ) : (
+                <View style={styles.poster} />
+              )}
+              <Text style={styles.cardTitle} numberOfLines={1}>
+                {fav.title}
+              </Text>
+              <Text style={styles.cardYear}>{fav.year}</Text>
+            </View>
+          ))}
+        </ScrollView>
+      </View>
+      <View style={styles.scrollBottomSpacer} />
+    </ScrollView>
   );
 }
 
@@ -363,6 +426,25 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.regular,
     marginTop: 1,
   },
+  // Plan 2026-12-29 (Task 5): «Моё» tab — empty state + real-poster card.
+  favoritesEmpty: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+  },
+  favoritesEmptyText: {
+    color: colors.muted,
+    fontSize: fontSize.lg,
+  },
+  favoritesSection: {
+    marginBottom: 10,
+  },
+  posterImage: {
+    width: 104,
+    height: 140,
+    borderRadius: radius.md,
+  },
   bottomBar: {
     position: 'absolute',
     left: 0,
@@ -469,12 +551,13 @@ const styles = StyleSheet.create({
   },
   bottomLabel: {
     color: colors.muted,
-    fontSize: fontSize.xs * 1.15,
+    // Mobile UI audit FIX-14: named token (fontSize.xs * 1.15 inline before).
+    fontSize: fontSize.tabLabel,
     fontWeight: fontWeight.regular,
   },
   bottomLabelActive: {
     color: colors.accent,
-    fontSize: fontSize.xs * 1.15,
+    fontSize: fontSize.tabLabel,
     fontWeight: fontWeight.semibold,
   },
 });

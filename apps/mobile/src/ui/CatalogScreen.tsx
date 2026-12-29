@@ -11,12 +11,17 @@
  * decision 2026-12-25: no-key form WITHOUT skeleton grid; skeleton only while
  * a key exists and data loads; error offers retry; empty when the feed
  * returns nothing.
+ * Plan 2026-12-29 (Task 5): people tiles open PersonDetailScreen (spec §1);
+ * the detail overlay is a chip stack (catalog-stack helper) — «Похожее» and
+ * «Известно по» taps push, close pops one level (stack top first, person
+ * last).
  */
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import {
   Dimensions,
   FlatList,
   Image,
+  KeyboardAvoidingView,
   Linking,
   Pressable,
   ScrollView,
@@ -41,9 +46,11 @@ import type { GenreOption, SortId } from '../data/tmdb-discover';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { CatalogDetailScreen, type DetailDeps } from './CatalogDetailScreen';
+import { PersonDetailScreen } from './PersonDetailScreen';
 import { ModeSegments } from './ModeSegments';
 import { HeroCarousel } from './HeroCarousel';
 import { buildRows, pickHeroChips } from './catalog-hero';
+import { nextBackStack, type BackStackState } from './catalog-stack';
 
 type Phase =
   | { name: 'boot' }
@@ -85,7 +92,10 @@ const DECADES: number[] = [2020, 2010, 2000, 1990, 1980, 1970];
 
 const GRID_PADDING = 16;
 const GRID_GAP = 8;
-const WINDOW_WIDTH = Dimensions.get('window').width;
+// Mobile UI audit FIX-15: the window width is read per render inside the
+// component below — a module-load Dimensions constant goes stale on window
+// resize. No subscription added (phone grids never resize; the read simply
+// follows any orientation/size change).
 
 // Redesign Task 3 (brief 2026-12-28): trending layout = hero + rows of
 // ROW_SIZE chips (buildRows, Task 1). Row tiles are the spec's 52×76
@@ -120,8 +130,10 @@ interface CatalogProps {
 
 export function CatalogScreen({ detailDeps }: CatalogProps) {
   const [phase, setPhase] = useState<Phase>({ name: 'boot' });
-  // Plan 2026-12-28: the open material detail window (null = closed).
-  const [detailChip, setDetailChip] = useState<Chip | null>(null);
+  // Plan 2026-12-29 (Task 5, spec «Approaches» stack): the open overlay is a
+  // chip stack + the person behind it; every transition goes through the
+  // catalog-stack helper (empty stack + null person = closed).
+  const [backStack, setBackStack] = useState<BackStackState>({ stack: [], person: null });
   const [mode, setMode] = useState<Mode>('trending');
   const [gridMode, setGridMode] = useState<GridMode>('cols3');
   const [sortId, setSortId] = useState<SortId>('popularity');
@@ -175,10 +187,12 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
   const genreReqRef = useRef(0);
 
   // Layout metrics per grid mode (owner grid task 2026-12-25).
+  // FIX-15: width read at render time (see the note above GRID_PADDING).
+  const windowWidth = Dimensions.get('window').width;
   const columns = gridMode === 'cols2' ? 2 : gridMode === 'cols3' ? 3 : 1;
   const cardWidth =
     gridMode === 'cols2' || gridMode === 'cols3'
-      ? (WINDOW_WIDTH - GRID_PADDING * 2 - GRID_GAP * (columns - 1)) / columns
+      ? (windowWidth - GRID_PADDING * 2 - GRID_GAP * (columns - 1)) / columns
       : 0;
   const posterHeight = cardWidth === 0 ? 0 : Math.round(cardWidth * 1.5);
   const showImages = gridMode === 'cols2' || gridMode === 'cols3' || gridMode === 'detailed';
@@ -203,6 +217,22 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     if (fresh.length > 0) {
       setPeople((prev) => prev.concat(fresh));
     }
+  }
+
+  /** Plan 2026-12-29 (Task 5): overlay transitions — chip tiles/hero/«Похожее»
+   * and «Известно по» push (consecutive dedupe inside the helper), person
+   * tiles replace the person behind the stack, close pops one level (stack
+   * top first, person last — catalog-stack helper owns the order). */
+  function openChip(chip: Chip) {
+    setBackStack((prev) => nextBackStack(prev, 'pushChip', chip));
+  }
+
+  function openPerson(person: PersonCard) {
+    setBackStack((prev) => nextBackStack(prev, 'pushPerson', person));
+  }
+
+  function popOverlay() {
+    setBackStack((prev) => nextBackStack(prev, 'pop'));
   }
 
   async function loadFeed(
@@ -301,6 +331,14 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       appendPeople(res.cards);
       setPeoplePage(pageToLoad);
       setPeopleHasMore(res.hasMore);
+      // Mobile UI audit FIX-1: a successful first page clears the people
+      // error flag — the render order puts the peopleError branch BEFORE the
+      // data branches, so a stale «Не удалось загрузить людей» overlay would
+      // otherwise render over successfully loaded people rows (e.g. after a
+      // retry that succeeded).
+      if (pageToLoad === 1) {
+        setPeopleError(false);
+      }
       return true;
     } catch (error) {
       void error;
@@ -318,8 +356,17 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     }
   }
 
+  // Mobile UI audit FIX-12: synchronous re-entry guard for loadMore — the
+  // loadingMore STATE alone can miss a same-flush re-entry (two onEndReached
+  // calls landing before the state update renders); the ref is set before the
+  // first await and cleared in finally.
+  const loadInFlightRef = useRef(false);
+
   async function loadMore() {
     if (loadingMore) {
+      return;
+    }
+    if (loadInFlightRef.current) {
       return;
     }
     // Generation guard (Greptile PR #79): capture the feed generation this
@@ -331,11 +378,13 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       if (!peopleHasMore) {
         return;
       }
+      loadInFlightRef.current = true;
       setLoadingMore(true);
       setMoreError(false);
       try {
         await loadPeople(peoplePage + 1);
       } finally {
+        loadInFlightRef.current = false;
         setLoadingMore(false);
       }
       return;
@@ -344,6 +393,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     if (client === null || !hasMore) {
       return;
     }
+    loadInFlightRef.current = true;
     setLoadingMore(true);
     setMoreError(false);
     try {
@@ -372,6 +422,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       }
       setMoreError(true);
     } finally {
+      loadInFlightRef.current = false;
       setLoadingMore(false);
     }
   }
@@ -602,6 +653,12 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       ? people.map((person) => ({ kind: 'person', person }))
       : chips.map((chip) => ({ kind: 'chip', chip }));
 
+  // Task 5 overlay derivation: the stack top (detail) renders over the person
+  // behind it; both null = nothing open.
+  const topChip = backStack.stack[backStack.stack.length - 1];
+  const overlayChip = topChip !== undefined ? topChip : null;
+  const overlayPerson = backStack.person;
+
   // Redesign Task 3 Step 2: trending rows — 8 chips per row (buildRows,
   // Task 1); loadMore appends into `chips`, so the rows recompute
   // automatically (infinite scroll preserved).
@@ -638,7 +695,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
   const skeleton = (
     <View style={styles.skeletonWrap}>
       {Array.from({ length: 6 }).map((_, i) => (
-        <View key={i} style={{ width: cardWidth === 0 ? WINDOW_WIDTH - 32 : cardWidth }}>
+        <View key={i} style={{ width: cardWidth === 0 ? windowWidth - 32 : cardWidth }}>
           <View
             style={{
               height: posterHeight === 0 ? 165 : posterHeight,
@@ -700,7 +757,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     let content: ReactElement;
     if (gridMode === 'detailed') {
       content = (
-        <View style={styles.rowItem}>
+        <View style={[styles.rowItem, { width: windowWidth - 32 }]}>
           {showImages ? posterBlock(photo, thumbWidth, thumbHeight, radius.md) : null}
           <View style={styles.rowInfo}>
             <Text style={styles.rowTitle} numberOfLines={2}>
@@ -712,7 +769,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       );
     } else if (gridMode === 'simple') {
       content = (
-        <View style={styles.simpleRow}>
+        <View style={[styles.simpleRow, { width: windowWidth - 32 }]}>
           <Text style={styles.rowTitle} numberOfLines={1}>
             {title}
           </Text>
@@ -732,13 +789,13 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
     }
     if (item.kind === 'chip') {
       // Plan 2026-12-28: tapping a card opens the material detail window
-      // (people cards stay inert until the person card lands).
+      // (Task 5: pushChip onto the detail stack).
       // Redesign Task 3 Step 3: focus style — accent ring + scale 1.05
       // while pressed (Pressable's pressed state is driven by the
       // onPressIn/onPressOut pair).
       return (
         <Pressable
-          onPress={() => setDetailChip(item.chip)}
+          onPress={() => openChip(item.chip)}
           // Greptile PR #93 P2 (F6) rework: scale-only Pressable style —
           // transform never shifts layout; the accent ring is drawn as an
           // ABSOLUTE overlay inside the tile (function-children), so the
@@ -757,7 +814,21 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
         </Pressable>
       );
     }
-    return content;
+    // Plan 2026-12-29 (spec §1): person tiles open the person overlay
+    // (catalog-stack pushPerson); same focus style as the chip tiles.
+    return (
+      <Pressable
+        onPress={() => openPerson(item.person)}
+        style={({ pressed }) => (pressed ? { transform: [{ scale: FOCUS_SCALE }] } : undefined)}
+      >
+        {({ pressed }) => (
+          <>
+            {content}
+            {pressed ? <View style={styles.focusRing} pointerEvents="none" /> : null}
+          </>
+        )}
+      </Pressable>
+    );
   }
 
   return (
@@ -771,13 +842,20 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
           cast back to Mode is safe. */}
       <ModeSegments modes={MODES} active={mode} onPress={(id) => onModePress(id as Mode)} />
       <View style={styles.filterRow}>
-        <Pressable style={styles.filterChip} onPress={undefined}>
+        {/* Mobile UI audit FIX-8: placeholder until the search variant lands
+            (owner 2026-12-25: no-op) — disabled + dimmed so the control reads
+            as inert instead of dead. */}
+        <Pressable style={[styles.filterChip, styles.filterChipDisabled]} disabled>
           <Text style={styles.filterText}>Поиск</Text>
         </Pressable>
         {/* Sort/genres are discover-only; the trending feed has neither. */}
         {mode === 'films' || mode === 'series' ? (
           <>
-            <Pressable style={styles.filterChip} onPress={onSortPress}>
+            <Pressable
+              style={styles.filterChip}
+              onPress={onSortPress}
+              accessibilityRole="button"
+            >
               <Text style={styles.filterText}>Сорт: {SORT_LABELS[sortId]}</Text>
             </Pressable>
             <Pressable
@@ -788,6 +866,10 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                   : null,
               ]}
               onPress={onFilterToggle}
+              accessibilityRole="button"
+              accessibilityState={{
+                selected: filterOpen || selectedGenre !== null || decade !== null,
+              }}
             >
               <Text
                 style={[
@@ -806,7 +888,11 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
             hero + snap rows with fixed tile sizes — it ignores gridMode, so
             the «Сетка» chip would be a visible no-op in the default mode. */}
         {mode !== 'trending' ? (
-          <Pressable style={styles.filterChip} onPress={onGridPress}>
+          <Pressable
+            style={styles.filterChip}
+            onPress={onGridPress}
+            accessibilityRole="button"
+          >
             <Text style={styles.filterText}>Сетка: {GRID_LABELS[gridMode]}</Text>
           </Pressable>
         ) : null}
@@ -822,6 +908,8 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
             <Pressable
               style={[styles.genreChip, selectedGenre === null ? styles.filterChipActive : null]}
               onPress={() => onGenrePress(null)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: selectedGenre === null }}
             >
               <Text
                 style={[styles.filterText, selectedGenre === null ? styles.filterTextActive : null]}
@@ -834,6 +922,8 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                 key={g.id}
                 style={[styles.genreChip, selectedGenre === g.id ? styles.filterChipActive : null]}
                 onPress={() => onGenrePress(g.id)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: selectedGenre === g.id }}
               >
                 <Text style={[styles.filterText, selectedGenre === g.id ? styles.filterTextActive : null]}>
                   {g.name}
@@ -850,6 +940,8 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
             <Pressable
               style={[styles.genreChip, decade === null ? styles.filterChipActive : null]}
               onPress={() => onDecadePress(null)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: decade === null }}
             >
               <Text
                 style={[styles.filterText, decade === null ? styles.filterTextActive : null]}
@@ -862,6 +954,8 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                 key={d}
                 style={[styles.genreChip, decade === d ? styles.filterChipActive : null]}
                 onPress={() => onDecadePress(d)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: decade === d }}
               >
                 <Text style={[styles.filterText, decade === d ? styles.filterTextActive : null]}>
                   {d}-е
@@ -873,32 +967,41 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       ) : null}
 
       {phase.name === 'noKey' ? (
-        <View style={styles.noKeyBlock}>
-          <Text style={styles.noKeyTitle}>Нет ключа TMDB</Text>
-          <Text style={styles.noKeyHint}>
-            Бесплатный ключ: themoviedb.org → Settings → API
-          </Text>
-          <OmpButton
-            label="Зарегистрироваться и получить ключ"
-            padHorizontal={8}
-            onPress={() => {
-              Linking.openURL(TMDB_SIGNUP_URL).catch(() => undefined);
-            }}
-          />
-          <OmpInput
-            placeholder="API key"
-            value={keyDraft}
-            onChangeText={(text) => {
-              setKeyDraft(text);
-              if (formError !== '') {
-                setFormError('');
-              }
-            }}
-          />
-          <OmpButton label="Сохранить" onPress={() => void onSaveKey()} />
-          {formError !== '' ? <Text style={styles.formError}>{formError}</Text> : null}
-          <Text style={styles.attribution}>{TMDB_ATTRIBUTION}</Text>
-        </View>
+        // Mobile UI audit FIX-10: scrollable + keyboard-avoiding wrapper so
+        // «Сохранить» stays reachable when the soft keyboard is open on
+        // Android edge-to-edge (padding behavior); content itself unchanged.
+        <KeyboardAvoidingView behavior="padding" style={styles.keyboardWrap}>
+          <ScrollView
+            contentContainerStyle={styles.noKeyBlock}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
+            <Text style={styles.noKeyTitle}>Нет ключа TMDB</Text>
+            <Text style={styles.noKeyHint}>
+              Бесплатный ключ: themoviedb.org → Settings → API
+            </Text>
+            <OmpButton
+              label="Зарегистрироваться и получить ключ"
+              padHorizontal={8}
+              onPress={() => {
+                Linking.openURL(TMDB_SIGNUP_URL).catch(() => undefined);
+              }}
+            />
+            <OmpInput
+              placeholder="API key"
+              value={keyDraft}
+              onChangeText={(text) => {
+                setKeyDraft(text);
+                if (formError !== '') {
+                  setFormError('');
+                }
+              }}
+            />
+            <OmpButton label="Сохранить" onPress={() => void onSaveKey()} />
+            {formError !== '' ? <Text style={styles.formError}>{formError}</Text> : null}
+            <Text style={styles.attribution}>{TMDB_ATTRIBUTION}</Text>
+          </ScrollView>
+        </KeyboardAvoidingView>
       ) : phase.name === 'error' ? (
         <View style={styles.centerBlock}>
           <Text style={styles.noKeyHint}>Не удалось загрузить каталог</Text>
@@ -928,7 +1031,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
         </View>
       ) : mode === 'trending' && chips.length > 0 ? (
         // Redesign Task 3 Step 2: hero (Task 2 HeroCarousel — first 5 chips,
-        // taps open the existing detailChip overlay) as the list header +
+        // taps open the detail overlay via stack push) as the list header +
         // snap-scroll rows of 8 chips. Infinite scroll preserved: the
         // FlatList endReached feeds the existing loadMore path (ScrollView
         // has no onEndReached in RN 0.89); appended chips recompute heroRows.
@@ -942,7 +1045,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
           onEndReachedThreshold={0.6}
           contentContainerStyle={styles.trendingContent}
           ListHeaderComponent={
-            <HeroCarousel chips={chips} onPress={(chip) => setDetailChip(chip)} />
+            <HeroCarousel chips={chips} onPress={openChip} />
           }
           renderItem={({ item: row, index }) => (
             <View style={styles.rowWrap}>
@@ -964,7 +1067,7 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
                 {row.map((chip) => (
                   <Pressable
                     key={chip.key}
-                    onPress={() => setDetailChip(chip)}
+                    onPress={() => openChip(chip)}
                     // CodeRabbit PR #93 C5: poster-only tiles carry no text
                     // (Image or empty fallback View) — name them for a11y.
                     accessibilityLabel={chip.title}
@@ -1016,14 +1119,34 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
         />
       )}
 
-      {/* Plan 2026-12-28: the detail window covers the catalog while open. */}
-      {detailChip !== null && clientRef.current !== null ? (
+      {/* Plan 2026-12-28: the detail window covers the catalog while open.
+          Plan 2026-12-29 (Task 5): the overlay renders the stack top (detail)
+          or the person behind it; onClose pops one level via the
+          catalog-stack helper (stack first, person last). */}
+      {overlayChip !== null && clientRef.current !== null ? (
         <View style={styles.detailOverlay}>
           <CatalogDetailScreen
-            chip={detailChip}
+            // Greptile PR #94 P1 (F3): key per chip — React remounts the screen
+            // on a chip switch, resetting all title-specific state (watch
+            // results, detail, heart) instead of reusing stale state.
+            key={overlayChip.key}
+            chip={overlayChip}
             client={clientRef.current}
             deps={detailDeps}
-            onClose={() => setDetailChip(null)}
+            onOpenChip={openChip}
+            onClose={popOverlay}
+          />
+        </View>
+      ) : overlayPerson !== null && clientRef.current !== null ? (
+        <View style={styles.detailOverlay}>
+          <PersonDetailScreen
+            // Greptile PR #94 P1 (F3): key per person — remount on switch,
+            // same stale-state rule as the chip overlay above.
+            key={overlayPerson.key}
+            person={overlayPerson}
+            client={clientRef.current}
+            onOpenChip={openChip}
+            onClose={popOverlay}
           />
         </View>
       ) : null}
@@ -1049,6 +1172,10 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: radius.pill,
     backgroundColor: colors.surface,
+  },
+  // Mobile UI audit FIX-8: dimmed look for the inert placeholder chip.
+  filterChipDisabled: {
+    opacity: 0.45,
   },
   filterChipActive: {
     backgroundColor: colors.accent,
@@ -1079,6 +1206,11 @@ const styles = StyleSheet.create({
   noKeyBlock: {
     marginHorizontal: 16,
     gap: 12,
+  },
+  // Mobile UI audit FIX-10: flex wrapper so the scrollable key form fills the
+  // screen inside the keyboard-avoiding view.
+  keyboardWrap: {
+    flex: 1,
   },
   noKeyTitle: {
     color: colors.text,
@@ -1140,7 +1272,8 @@ const styles = StyleSheet.create({
   rowItem: {
     flexDirection: 'row',
     gap: 10,
-    width: WINDOW_WIDTH - 32,
+    // FIX-15: width applied inline per render (windowWidth - 32), was a
+    // module-load WINDOW_WIDTH constant.
   },
   rowInfo: {
     flex: 1,
@@ -1161,7 +1294,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    width: WINDOW_WIDTH - 32,
+    // FIX-15: width applied inline per render (windowWidth - 32), was a
+    // module-load WINDOW_WIDTH constant.
     paddingVertical: 8,
     borderBottomWidth: 1,
     borderBottomColor: colors.surface,

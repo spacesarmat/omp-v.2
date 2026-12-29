@@ -21,6 +21,9 @@
  * (open parsers registry, hardcoded base URL per owner decision); the preload
  * effect fetches the registry once - fail-safe, no UI consumer yet (parser
  * search = separate ТЗ).
+ * Plan 2026-12-29 (Task 5): the favorites store is seeded from the storage
+ * seam at mount (initFavorites, fire-and-forget) so hearts and «Моё» are
+ * live from app start.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
@@ -36,6 +39,7 @@ import type { StorageLike } from '../services/backendAuth';
 import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../services/backendAuth';
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
+import { initFavorites, STORAGE_KEY as FAVORITES_STORAGE_KEY } from '../services/favorites';
 import { writeHandoffSelection, type HandoffSelectionRef } from '../services/handoffSelection';
 import {
   NETWORK_BINDINGS_KEY,
@@ -153,6 +157,9 @@ export function App() {
       // synchronous adapter reads it as "nothing stored" on first access and
       // the auth flow loses a previously saved URL.
       BACKEND_BASE_URL_KEY,
+      // Device smoke: preload favorites so initFavorites finds the persisted
+      // list on restart (getItem is memory-only; writes DO reach AsyncStorage).
+      FAVORITES_STORAGE_KEY,
     ])
       .then((storage) => {
         storageRef.current = storage;
@@ -227,6 +234,22 @@ export function App() {
     wiringPromiseRef.current = promise;
     return promise;
   }, [ensureStorage, ensureSecrets]);
+
+  // Plan 2026-12-29 (Task 5 senior scope carry): seed the favorites store
+  // from the App storage seam (Task 1 initFavorites) so heart seeding and
+  // the «Моё» tab are live from app start. Fire-and-forget with a tag-only
+  // catch (ADR-023); the once-ref keeps StrictMode/re-renders from re-seeding
+  // mid-session (initFavorites itself is idempotent).
+  const favoritesInitRef = useRef(false);
+  useEffect(() => {
+    if (favoritesInitRef.current) return;
+    favoritesInitRef.current = true;
+    void ensureStorage()
+      .then((storage) => initFavorites(storage))
+      .catch((error) => {
+        console.warn('[omp] favorites init failed:', errorTag(error));
+      });
+  }, [ensureStorage]);
 
   // Preload the wiring so the screen sections activate; a failure (e.g. the
   // platform secure store is unavailable) leaves the screen inert - the
@@ -524,10 +547,24 @@ export function App() {
             onPress={() => {
               if (smokeRunning) return;
               setSmokeRunning(true);
-              void runLifecycleSmoke().then((report) => {
-                setReport(report);
-                setSmokeRunning(false);
-              });
+              // Mobile UI audit FIX-6 + CodeRabbit PR #94 F-A: clear the
+              // previous report when a run starts (a rejected run must never
+              // keep a stale «smoke ok» visible) and record a visible failure
+              // report on rejection (tag-only error, ADR-023 hygiene); the
+              // finally cleanup keeps the dev buttons from staying disabled.
+              setReport(null);
+              void runLifecycleSmoke()
+                .then((report) => setReport(report))
+                .catch((error) =>
+                  setReport({
+                    kind: 'lifecycle',
+                    ok: false,
+                    steps: [],
+                    events: [],
+                    error: errorTag(error),
+                  }),
+                )
+                .finally(() => setSmokeRunning(false));
             }}
             hitSlop={8}
           >
@@ -539,10 +576,20 @@ export function App() {
             onPress={() => {
               if (smokeRunning) return;
               setSmokeRunning(true);
-              void runRestoreSmoke().then((report) => {
-                setReport(report);
-                setSmokeRunning(false);
-              });
+              // CodeRabbit PR #94 F-A: same stale-report/failure rules.
+              setReport(null);
+              void runRestoreSmoke()
+                .then((report) => setReport(report))
+                .catch((error) =>
+                  setReport({
+                    kind: 'restore',
+                    ok: false,
+                    steps: [],
+                    events: [],
+                    error: errorTag(error),
+                  }),
+                )
+                .finally(() => setSmokeRunning(false));
             }}
             hitSlop={8}
           >
@@ -552,10 +599,20 @@ export function App() {
             onPress={() => {
               if (smokeRunning) return;
               setSmokeRunning(true);
-              void runSustainedSmoke().then((report) => {
-                setReport(report);
-                setSmokeRunning(false);
-              });
+              // CodeRabbit PR #94 F-A: same stale-report/failure rules.
+              setReport(null);
+              void runSustainedSmoke()
+                .then((report) => setReport(report))
+                .catch((error) =>
+                  setReport({
+                    kind: 'sustained',
+                    ok: false,
+                    steps: [],
+                    events: [],
+                    error: errorTag(error),
+                  }),
+                )
+                .finally(() => setSmokeRunning(false));
             }}
             hitSlop={8}
           >

@@ -32,6 +32,11 @@ export const fontSize = {
   xl: 14,
   xxl: 16,
   title: 20,
+  // Mobile UI audit FIX-14: bottom-bar tab label size — the previous inline
+  // expression was fontSize.xs * 1.15 (owner 2026-12-25: bottom-bar labels
+  // +15%); computed once here so both HomeScreen labels keep the exact same
+  // value as the inline expression they replace.
+  tabLabel: 9 * 1.15,
 } as const;
 
 export const fontWeight = {

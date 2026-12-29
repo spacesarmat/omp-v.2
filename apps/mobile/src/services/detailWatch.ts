@@ -6,10 +6,15 @@
 import type { HandoffOutcome } from './torrentHandoff';
 import type { TorrentResult } from './parsersSearch';
 
+/** Mobile UI audit FIX-5: single source of truth for the handoff success
+ * message. The UI screens (WatchSheet, CatalogDetailScreen) compare against
+ * this constant to pick the ok style — never retype the literal. */
+export const HANDOFF_ADDED_MESSAGE = 'Добавлено в TorrServer';
+
 export function handoffOutcomeMessage(outcome: HandoffOutcome): string {
   switch (outcome.status) {
     case 'added':
-      return 'Добавлено в TorrServer';
+      return HANDOFF_ADDED_MESSAGE;
     case 'auth_failed':
       return 'Нужна авторизация источника TorrServer';
     case 'no_source':
