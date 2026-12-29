@@ -227,4 +227,78 @@ describe('favorites store', () => {
     expect(mod.getFavorites()).toHaveLength(1);
     expect(map.get(mod.STORAGE_KEY)).toBe(saved);
   });
+
+  // Greptile PR #94 (P1): the failed preload mark must not be session-
+  // permanent - once storage recovers, retryRead re-hydrates and the
+  // during-failure toggles merge over the saved list instead of being lost.
+  it('failed preload: retryRead recovers, hydrates and merges during-failure toggles', async () => {
+    const mod = await freshFavorites();
+    const saved = JSON.stringify([
+      record({ key: 'tv:100', kind: 'tv', id: 100, title: 'Saved' }),
+    ]);
+    const map = new Map<string, string>([[mod.STORAGE_KEY, saved]]);
+    // Mirrors app-storage.retryRead: the preload read failed (mark set,
+    // getItem degrades to null); the re-read succeeds once storage recovered
+    // and clears the mark, returning the fresh value.
+    let failed = true;
+    const storage: AppStorage = {
+      getItem: (key: string) =>
+        failed && key === mod.STORAGE_KEY ? null : map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+      preFailures: (key: string) => key === mod.STORAGE_KEY && failed,
+      retryRead: async (key: string) => {
+        if (key !== mod.STORAGE_KEY) return null;
+        // Storage recovered: trusted read, mark cleared by the adapter.
+        failed = false;
+        return map.get(key) ?? null;
+      },
+    };
+    await mod.initFavorites(storage);
+
+    // Toggle during the failure window, then let the fire-and-forget
+    // retryRead resolve and hydrate.
+    mod.toggleFavorite(record());
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    // Hydration merged the saved record with the during-failure toggle and
+    // persisted immediately; the next toggle persists the merged list too.
+    const persisted = JSON.parse(map.get(mod.STORAGE_KEY) ?? '[]') as FavoriteRecord[];
+    expect(persisted.map((fav) => fav.key)).toEqual(['tv:100', 'movie:550']);
+
+    mod.toggleFavorite(
+      record({ key: 'tv:7', kind: 'tv', id: 7, title: 'Later' }),
+    );
+    const after = JSON.parse(map.get(mod.STORAGE_KEY) ?? '[]') as FavoriteRecord[];
+    expect(after.map((fav) => fav.key)).toEqual(['tv:100', 'movie:550', 'tv:7']);
+  });
+
+  it('failed preload: retryRead keeps failing, persistence stays deferred', async () => {
+    const mod = await freshFavorites();
+    const saved = JSON.stringify([
+      record({ key: 'tv:100', kind: 'tv', id: 100, title: 'Saved' }),
+    ]);
+    const map = new Map<string, string>([[mod.STORAGE_KEY, saved]]);
+    const storage: AppStorage = {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+      // Mark never clears: the re-read keeps failing, null is NOT emptiness.
+      preFailures: (key: string) => key === mod.STORAGE_KEY,
+      retryRead: async () => null,
+    };
+    await mod.initFavorites(storage);
+
+    mod.toggleFavorite(record());
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(mod.getFavorites()).toHaveLength(1);
+    // Still deferred: the saved list is untouched, no overwrite.
+    expect(map.get(mod.STORAGE_KEY)).toBe(saved);
+  });
 });

@@ -14,6 +14,13 @@
 // but persistence is deferred until a trusted lazy re-read hydrates the
 // store, so an empty seed can never overwrite the saved list.
 //
+// Greptile PR #94 (P1): the adapter's failed mark was session-permanent, so
+// a recovered storage never re-hydrated and favorites silently stopped
+// saving. hydrateIfTrusted now kicks AppStorage.retryRead for a marked key
+// and hydrates when the read lands trusted; toggles made during the failure
+// window are kept as pending deltas (pendingAdds / pendingRemovals) and
+// merged over the saved list on hydrate, so nothing is lost either way.
+//
 // StorageLike is reused from backendAuth.ts (same shape as
 // apps/client/src/settings/settings.ts; mobile stays self-contained, no
 // cross-app runtime imports - MediaKind below is type-only, same pattern as
@@ -116,12 +123,50 @@ function preloadFailed(source: StorageLike): boolean {
 // Lazy re-read of a failed preload (PR #94): hydrate on the next access once
 // the read is trusted again; while it fails the store stays unhydrated and
 // persistence stays deferred.
+//
+// Greptile PR #94 (P1): toggles made during the failure window are recorded
+// as deltas against the empty in-memory seed (pendingAdds / pendingRemovals)
+// and merged over the saved list on hydrate - added keys appended, removed
+// keys excluded - so a recovery never loses them. applyHydrated persists the
+// merged list immediately: once the read is trusted, it is the stored list.
+const pendingAdds: FavoriteRecord[] = [];
+const pendingRemovals = new Set<string>();
+
+function applyHydrated(raw: string | null): void {
+  const records = parseStored(raw);
+  for (const key of pendingRemovals) {
+    const index = records.findIndex((fav) => fav.key === key);
+    if (index !== -1) records.splice(index, 1);
+  }
+  for (const record of pendingAdds) {
+    if (!records.some((fav) => fav.key === record.key)) records.push({ ...record });
+  }
+  favorites = records;
+  hydrated = true;
+  pendingAdds.length = 0;
+  pendingRemovals.clear();
+  persist();
+}
+
 function hydrateIfTrusted(): void {
   if (hydrated || storage === null) return;
-  if (preloadFailed(storage)) return;
+  if (preloadFailed(storage)) {
+    // Greptile PR #94: ask the adapter for a fresh async re-read of the
+    // marked key and hydrate once it lands trusted. Fire-and-forget: while
+    // the read is in flight (or keeps failing) the store stays unhydrated
+    // and persistence stays deferred. Adapters without retryRead keep the
+    // old defer-forever behavior.
+    const retryRead = (storage as AppStorage).retryRead;
+    if (!retryRead) return;
+    void retryRead(STORAGE_KEY).then((raw) => {
+      if (hydrated || storage === null) return;
+      if (preloadFailed(storage)) return; // retry failed: mark stays, defer
+      applyHydrated(raw);
+    });
+    return;
+  }
   try {
-    favorites = parseStored(storage.getItem(STORAGE_KEY));
-    hydrated = true;
+    applyHydrated(storage.getItem(STORAGE_KEY));
   } catch (error) {
     warnFailure('lazy load failed', error);
   }
@@ -160,8 +205,19 @@ export function toggleFavorite(record: FavoriteRecord): void {
   const index = favorites.findIndex((fav) => fav.key === record.key);
   if (index === -1) {
     favorites.push({ ...record });
+    // Greptile PR #94: remember the delta while unhydrated so hydrate merges
+    // it over the saved list instead of losing it with the empty seed.
+    if (!hydrated) {
+      pendingAdds.push({ ...record });
+      pendingRemovals.delete(record.key);
+    }
   } else {
     favorites.splice(index, 1);
+    if (!hydrated) {
+      const addIndex = pendingAdds.findIndex((fav) => fav.key === record.key);
+      if (addIndex !== -1) pendingAdds.splice(addIndex, 1);
+      pendingRemovals.add(record.key);
+    }
   }
   // Defer persistence while unhydrated (PR #94): never write an empty/untrusted
   // seed over the saved list; a trusted lazy read hydrates first when possible.

@@ -14,6 +14,11 @@
 // the whole preload) and failed keys are tracked and exposed via the optional
 // `preFailures` accessor below; callers that ignore it keep the old
 // best-effort degradation for their keys.
+//
+// Greptile PR #94 (P1): the failed preload mark was session-permanent, so a
+// recovered storage never re-hydrated the store. The optional `retryRead`
+// accessor re-reads a marked key on demand: success clears the mark and
+// refreshes memory, failure keeps it - callers decide what a null means.
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { StorageLike } from '../services/backendAuth';
 
@@ -22,6 +27,12 @@ export interface AppStorage extends StorageLike {
   // but "nothing stored" is NOT proven - callers must not persist over an
   // empty seed until a trusted read hydrates them (services/favorites.ts).
   preFailures?: (key: string) => boolean;
+  // Re-read a key after a failed preload: on success the memory map is
+  // refreshed, the failed mark is cleared and the fresh value returned; on
+  // failure the mark stays and null is returned. Silent by design (same
+  // degradation policy as the preload above) - callers decide what a null
+  // means (services/favorites.ts re-checks preFailures).
+  retryRead?: (key: string) => Promise<string | null>;
 }
 
 export async function createAppStorage(keys: string[]): Promise<AppStorage> {
@@ -47,5 +58,18 @@ export async function createAppStorage(keys: string[]): Promise<AppStorage> {
       void AsyncStorage.setItem(key, value).catch(() => undefined);
     },
     preFailures: (key: string) => failedKeys.has(key),
+    retryRead: async (key: string) => {
+      try {
+        const value = await AsyncStorage.getItem(key);
+        if (value !== null) memory.set(key, value);
+        // Trusted read: clear the mark so preFailures stops flagging this key
+        // (a null here means the key is genuinely empty, not failed).
+        failedKeys.delete(key);
+        return value;
+      } catch {
+        // Read failed again: keep the mark, signal "no trusted value".
+        return null;
+      }
+    },
   };
 }
