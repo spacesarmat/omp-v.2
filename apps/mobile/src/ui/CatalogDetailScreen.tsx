@@ -123,10 +123,13 @@ interface AuthPending {
   /** Source title for the modal subtitle (discovery lookup, fallback sourceId). */
   serverLabel: string;
   outcome: HandoffOutcome;
-  /** Greptile PR #94 P1 (F1): the selection generation captured when the
-   *  modal was armed — onAuthSubmit aborts the retry if the selection moved
-   *  while the modal was open (isSelectionStale), so the retry can never
-   *  dispatch to a server the user already left. */
+  /** Greptile PR #94 P1 (F1): the selection generation the handoff attempt
+   *  STARTED with — onAuthSubmit aborts the retry if the selection moved
+   *  after the attempt began (isSelectionStale), so the retry can never
+   *  dispatch to a server the user already left (CodeRabbit PR #94
+   *  follow-up: the value is the attempt-start generation, captured BEFORE
+   *  any await — a selection change between dispatch and modal arming must
+   *  NOT silently re-target the pending object). */
   generation: number;
 }
 
@@ -390,15 +393,19 @@ export function CatalogDetailScreen(props: {
         const serverLabel = await sourceTitle(params.sourceId);
         if (ownsAttempt()) {
           retryGuardRef.current = createRetryGuard();
-          // Greptile PR #94 P1 (F1): capture the selection generation when the
-          // modal is armed. Greptile PR #94 P1 (F2): the same object is
-          // mirrored into authPendingRef (cancel/unmount clear both).
+          // Greptile PR #94 P1 (F1) + CodeRabbit PR #94 follow-up: carry the
+          // generation this attempt STARTED with (startedGeneration above),
+          // NOT the value read after `await sourceTitle` — a selection change
+          // between dispatch and arming must make the pending stale (the
+          // onAuthSubmit check aborts the retry), never re-target it.
+          // Greptile PR #94 P1 (F2): the same object is mirrored into
+          // authPendingRef (cancel/unmount clear both).
           const pending: AuthPending = {
             sourceId: params.sourceId,
             magnet: params.magnet,
             serverLabel,
             outcome,
-            generation: deps.selection.generation,
+            generation: startedGeneration,
           };
           authPendingRef.current = pending;
           setAuthPending(pending);

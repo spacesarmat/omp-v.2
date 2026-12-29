@@ -361,6 +361,13 @@ export function TorrServerScreen({
   // tap must not double-add a manual source nor double-rename.
   const addBusyRef = useRef(false);
   const saveEditBusyRef = useRef(false);
+  // CodeRabbit PR #94 follow-up (F-2): monotonic run tokens for the two
+  // busy guards — a handler releases its guard ONLY while its own token is
+  // still the active one, so a run whose queued loadAll is pending can never
+  // clear the guard a LATER run already claimed (token mismatch = someone
+  // else owns the guard now).
+  const addRunRef = useRef(0);
+  const saveEditRunRef = useRef(0);
 
   // CodeRabbit PR #91: derived default sort (date desc; seeds desc when every
   // result is undated - spec §4) unless an explicit chip choice exists.
@@ -973,6 +980,14 @@ export function TorrServerScreen({
       return;
     }
     saveEditBusyRef.current = true;
+    // CodeRabbit PR #94 follow-up (F-2): token-scoped release — the success
+    // path and the finally clear the guard ONLY while this run still owns it;
+    // a second edit claiming the guard during this run's queued loadAll keeps
+    // its own guard (token mismatch), so a third submit stays blocked.
+    const token = ++saveEditRunRef.current;
+    const releaseGuard = () => {
+      if (saveEditRunRef.current === token) saveEditBusyRef.current = false;
+    };
     void (async () => {
       try {
         await discovery.renameSource(target.sourceId, { instanceName, baseUrl });
@@ -982,7 +997,7 @@ export function TorrServerScreen({
         // during the refresh would return silently. finally stays as the
         // failure-safe release (error path keeps the guard until the error
         // state is set, so the open form still shows it).
-        saveEditBusyRef.current = false;
+        releaseGuard();
         setEditing(null);
         setEditError(false);
         setEditMissing(false);
@@ -990,7 +1005,7 @@ export function TorrServerScreen({
       } catch {
         setEditError(true);
       } finally {
-        saveEditBusyRef.current = false;
+        releaseGuard();
       }
     })();
   }
@@ -1158,6 +1173,14 @@ export function TorrServerScreen({
     const baseUrl = manualUrl.trim();
     if (baseUrl === '') return;
     addBusyRef.current = true;
+    // CodeRabbit PR #94 follow-up (F-2): token-scoped release — the success
+    // path and the finally clear the guard ONLY while this run still owns it;
+    // an add claiming the guard during this run's queued loadAll keeps its
+    // own guard (token mismatch), so a third submit stays blocked.
+    const token = ++addRunRef.current;
+    const releaseGuard = () => {
+      if (addRunRef.current === token) addBusyRef.current = false;
+    };
     void (async () => {
       try {
         await discovery.addManual({ baseUrl });
@@ -1167,7 +1190,7 @@ export function TorrServerScreen({
         // URL during the refresh would return silently. finally stays as the
         // failure-safe release (error path keeps the guard until the error
         // state is set, so the form still shows it).
-        addBusyRef.current = false;
+        releaseGuard();
         setManualUrl('');
         setManualError(false);
         await loadAll();
@@ -1175,7 +1198,7 @@ export function TorrServerScreen({
         // store.addManual rejects invalid URLs (parseBaseUrl).
         setManualError(true);
       } finally {
-        addBusyRef.current = false;
+        releaseGuard();
       }
     })();
   }
