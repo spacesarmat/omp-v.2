@@ -1126,6 +1126,10 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       {overlayChip !== null && clientRef.current !== null ? (
         <View style={styles.detailOverlay}>
           <CatalogDetailScreen
+            // Greptile PR #94 P1 (F3): key per chip — React remounts the screen
+            // on a chip switch, resetting all title-specific state (watch
+            // results, detail, heart) instead of reusing stale state.
+            key={overlayChip.key}
             chip={overlayChip}
             client={clientRef.current}
             deps={detailDeps}
@@ -1136,6 +1140,9 @@ export function CatalogScreen({ detailDeps }: CatalogProps) {
       ) : overlayPerson !== null && clientRef.current !== null ? (
         <View style={styles.detailOverlay}>
           <PersonDetailScreen
+            // Greptile PR #94 P1 (F3): key per person — remount on switch,
+            // same stale-state rule as the chip overlay above.
+            key={overlayPerson.key}
             person={overlayPerson}
             client={clientRef.current}
             onOpenChip={openChip}

@@ -123,6 +123,11 @@ interface AuthPending {
   /** Source title for the modal subtitle (discovery lookup, fallback sourceId). */
   serverLabel: string;
   outcome: HandoffOutcome;
+  /** Greptile PR #94 P1 (F1): the selection generation captured when the
+   *  modal was armed — onAuthSubmit aborts the retry if the selection moved
+   *  while the modal was open (isSelectionStale), so the retry can never
+   *  dispatch to a server the user already left. */
+  generation: number;
 }
 
 export function CatalogDetailScreen(props: {
@@ -176,6 +181,11 @@ export function CatalogDetailScreen(props: {
   // (null = modal closed). The modal renders INSIDE this detail (builder
   // ruling: excludes the navigate('home') side effect of the App instance).
   const [authPending, setAuthPending] = useState<AuthPending | null>(null);
+  // Greptile PR #94 P1 (F2): mirror of authPending — onAuthSubmit holds the
+  // pending across its awaits, so cancel (onCancel) and unmount clear the ref
+  // too; the callback re-checks identity after the save resolves and never
+  // starts a cancelled retry.
+  const authPendingRef = useRef<AuthPending | null>(null);
   // Spec §5: single-use retry guard — the re-run fires exactly once per
   // auth failure (armed fresh when the modal opens for a new failure).
   const retryGuardRef = useRef<RetryGuard | null>(null);
@@ -186,7 +196,15 @@ export function CatalogDetailScreen(props: {
     });
   }, []);
 
-  useEffect(() => () => handoffControllerRef.current?.abort(), []);
+  useEffect(
+    () => () => {
+      // Greptile PR #94 P1 (F2): unmount disarms the pending auth retry too —
+      // a settling onAuthSubmit must never start the retry after unmount.
+      authPendingRef.current = null;
+      handoffControllerRef.current?.abort();
+    },
+    [],
+  );
 
   // Memoized: chipRefFromKey returns a fresh object per call, and an unstable
   // `ref` would re-run the load/effect deps on every render (Maximum update
@@ -362,12 +380,18 @@ export function CatalogDetailScreen(props: {
         const serverLabel = await sourceTitle(params.sourceId);
         if (ownsAttempt()) {
           retryGuardRef.current = createRetryGuard();
-          setAuthPending({
+          // Greptile PR #94 P1 (F1): capture the selection generation when the
+          // modal is armed. Greptile PR #94 P1 (F2): the same object is
+          // mirrored into authPendingRef (cancel/unmount clear both).
+          const pending: AuthPending = {
             sourceId: params.sourceId,
             magnet: params.magnet,
             serverLabel,
             outcome,
-          });
+            generation: deps.selection.generation,
+          };
+          authPendingRef.current = pending;
+          setAuthPending(pending);
         }
       }
     } catch {
@@ -429,6 +453,17 @@ export function CatalogDetailScreen(props: {
         username,
         password,
       );
+      // Greptile PR #94 P1 (F2): cancel/unmount during the save disarmed the
+      // pending (ref cleared) — the retry must NOT start.
+      if (authPendingRef.current !== pending) return false;
+      // Greptile PR #94 P1 (F1): the selection generation moved while the
+      // modal was open — the pending sourceId targets a stale server; disarm
+      // and do not retry.
+      if (isSelectionStale(deps.selection, pending.generation)) {
+        authPendingRef.current = null;
+        setAuthPending(null);
+        return false;
+      }
       if (!shouldRetryAfterAuth(pending.outcome, saved.status === 'connected')) {
         return false;
       }
@@ -437,6 +472,7 @@ export function CatalogDetailScreen(props: {
         // Already retried once for this auth failure: exactly-once rule.
         return false;
       }
+      authPendingRef.current = null;
       setAuthPending(null);
       const results = watch.name === 'results' ? watch.results : [];
       void runHandoffAttempt({ magnet: pending.magnet, sourceId: pending.sourceId, results });
@@ -729,7 +765,11 @@ export function CatalogDetailScreen(props: {
         <AuthModal
           serverLabel={authPending.serverLabel}
           onSubmit={onAuthSubmit}
-          onCancel={() => setAuthPending(null)}
+          onCancel={() => {
+            // Greptile PR #94 P1 (F2): cancel disarms the ref mirror too.
+            authPendingRef.current = null;
+            setAuthPending(null);
+          }}
         />
       ) : null}
     </View>
