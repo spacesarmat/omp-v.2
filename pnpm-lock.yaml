@@ -262,6 +262,9 @@ importers:
       react-native-keychain:
         specifier: ^11.0.0
         version: 11.0.0(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)
+      react-native-webview:
+        specifier: ^17.2.0
+        version: 17.2.0(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)
     devDependencies:
       '@babel/core':
         specifier: ^7.25.2
@@ -2893,6 +2896,12 @@ packages:
     peerDependencies:
       react: '>=19.1.1'
       react-native: '>=0.82.0'
+
+  react-native-webview@17.2.0:
+    resolution: {integrity: sha512-9ohqAT+oYvtNbBXQPeLZ97h69GqANvF0YYLul1xPSqORm6tUMDn1Vn18w1maX3CPghS1WvmfuDwUpdDBIij0Ow==}
+    peerDependencies:
+      react: '*'
+      react-native: '*'
 
   react-native@0.89.0:
     resolution: {integrity: sha512-UoE1leIocT4lQwM7gej2oQm0N9gAjr83vgPuVtMXo7b2fmFiIPO5fiGPn9qIED5LgydhhD7uqAYsrq3oEIcPAw==}
@@ -6271,6 +6280,13 @@ snapshots:
 
   react-native-keychain@11.0.0(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0):
     dependencies:
+      react: 19.3.0
+      react-native: 0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0)
+
+  react-native-webview@17.2.0(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0):
+    dependencies:
+      escape-string-regexp: 4.0.0
+      invariant: 2.2.4
       react: 19.3.0
       react-native: 0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0)
 
