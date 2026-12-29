@@ -10,19 +10,31 @@
  * favorites list (display-only cards, empty state «Пока пусто»); the other
  * demo stubs stay untouched.
  */
-import { useEffect, useState } from 'react';
-import { Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { BackHandler, Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { Logo } from './Logo';
 import { CatalogScreen } from './CatalogScreen';
 import type { DetailDeps } from './CatalogDetailScreen';
 import { getFavorites, subscribeFavorites, type FavoriteRecord } from '../services/favorites';
+import {
+  DEFAULT_CATALOG_SETTINGS,
+  PAGE_SIZE_OPTIONS,
+  ROW_COUNT_OPTIONS,
+  type CatalogSettings,
+} from '../data/catalog-settings';
+import { loadCatalogSettings, saveCatalogSettings } from '../data/catalog-settings-store';
 
 interface Props {
   /** Task 16 (spec §6): opens the TorrServer screen from the settings tab. */
   onOpenTorrServer: () => void;
   /** Plan 2026-12-28: watch-flow dependencies for the catalog detail window. */
   detailDeps: DetailDeps;
+  /** Dev-only: long-press on the header logo toggles the smoke controls. */
+  onToggleDevTools?: () => void;
+  /** Owner 2026-12-29: tab to open on mount (Back from TorrServer lands on
+   * «Каталог»; omitted = default ACTIVE_TAB). */
+  initialTab?: string;
 }
 
 interface Poster {
@@ -101,28 +113,114 @@ function TabIcon({ tab, active }: { tab: string; active?: boolean }) {
   );
 }
 
-export function HomeScreen({ onOpenTorrServer, detailDeps }: Props) {
-  const [activeTab, setActiveTab] = useState(ACTIVE_TAB);
+// Owner 2026-12-29: double Back press at the catalog root exits the app within
+// this window; the first press shows the in-app hint instead of a dialog.
+const EXIT_BACK_WINDOW_MS = 2000;
+
+export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, initialTab }: Props) {
+  const [activeTab, setActiveTab] = useState(initialTab ?? ACTIVE_TAB);
+  // Owner design pass 2026-12-29: a catalog detail/person overlay hides the
+  // bottom tab bar (immersive detail screen; «← Каталог»/Back closes it).
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  // Owner 2026-12-29: «Каталог и подборки» — catalog-only settings block in
+  // the Настройки tab; CatalogScreen reads them on mount (tab switch remounts).
+  const [catalogSettings, setCatalogSettings] = useState<CatalogSettings>(DEFAULT_CATALOG_SETTINGS);
+  useEffect(() => {
+    let cancelled = false;
+    loadCatalogSettings()
+      .then((s) => {
+        if (!cancelled) {
+          setCatalogSettings(s);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  function updateCatalogSettings(patch: Partial<CatalogSettings>) {
+    const next = { ...catalogSettings, ...patch };
+    setCatalogSettings(next);
+    saveCatalogSettings(next).catch(() => undefined);
+  }
+  // Owner 2026-12-29: Android hardware Back hierarchy. Sheet handlers (in
+  // CatalogScreen) and detail/person screens register later, so they receive
+  // Back first; this handler covers the rest: a non-catalog tab returns to
+  // «Каталог», and at the catalog root a double press within 2 s exits after
+  // showing an in-app hint.
+  const lastBackRef = useRef(0);
+  const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [backHint, setBackHint] = useState(false);
+  // Ref, not an effect dependency: re-registering on overlayOpen would move
+  // this listener AFTER the detail screen's listener and steal its Back.
+  const overlayOpenRef = useRef(overlayOpen);
+  overlayOpenRef.current = overlayOpen;
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (activeTab !== 'Каталог') {
+        setActiveTab('Каталог');
+        return true;
+      }
+      if (overlayOpenRef.current) {
+        // Detail/person screens handle Back themselves; never arm the exit
+        // timer while one of them is open.
+        return true;
+      }
+      const now = Date.now();
+      if (now - lastBackRef.current <= EXIT_BACK_WINDOW_MS) {
+        lastBackRef.current = 0;
+        setBackHint(false);
+        BackHandler.exitApp();
+        return true;
+      }
+      lastBackRef.current = now;
+      setBackHint(true);
+      if (hintTimerRef.current !== null) {
+        clearTimeout(hintTimerRef.current);
+      }
+      hintTimerRef.current = setTimeout(() => {
+        setBackHint(false);
+        hintTimerRef.current = null;
+      }, EXIT_BACK_WINDOW_MS);
+      return true;
+    });
+    return () => sub.remove();
+  }, [activeTab]);
+  useEffect(() => {
+    // Hide the exit hint on any tab change and clear a pending timer on unmount.
+    setBackHint(false);
+    return () => {
+      if (hintTimerRef.current !== null) {
+        clearTimeout(hintTimerRef.current);
+        hintTimerRef.current = null;
+      }
+    };
+  }, [activeTab]);
   return (
     <View style={styles.container}>
+      {/* Owner 2026-12-29: a detail/person overlay is full screen — the Home
+          header (logo + account icon) hides so only the overlay header shows. */}
+      {!overlayOpen ? (
       <View style={styles.header}>
-        <View style={styles.headerLeft}>
+        <Pressable onLongPress={onToggleDevTools} hitSlop={12}>
           <Logo size={28} />
-          {/* Owner 2026-12-25: «Каталог» title sits right of the header logo. */}
-          {activeTab === 'Каталог' ? (
-            <Text style={styles.headerTitle}>Каталог</Text>
-          ) : null}
-        </View>
-        <View style={styles.searchIcon}>
-          {/* Account icon (owner 2026-12-25): head circle + shoulders arc,
-              2px muted strokes like the other nav icons. */}
-          <View style={styles.accountHead} />
-          <View style={styles.accountBody} />
+        </Pressable>
+        <View style={styles.headerRight}>
+          {/* Owner 2026-12-29: the catalog search loupe merged into the
+              «Поиск и фильтры» sheet (catalog top row), so the header keeps
+              only the account icon. */}
+          <View style={styles.searchIcon}>
+            {/* Account icon (owner 2026-12-25): head circle + shoulders arc,
+                2px muted strokes like the other nav icons. */}
+            <View style={styles.accountHead} />
+            <View style={styles.accountBody} />
+          </View>
         </View>
       </View>
+      ) : null}
 
       {activeTab === 'Каталог' ? (
-        <CatalogScreen detailDeps={detailDeps} />
+        <CatalogScreen detailDeps={detailDeps} onOverlayOpenChange={setOverlayOpen} />
       ) : activeTab === 'Настройки' ? (
         // Task 16 (spec §6): «Экран всегда доступен из HomeScreen» - the
         // TorrServer entry lives in the settings tab (builder's pick).
@@ -131,6 +229,52 @@ export function HomeScreen({ onOpenTorrServer, detailDeps }: Props) {
           <Pressable style={styles.settingsRow} onPress={onOpenTorrServer}>
             <Text style={styles.settingsRowText}>TorrServer</Text>
           </Pressable>
+          {/* Owner 2026-12-29: catalog-only settings block. */}
+          <Text style={styles.settingsBlockTitle}>Каталог и подборки</Text>
+          <View style={styles.settingsCard}>
+            <Text style={styles.settingsLabel}>Элементов в ряду «В тренде»</Text>
+            <View style={styles.optionRow}>
+              {ROW_COUNT_OPTIONS.map((n) => {
+                const active = catalogSettings.rowCount === n;
+                return (
+                  <Pressable
+                    key={n}
+                    onPress={() => updateCatalogSettings({ rowCount: n })}
+                    style={[styles.optionChip, active ? styles.optionChipActive : null]}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Элементов в ряду: ${n}`}
+                    accessibilityState={{ selected: active }}
+                  >
+                    <Text style={[styles.optionText, active ? styles.optionTextActive : null]}>
+                      {n}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+          <View style={styles.settingsCard}>
+            <Text style={styles.settingsLabel}>Элементов за загрузку ленты</Text>
+            <View style={styles.optionRow}>
+              {PAGE_SIZE_OPTIONS.map((n) => {
+                const active = catalogSettings.pageSize === n;
+                return (
+                  <Pressable
+                    key={n}
+                    onPress={() => updateCatalogSettings({ pageSize: n })}
+                    style={[styles.optionChip, active ? styles.optionChipActive : null]}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Элементов за загрузку: ${n}`}
+                    accessibilityState={{ selected: active }}
+                  >
+                    <Text style={[styles.optionText, active ? styles.optionTextActive : null]}>
+                      {n}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
         </View>
       ) : activeTab === 'Моё' ? (
         // Plan 2026-12-29 (spec §4): the demo «Моё» stub is replaced by the
@@ -155,8 +299,9 @@ export function HomeScreen({ onOpenTorrServer, detailDeps }: Props) {
         </>
       )}
 
-      <View style={styles.bottomBar}>
-        {TABS.map((label) => {
+      {!overlayOpen ? (
+        <View style={styles.bottomBar}>
+          {TABS.map((label) => {
           const active = label === activeTab;
           return (
             <Pressable
@@ -185,7 +330,13 @@ export function HomeScreen({ onOpenTorrServer, detailDeps }: Props) {
             </Pressable>
           );
         })}
-      </View>
+        </View>
+      ) : null}
+      {backHint ? (
+        <View style={styles.backHint} pointerEvents="none">
+          <Text style={styles.backHintText}>Нажмите «Назад» ещё раз для выхода</Text>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -274,6 +425,24 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.bg,
   },
+  // Owner 2026-12-29: double-back exit hint above the bottom bar.
+  backHint: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 76,
+    alignItems: 'center',
+  },
+  backHintText: {
+    backgroundColor: colors.surface,
+    color: colors.text,
+    fontSize: fontSize.sm,
+    fontWeight: fontWeight.medium,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: radius.xs,
+    overflow: 'hidden',
+  },
   header: {
     height: 44,
     marginTop: 12,
@@ -282,22 +451,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  headerLeft: {
+  headerRight: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-  },
-  headerTitle: {
-    color: colors.text,
-    fontSize: fontSize.xl,
-    fontWeight: fontWeight.bold,
+    gap: 14,
   },
   searchIcon: {
     width: 24,
     height: 24,
     alignItems: 'center',
-    justifyContent: 'flex-end',
-    paddingBottom: 2,
+    justifyContent: 'center',
   },
   accountHead: {
     width: 7,
@@ -340,6 +503,51 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontSize: fontSize.lg,
     fontWeight: fontWeight.medium,
+  },
+  // Owner 2026-12-29: «Каталог и подборки» block (catalog-only settings).
+  settingsBlockTitle: {
+    color: colors.muted,
+    fontSize: fontSize.base,
+    fontWeight: fontWeight.semibold,
+    marginTop: 6,
+  },
+  settingsCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    padding: 12,
+    gap: 8,
+  },
+  settingsLabel: {
+    color: colors.text,
+    fontSize: fontSize.lg,
+    fontWeight: fontWeight.medium,
+  },
+  optionRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  optionChip: {
+    height: 26,
+    paddingHorizontal: 10,
+    borderRadius: radius.xs,
+    backgroundColor: colors.bg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  optionChipActive: {
+    backgroundColor: colors.accent,
+  },
+  optionText: {
+    color: colors.muted,
+    fontSize: fontSize.sm,
+    lineHeight: 14,
+    includeFontPadding: false,
+    textAlignVertical: 'center',
+    fontWeight: fontWeight.medium,
+  },
+  optionTextActive: {
+    color: colors.onAccent,
   },
   tabActiveWrap: {
     alignItems: 'flex-start',

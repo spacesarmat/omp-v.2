@@ -17,11 +17,19 @@
  *
  * Russian labels are hardcoded (CatalogScreen pattern; i18n not in scope).
  */
+import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton } from './components';
-import type { TorrentResult } from '../services/parsersSearch';
+import {
+  filterResultsByQuality,
+  filterResultsBySeason,
+  type QualityKey,
+  type TorrentResult,
+} from '../services/parsersSearch';
 import { HANDOFF_ADDED_MESSAGE, visibleResults } from '../services/detailWatch';
+
+const QUALITY_OPTIONS: QualityKey[] = ['2160p', '1080p', '720p', '480p'];
 
 interface WatchSheetProps {
   /** Combined parser results (already sorted by the parent). */
@@ -42,6 +50,8 @@ interface WatchSheetProps {
    * the sheet next to the busy hint — at body level it would be covered by
    * the overlay panel. null/'' renders nothing. */
   message?: string | null;
+  /** TV season numbers for the season filter chips (empty = no season row). */
+  seasons?: number[];
 }
 
 export function WatchSheet({
@@ -52,7 +62,13 @@ export function WatchSheet({
   onPick,
   busy = false,
   message = null,
+  seasons = [],
 }: WatchSheetProps) {
+  // Owner design pass 2026-12-29: season + quality are client-side title
+  // filters over the already-fetched parser results (no search contract change).
+  const [season, setSeason] = useState<number | null>(null);
+  const [quality, setQuality] = useState<QualityKey | null>(null);
+  const filtered = filterResultsByQuality(filterResultsBySeason(results, season), quality);
   return (
     <View style={styles.overlay}>
       {/* Outside tap closes the sheet; the panel lives inside the box-none
@@ -81,10 +97,75 @@ export function WatchSheet({
               <Text style={styles.close}>×</Text>
             </Pressable>
           </View>
+          {seasons.length > 0 ? (
+            <ScrollView
+              horizontal
+              style={styles.filterRow}
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.filterRowContent}
+            >
+              <Pressable
+                style={[styles.filterChip, season === null ? styles.filterChipOn : null]}
+                onPress={() => setSeason(null)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: season === null }}
+              >
+                <Text style={[styles.filterText, season === null ? styles.filterTextOn : null]}>
+                  Все сезоны
+                </Text>
+              </Pressable>
+              {seasons.map((n) => (
+                <Pressable
+                  key={n}
+                  style={[styles.filterChip, season === n ? styles.filterChipOn : null]}
+                  onPress={() => setSeason(season === n ? null : n)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: season === n }}
+                >
+                  <Text style={[styles.filterText, season === n ? styles.filterTextOn : null]}>
+                    Сезон {n}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          ) : null}
+          <ScrollView
+            horizontal
+            style={styles.filterRow}
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.filterRowContent}
+          >
+            <Pressable
+              style={[styles.filterChip, quality === null ? styles.filterChipOn : null]}
+              onPress={() => setQuality(null)}
+              accessibilityRole="button"
+              accessibilityState={{ selected: quality === null }}
+            >
+              <Text style={[styles.filterText, quality === null ? styles.filterTextOn : null]}>
+                Любое качество
+              </Text>
+            </Pressable>
+            {QUALITY_OPTIONS.map((q) => (
+              <Pressable
+                key={q}
+                style={[styles.filterChip, quality === q ? styles.filterChipOn : null]}
+                onPress={() => setQuality(quality === q ? null : q)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: quality === q }}
+              >
+                <Text style={[styles.filterText, quality === q ? styles.filterTextOn : null]}>
+                  {q === '2160p' ? '4K' : q === '1080p' ? '1080p' : q === '720p' ? '720p' : '480p'}
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
           <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
+            {filtered.length === 0 ? (
+              <Text style={styles.emptyFilter}>Под фильтр ничего не подходит</Text>
+            ) : null}
             {/* Greptile PR #92 P2 cap behaviour preserved: only the first
                 visibleCount rows are mounted; «показать ещё» raises the cap. */}
-            {visibleResults(results, visibleCount).map((result) => {
+            {visibleResults(filtered, visibleCount).map((result) => {
               const disabled = result.magnet === null || busy;
               return (
                 <View key={result.id} style={[styles.row, disabled ? styles.rowDisabled : null]}>
@@ -125,9 +206,9 @@ export function WatchSheet({
                 {message}
               </Text>
             ) : null}
-            {!busy && results.length > visibleCount ? (
+            {!busy && filtered.length > visibleCount ? (
               <OmpButton
-                label={`Показать ещё (${String(results.length - visibleCount)})`}
+                label={`Показать ещё (${String(filtered.length - visibleCount)})`}
                 padHorizontal={16}
                 radiusOverride={radius.pill}
                 onPress={onMore}
@@ -180,7 +261,10 @@ const styles = StyleSheet.create({
     top: 0,
     left: 0,
     right: 0,
-    bottom: 260,
+    // Owner design pass 2026-12-29: the Home bottom bar is hidden while a
+    // detail overlay is open, so the sheet only clears the Android gesture
+    // area (was 260 = 64 bar + gesture clearance with the bar visible).
+    bottom: 96,
     pointerEvents: 'box-none',
     justifyContent: 'flex-end',
   },
@@ -214,6 +298,18 @@ const styles = StyleSheet.create({
   },
   panelTitle: { color: colors.text, fontSize: fontSize.xl, fontWeight: fontWeight.semibold },
   close: { color: colors.muted, fontSize: fontSize.xxl, paddingHorizontal: 4 },
+  filterRow: { flexGrow: 0, flexShrink: 0 },
+  filterRowContent: { paddingHorizontal: 16, paddingVertical: 6, gap: 8 },
+  filterChip: {
+    backgroundColor: colors.bg,
+    borderRadius: radius.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  filterChipOn: { backgroundColor: colors.accent },
+  filterText: { color: colors.muted, fontSize: fontSize.sm },
+  filterTextOn: { color: colors.onAccent, fontWeight: fontWeight.semibold },
+  emptyFilter: { color: colors.muted, fontSize: fontSize.lg },
   list: { flex: 1, flexShrink: 1 },
   // The panel itself sits above the bottom-bar zone (bottom offset 260), so
   // no internal overlap padding is needed anymore.

@@ -132,6 +132,9 @@ export interface Chip {
   key: string;
   kind: MediaKind;
   title: string;
+  /** Original title (original_title/original_name, '' when absent) — shown
+   * under the localized title on catalog posters (owner design 2026-12-29). */
+  originalTitle?: string;
   year: string;
   date: string;
   // ISO premiere date (release_date/first_air_date, '' when absent); kept
@@ -158,6 +161,7 @@ export function mapChip(
     item.original_title ||
     item.original_name ||
     '—';
+  const originalTitle = item.original_title || item.original_name || '';
   const raw = item.release_date || item.first_air_date || '';
   const year = raw.length >= 4 ? raw.slice(0, 4) : '';
   let date = '';
@@ -184,6 +188,7 @@ export function mapChip(
     key: kind + ':' + item.id,
     kind,
     title,
+    originalTitle,
     year,
     date,
     rawDate: raw,

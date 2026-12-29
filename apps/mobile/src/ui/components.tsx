@@ -3,7 +3,7 @@
  * (fill #F5B700, text #101115) and outlined input (border #F5B700 1.5).
  * Geometry per board dump (2026-12-25, «OMP Mobile» Page 1).
  */
-import { Pressable, Text, TextInput, View, StyleSheet } from 'react-native';
+import { ActivityIndicator, Pressable, Text, TextInput, View, StyleSheet } from 'react-native';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 
 interface ButtonProps {
@@ -13,9 +13,16 @@ interface ButtonProps {
   onPressIn?: () => void;
   /** Forwarded to Pressable; RN fires it on release/cancel. */
   onPressOut?: () => void;
-  variant?: 'primary' | 'ghost';
+  /** primary = accent fill; ghost = quiet secondary; outline = readable
+   * secondary on the page background (owner 2026-12-29: the detail card's
+   * «Трейлер» button was too dim as ghost). */
+  variant?: 'primary' | 'ghost' | 'outline';
   radiusOverride?: number;
   padHorizontal?: number;
+  /** Shows a spinner next to the label while an action runs. */
+  loading?: boolean;
+  /** Blocks presses and dims the button (in-flight action). */
+  disabled?: boolean;
 }
 
 export function OmpButton({
@@ -26,23 +33,40 @@ export function OmpButton({
   variant = 'primary',
   radiusOverride,
   padHorizontal,
+  loading = false,
+  disabled = false,
 }: ButtonProps) {
   return (
     <Pressable
-      onPress={onPress}
+      onPress={disabled ? undefined : onPress}
       onPressIn={onPressIn}
       onPressOut={onPressOut}
+      disabled={disabled}
+      accessibilityState={{ disabled }}
       style={({ pressed }) => [
         styles.button,
         variant === 'ghost' ? styles.buttonGhost : null,
+        variant === 'outline' ? styles.buttonOutline : null,
         { borderRadius: radiusOverride ?? radius.md },
         padHorizontal !== undefined ? { paddingHorizontal: padHorizontal } : null,
+        disabled ? styles.buttonDisabled : null,
         pressed ? { opacity: 0.85 } : null,
       ]}
     >
+      {loading ? (
+        <ActivityIndicator
+          size="small"
+          color={variant === 'primary' ? colors.onAccent : variant === 'ghost' ? colors.muted : colors.text}
+          style={styles.buttonSpinner}
+        />
+      ) : null}
       <Text
         numberOfLines={1}
-        style={[styles.buttonText, variant === 'ghost' ? styles.buttonTextGhost : null]}
+        style={[
+          styles.buttonText,
+          variant === 'ghost' ? styles.buttonTextGhost : null,
+          variant === 'outline' ? styles.buttonTextOutline : null,
+        ]}
       >
         {label}
       </Text>
@@ -88,20 +112,43 @@ const styles = StyleSheet.create({
   button: {
     height: 44,
     backgroundColor: colors.accent,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 16,
   },
   buttonGhost: {
     backgroundColor: colors.bg,
+    borderWidth: 1.5,
+    borderColor: colors.surface,
   },
+  // Owner 2026-12-29: readable secondary button (muted outline + text label).
+  buttonOutline: {
+    backgroundColor: colors.bg,
+    borderWidth: 1.5,
+    borderColor: colors.muted,
+  },
+  buttonDisabled: {
+    opacity: 0.6,
+  },
+  buttonSpinner: {
+    marginRight: 8,
+  },
+  // Owner fix 2026-12-29: label centred in the button — explicit lineHeight
+  // and no Android font padding (font padding shifts text off-centre).
   buttonText: {
     color: colors.onAccent,
     fontSize: fontSize.xl,
+    lineHeight: 18,
+    includeFontPadding: false,
+    textAlignVertical: 'center',
     fontWeight: fontWeight.semibold,
   },
   buttonTextGhost: {
     color: colors.muted,
+  },
+  buttonTextOutline: {
+    color: colors.text,
   },
   inputRow: {
     flexDirection: 'row',

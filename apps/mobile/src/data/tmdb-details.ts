@@ -14,9 +14,35 @@ import { TMDB_IMAGE_BASE } from '../../../client/src/tmdb/client';
 import type { TmdbClient, TmdbItem } from '../../../client/src/tmdb/client';
 
 export interface DetailCastMember {
+  /** TMDB person id (person detail tap target); null when absent. */
+  id: number | null;
   name: string;
   photo: string | null;
   character: string | null;
+}
+
+/** Genre with its TMDB id (tap -> catalog genre filter). */
+export interface DetailGenre {
+  id: number;
+  name: string;
+}
+
+/** TV season entry from the /tv/{id} `seasons` array. */
+export interface DetailSeason {
+  seasonNumber: number;
+  name: string;
+  episodeCount: number;
+  /** Air year from air_date ('2026' / ''); display hint only. */
+  year: string;
+}
+
+/** One episode row from /tv/{id}/season/{n}. */
+export interface DetailEpisode {
+  episodeNumber: number;
+  name: string;
+  airDate: string;
+  /** 'NN мин' or '' when TMDB has no runtime. */
+  runtime: string;
 }
 
 export interface MediaDetail {
@@ -29,12 +55,20 @@ export interface MediaDetail {
   date: string;
   rating: string;
   voteCount: number;
+  /** Localized production status (TMDB `status`); '' when unknown/absent. */
+  status: string;
+  /** UI tone for the status chip (ok/danger/neutral); null when no status. */
+  statusTone: StatusTone | null;
   genres: string[];
+  /** Genres with ids (same order as `genres`; entries without id skipped). */
+  genreItems: DetailGenre[];
   overview: string;
   /** Movie runtime / TV first-episode runtime as 'NN мин'; '' when absent. */
   runtime: string;
   /** TV only: 'Сезонов: N · Эпизодов: M' (absent segments omitted); '' for movies. */
   seasons: string;
+  /** TV only: season list for the season/episode selector (empty for movies). */
+  seasonsList: DetailSeason[];
   poster: string | null;
   backdrop: string | null;
   cast: DetailCastMember[];
@@ -84,6 +118,68 @@ function nonEmptyString(value: unknown): string | null {
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** UI tone for a production status chip. */
+export type StatusTone = 'ok' | 'danger' | 'neutral';
+
+interface StatusEntry {
+  /** Fixed Russian label shown in the UI. */
+  label: string;
+  tone: StatusTone;
+}
+
+/** Single status table (owner request 2026-12-29): one entry per TMDB
+ * `status` value with its label AND tone, so screens never compare Russian
+ * strings. Unknown/empty values are not shown at all (upstream strings never
+ * reach the UI, ADR-023). Movie and TV enums differ: «Canceled» is «Закрыт»
+ * for series and «Отменён» for films. */
+const STATUS_TV: Record<string, StatusEntry> = {
+  'Returning Series': { label: 'Снимается', tone: 'ok' },
+  Ended: { label: 'Завершён', tone: 'neutral' },
+  Canceled: { label: 'Закрыт', tone: 'danger' },
+  'In Production': { label: 'В производстве', tone: 'ok' },
+  Planned: { label: 'Запланирован', tone: 'neutral' },
+  Pilot: { label: 'Пилот', tone: 'ok' },
+};
+
+const STATUS_MOVIE: Record<string, StatusEntry> = {
+  Released: { label: 'Вышел', tone: 'neutral' },
+  'Post Production': { label: 'Постпродакшн', tone: 'neutral' },
+  'In Production': { label: 'В производстве', tone: 'ok' },
+  Planned: { label: 'Запланирован', tone: 'neutral' },
+  Rumored: { label: 'Слухи', tone: 'neutral' },
+  Canceled: { label: 'Отменён', tone: 'danger' },
+};
+
+function statusEntry(kind: MediaKind, raw: string): StatusEntry | null {
+  if (raw === '') return null;
+  const table = kind === 'tv' ? STATUS_TV : STATUS_MOVIE;
+  return table[raw] ?? null;
+}
+
+export function mapStatus(kind: MediaKind, raw: string): string {
+  return statusEntry(kind, raw)?.label ?? '';
+}
+
+export function mapStatusTone(kind: MediaKind, raw: string): StatusTone | null {
+  return statusEntry(kind, raw)?.tone ?? null;
+}
+
+// Owner 2026-12-29: vote counts use Russian units («8,0K» -> «8,0 тыс.»,
+// «1.5M» -> «1,5 млн»); the decimal separator is a comma.
+export function formatVoteCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '';
+  if (count < 1000) return String(Math.round(count));
+  if (count < 1_000_000) {
+    const k = count / 1000;
+    if (k < 10) return k.toFixed(1).replace('.', ',') + ' тыс.';
+    const rounded = Math.round(k);
+    if (rounded < 1000) return String(rounded) + ' тыс.';
+    // 999 500..999 999 rounds up to 1000 thousand -> fall through to millions.
+  }
+  const m = count / 1_000_000;
+  return (m < 10 ? m.toFixed(1).replace('.', ',') : String(Math.round(m))) + ' млн';
 }
 
 /** Trailer key priority (spec 2026-12-29 builder decision): first
@@ -195,12 +291,20 @@ export function mapDetailInfo(
   const voteCount = finiteNumber(root.vote_count) ?? 0;
   const rating =
     voteCount > 0 ? (finiteNumber(root.vote_average) ?? 0).toFixed(1) : '';
+  const statusRaw = nonEmptyString(root.status) ?? '';
+  const statusInfo = statusEntry(kind, statusRaw);
+  const status = statusInfo?.label ?? '';
+  const statusTone = statusInfo?.tone ?? null;
   const genreList = Array.isArray(root.genres) ? root.genres : [];
+  const genreItems: DetailGenre[] = [];
   const genres: string[] = [];
   for (const genre of genreList) {
     if (!isRecord(genre)) continue;
     const name = nonEmptyString(genre.name);
-    if (name !== null) genres.push(name);
+    if (name === null) continue;
+    genres.push(name);
+    const genreId = finiteNumber(genre.id);
+    if (genreId !== null) genreItems.push({ id: genreId, name });
   }
   let runtime = '';
   if (kind === 'movie') {
@@ -226,6 +330,23 @@ export function mapDetailInfo(
     }
     seasons = parts.join(' · ');
   }
+  const seasonsList: DetailSeason[] = [];
+  if (kind === 'tv' && Array.isArray(root.seasons)) {
+    for (const season of root.seasons) {
+      if (!isRecord(season)) continue;
+      const seasonNumber = finiteNumber(season.season_number);
+      if (seasonNumber === null || seasonNumber <= 0) continue;
+      const episodeCount = finiteNumber(season.episode_count) ?? 0;
+      const airDate = nonEmptyString(season.air_date) ?? '';
+      seasonsList.push({
+        seasonNumber,
+        name: nonEmptyString(season.name) ?? 'Сезон ' + String(seasonNumber),
+        episodeCount,
+        year: airDate.length >= 4 ? airDate.slice(0, 4) : '',
+      });
+    }
+    seasonsList.sort((a, b) => a.seasonNumber - b.seasonNumber);
+  }
   const credits: Record<string, unknown> = isRecord(root.credits) ? root.credits : {};
   const castRaw = Array.isArray(credits.cast) ? credits.cast : [];
   const cast: DetailCastMember[] = [];
@@ -235,6 +356,7 @@ export function mapDetailInfo(
     const name = nonEmptyString(member.name);
     if (name === null) continue;
     cast.push({
+      id: finiteNumber(member.id),
       name,
       photo: detailImageUrl(nonEmptyString(member.profile_path), 'w342'),
       character: nonEmptyString(member.character),
@@ -249,10 +371,14 @@ export function mapDetailInfo(
     date,
     rating,
     voteCount,
+    status,
+    statusTone,
     genres,
+    genreItems,
     overview: nonEmptyString(root.overview) ?? '',
     runtime,
     seasons,
+    seasonsList,
     poster: detailImageUrl(nonEmptyString(root.poster_path), 'w342'),
     backdrop: detailImageUrl(nonEmptyString(root.backdrop_path), 'w780'),
     cast,
@@ -273,4 +399,70 @@ export async function fetchMediaDetail(
     append_to_response: 'credits,videos,similar',
   })) as unknown;
   return mapDetailInfo(raw, kind, id);
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Owner 2026-12-29: episode air date for display — 'YYYY-MM-DD' becomes
+ * 'DD.MM.YYYY'; empty or malformed input yields ''. */
+export function formatAirDate(airDate: string): string {
+  if (!ISO_DATE_RE.test(airDate)) return '';
+  return airDate.slice(8, 10) + '.' + airDate.slice(5, 7) + '.' + airDate.slice(0, 4);
+}
+
+/** Owner 2026-12-29: true when a valid ISO air date is strictly after
+ * `now`'s local day — the detail card dims not-yet-aired episode rows.
+ * Empty/malformed dates count as not future (unknown). */
+export function isFutureAirDate(airDate: string, now: Date = new Date()): boolean {
+  if (!ISO_DATE_RE.test(airDate)) return false;
+  const today =
+    String(now.getFullYear()) +
+    '-' +
+    String(now.getMonth() + 1).padStart(2, '0') +
+    '-' +
+    String(now.getDate()).padStart(2, '0');
+  return airDate > today;
+}
+
+/** Owner 2026-12-29: episode duration is shown as «чч.мм» — 'NN мин' becomes
+ * 'HH.MM' (85 -> '01.25', 120 -> '02.00'). Input without leading minutes is
+ * returned unchanged (garbage-safe). */
+export function formatEpisodeDuration(runtime: string): string {
+  const match = /^(\d+)\s*мин/.exec(runtime.trim());
+  if (match === null) return runtime;
+  const total = Number(match[1]);
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  return String(hours).padStart(2, '0') + '.' + String(minutes).padStart(2, '0');
+}
+
+/** Season episodes from /tv/{id}/season/{n} (episode rows: number, name,
+ * air date, runtime). Garbage-safe: a non-array `episodes` yields []. */
+export function mapSeasonEpisodes(raw: unknown): DetailEpisode[] {
+  const root: Record<string, unknown> = isRecord(raw) ? raw : {};
+  const list = Array.isArray(root.episodes) ? root.episodes : [];
+  const episodes: DetailEpisode[] = [];
+  for (const entry of list) {
+    if (!isRecord(entry)) continue;
+    const episodeNumber = finiteNumber(entry.episode_number);
+    if (episodeNumber === null) continue;
+    const mins = finiteNumber(entry.runtime);
+    episodes.push({
+      episodeNumber,
+      name: nonEmptyString(entry.name) ?? '',
+      airDate: nonEmptyString(entry.air_date) ?? '',
+      runtime: mins !== null && mins > 0 ? mins + ' мин' : '',
+    });
+  }
+  episodes.sort((a, b) => a.episodeNumber - b.episodeNumber);
+  return episodes;
+}
+
+export async function fetchSeasonEpisodes(
+  client: TmdbClient,
+  id: number,
+  seasonNumber: number,
+): Promise<DetailEpisode[]> {
+  const raw = (await client.get('/tv/' + id + '/season/' + String(seasonNumber))) as unknown;
+  return mapSeasonEpisodes(raw);
 }

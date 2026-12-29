@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ParserEntry } from './billing';
 import {
   defaultSortKey,
+  filterResultsByQuality,
+  filterResultsBySeason,
   isBlankQuery,
   MAX_RESULTS_PER_PARSER,
   searchParsers,
@@ -113,6 +115,45 @@ function resultFixture(overrides: Partial<TorrentResult> = {}): TorrentResult {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe('WatchSheet title filters (design pass 2026-12-29)', () => {
+  const titles = [
+    'Гарри Поттер S01E01 1080p WEB-DL',
+    'Гарри Поттер (1 сезон) 2160p HDR',
+    'Harry Potter Season 2 720p',
+    'Гарри Поттер 4K 1080p',
+    'Гарри Поттер без тегов',
+  ];
+  const results = titles.map((title, i) => resultFixture({ id: 'r' + String(i), title }));
+
+  it('filters by season number (S01 / «1 сезон» / Season 2), keeping order', () => {
+    expect(filterResultsBySeason(results, null)).toBe(results);
+    expect(filterResultsBySeason(results, 1).map((r) => r.title)).toEqual([
+      titles[0],
+      titles[1],
+    ]);
+    expect(filterResultsBySeason(results, 2).map((r) => r.title)).toEqual([titles[2]]);
+    // S01 must not match season 1 beyond one digit or another number prefix.
+    expect(filterResultsBySeason(results, 3)).toEqual([]);
+    expect(
+      filterResultsBySeason([resultFixture({ title: 'Show S010 1080p' }), resultFixture({ title: 'Show S10' })], 1),
+    ).toHaveLength(0);
+  });
+
+  it('filters by quality (4K matches 2160p/4K/UHD), keeping order', () => {
+    expect(filterResultsByQuality(results, null)).toBe(results);
+    expect(filterResultsByQuality(results, '2160p').map((r) => r.title)).toEqual([
+      titles[1],
+      titles[3],
+    ]);
+    expect(filterResultsByQuality(results, '1080p').map((r) => r.title)).toEqual([
+      titles[0],
+      titles[3],
+    ]);
+    expect(filterResultsByQuality(results, '720p').map((r) => r.title)).toEqual([titles[2]]);
+    expect(filterResultsByQuality(results, '480p')).toEqual([]);
+  });
 });
 
 describe('searchParsers', () => {

@@ -1,11 +1,13 @@
 // catalog-stack tests (plan 2026-12-29-mobile-catalog-extension Task 5, spec
-// «Approaches» stack decision): pins the pop order (detail stack first, person
-// last, no-op when nothing is open) and the pushChip dedupe (a chip equal to
-// the top key is never pushed twice). Pure helper — node vitest env.
+// «Approaches»; owner cleanup 2026-12-29 single ordered overlay stack): pins
+// the pop order (last opened layer first, no-op when nothing is open), the
+// pushChip / pushPerson top dedupe and the two owner paths: a chip opened from
+// a person returns to that person, a person opened from a detail card returns
+// to that card. Pure helper — node vitest env.
 import { describe, expect, it } from 'vitest';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { PersonCard } from '../data/tmdb-people';
-import { nextBackStack, type BackStackState } from './catalog-stack';
+import { EMPTY_BACK_STACK, nextBackStack, type BackStackState } from './catalog-stack';
 
 function chip(id: number, kind: MediaKind = 'movie'): Chip {
   return {
@@ -25,57 +27,77 @@ function chip(id: number, kind: MediaKind = 'movie'): Chip {
 const person: PersonCard = { key: 'person:7', name: 'Person', photo: null };
 const otherPerson: PersonCard = { key: 'person:8', name: 'Other', photo: null };
 
+function keys(state: BackStackState): string[] {
+  return state.entries.map((e) => (e.kind === 'chip' ? e.chip.key : e.person.key));
+}
+
 describe('nextBackStack', () => {
-  it('pop removes the detail stack top first, keeping the person behind', () => {
-    const state: BackStackState = { stack: [chip(1), chip(2)], person };
-    const next = nextBackStack(state, 'pop');
-    expect(next.stack.map((c) => c.key)).toEqual(['movie:1']);
-    expect(next.person).toBe(person);
-  });
-
-  it('pop with an empty stack clears the person', () => {
-    const state: BackStackState = { stack: [], person };
-    const next = nextBackStack(state, 'pop');
-    expect(next.stack).toEqual([]);
-    expect(next.person).toBeNull();
-  });
-
   it('pop with nothing open is a no-op', () => {
-    const state: BackStackState = { stack: [], person: null };
-    expect(nextBackStack(state, 'pop')).toEqual(state);
+    expect(nextBackStack(EMPTY_BACK_STACK, 'pop')).toEqual(EMPTY_BACK_STACK);
+  });
+
+  it('pushChip on an empty stack opens the first detail', () => {
+    const next = nextBackStack(EMPTY_BACK_STACK, 'pushChip', chip(5));
+    expect(keys(next)).toEqual(['movie:5']);
   });
 
   it('pushChip does not push a chip equal to the top key', () => {
     const top = chip(2);
-    const state: BackStackState = { stack: [chip(1), top], person: null };
+    const state = nextBackStack(nextBackStack(EMPTY_BACK_STACK, 'pushChip', chip(1)), 'pushChip', top);
     const next = nextBackStack(state, 'pushChip', top);
-    expect(next.stack).toHaveLength(2);
+    expect(next).toBe(state);
+    expect(next.entries).toHaveLength(2);
   });
 
-  it('pushChip pushes a chip different from the top and keeps the person', () => {
-    const state: BackStackState = { stack: [chip(1)], person };
-    const next = nextBackStack(state, 'pushChip', chip(2));
-    expect(next.stack.map((c) => c.key)).toEqual(['movie:1', 'movie:2']);
-    expect(next.person).toBe(person);
+  it('pushChip from «Похожее» stacks and pop returns to the previous detail', () => {
+    const state = nextBackStack(
+      nextBackStack(EMPTY_BACK_STACK, 'pushChip', chip(1)),
+      'pushChip',
+      chip(2),
+    );
+    expect(keys(state)).toEqual(['movie:1', 'movie:2']);
+    expect(keys(nextBackStack(state, 'pop'))).toEqual(['movie:1']);
   });
 
-  it('pushChip on an empty stack opens the first detail', () => {
-    const next = nextBackStack({ stack: [], person: null }, 'pushChip', chip(5));
-    expect(next.stack.map((c) => c.key)).toEqual(['movie:5']);
+  it('chip opened from a person returns to that person', () => {
+    const state = nextBackStack(
+      nextBackStack(EMPTY_BACK_STACK, 'pushPerson', person),
+      'pushChip',
+      chip(1),
+    );
+    expect(keys(state)).toEqual(['person:7', 'movie:1']);
+    expect(keys(nextBackStack(state, 'pop'))).toEqual(['person:7']);
   });
 
-  it('pushPerson replaces the person and keeps the stack', () => {
-    const state: BackStackState = { stack: [chip(1)], person };
-    const next = nextBackStack(state, 'pushPerson', otherPerson);
-    expect(next.person).toBe(otherPerson);
-    expect(next.stack.map((c) => c.key)).toEqual(['movie:1']);
+  it('person opened from a detail card returns to that card', () => {
+    const state = nextBackStack(
+      nextBackStack(EMPTY_BACK_STACK, 'pushChip', chip(1)),
+      'pushPerson',
+      person,
+    );
+    expect(keys(state)).toEqual(['movie:1', 'person:7']);
+    expect(keys(nextBackStack(state, 'pop'))).toEqual(['movie:1']);
+  });
+
+  it('pushPerson does not push the same person twice on top', () => {
+    const state = nextBackStack(EMPTY_BACK_STACK, 'pushPerson', person);
+    expect(nextBackStack(state, 'pushPerson', person)).toBe(state);
+  });
+
+  it('pushPerson on top of a person replaces the top layer', () => {
+    const state = nextBackStack(
+      nextBackStack(EMPTY_BACK_STACK, 'pushPerson', person),
+      'pushPerson',
+      otherPerson,
+    );
+    expect(keys(state)).toEqual(['person:7', 'person:8']);
   });
 
   it('pushes do not mutate the previous state', () => {
-    const state: BackStackState = { stack: [chip(1)], person };
-    nextBackStack(state, 'pushChip', chip(2));
-    nextBackStack(state, 'pushPerson', otherPerson);
-    expect(state.stack).toHaveLength(1);
-    expect(state.person).toBe(person);
+    const base = nextBackStack(EMPTY_BACK_STACK, 'pushChip', chip(1));
+    nextBackStack(base, 'pushChip', chip(2));
+    nextBackStack(base, 'pushPerson', person);
+    expect(keys(base)).toEqual(['movie:1']);
+    expect(EMPTY_BACK_STACK.entries).toEqual([]);
   });
 });

@@ -132,7 +132,7 @@ export function PersonDetailScreen(props: {
           hitSlop={8}
           style={({ pressed }) => [styles.backPill, pressed ? { opacity: 0.85 } : null]}
         >
-          <Text style={styles.back}>← Каталог</Text>
+          <Text style={styles.back}>Назад</Text>
         </Pressable>
         <Text style={styles.headerTitle} numberOfLines={1}>
           {detail !== null ? detail.name : person.name}
@@ -174,6 +174,8 @@ export function PersonDetailScreen(props: {
                 <FlatList
                   horizontal
                   data={detail.knownFor}
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.rowContent}
                   keyExtractor={(item) => item.key}
                   renderItem={({ item }) => {
                     const tile = (
@@ -215,7 +217,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   back: { color: colors.accent, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
-  // Same frosted surface pill as CatalogDetailScreen «← Каталог».
+  // Same frosted surface pill as CatalogDetailScreen «Назад».
   backPill: {
     backgroundColor: colors.surface,
     borderRadius: radius.pill,
@@ -245,6 +247,8 @@ const styles = StyleSheet.create({
   retryWrap: { marginTop: 12 },
   // «Известно по» row — same tile geometry as the detail «Похожее» row.
   knownForWrap: { marginTop: 8, gap: 6 },
+  // Owner 2026-12-29: trailing inset so the last tile scrolls clear of the edge.
+  rowContent: { paddingRight: 16 },
   sectionLabel: { color: colors.text, fontSize: fontSize.xl, fontWeight: fontWeight.semibold },
   knownForItem: { width: 64, marginRight: 10, gap: 4, alignItems: 'center' },
   knownForPoster: { width: 64, height: 96, borderRadius: radius.md },

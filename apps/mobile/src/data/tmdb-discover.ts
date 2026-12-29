@@ -5,6 +5,8 @@ import { mapChip } from '../../../client/src/tmdb/catalog';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { TRENDING_MAX_PAGES, TRENDING_PAGE_SIZE } from './tmdb-trending';
+import type { YearRange } from './year-range';
+import { withGenreIds } from './chip-genres';
 
 export type SortId = 'popularity' | 'rating' | 'date';
 
@@ -46,7 +48,7 @@ export async function fetchDiscoverPage(
   sort: SortId,
   genreId: number | null,
   page: number,
-  decade: number | null = null,
+  range: YearRange | null = null,
 ): Promise<{ chips: Chip[]; hasMore: boolean }> {
   const params: Record<string, string | number> = {
     page,
@@ -60,12 +62,13 @@ export async function fetchDiscoverPage(
   if (genreId !== null) {
     params['with_genres'] = String(genreId);
   }
-  if (decade !== null) {
+  if (range !== null) {
     // «Год» filter, same as the themoviedb.org/movie and /tv pages: a decade
-    // bounds the release-date window (primary_release_date / first_air_date).
+    // or a user-entered year/range bounds the release-date window
+    // (primary_release_date / first_air_date).
     const dateKey = kind === 'movie' ? 'primary_release_date' : 'first_air_date';
-    params[`${dateKey}.gte`] = `${decade}-01-01`;
-    params[`${dateKey}.lte`] = `${decade + 9}-12-31`;
+    params[`${dateKey}.gte`] = `${range.from}-01-01`;
+    params[`${dateKey}.lte`] = `${range.to}-12-31`;
   }
   const res = await client.get(kind === 'movie' ? '/discover/movie' : '/discover/tv', params);
   const list = res.results || [];
@@ -75,7 +78,7 @@ export async function fetchDiscoverPage(
     if (item === undefined) {
       continue;
     }
-    chips.push(mapChip(item, kind, 'ru'));
+    chips.push(withGenreIds(mapChip(item, kind, 'ru'), item));
   }
   return {
     chips,

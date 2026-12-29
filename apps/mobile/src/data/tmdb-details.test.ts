@@ -7,8 +7,16 @@ import {
   chipRefFromKey,
   detailImageUrl,
   fetchMediaDetail,
+  fetchSeasonEpisodes,
+  formatAirDate,
+  formatEpisodeDuration,
+  formatVoteCount,
+  isFutureAirDate,
   mapDetailInfo,
+  mapSeasonEpisodes,
   mapSimilarChips,
+  mapStatus,
+  mapStatusTone,
   pickTrailerKey,
 } from './tmdb-details';
 
@@ -89,11 +97,13 @@ describe('mapDetailInfo (movie)', () => {
     // cast[3] has an empty name and is skipped; 12 records -> 11 valid -> cap 10
     expect(d.cast).toHaveLength(10);
     expect(d.cast[0]).toEqual({
+      id: null,
       name: 'Actor 0',
       photo: 'https://image.tmdb.org/t/p/w342/p0.jpg',
       character: 'Role 0',
     });
     expect(d.cast[1]).toEqual({
+      id: null,
       name: 'Actor 1',
       photo: 'https://image.tmdb.org/t/p/w342/p1.jpg',
       character: null,
@@ -124,6 +134,24 @@ describe('mapDetailInfo (movie)', () => {
     expect(d.similar.map((c) => c.key)).toEqual(['movie:24']);
   });
 
+  it('maps cast ids and genre items with ids (design pass 2026-12-29)', () => {
+    const d = mapDetailInfo(
+      {
+        title: 'X',
+        genres: [{ id: 18, name: 'Драма' }, { name: 'Без id' }, { id: 53, name: 'Триллер' }],
+        credits: { cast: [{ id: 42, name: 'Actor', profile_path: null, character: 'Hero' }] },
+      },
+      'movie',
+      1,
+    );
+    expect(d.cast[0]?.id).toBe(42);
+    expect(d.genres).toEqual(['Драма', 'Без id', 'Триллер']);
+    expect(d.genreItems).toEqual([
+      { id: 18, name: 'Драма' },
+      { id: 53, name: 'Триллер' },
+    ]);
+  });
+
   it('falls back to defaults on an empty object', () => {
     const d = mapDetailInfo({}, 'movie', 1);
     expect(d.title).toBe('—');
@@ -132,7 +160,11 @@ describe('mapDetailInfo (movie)', () => {
     expect(d.date).toBe('');
     expect(d.rating).toBe('');
     expect(d.voteCount).toBe(0);
+    expect(d.status).toBe('');
+    expect(d.statusTone).toBeNull();
     expect(d.genres).toEqual([]);
+    expect(d.genreItems).toEqual([]);
+    expect(d.seasonsList).toEqual([]);
     expect(d.overview).toBe('');
     expect(d.runtime).toBe('');
     expect(d.seasons).toBe('');
@@ -172,6 +204,28 @@ describe('mapDetailInfo (tv)', () => {
     expect(d.searchQuery).toBe('Dark');
   });
 
+  it('maps the season list sorted by number, skipping specials (season 0)', () => {
+    const d = mapDetailInfo(
+      {
+        name: 'X',
+        seasons: [
+          { season_number: 2, name: 'Сезон 2', episode_count: 8, air_date: '2027-01-01' },
+          { season_number: 0, name: 'Спецвыпуски', episode_count: 2 },
+          { season_number: 1, name: 'Сезон 1', episode_count: 8, air_date: '2026-01-01' },
+          { season_number: 'x', episode_count: 1 },
+        ],
+      },
+      'tv',
+      10,
+    );
+    expect(d.seasonsList).toEqual([
+      { seasonNumber: 1, name: 'Сезон 1', episodeCount: 8, year: '2026' },
+      { seasonNumber: 2, name: 'Сезон 2', episodeCount: 8, year: '2027' },
+    ]);
+    // Movies never carry a season list, even if the body has one.
+    expect(mapDetailInfo({ seasons: [{ season_number: 1, name: 'S1' }] }, 'movie', 1).seasonsList).toEqual([]);
+  });
+
   it('omits missing seasons/episodes segments', () => {
     const d = mapDetailInfo(
       { name: 'X', number_of_seasons: 3 },
@@ -181,6 +235,108 @@ describe('mapDetailInfo (tv)', () => {
     expect(d.seasons).toBe('Сезонов: 3');
     const d2 = mapDetailInfo({ name: 'X', number_of_episodes: 10 }, 'tv', 3);
     expect(d2.seasons).toBe('Эпизодов: 10');
+  });
+});
+
+describe('mapStatus', () => {
+  it('maps TV statuses to fixed Russian labels', () => {
+    expect(mapStatus('tv', 'Returning Series')).toBe('Снимается');
+    expect(mapStatus('tv', 'Ended')).toBe('Завершён');
+    expect(mapStatus('tv', 'Canceled')).toBe('Закрыт');
+    expect(mapStatus('tv', 'In Production')).toBe('В производстве');
+    expect(mapStatus('tv', 'Planned')).toBe('Запланирован');
+    expect(mapStatus('tv', 'Pilot')).toBe('Пилот');
+  });
+
+  it('maps movie statuses, Canceled is «Отменён» for films', () => {
+    expect(mapStatus('movie', 'Released')).toBe('Вышел');
+    expect(mapStatus('movie', 'Post Production')).toBe('Постпродакшн');
+    expect(mapStatus('movie', 'Canceled')).toBe('Отменён');
+    expect(mapStatus('movie', 'Rumored')).toBe('Слухи');
+  });
+
+  it('returns empty string for unknown or absent values (upstream text never shown)', () => {
+    expect(mapStatus('tv', '')).toBe('');
+    expect(mapStatus('tv', 'Some Upstream Text')).toBe('');
+    expect(mapStatus('movie', 'Returning Series')).toBe('');
+  });
+
+  it('mapStatusTone: active = ok, closed/cancelled = danger, rest = neutral', () => {
+    expect(mapStatusTone('tv', 'Returning Series')).toBe('ok');
+    expect(mapStatusTone('tv', 'In Production')).toBe('ok');
+    expect(mapStatusTone('tv', 'Pilot')).toBe('ok');
+    expect(mapStatusTone('tv', 'Canceled')).toBe('danger');
+    expect(mapStatusTone('movie', 'Canceled')).toBe('danger');
+    expect(mapStatusTone('tv', 'Ended')).toBe('neutral');
+    expect(mapStatusTone('movie', 'Released')).toBe('neutral');
+    expect(mapStatusTone('movie', 'Post Production')).toBe('neutral');
+    expect(mapStatusTone('tv', 'Planned')).toBe('neutral');
+    expect(mapStatusTone('movie', 'Rumored')).toBe('neutral');
+    // Unknown/empty -> null (no chip, no tone).
+    expect(mapStatusTone('tv', '')).toBeNull();
+    expect(mapStatusTone('tv', 'Some Upstream Text')).toBeNull();
+    expect(mapStatusTone('movie', 'Returning Series')).toBeNull();
+  });
+
+  it('mapDetailInfo carries the status label and tone from the same table', () => {
+    const tv = mapDetailInfo({ name: 'X', status: 'Canceled' }, 'tv', 1);
+    expect(tv.status).toBe('Закрыт');
+    expect(tv.statusTone).toBe('danger');
+    const movie = mapDetailInfo({ title: 'Y', status: 'Released' }, 'movie', 2);
+    expect(movie.status).toBe('Вышел');
+    expect(movie.statusTone).toBe('neutral');
+    const unknown = mapDetailInfo({ title: 'Z', status: 'Nope' }, 'movie', 3);
+    expect(unknown.status).toBe('');
+    expect(unknown.statusTone).toBeNull();
+  });
+});
+
+describe('formatVoteCount', () => {
+  it('formats counts below 1000, thousands and millions', () => {
+    expect(formatVoteCount(0)).toBe('');
+    expect(formatVoteCount(7)).toBe('7');
+    expect(formatVoteCount(999)).toBe('999');
+    expect(formatVoteCount(1234)).toBe('1,2 тыс.');
+    expect(formatVoteCount(8000)).toBe('8,0 тыс.');
+    expect(formatVoteCount(26000)).toBe('26 тыс.');
+    expect(formatVoteCount(999_600)).toBe('1,0 млн');
+    expect(formatVoteCount(1_500_000)).toBe('1,5 млн');
+    expect(formatVoteCount(15_000_000)).toBe('15 млн');
+  });
+});
+
+describe('mapSeasonEpisodes / fetchSeasonEpisodes', () => {
+  it('maps episode rows sorted by number and formats runtime', () => {
+    const episodes = mapSeasonEpisodes({
+      episodes: [
+        { episode_number: 2, name: 'Two', air_date: '2026-01-08', runtime: 52 },
+        { episode_number: 1, name: '', air_date: '2026-01-01', runtime: 0 },
+        { name: 'No number' },
+      ],
+    });
+    expect(episodes).toEqual([
+      { episodeNumber: 1, name: '', airDate: '2026-01-01', runtime: '' },
+      { episodeNumber: 2, name: 'Two', airDate: '2026-01-08', runtime: '52 мин' },
+    ]);
+    expect(mapSeasonEpisodes(null)).toEqual([]);
+    expect(mapSeasonEpisodes({ episodes: 'nope' })).toEqual([]);
+  });
+
+  it('requests /tv/{id}/season/{n} and maps the body', async () => {
+    const calls: Array<{ path: string; params?: Record<string, string | number> }> = [];
+    const client: TmdbClient = {
+      get: async (path, params) => {
+        calls.push({ path, params });
+        return {
+          episodes: [{ episode_number: 1, name: 'One', air_date: '2026-01-01', runtime: 45 }],
+        } as unknown as TmdbResult;
+      },
+      checkKey: async () => true,
+    };
+    const episodes = await fetchSeasonEpisodes(client, 99, 2);
+    expect(calls).toEqual([{ path: '/tv/99/season/2', params: undefined }]);
+    expect(episodes).toHaveLength(1);
+    expect(episodes[0]?.runtime).toBe('45 мин');
   });
 });
 
@@ -361,5 +517,47 @@ describe('fetchMediaDetail', () => {
       throw new Error('tmdb:404');
     });
     await expect(fetchMediaDetail(client, 'tv', 1)).rejects.toThrow('tmdb:404');
+  });
+});
+
+describe('formatAirDate', () => {
+  it('turns a valid ISO date into DD.MM.YYYY', () => {
+    expect(formatAirDate('2026-03-09')).toBe('09.03.2026');
+  });
+
+  it('returns empty for empty or malformed dates', () => {
+    expect(formatAirDate('')).toBe('');
+    expect(formatAirDate('2026-3-9')).toBe('');
+    expect(formatAirDate('09.03.2026')).toBe('');
+  });
+});
+
+describe('formatEpisodeDuration', () => {
+  it('converts minutes to HH.MM', () => {
+    expect(formatEpisodeDuration('85 мин')).toBe('01.25');
+    expect(formatEpisodeDuration('120 мин')).toBe('02.00');
+    expect(formatEpisodeDuration('45 мин')).toBe('00.45');
+    expect(formatEpisodeDuration('7 мин')).toBe('00.07');
+  });
+
+  it('returns unrecognised input unchanged', () => {
+    expect(formatEpisodeDuration('')).toBe('');
+    expect(formatEpisodeDuration('N/A')).toBe('N/A');
+  });
+});
+
+describe('isFutureAirDate', () => {
+  const now = new Date(2026, 11, 29, 15, 0, 0); // local 2026-12-29 15:00
+
+  it('is true only for dates after today', () => {
+    expect(isFutureAirDate('2026-12-30', now)).toBe(true);
+    expect(isFutureAirDate('2027-01-01', now)).toBe(true);
+  });
+
+  it('is false for today, past and unknown dates', () => {
+    expect(isFutureAirDate('2026-12-29', now)).toBe(false);
+    expect(isFutureAirDate('2026-12-28', now)).toBe(false);
+    expect(isFutureAirDate('', now)).toBe(false);
+    expect(isFutureAirDate('2026-12-xx', now)).toBe(false);
   });
 });

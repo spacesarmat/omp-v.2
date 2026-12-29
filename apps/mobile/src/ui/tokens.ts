@@ -12,11 +12,15 @@ export const colors = {
   accent: '#f5b700',
   onAccent: '#101115',
   ok: '#3add83',
+  // Semantic negative tone (status «Закрыт»/«Отменён»; owner request 2026-12-29).
+  danger: '#e5484d',
   logoMark: '#e8eaf0',
   overlay: 'rgba(0, 0, 0, 0.6)',
 } as const;
 
 export const radius = {
+  /** Control buttons/pills in the catalog top controls (owner 2026-12-29). */
+  xs: 4,
   sm: 6,
   md: 8,
   lg: 12,

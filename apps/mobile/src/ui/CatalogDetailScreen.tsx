@@ -21,7 +21,15 @@
  * push) and the AuthModal retry for handoff auth_failed (spec §5, pure
  * decision in services/handoffRetry.ts).
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentRef,
+  type ReactElement,
+} from 'react';
 import {
   BackHandler,
   FlatList,
@@ -36,12 +44,24 @@ import {
 import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton } from './components';
+import { capitalizeFirst } from './card-title';
 import { AuthModal } from './AuthModal';
 import { TrailerSheet } from './TrailerSheet';
 import { WatchSheet } from './WatchSheet';
-import type { Chip } from '../../../client/src/tmdb/catalog';
+import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
-import { chipRefFromKey, fetchMediaDetail, type MediaDetail } from '../data/tmdb-details';
+import type { PersonCard } from '../data/tmdb-people';
+import {
+  chipRefFromKey,
+  fetchMediaDetail,
+  fetchSeasonEpisodes,
+  formatAirDate,
+  formatEpisodeDuration,
+  formatVoteCount,
+  isFutureAirDate,
+  type DetailEpisode,
+  type MediaDetail,
+} from '../data/tmdb-details';
 import type { BillingClient } from '../services/billing';
 import type { StorageLike } from '../services/backendAuth';
 import { errorTag } from '../services/errorTag';
@@ -114,6 +134,22 @@ type WatchPhase =
   | { name: 'results'; results: TorrentResult[] }
   | { name: 'handingoff'; results: TorrentResult[] };
 
+type EpisodesPhase =
+  | { name: 'idle' | 'loading' | 'error' }
+  | { name: 'ready'; episodes: DetailEpisode[] };
+
+/** Overview collapse threshold: shorter texts never show the «Ещё» link. */
+const OVERVIEW_COLLAPSE_CHARS = 220;
+const OVERVIEW_COLLAPSED_LINES = 4;
+/** Heart glyph: U+FE0E forces the text presentation so the accent/muted
+ * token color applies (owner 2026-12-29: the plain ♥ rendered as a red emoji). */
+const HEART_GLYPH = '\u2665\uFE0E';
+
+/** Owner 2026-12-29: a season list longer than this shows the floating
+ * «Наверх» button once the page is scrolled down. */
+const EPISODES_TOP_BUTTON_MIN = 30;
+
+
 /** Spec 2026-12-29 §5: the handoff that answered `auth_failed` — the pending
  * magnet + its target source stay held HERE (the detail screen, not the App
  * instance) so the AuthModal submit can re-run exactly one handoff. */
@@ -142,8 +178,13 @@ export function CatalogDetailScreen(props: {
    * the detail stack (Task 5 wires CatalogScreen). Optional until then; tiles
    * render inert (never dead-pressable) without a handler. */
   onOpenChip?: (chip: Chip) => void;
+  /** Owner design pass 2026-12-29: cast tile tap opens the person screen. */
+  onOpenPerson?: (person: PersonCard) => void;
+  /** Owner design pass 2026-12-29: genre chip tap opens the catalog filtered
+   * by that TMDB genre id (same kind's genre id space). */
+  onSelectGenre?: (kind: MediaKind, genreId: number) => void;
 }) {
-  const { chip, client, deps, onClose, onOpenChip } = props;
+  const { chip, client, deps, onClose, onOpenChip, onOpenPerson, onSelectGenre } = props;
   const [phase, setPhase] = useState<DetailPhase>({ name: 'loading' });
   const [watch, setWatch] = useState<WatchPhase>({ name: 'idle' });
   // Plan 2026-12-28-catalog-redesign Task 4: the results list lives in the
@@ -192,6 +233,18 @@ export function CatalogDetailScreen(props: {
   // Spec §5: single-use retry guard — the re-run fires exactly once per
   // auth failure (armed fresh when the modal opens for a new failure).
   const retryGuardRef = useRef<RetryGuard | null>(null);
+  // Owner design pass 2026-12-29: overview expand toggle + season/episode list.
+  const [overviewExpanded, setOverviewExpanded] = useState(false);
+  const [seasonNumber, setSeasonNumber] = useState<number | null>(null);
+  const [episodesPhase, setEpisodesPhase] = useState<EpisodesPhase>({ name: 'idle' });
+  // Owner 2026-12-29: the episode list can be collapsed; a long list shows a
+  // floating «Наверх» button once the page is scrolled down.
+  const [episodesCollapsed, setEpisodesCollapsed] = useState(false);
+  const [showTopButton, setShowTopButton] = useState(false);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  // Request token for the season episode fetch: a late response for a season
+  // the user already left must not replace the current list.
+  const episodesReqRef = useRef(0);
 
   useEffect(() => {
     return subscribeFavorites(() => {
@@ -281,6 +334,46 @@ export function CatalogDetailScreen(props: {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const loadEpisodes = useCallback(
+    async (kind: MediaKind, id: number, season: number) => {
+      const req = (episodesReqRef.current += 1);
+      setEpisodesPhase({ name: 'loading' });
+      try {
+        const episodes = await fetchSeasonEpisodes(client, id, season);
+        if (episodesReqRef.current !== req) return;
+        setEpisodesPhase({ name: 'ready', episodes });
+      } catch {
+        if (episodesReqRef.current !== req) return;
+        setEpisodesPhase({ name: 'error' });
+      }
+    },
+    [client],
+  );
+
+  const loadedDetail = phase.name === 'ready' ? phase.detail : null;
+
+  // TV only: auto-select the first season once the detail arrives.
+  useEffect(() => {
+    if (loadedDetail === null || ref === null || loadedDetail.seasonsList.length === 0) {
+      return;
+    }
+    setSeasonNumber((current) => {
+      if (
+        current !== null &&
+        loadedDetail.seasonsList.some((season) => season.seasonNumber === current)
+      ) {
+        return current;
+      }
+      return loadedDetail.seasonsList[0]?.seasonNumber ?? null;
+    });
+  }, [loadedDetail, ref]);
+
+  // Load episodes whenever the selected season changes.
+  useEffect(() => {
+    if (loadedDetail === null || ref === null || seasonNumber === null) return;
+    void loadEpisodes(loadedDetail.kind, loadedDetail.id, seasonNumber);
+  }, [loadedDetail, ref, seasonNumber, loadEpisodes]);
 
   async function onSearch(): Promise<void> {
     if (phase.name !== 'ready' || watch.name === 'searching' || watch.name === 'handingoff') {
@@ -554,11 +647,11 @@ export function CatalogDetailScreen(props: {
           hitSlop={8}
           style={({ pressed }) => [styles.backPill, pressed ? { opacity: 0.85 } : null]}
         >
-          <Text style={styles.back}>← Каталог</Text>
+          <Text style={styles.back}>Назад</Text>
         </Pressable>
-        <Text style={styles.headerTitle} numberOfLines={1}>
-          {chip.title}
-        </Text>
+        {/* Owner design pass 2026-12-29: title shows once (in the body), the
+            header keeps only the back pill and the favorite heart. */}
+        <View style={styles.headerSpacer} />
         {/* Plan 2026-12-29 (spec §4): heart toggle — accent fill when the
             chip key is in the local favorites set; a11y role + label per the
             builder ruling (no icon library, pure RN view). */}
@@ -572,15 +665,28 @@ export function CatalogDetailScreen(props: {
             style={({ pressed }) => [styles.heartPill, pressed ? { opacity: 0.85 } : null]}
           >
             <Text style={[styles.heartGlyph, isFavorite ? styles.heartActive : null]}>
-              ♥
+              {HEART_GLYPH}
             </Text>
           </Pressable>
         ) : null}
       </View>
 
       {phase.name === 'loading' ? (
-        <View style={styles.center}>
-          <Text style={styles.muted}>Загрузка…</Text>
+        <View style={styles.skeletonWrap}>
+          <View style={styles.skeletonBackdrop} />
+          <View style={styles.body}>
+            <View style={[styles.skeletonLine, styles.skeletonTitle]} />
+            <View style={[styles.skeletonLine, styles.skeletonSub]} />
+            <View style={styles.skeletonChips}>
+              <View style={styles.skeletonChip} />
+              <View style={styles.skeletonChip} />
+              <View style={styles.skeletonChip} />
+            </View>
+            <View style={[styles.skeletonLine, styles.skeletonText]} />
+            <View style={[styles.skeletonLine, styles.skeletonText]} />
+            <View style={[styles.skeletonLine, styles.skeletonText]} />
+            <View style={[styles.skeletonLine, styles.skeletonTextShort]} />
+          </View>
         </View>
       ) : phase.name === 'error' ? (
         <View style={styles.center}>
@@ -590,36 +696,66 @@ export function CatalogDetailScreen(props: {
           </View>
         </View>
       ) : detail !== null ? (
-        <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
-          {/* Redesign (brief Task 4): backdrop dims into the content via a
-              plain overlay View on its lower half — no LinearGradient dep. */}
+        <ScrollView
+          ref={scrollRef}
+          style={styles.scroll}
+          contentContainerStyle={styles.scrollContent}
+          showsVerticalScrollIndicator={false}
+          scrollEventThrottle={64}
+          onScroll={(e) => {
+            // Owner 2026-12-29: «Наверх» appears only for a long episode list
+            // and only after the page is scrolled down.
+            const next = e.nativeEvent.contentOffset.y > 900;
+            if (next !== showTopButton) {
+              setShowTopButton(next);
+            }
+          }}
+        >
+          {/* Owner cleanup 2026-12-29: the backdrop has NO dimming bands; the
+              title + year sit on the poster bottom-left over the image. */}
           <View style={styles.backdropWrap}>
             {imageBlock(detail.backdrop, styles.backdrop)}
-            <View style={styles.backdropDim} />
+            <View style={styles.backdropTitleWrap} pointerEvents="none">
+              {/* Owner 2026-12-29: «Название / год» — the year follows the title
+                  through a slash (series use their first-air year). */}
+              <Text style={styles.backdropTitle} numberOfLines={2}>
+                {detail.title}
+                {detail.year !== '' ? ' / ' + detail.year : ''}
+              </Text>
+            </View>
+            {/* Owner 2026-12-29: rating badge sits in the poster's top-left
+                corner (was a meta chip under the poster). */}
+            {detail.rating !== '' ? (
+              <View style={styles.ratingBadge} pointerEvents="none">
+                <Text style={styles.metaChipAccent}>
+                  ★ {detail.rating}
+                  {detail.voteCount > 0 ? ' · ' + formatVoteCount(detail.voteCount) : ''}
+                </Text>
+              </View>
+            ) : null}
+            {/* Owner 2026-12-29: production status badge sits in the poster's
+                top-right corner (was a meta chip under the poster). */}
+            {detail.status !== '' ? (
+              <View style={styles.statusBadge} pointerEvents="none">
+                <Text
+                  style={[
+                    styles.metaChipText,
+                    detail.statusTone === 'ok' ? styles.metaChipOk : null,
+                    detail.statusTone === 'danger' ? styles.metaChipDanger : null,
+                  ]}
+                >
+                  {detail.status}
+                </Text>
+              </View>
+            ) : null}
           </View>
           <View style={styles.body}>
-            <Text style={styles.title}>{detail.title}</Text>
-            {detail.originalTitle !== detail.title ? (
-              <Text style={styles.original}>{detail.originalTitle}</Text>
-            ) : null}
-            {/* Meta chips in ONE row (surface pills): ★rating · year ·
-                runtime · seasons · genres; horizontal scroll when wide. */}
-            <ScrollView
-              horizontal
-              style={styles.metaScroll}
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.metaRow}
-            >
-              {detail.rating !== '' ? (
-                <View style={styles.metaChip}>
-                  <Text style={styles.metaChipAccent}>★ {detail.rating}</Text>
-                </View>
-              ) : null}
-              {detail.year !== '' ? (
-                <View style={styles.metaChip}>
-                  <Text style={styles.metaChipText}>{detail.year}</Text>
-                </View>
-              ) : null}
+            {/* Owner 2026-12-29: the original title is not shown in the card
+                (kept only for search). */}
+            {/* Owner design pass 2026-12-29: info chips wrap on their own row
+                (rating + votes, year, runtime, seasons); genres go below as
+                wrapping chips. Nothing scrolls off-screen. */}
+            <View style={styles.metaWrap}>
               {detail.runtime !== '' ? (
                 <View style={styles.metaChip}>
                   <Text style={styles.metaChipText}>{detail.runtime}</Text>
@@ -630,17 +766,193 @@ export function CatalogDetailScreen(props: {
                   <Text style={styles.metaChipText}>{detail.seasons}</Text>
                 </View>
               ) : null}
-              {detail.genres.length > 0 ? (
+            </View>
+            {detail.genreItems.length > 0 ? (
+              <View style={styles.metaWrap}>
+                {detail.genreItems.map((genre) => {
+                  const label = (
+                    <Text style={styles.metaChipText}>{capitalizeFirst(genre.name)}</Text>
+                  );
+                  if (onSelectGenre === undefined) {
+                    return (
+                      <View key={genre.id} style={styles.metaChip}>
+                        {label}
+                      </View>
+                    );
+                  }
+                  return (
+                    <Pressable
+                      key={genre.id}
+                      onPress={() => onSelectGenre(detail.kind, genre.id)}
+                      accessibilityRole="button"
+                      accessibilityLabel={genre.name}
+                      style={({ pressed }) => [styles.metaChip, pressed ? { opacity: 0.85 } : null]}
+                    >
+                      {label}
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : detail.genres.length > 0 ? (
+              <View style={styles.metaWrap}>
                 <View style={styles.metaChip}>
-                  <Text style={styles.metaChipText}>{detail.genres.join(' · ')}</Text>
+                  <Text style={styles.metaChipText}>
+                    {detail.genres.map(capitalizeFirst).join(' · ')}
+                  </Text>
                 </View>
+              </View>
+            ) : null}
+            {/* Owner 2026-12-29: «Трейлер» and «Смотреть» sit right under the
+                genres, in one row (trailer hidden without a YouTube key);
+                «Смотреть» is the primary action and shows a spinner while
+                searching. Outcome/error lines stay below the row. */}
+            <View style={styles.watchWrap}>
+              <View style={styles.watchRow}>
+                {trailerKey !== null ? (
+                  <View style={styles.watchBtn}>
+                    <OmpButton
+                      label="Трейлер"
+                      variant="outline"
+                      radiusOverride={radius.pill}
+                      onPress={() => setTrailerOpen(true)}
+                    />
+                  </View>
+                ) : null}
+                <View style={styles.watchBtn}>
+                  <OmpButton
+                    label={watch.name === 'searching' ? 'Ищу…' : '▶ Смотреть'}
+                    loading={watch.name === 'searching'}
+                    disabled={watch.name === 'searching'}
+                    radiusOverride={radius.pill}
+                    onPress={() => void onSearch()}
+                  />
+                </View>
+              </View>
+              {watchError !== '' ? <Text style={styles.watchError}>{watchError}</Text> : null}
+              {handoffMessage !== '' ? (
+                <Text
+                  style={
+                    handoffMessage === HANDOFF_ADDED_MESSAGE
+                      ? styles.watchOk
+                      : styles.watchError
+                  }
+                >
+                  {handoffMessage}
+                </Text>
               ) : null}
-            </ScrollView>
+            </View>
             {detail.overview !== '' ? (
-              <Text style={styles.overview}>{detail.overview}</Text>
+              <>
+                <Text
+                  style={styles.overview}
+                  numberOfLines={overviewExpanded ? undefined : OVERVIEW_COLLAPSED_LINES}
+                >
+                  {detail.overview}
+                </Text>
+                {detail.overview.length > OVERVIEW_COLLAPSE_CHARS ? (
+                  <Pressable
+                    onPress={() => setOverviewExpanded((v) => !v)}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    style={styles.moreLinkWrap}
+                  >
+                    <Text style={styles.moreLink}>
+                      {overviewExpanded ? 'Свернуть' : 'Ещё'}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </>
             ) : (
               <Text style={styles.muted}>Описание отсутствует</Text>
             )}
+
+            {/* Owner design pass 2026-12-29: seasons + episode list (TV).
+                Owner 2026-12-29: the episode list can be collapsed; a row
+                shows name (or «Серия N») left + runtime right on line 1 and
+                the air date on line 2; not-yet-aired rows are dimmed. */}
+            {detail.seasonsList.length > 0 ? (
+              <View style={styles.seasonsWrap}>
+                <View style={styles.seasonsHeader}>
+                  <Text style={styles.sectionLabel}>Сезоны</Text>
+                  {episodesPhase.name === 'ready' && episodesPhase.episodes.length > 0 ? (
+                    <Pressable
+                      onPress={() => setEpisodesCollapsed((v) => !v)}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: !episodesCollapsed }}
+                    >
+                      <Text style={styles.moreLink}>
+                        {episodesCollapsed ? 'Показать серии' : 'Свернуть'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.seasonRow}
+                >
+                  {detail.seasonsList.map((season) => {
+                    const active = season.seasonNumber === seasonNumber;
+                    return (
+                      <Pressable
+                        key={season.seasonNumber}
+                        onPress={() => setSeasonNumber(season.seasonNumber)}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        style={[styles.seasonChip, active ? styles.seasonChipOn : null]}
+                      >
+                        <Text style={[styles.seasonText, active ? styles.seasonTextOn : null]}>
+                          Сезон {season.seasonNumber}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+                {episodesCollapsed ? null : (
+                  <>
+                    {episodesPhase.name === 'loading' ? (
+                      <Text style={styles.muted}>Загрузка серий…</Text>
+                    ) : null}
+                    {episodesPhase.name === 'error' ? (
+                      <Text style={styles.muted}>Не удалось загрузить серии</Text>
+                    ) : null}
+                    {episodesPhase.name === 'ready' && episodesPhase.episodes.length === 0 ? (
+                      <Text style={styles.muted}>Серий нет</Text>
+                    ) : null}
+                    {/* Owner 2026-12-29: all episodes of the season render at once. */}
+                    {episodesPhase.name === 'ready'
+                      ? episodesPhase.episodes.map((episode) => {
+                          const dateLabel = formatAirDate(episode.airDate);
+                          const future = isFutureAirDate(episode.airDate);
+                          return (
+                            <View
+                              key={episode.episodeNumber}
+                              style={[styles.episodeRow, future ? styles.episodeRowFuture : null]}
+                            >
+                              <View style={styles.episodeLine}>
+                                <Text style={styles.episodeName} numberOfLines={1}>
+                                  {episode.name !== ''
+                                    ? episode.name
+                                    : 'Серия ' + String(episode.episodeNumber)}
+                                </Text>
+                                {episode.runtime !== '' ? (
+                                  <Text style={styles.episodeRuntime} numberOfLines={1}>
+                                    {formatEpisodeDuration(episode.runtime)}
+                                  </Text>
+                                ) : null}
+                              </View>
+                              {dateLabel !== '' ? (
+                                <Text style={styles.episodeDate}>{dateLabel}</Text>
+                              ) : null}
+                            </View>
+                          );
+                        })
+                      : null}
+                  </>
+                )}
+              </View>
+            ) : null}
 
             {detail.cast.length > 0 ? (
               <View style={styles.castWrap}>
@@ -648,18 +960,40 @@ export function CatalogDetailScreen(props: {
                 <FlatList
                   horizontal
                   data={detail.cast}
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.rowContent}
                   keyExtractor={(member) => member.name}
-                  renderItem={({ item: member }) => (
-                    // Redesign (brief Task 4): round 64×64 avatar (borderRadius
-                    // 32), name under it numberOfLines 1 (mockup; the character
-                    // line was dropped).
-                    <View style={styles.castItem}>
-                      {imageBlock(member.photo, styles.castAvatar)}
-                      <Text style={styles.castName} numberOfLines={1}>
-                        {member.name}
-                      </Text>
-                    </View>
-                  )}
+                  renderItem={({ item: member }) => {
+                    // Owner design pass 2026-12-29: wider tile + two-line name
+                    // (names were cut to «Доминик М...»); tile taps open the
+                    // person screen when the member has a TMDB id.
+                    const tile = (
+                      <View style={styles.castItem}>
+                        {imageBlock(member.photo, styles.castAvatar)}
+                        <Text style={styles.castName} numberOfLines={2}>
+                          {member.name}
+                        </Text>
+                      </View>
+                    );
+                    if (onOpenPerson === undefined || member.id === null) return tile;
+                    const personId = member.id;
+                    return (
+                      <Pressable
+                        onPress={() =>
+                          onOpenPerson({
+                            key: 'person:' + String(personId),
+                            name: member.name,
+                            photo: member.photo,
+                          })
+                        }
+                        accessibilityRole="button"
+                        accessibilityLabel={member.name}
+                        style={({ pressed }) => (pressed ? { opacity: 0.85 } : null)}
+                      >
+                        {tile}
+                      </Pressable>
+                    );
+                  }}
                 />
               </View>
             ) : null}
@@ -673,6 +1007,8 @@ export function CatalogDetailScreen(props: {
                 <FlatList
                   horizontal
                   data={detail.similar}
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.rowContent}
                   keyExtractor={(item) => item.key}
                   renderItem={({ item }) => {
                     const tile = (
@@ -698,39 +1034,25 @@ export function CatalogDetailScreen(props: {
               </View>
             ) : null}
 
-            <View style={styles.watchWrap}>
-              {/* Plan 2026-12-29 (spec §2): the trailer CTA shows ONLY when a
-                  YouTube trailer exists (trailerKey !== null) and opens the
-                  embedded TrailerSheet below. */}
-              {trailerKey !== null ? (
-                <OmpButton
-                  label="Трейлер"
-                  radiusOverride={radius.pill}
-                  onPress={() => setTrailerOpen(true)}
-                />
-              ) : null}
-              {/* Redesign (brief Task 4): the accent pill CTA opens the
-                  WatchSheet; results no longer render inline. */}
-              <OmpButton
-                label={watch.name === 'searching' ? 'Ищу…' : '▶ Смотреть'}
-                radiusOverride={radius.pill}
-                onPress={() => void onSearch()}
-              />
-              {watchError !== '' ? <Text style={styles.watchError}>{watchError}</Text> : null}
-              {handoffMessage !== '' ? (
-                <Text
-                  style={
-                    handoffMessage === HANDOFF_ADDED_MESSAGE
-                      ? styles.watchOk
-                      : styles.watchError
-                  }
-                >
-                  {handoffMessage}
-                </Text>
-              ) : null}
-            </View>
           </View>
         </ScrollView>
+      ) : null}
+      {/* Owner 2026-12-29: floating «Наверх» for a long episode list once the
+          page is scrolled down (hidden when the list is collapsed). */}
+      {detail !== null &&
+      !episodesCollapsed &&
+      episodesPhase.name === 'ready' &&
+      episodesPhase.episodes.length > EPISODES_TOP_BUTTON_MIN &&
+      showTopButton ? (
+        <Pressable
+          onPress={() => scrollRef.current?.scrollTo({ y: 0, animated: true })}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="Наверх"
+          style={({ pressed }) => [styles.topButton, pressed ? { opacity: 0.85 } : null]}
+        >
+          <Text style={styles.topButtonText}>Наверх</Text>
+        </Pressable>
       ) : null}
       {/* Task 4: parser results live in the bottom sheet (cap 50 + «показать
           ещё» preserved via resultsShown/RESULT_RENDER_CAP). */}
@@ -756,6 +1078,7 @@ export function CatalogDetailScreen(props: {
           }}
           onPick={(result) => void onHandoff(result)}
           busy={watch.name === 'handingoff'}
+          seasons={detail !== null ? detail.seasonsList.map((season) => season.seasonNumber) : []}
           // Greptile PR #93 P2 (F3): the outcome renders INSIDE the sheet
           // (covered by the overlay at body level); the body-level message
           // below stays for the closed-sheet case.
@@ -803,41 +1126,59 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   back: { color: colors.accent, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
-  // Redesign (brief Task 4): «← Каталог» as a frosted surface pill.
+  // Owner cleanup 2026-12-29: the label is «Назад» (it pops one overlay layer,
+  // which may be back to the previous card, not to the catalog).
   backPill: {
     backgroundColor: colors.surface,
     borderRadius: radius.pill,
     paddingHorizontal: 14,
     paddingVertical: 8,
   },
-  headerTitle: { flex: 1, color: colors.text, fontSize: fontSize.xxl, fontWeight: fontWeight.semibold },
+  headerSpacer: { flex: 1 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
   scroll: { flex: 1 },
-  // Plan 2026-12-28 (device smoke): the HomeScreen bottom bar is 64 px tall
-  // at the screen bottom and renders ABOVE this overlay; without the padding
-  // the «Смотреть» action lands in the bar/gesture overlap zone where taps
-  // are ambiguous (tab buttons consume them). 260 px is the device-smoke
-  // verified clearance over the 64 px bar plus the Android gesture area —
-  // keep the value; do not shrink it.
-  scrollContent: { paddingBottom: 260 },
-  backdrop: { width: '100%', height: 200 },
-  // Gradient-to-content dimming without LinearGradient: a plain overlay View
-  // over the backdrop's lower half (brief-verbatim rgba value).
-  backdropWrap: { width: '100%', height: 200 },
-  backdropDim: {
+  // Owner design pass 2026-12-29: the Home bottom bar is hidden while this
+  // overlay is open (HomeScreen overlayOpen), so only the Android gesture
+  // area + a small margin stay clear (was 260 with the bar visible).
+  scrollContent: { paddingBottom: 96 },
+  backdrop: { width: '100%', height: 240 },
+  backdropWrap: { width: '100%', height: 240 },
+  // Stepped fade into the page background without a gradient dependency:
+  // three bg-colored bands (opacity stacked) over the backdrop's lower part.
+  // Owner 2026-12-29: title + year sit on the poster bottom-left with an inset
+  // (no dimming bands); a text shadow keeps them readable on bright artwork.
+  backdropTitleWrap: { position: 'absolute', left: 16, right: 16, bottom: 12 },
+  // Owner 2026-12-29: rating badge over the poster top-left corner.
+  ratingBadge: {
     position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: 100,
-    backgroundColor: 'rgba(0, 0, 0, 0.45)',
+    top: 12,
+    left: 16,
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  // Owner 2026-12-29: status badge over the poster top-right corner.
+  statusBadge: {
+    position: 'absolute',
+    top: 12,
+    right: 16,
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  backdropTitle: {
+    color: colors.text,
+    fontSize: fontSize.title,
+    fontWeight: fontWeight.bold,
+    textShadowColor: colors.bg,
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 6,
   },
   imageFallback: { backgroundColor: colors.surface },
   body: { paddingHorizontal: 16, paddingTop: 12, gap: 8 },
-  title: { color: colors.text, fontSize: fontSize.title, fontWeight: fontWeight.bold },
-  original: { color: colors.muted, fontSize: fontSize.lg },
-  metaScroll: { flexGrow: 0, marginVertical: 2 },
-  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  metaWrap: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
   metaChip: {
     backgroundColor: colors.surface,
     borderRadius: radius.pill,
@@ -850,15 +1191,23 @@ const styles = StyleSheet.create({
     fontSize: fontSize.sm,
     fontWeight: fontWeight.semibold,
   },
-  overview: { color: colors.text, fontSize: fontSize.lg, lineHeight: 19 },
+  metaChipOk: { color: colors.ok, fontWeight: fontWeight.semibold },
+  metaChipDanger: { color: colors.danger, fontWeight: fontWeight.semibold },
+  overview: { color: colors.text, fontSize: fontSize.xl, lineHeight: 21 },
+  moreLinkWrap: { alignSelf: 'flex-start', marginTop: -4 },
+  moreLink: { color: colors.accent, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
   muted: { color: colors.muted, fontSize: fontSize.lg },
   castWrap: { marginTop: 8, gap: 6 },
   sectionLabel: { color: colors.text, fontSize: fontSize.xl, fontWeight: fontWeight.semibold },
-  castItem: { width: 64, marginRight: 10, gap: 4, alignItems: 'center' },
-  // Round avatars (brief Task 4): 64×64, borderRadius 32.
+  // Owner design pass 2026-12-29: 78 px tile + two-line name (names no
+  // longer cut to «Доминик М...»). Avatar stays 64×64 round.
+  castItem: { width: 78, marginRight: 10, gap: 4, alignItems: 'center' },
   castAvatar: { width: 64, height: 64, borderRadius: 32 },
-  castName: { color: colors.text, fontSize: fontSize.sm, textAlign: 'center' },
-  watchWrap: { marginTop: 16, gap: 8 },
+  castName: { color: colors.text, fontSize: fontSize.md, lineHeight: 14, textAlign: 'center' },
+  // Owner 2026-12-29: CTA row under the genres («Трейлер» + «Смотреть»).
+  watchWrap: { marginTop: 4, gap: 8 },
+  watchRow: { flexDirection: 'row', gap: 8 },
+  watchBtn: { flex: 1 },
   watchError: { color: colors.muted, fontSize: fontSize.lg },
   watchOk: { color: colors.ok, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
   retryWrap: { marginTop: 12 },
@@ -875,7 +1224,69 @@ const styles = StyleSheet.create({
   // Plan 2026-12-29 (spec §3): «Похожее» row tiles (poster + title, cap 10
   // from mapSimilarChips).
   similarWrap: { marginTop: 8, gap: 6 },
-  similarItem: { width: 64, marginRight: 10, gap: 4, alignItems: 'center' },
-  similarPoster: { width: 64, height: 96, borderRadius: radius.md },
-  similarTitle: { color: colors.text, fontSize: fontSize.sm, textAlign: 'center' },
+  // Owner design pass 2026-12-29: «Похожее» tiles enlarged to 110×165.
+  similarItem: { width: 110, marginRight: 12, gap: 4 },
+  similarPoster: { width: 110, height: 165, borderRadius: radius.md },
+  similarTitle: { color: colors.text, fontSize: fontSize.md, lineHeight: 14 },
+  // Seasons + episodes (owner design pass 2026-12-29).
+  seasonsWrap: { marginTop: 8, gap: 6 },
+  seasonsHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  seasonRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 2,
+    paddingRight: 16,
+  },
+  // Owner 2026-12-29: horizontal rows carry a trailing inset so the last tile
+  // can scroll clear of the screen edge (not cut against it).
+  rowContent: { paddingRight: 16 },
+  seasonChip: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  seasonChipOn: { backgroundColor: colors.accent },
+  seasonText: { color: colors.muted, fontSize: fontSize.md },
+  seasonTextOn: { color: colors.onAccent, fontWeight: fontWeight.semibold },
+  // Owner 2026-12-29: line 1 = name (or «Серия N») left + runtime right;
+  // line 2 = air date. Not-yet-aired rows are slightly dimmed.
+  episodeRow: {
+    gap: 2,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  episodeRowFuture: { opacity: 0.55 },
+  episodeLine: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  episodeName: { flex: 1, color: colors.text, fontSize: fontSize.lg },
+  episodeRuntime: { color: colors.muted, fontSize: fontSize.lg },
+  episodeDate: { color: colors.muted, fontSize: fontSize.sm },
+  // Owner 2026-12-29: floating «Наверх» — accent fill, 6 px radius.
+  topButton: {
+    position: 'absolute',
+    right: 16,
+    bottom: 24,
+    backgroundColor: colors.accent,
+    borderRadius: radius.sm,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  topButtonText: {
+    color: colors.onAccent,
+    fontSize: fontSize.md,
+    fontWeight: fontWeight.semibold,
+  },
+  // Loading skeleton (owner design pass 2026-12-29).
+  skeletonWrap: { flex: 1 },
+  skeletonBackdrop: { width: '100%', height: 240, backgroundColor: colors.surface },
+  skeletonLine: { backgroundColor: colors.surface, borderRadius: radius.sm },
+  skeletonTitle: { height: 22, width: '62%' },
+  skeletonSub: { height: 12, width: '40%' },
+  skeletonChips: { flexDirection: 'row', gap: 8, marginVertical: 4 },
+  skeletonChip: { width: 72, height: 24, borderRadius: radius.pill, backgroundColor: colors.surface },
+  skeletonText: { height: 13, width: '100%' },
+  skeletonTextShort: { height: 13, width: '70%' },
 });
