@@ -14,12 +14,19 @@
  * Russian labels are hardcoded (CatalogScreen pattern; i18n not in scope).
  * Fixed user-facing strings only — upstream failure messages are never shown
  * (ADR-023 hygiene, detailWatch.ts).
+ *
+ * Plan 2026-12-29-mobile-catalog-extension (Task 4) adds: the heart toggle
+ * (local favorites, spec §4), the «Трейлер» CTA -> TrailerSheet embed (spec
+ * §2), the «Похожее» row (spec §3; taps through the parent onOpenChip stack
+ * push) and the AuthModal retry for handoff auth_failed (spec §5, pure
+ * decision in services/handoffRetry.ts).
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   BackHandler,
   FlatList,
   Image,
+  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -29,12 +36,21 @@ import {
 import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton } from './components';
+import { AuthModal } from './AuthModal';
+import { TrailerSheet } from './TrailerSheet';
 import { WatchSheet } from './WatchSheet';
 import type { Chip } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { chipRefFromKey, fetchMediaDetail, type MediaDetail } from '../data/tmdb-details';
 import type { BillingClient } from '../services/billing';
 import type { StorageLike } from '../services/backendAuth';
+import { errorTag } from '../services/errorTag';
+import {
+  getFavorites,
+  subscribeFavorites,
+  toggleFavorite,
+  type FavoriteRecord,
+} from '../services/favorites';
 import type { MobileDiscovery } from '../services/torrserverDiscovery';
 import {
   defaultSortKey,
@@ -43,7 +59,9 @@ import {
   sortResults,
   type TorrentResult,
 } from '../services/parsersSearch';
-import { addMagnetToSource, type HandoffCancellation } from '../services/torrentHandoff';
+import { addMagnetToSource, type HandoffCancellation, type HandoffOutcome } from '../services/torrentHandoff';
+import { saveCredentialsAndRetry } from '../services/torrserverTrustFlow';
+import { createRetryGuard, shouldRetryAfterAuth, type RetryGuard } from '../services/handoffRetry';
 import {
   emptySearchMessage,
   handoffOutcomeMessage,
@@ -96,13 +114,28 @@ type WatchPhase =
   | { name: 'results'; results: TorrentResult[] }
   | { name: 'handingoff'; results: TorrentResult[] };
 
+/** Spec 2026-12-29 §5: the handoff that answered `auth_failed` — the pending
+ * magnet + its target source stay held HERE (the detail screen, not the App
+ * instance) so the AuthModal submit can re-run exactly one handoff. */
+interface AuthPending {
+  sourceId: string;
+  magnet: string;
+  /** Source title for the modal subtitle (discovery lookup, fallback sourceId). */
+  serverLabel: string;
+  outcome: HandoffOutcome;
+}
+
 export function CatalogDetailScreen(props: {
   chip: Chip;
   client: TmdbClient;
   deps: DetailDeps;
   onClose: () => void;
+  /** Spec 2026-12-29 §3: «Похожее» tile tap — the parent pushes the chip onto
+   * the detail stack (Task 5 wires CatalogScreen). Optional until then; tiles
+   * render inert (never dead-pressable) without a handler. */
+  onOpenChip?: (chip: Chip) => void;
 }) {
-  const { chip, client, deps, onClose } = props;
+  const { chip, client, deps, onClose, onOpenChip } = props;
   const [phase, setPhase] = useState<DetailPhase>({ name: 'loading' });
   const [watch, setWatch] = useState<WatchPhase>({ name: 'idle' });
   // Plan 2026-12-28-catalog-redesign Task 4: the results list lives in the
@@ -131,6 +164,28 @@ export function CatalogDetailScreen(props: {
   // its captured results/messages.
   const handoffAttemptRef = useRef(0);
 
+  // Plan 2026-12-29 Task 4 (spec §2): the trailer bottom sheet — opened only
+  // from the «Трейлер» CTA (hidden when detail.trailerKey is null).
+  const [trailerOpen, setTrailerOpen] = useState(false);
+  // Plan 2026-12-29 Task 4 (spec §4): favorites key set — re-rendered on every
+  // toggle so the header heart reflects the local store (offline, no TMDB).
+  const [favoriteKeys, setFavoriteKeys] = useState<ReadonlySet<string>>(
+    () => new Set(getFavorites().map((fav) => fav.key)),
+  );
+  // Spec §5: the pending handoff held while the AuthModal collects credentials
+  // (null = modal closed). The modal renders INSIDE this detail (builder
+  // ruling: excludes the navigate('home') side effect of the App instance).
+  const [authPending, setAuthPending] = useState<AuthPending | null>(null);
+  // Spec §5: single-use retry guard — the re-run fires exactly once per
+  // auth failure (armed fresh when the modal opens for a new failure).
+  const retryGuardRef = useRef<RetryGuard | null>(null);
+
+  useEffect(() => {
+    return subscribeFavorites(() => {
+      setFavoriteKeys(new Set(getFavorites().map((fav) => fav.key)));
+    });
+  }, []);
+
   useEffect(() => () => handoffControllerRef.current?.abort(), []);
 
   // Memoized: chipRefFromKey returns a fresh object per call, and an unstable
@@ -149,6 +204,12 @@ export function CatalogDetailScreen(props: {
     // Hardware back closes ONLY this window while it is mounted; while the
     // watch sheet is open it closes the sheet FIRST (one step per press).
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      // Plan 2026-12-29 Task 4 (spec §2): the trailer sheet closes FIRST, the
+      // same one-step-per-press rule the WatchSheet follows below.
+      if (trailerOpen) {
+        setTrailerOpen(false);
+        return true;
+      }
       if (sheetOpen) {
         // Greptile PR #93 P1 (F1): the Back path applies the SAME abort rule
         // as the sheet's onClose — closing the sheet with Back while a
@@ -173,7 +234,7 @@ export function CatalogDetailScreen(props: {
       return true;
     });
     return () => sub.remove();
-  }, [ref, onClose, sheetOpen, watch]);
+  }, [ref, onClose, sheetOpen, watch, trailerOpen]);
 
   const load = useCallback(async () => {
     if (ref === null) return;
@@ -234,32 +295,46 @@ export function CatalogDetailScreen(props: {
     });
   }
 
-  async function onHandoff(result: TorrentResult): Promise<void> {
-    if (result.magnet === null || watch.name === 'handingoff') return;
-    const results = watch.name === 'results' ? watch.results : [];
+  /** Spec §5 (builder ruling): the source title for the AuthModal subtitle —
+   * discovery-store lookup, falling back to the sourceId when the wiring is
+   * absent or the record is gone (never an upstream string, ADR-023). */
+  async function sourceTitle(sourceId: string): Promise<string> {
+    if (deps.discovery === null) return sourceId;
+    try {
+      const source = await deps.discovery.store.get(sourceId);
+      if (source === undefined) return sourceId;
+      if (source.label !== undefined && source.label !== '') return source.label;
+      if (source.instanceName !== '') return source.instanceName;
+      return sourceId;
+    } catch {
+      return sourceId;
+    }
+  }
+
+  /** One magnet handoff attempt: attempt ownership (Greptile PR #93 P1 F2),
+   * per-attempt AbortController + sticky selection cancellation (CodeRabbit
+   * PR #92), fixed-string outcome messages (ADR-023). On `auth_failed` the
+   * pending magnet + target are held and the AuthModal opens (spec §5); the
+   * re-run after a successful credential save goes through THIS same runner,
+   * so every guard below applies to the retry as well. */
+  async function runHandoffAttempt(params: {
+    magnet: string;
+    sourceId: string;
+    results: TorrentResult[];
+  }): Promise<void> {
     // Greptile PR #93 P1 (F2): claim attempt ownership BEFORE any write; all
     // async writes below are guarded by ownsAttempt().
     const attempt = ++handoffAttemptRef.current;
     const ownsAttempt = () => handoffAttemptRef.current === attempt;
-    setWatch({ name: 'handingoff', results });
+    setWatch({ name: 'handingoff', results: params.results });
     setHandoffMessage('');
-    // CodeRabbit PR #92 (Minor): one cancellation token per attempt — the
-    // unmount cleanup above aborts it when the overlay closes, and the
-    // predicate also fires when the user's selection changes mid-flight (the
-    // target was resolved once at attempt start). addMagnetToSource honors it
-    // at its final dispatch, after the TLS/credential waits inside the
-    // service, so a superseded attempt never reaches the old source.
-    // CodeRabbit PR #92 follow-up (sticky invalidation): the selection check
-    // compares the GENERATION captured at attempt start, not the selection
-    // VALUE — an SSID auto-switch moving the target A -> B -> A during the
-    // pending TLS wait returns to the starting value, which the old value
-    // comparison read as "unchanged" and dispatched anyway.
+    // CodeRabbit PR #92 (Minor) + follow-up (sticky invalidation): one
+    // cancellation token per attempt — the unmount cleanup aborts it when the
+    // overlay closes, and the generation check fires when the user's selection
+    // changes mid-flight. addMagnetToSource honors it at its final dispatch.
     const controller = new AbortController();
     // Mobile UI audit FIX-4: abort the PREVIOUS in-flight attempt's controller
-    // before assigning this attempt's — a two-finger double-«Скачать» could
-    // start a second attempt before the first setWatch landed (the handingoff
-    // guard reads state); without this the loser's addMagnetToSource keeps
-    // running to its final dispatch.
+    // before assigning this attempt's (double-tap race guard).
     handoffControllerRef.current?.abort();
     handoffControllerRef.current = controller;
     const startedGeneration = deps.selection.generation;
@@ -268,42 +343,32 @@ export function CatalogDetailScreen(props: {
         controller.signal.aborted || isSelectionStale(deps.selection, startedGeneration),
     };
     try {
-      // Greptile PR #92 P1 (r2): the target is the user's LATEST selection
-      // (the App-shared ref both handoff screens write), NOT the engine state:
-      // after selecting the engine the user can pick an HTTP TorrServer and
-      // the handoff proceeds to THAT source. A null selection (nothing chosen
-      // this session) falls back to persisted state through the same
-      // fail-closed rule as the TorrServerScreen seed: an active engine wins
-      // (blocked hint), otherwise the active HTTP source.
-      let activeSourceId: string | null = null;
-      if (deps.selection.current === null) {
-        const active =
-          deps.discovery === null ? undefined : await deps.discovery.getActive();
-        activeSourceId = active === undefined ? null : active.sourceId;
-      }
-      const target = resolveHandoffTarget(
-        deps.selection.current,
-        deps.localEngine.isActive(),
-        activeSourceId,
-      );
-      if (target.kind === 'blocked') {
-        if (ownsAttempt()) {
-          setHandoffMessage(handoffOutcomeMessage({ status: 'no_source' }));
-        }
-        return;
-      }
       const [storage, secrets] = await Promise.all([deps.ensureStorage(), deps.ensureSecrets()]);
       const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
       const platform = createTrustFlowPlatform(secrets);
       const outcome = await addMagnetToSource(
         { storage, secrets, platform },
-        target.sourceId,
-        result.magnet,
+        params.sourceId,
+        params.magnet,
         undefined,
         cancellation,
       );
       if (ownsAttempt()) {
         setHandoffMessage(handoffOutcomeMessage(outcome));
+      }
+      if (outcome.status === 'auth_failed') {
+        // Spec §5: hold the pending magnet + target and open the AuthModal;
+        // arm a fresh single-use guard for this failure.
+        const serverLabel = await sourceTitle(params.sourceId);
+        if (ownsAttempt()) {
+          retryGuardRef.current = createRetryGuard();
+          setAuthPending({
+            sourceId: params.sourceId,
+            magnet: params.magnet,
+            serverLabel,
+            outcome,
+          });
+        }
       }
     } catch {
       // Fixed string only (ADR-023): the thrown message is never shown.
@@ -313,13 +378,89 @@ export function CatalogDetailScreen(props: {
     } finally {
       // Review fix (round 1): if the sheet was closed mid-handoff (scrim/«×»/
       // back -> idle), do NOT pop it back open when the attempt settles.
-      // Greptile PR #93 P1 (F2): combined with attempt ownership — only the
-      // OWNING attempt writes, so a stale finally can never clobber a
-      // running second attempt's handingoff state.
+      // Greptile PR #93 P1 (F2): only the OWNING attempt writes.
       if (ownsAttempt()) {
-        setWatch((prev) => (prev.name === 'idle' ? prev : { name: 'results', results }));
+        setWatch((prev) => (prev.name === 'idle' ? prev : { name: 'results', results: params.results }));
       }
     }
+  }
+
+  async function onHandoff(result: TorrentResult): Promise<void> {
+    if (result.magnet === null || watch.name === 'handingoff') return;
+    const results = watch.name === 'results' ? watch.results : [];
+    // Greptile PR #92 P1 (r2): the target is the user's LATEST selection
+    // (the App-shared ref both handoff screens write), NOT the engine state:
+    // after selecting the engine the user can pick an HTTP TorrServer and
+    // the handoff proceeds to THAT source. A null selection (nothing chosen
+    // this session) falls back to persisted state through the same
+    // fail-closed rule as the TorrServerScreen seed: an active engine wins
+    // (blocked hint), otherwise the active HTTP source.
+    let activeSourceId: string | null = null;
+    if (deps.selection.current === null) {
+      const active =
+        deps.discovery === null ? undefined : await deps.discovery.getActive();
+      activeSourceId = active === undefined ? null : active.sourceId;
+    }
+    const target = resolveHandoffTarget(
+      deps.selection.current,
+      deps.localEngine.isActive(),
+      activeSourceId,
+    );
+    if (target.kind === 'blocked') {
+      setHandoffMessage(handoffOutcomeMessage({ status: 'no_source' }));
+      return;
+    }
+    await runHandoffAttempt({ magnet: result.magnet, sourceId: target.sourceId, results });
+  }
+
+  /** Spec §5: AuthModal submit — credentials through saveCredentialsAndRetry
+   * (SecretStore, ADR-018); on `connected` close the modal and re-run the
+   * handoff EXACTLY ONCE with the same magnet (single-use guard); any other
+   * outcome returns false so the modal shows its built-in error. */
+  async function onAuthSubmit(username: string, password: string): Promise<boolean> {
+    const pending = authPending;
+    if (pending === null) return false;
+    try {
+      const [storage, secrets] = await Promise.all([deps.ensureStorage(), deps.ensureSecrets()]);
+      const { createTrustFlowPlatform } = await import('../platform/trustFlowPlatform');
+      const saved = await saveCredentialsAndRetry(
+        { storage, secrets, platform: createTrustFlowPlatform(secrets) },
+        pending.sourceId,
+        username,
+        password,
+      );
+      if (!shouldRetryAfterAuth(pending.outcome, saved.status === 'connected')) {
+        return false;
+      }
+      const guard = retryGuardRef.current;
+      if (guard === null || !guard.consume()) {
+        // Already retried once for this auth failure: exactly-once rule.
+        return false;
+      }
+      setAuthPending(null);
+      const results = watch.name === 'results' ? watch.results : [];
+      void runHandoffAttempt({ magnet: pending.magnet, sourceId: pending.sourceId, results });
+      return true;
+    } catch (error) {
+      // Tag-only log (ADR-023 hygiene): the modal stays open on failure.
+      console.warn('[omp] auth retry submit failed:', errorTag(error));
+      return false;
+    }
+  }
+
+  /** Spec §4: heart toggle — the record carries display fields next to the
+   * key so the «Моё» tab paints offline (Task 1 FavoriteRecord shape). */
+  function onToggleFavorite(detail: MediaDetail): void {
+    const record: FavoriteRecord = {
+      key: chip.key,
+      kind: detail.kind,
+      id: detail.id,
+      title: detail.title,
+      poster: detail.poster,
+      year: detail.year,
+      rating: detail.rating,
+    };
+    toggleFavorite(record);
   }
 
   function imageBlock(url: string | null, style: object): ReactElement {
@@ -347,6 +488,10 @@ export function CatalogDetailScreen(props: {
   }
 
   const detail = phase.name === 'ready' ? phase.detail : null;
+  const isFavorite = favoriteKeys.has(chip.key);
+  // Spec §2: the trailer key for the sheet + Linking fallback (narrowed once
+  // here; the CTA below stays hidden while null).
+  const trailerKey = detail !== null ? detail.trailerKey : null;
 
   return (
     <View style={styles.container}>
@@ -361,6 +506,23 @@ export function CatalogDetailScreen(props: {
         <Text style={styles.headerTitle} numberOfLines={1}>
           {chip.title}
         </Text>
+        {/* Plan 2026-12-29 (spec §4): heart toggle — accent fill when the
+            chip key is in the local favorites set; a11y role + label per the
+            builder ruling (no icon library, pure RN view). */}
+        {detail !== null ? (
+          <Pressable
+            onPress={() => onToggleFavorite(detail)}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel={isFavorite ? 'Убрать из избранного' : 'В избранное'}
+            accessibilityState={{ checked: isFavorite }}
+            style={({ pressed }) => [styles.heartPill, pressed ? { opacity: 0.85 } : null]}
+          >
+            <Text style={[styles.heartGlyph, isFavorite ? styles.heartActive : null]}>
+              ♥
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
 
       {phase.name === 'loading' ? (
@@ -449,7 +611,51 @@ export function CatalogDetailScreen(props: {
               </View>
             ) : null}
 
+            {detail.similar.length > 0 ? (
+              <View style={styles.similarWrap}>
+                {/* Plan 2026-12-29 (spec §3): «Похожее» row — tiles tap
+                    through the parent's onOpenChip (detail stack, Task 5);
+                    without a handler the tiles render inert (no dead taps). */}
+                <Text style={styles.sectionLabel}>Похожее</Text>
+                <FlatList
+                  horizontal
+                  data={detail.similar}
+                  keyExtractor={(item) => item.key}
+                  renderItem={({ item }) => {
+                    const tile = (
+                      <View style={styles.similarItem}>
+                        {imageBlock(item.poster, styles.similarPoster)}
+                        <Text style={styles.similarTitle} numberOfLines={2}>
+                          {item.title}
+                        </Text>
+                      </View>
+                    );
+                    if (onOpenChip === undefined) return tile;
+                    return (
+                      <Pressable
+                        onPress={() => onOpenChip(item)}
+                        accessibilityRole="button"
+                        accessibilityLabel={item.title}
+                      >
+                        {tile}
+                      </Pressable>
+                    );
+                  }}
+                />
+              </View>
+            ) : null}
+
             <View style={styles.watchWrap}>
+              {/* Plan 2026-12-29 (spec §2): the trailer CTA shows ONLY when a
+                  YouTube trailer exists (trailerKey !== null) and opens the
+                  embedded TrailerSheet below. */}
+              {trailerKey !== null ? (
+                <OmpButton
+                  label="Трейлер"
+                  radiusOverride={radius.pill}
+                  onPress={() => setTrailerOpen(true)}
+                />
+              ) : null}
               {/* Redesign (brief Task 4): the accent pill CTA opens the
                   WatchSheet; results no longer render inline. */}
               <OmpButton
@@ -501,6 +707,29 @@ export function CatalogDetailScreen(props: {
           // (covered by the overlay at body level); the body-level message
           // below stays for the closed-sheet case.
           message={handoffMessage === '' ? null : handoffMessage}
+        />
+      ) : null}
+      {/* Plan 2026-12-29 (spec §2): embedded trailer sheet (WebView embed);
+          the «Открыть в YouTube» fallback opens the watch URL via Linking. */}
+      {trailerOpen && trailerKey !== null ? (
+        <TrailerSheet
+          youtubeKey={trailerKey}
+          onClose={() => setTrailerOpen(false)}
+          onOpenExternal={() => {
+            Linking.openURL('https://www.youtube.com/watch?v=' + trailerKey).catch(
+              () => undefined,
+            );
+          }}
+        />
+      ) : null}
+      {/* Spec §5: AuthModal for handoff auth_failed — rendered INSIDE this
+          detail (builder ruling: excludes the App-instance navigate side
+          effect); submit re-runs the handoff exactly once. */}
+      {authPending !== null ? (
+        <AuthModal
+          serverLabel={authPending.serverLabel}
+          onSubmit={onAuthSubmit}
+          onCancel={() => setAuthPending(null)}
         />
       ) : null}
     </View>
@@ -576,4 +805,20 @@ const styles = StyleSheet.create({
   watchError: { color: colors.muted, fontSize: fontSize.lg },
   watchOk: { color: colors.ok, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
   retryWrap: { marginTop: 12 },
+  // Plan 2026-12-29 (spec §4): heart toggle — surface pill like «← Каталог»,
+  // muted glyph idle / accent fill active (tokens only, no icon library).
+  heartPill: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  heartGlyph: { color: colors.muted, fontSize: fontSize.xl },
+  heartActive: { color: colors.accent },
+  // Plan 2026-12-29 (spec §3): «Похожее» row tiles (poster + title, cap 10
+  // from mapSimilarChips).
+  similarWrap: { marginTop: 8, gap: 6 },
+  similarItem: { width: 64, marginRight: 10, gap: 4, alignItems: 'center' },
+  similarPoster: { width: 64, height: 96, borderRadius: radius.md },
+  similarTitle: { color: colors.text, fontSize: fontSize.sm, textAlign: 'center' },
 });
