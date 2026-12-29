@@ -14,9 +14,13 @@
  * onOpenExternal — the embed can fail on locked-down devices).
  *
  * WebView hardening per spec: javaScriptEnabled (the embed requires it),
- * originWhitelist pinned to https://www.youtube.com, and NO cookies/storage
- * props (defaults off). Russian labels are hardcoded (CatalogScreen pattern;
- * i18n not in scope).
+ * originWhitelist pinned to https://www.youtube.com, and the
+ * no-cookie/no-storage requirement ENFORCED explicitly (CodeRabbit PR #94
+ * F-F — omitting the props does NOT disable persistence: Android defaults
+ * third-party cookies and DOM storage ON, iOS defaults to the persistent
+ * website data store): thirdPartyCookiesEnabled=false + domStorageEnabled=
+ * false (Android) and incognito (iOS). Russian labels are hardcoded
+ * (CatalogScreen pattern; i18n not in scope).
  */
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { WebView } from 'react-native-webview';
@@ -59,12 +63,17 @@ export function TrailerSheet({ youtubeKey, onClose, onOpenExternal }: TrailerShe
               <Text style={styles.close}>×</Text>
             </Pressable>
           </View>
-          {/* Embedded player: https-only embed, JS on (embed requirement),
-              no cookies/storage props (spec constraint). */}
+          {/* Embedded player: https-only embed, JS on (embed requirement);
+              cookies/site-data persistence explicitly OFF (CodeRabbit PR #94
+              F-F): Android third-party cookies + DOM storage default ON, iOS
+              defaults to the persistent store without `incognito`. */}
           <WebView
             source={{ uri: `https://www.youtube.com/embed/${youtubeKey}?autoplay=1` }}
             originWhitelist={['https://www.youtube.com']}
             javaScriptEnabled
+            thirdPartyCookiesEnabled={false}
+            domStorageEnabled={false}
+            incognito
             style={styles.player}
           />
           <View style={styles.actions}>

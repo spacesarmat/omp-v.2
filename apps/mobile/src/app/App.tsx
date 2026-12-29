@@ -547,13 +547,23 @@ export function App() {
             onPress={() => {
               if (smokeRunning) return;
               setSmokeRunning(true);
-              // Mobile UI audit FIX-6: a rejected smoke must not leave the
-              // dev buttons permanently disabled (finally) nor become an
-              // unhandled rejection (catch); the report stays null on
-              // rejection so no stale «smoke ok» text renders.
+              // Mobile UI audit FIX-6 + CodeRabbit PR #94 F-A: clear the
+              // previous report when a run starts (a rejected run must never
+              // keep a stale «smoke ok» visible) and record a visible failure
+              // report on rejection (tag-only error, ADR-023 hygiene); the
+              // finally cleanup keeps the dev buttons from staying disabled.
+              setReport(null);
               void runLifecycleSmoke()
                 .then((report) => setReport(report))
-                .catch(() => undefined)
+                .catch((error) =>
+                  setReport({
+                    kind: 'lifecycle',
+                    ok: false,
+                    steps: [],
+                    events: [],
+                    error: errorTag(error),
+                  }),
+                )
                 .finally(() => setSmokeRunning(false));
             }}
             hitSlop={8}
@@ -566,9 +576,19 @@ export function App() {
             onPress={() => {
               if (smokeRunning) return;
               setSmokeRunning(true);
+              // CodeRabbit PR #94 F-A: same stale-report/failure rules.
+              setReport(null);
               void runRestoreSmoke()
                 .then((report) => setReport(report))
-                .catch(() => undefined)
+                .catch((error) =>
+                  setReport({
+                    kind: 'restore',
+                    ok: false,
+                    steps: [],
+                    events: [],
+                    error: errorTag(error),
+                  }),
+                )
                 .finally(() => setSmokeRunning(false));
             }}
             hitSlop={8}
@@ -579,9 +599,19 @@ export function App() {
             onPress={() => {
               if (smokeRunning) return;
               setSmokeRunning(true);
+              // CodeRabbit PR #94 F-A: same stale-report/failure rules.
+              setReport(null);
               void runSustainedSmoke()
                 .then((report) => setReport(report))
-                .catch(() => undefined)
+                .catch((error) =>
+                  setReport({
+                    kind: 'sustained',
+                    ok: false,
+                    steps: [],
+                    events: [],
+                    error: errorTag(error),
+                  }),
+                )
                 .finally(() => setSmokeRunning(false));
             }}
             hitSlop={8}

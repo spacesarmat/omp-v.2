@@ -222,6 +222,14 @@ export function CatalogDetailScreen(props: {
     // Hardware back closes ONLY this window while it is mounted; while the
     // watch sheet is open it closes the sheet FIRST (one step per press).
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      // CodeRabbit PR #94 F-C: with the AuthModal visible, Back dismisses the
+      // modal ALONE (the same cancellation as its Cancel button) — it must
+      // never close the sheet/detail behind it.
+      if (authPending !== null) {
+        authPendingRef.current = null;
+        setAuthPending(null);
+        return true;
+      }
       // Plan 2026-12-29 Task 4 (spec §2): the trailer sheet closes FIRST, the
       // same one-step-per-press rule the WatchSheet follows below.
       if (trailerOpen) {
@@ -252,7 +260,9 @@ export function CatalogDetailScreen(props: {
       return true;
     });
     return () => sub.remove();
-  }, [ref, onClose, sheetOpen, watch, trailerOpen]);
+    // CodeRabbit PR #94 F-C: authPending is a dep so the Back handler always
+    // reads the LATEST modal state (one dep per state the handler branches on).
+  }, [ref, onClose, sheetOpen, watch, trailerOpen, authPending]);
 
   const load = useCallback(async () => {
     if (ref === null) return;

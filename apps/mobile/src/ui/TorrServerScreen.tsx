@@ -691,6 +691,11 @@ export function TorrServerScreen({
       resumeTriedRef.current = true;
       pendingDownload = null;
       if (selectionRef.current !== pending.sourceId) return;
+      // CodeRabbit PR #94 F-D: capture the selection generation at resume
+      // start — the auth_failed branch opens the credentials modal ONLY while
+      // the selection is unchanged (a newer selection supersedes the retained
+      // download; a stale resume result must never retarget the modal).
+      const generation = selectionRef.generation;
       try {
         const [storage, secrets] = await Promise.all([
           ensureStorage(),
@@ -707,14 +712,19 @@ export function TorrServerScreen({
         if (outcome.status === 'added') {
           setDownloadFeedback({ id: pending.resultId, status: 'added' });
         } else if (outcome.status === 'auth_failed') {
-          // Credentials still rejected: reopen the credentials modal.
+          // Credentials still rejected: reopen the credentials modal — but
+          // only while the selection is unchanged (CodeRabbit PR #94 F-D: a
+          // selection made during the resume supersedes the retained download,
+          // so the stale modal must never open for the old sourceId).
           // FIX-13: rows read via the ref (lazy) — a list reload during the
           // resume must not cancel this run.
-          onRequireAuthRef.current(
-            pending.sourceId,
-            rowsRef.current.find((row) => row.sourceId === pending.sourceId)?.title ??
+          if (selectionRef.generation === generation) {
+            onRequireAuthRef.current(
               pending.sourceId,
-          );
+              rowsRef.current.find((row) => row.sourceId === pending.sourceId)?.title ??
+                pending.sourceId,
+            );
+          }
         } else {
           setDownloadFeedback({
             id: pending.resultId,
@@ -966,6 +976,13 @@ export function TorrServerScreen({
     void (async () => {
       try {
         await discovery.renameSource(target.sourceId, { instanceName, baseUrl });
+        // CodeRabbit PR #94 F-E: release the busy guard as soon as the store
+        // mutation SUCCEEDS (the form is already closed below) — the queued
+        // loadAll refresh must not hold the guard, or a second distinct edit
+        // during the refresh would return silently. finally stays as the
+        // failure-safe release (error path keeps the guard until the error
+        // state is set, so the open form still shows it).
+        saveEditBusyRef.current = false;
         setEditing(null);
         setEditError(false);
         setEditMissing(false);
@@ -1144,6 +1161,13 @@ export function TorrServerScreen({
     void (async () => {
       try {
         await discovery.addManual({ baseUrl });
+        // CodeRabbit PR #94 F-E: release the busy guard as soon as the store
+        // mutation SUCCEEDS (the URL field is cleared below) — the queued
+        // loadAll refresh must not hold the guard, or adding another distinct
+        // URL during the refresh would return silently. finally stays as the
+        // failure-safe release (error path keeps the guard until the error
+        // state is set, so the form still shows it).
+        addBusyRef.current = false;
         setManualUrl('');
         setManualError(false);
         await loadAll();
