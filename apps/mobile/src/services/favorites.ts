@@ -104,6 +104,19 @@ function parseStored(raw: string | null): FavoriteRecord[] {
   return records;
 }
 
+// Greptile PR #94 (P1): every state change (toggle, recovered hydrate) must
+// reach subscribers, so screens never keep a stale snapshot after recovery.
+// One broken listener must not block the others.
+function notifyListeners(): void {
+  for (const listener of listeners) {
+    try {
+      listener();
+    } catch (error) {
+      warnFailure('listener failed', error);
+    }
+  }
+}
+
 function persist(): void {
   if (storage === null) return;
   try {
@@ -146,6 +159,9 @@ function applyHydrated(raw: string | null): void {
   pendingAdds.length = 0;
   pendingRemovals.clear();
   persist();
+  // Greptile PR #94 (P1): the restored list must reach subscribers, otherwise
+  // screens keep the stale empty snapshot («Пока пусто») after recovery.
+  notifyListeners();
 }
 
 function hydrateIfTrusted(): void {
@@ -222,14 +238,7 @@ export function toggleFavorite(record: FavoriteRecord): void {
   // Defer persistence while unhydrated (PR #94): never write an empty/untrusted
   // seed over the saved list; a trusted lazy read hydrates first when possible.
   if (hydrated) persist();
-  for (const listener of listeners) {
-    // One broken listener must not block the others.
-    try {
-      listener();
-    } catch (error) {
-      warnFailure('listener failed', error);
-    }
-  }
+  notifyListeners();
 }
 
 export function subscribeFavorites(callback: () => void): () => void {

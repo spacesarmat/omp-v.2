@@ -276,6 +276,51 @@ describe('favorites store', () => {
     expect(after.map((fav) => fav.key)).toEqual(['tv:100', 'movie:550', 'tv:7']);
   });
 
+  it('failed preload: retryRead recovery notifies subscribers with the restored list (Greptile P1)', async () => {
+    const mod = await freshFavorites();
+    const saved = JSON.stringify([
+      record({ key: 'tv:100', kind: 'tv', id: 100, title: 'Saved' }),
+    ]);
+    const map = new Map<string, string>([[mod.STORAGE_KEY, saved]]);
+    let failed = true;
+    const storage: AppStorage = {
+      getItem: (key: string) =>
+        failed && key === mod.STORAGE_KEY ? null : map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+      preFailures: (key: string) => key === mod.STORAGE_KEY && failed,
+      retryRead: async (key: string) => {
+        if (key !== mod.STORAGE_KEY) return null;
+        // Storage recovered: trusted read, mark cleared by the adapter.
+        failed = false;
+        return map.get(key) ?? null;
+      },
+    };
+    await mod.initFavorites(storage);
+
+    // Subscribe BEFORE the retry resolves: the recovered read must push the
+    // restored list to subscribers, not leave them on the stale empty
+    // snapshot («Пока пусто», unfilled hearts).
+    let calls = 0;
+    let snapshot: FavoriteRecord[] = [];
+    const unsubscribe = mod.subscribeFavorites(() => {
+      calls += 1;
+      snapshot = mod.getFavorites();
+    });
+
+    // Trigger the lazy re-read via getFavorites (no toggle, so the only
+    // possible notification is the recovery hydrate).
+    expect(mod.getFavorites()).toEqual([]);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    expect(calls).toBe(1);
+    expect(snapshot.map((fav) => fav.key)).toEqual(['tv:100']);
+    unsubscribe();
+  });
+
   it('failed preload: retryRead keeps failing, persistence stays deferred', async () => {
     const mod = await freshFavorites();
     const saved = JSON.stringify([
