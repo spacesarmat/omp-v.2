@@ -39,7 +39,7 @@ import type { StorageLike } from '../services/backendAuth';
 import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../services/backendAuth';
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
-import { initFavorites } from '../services/favorites';
+import { initFavorites, STORAGE_KEY as FAVORITES_STORAGE_KEY } from '../services/favorites';
 import { writeHandoffSelection, type HandoffSelectionRef } from '../services/handoffSelection';
 import {
   NETWORK_BINDINGS_KEY,
@@ -157,6 +157,9 @@ export function App() {
       // synchronous adapter reads it as "nothing stored" on first access and
       // the auth flow loses a previously saved URL.
       BACKEND_BASE_URL_KEY,
+      // Device smoke: preload favorites so initFavorites finds the persisted
+      // list on restart (getItem is memory-only; writes DO reach AsyncStorage).
+      FAVORITES_STORAGE_KEY,
     ])
       .then((storage) => {
         storageRef.current = storage;
