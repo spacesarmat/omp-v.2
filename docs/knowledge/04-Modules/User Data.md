@@ -137,6 +137,38 @@ decimal-строк epoch'ов outbox без BigInt; из `index.ts` не реэ�
   `work` недопустим - используйте helpers, принимающие `tx`
   (`storage/txHelpers.ts`).
 
+## SQLite Backend (WP3)
+
+- `storage/sqliteBackend.ts` (`SqliteStorageBackend`) реализует
+  `StorageBackend` через инжектируемый `SqliteDriver` (`open`,
+  `deleteDatabase`, `execute`, `query`, `close`); нативный пакет SQLite в
+  `@omp/userdata` не импортируется. Одно соединение на БД аккаунта,
+  транзакции сериализуются очередью; запись идёт через `BEGIN IMMEDIATE`,
+  чтение - через `BEGIN`, коммит после успешного `work`, откат при любой
+  ошибке. Открытие выполняет `PRAGMA busy_timeout = 5000`.
+- `storage/sqliteSchema.ts`: одна таблица на store (`progress`, `history`,
+  `watchlist`, `favorites`, `ratings`, `lists`, `listItems`, `prefs`,
+  `profiles`, `torrents`, `torrentMediaLinks`, `torrserverSources`,
+  `torrentSources`, `meta`, `outbox`, `mediaMeta`). Ключи, поля индексов и
+  поля ADR-039 (`watchlist.status`/`updated_at`, `history.deleted`/
+  `device_name`, `progress.deleted`) - типизированные колонки snake_case;
+  полная запись хранится в `data` JSON и возвращается без изменений.
+  Булевы колонки - 0/1, временные метки - INTEGER.
+- `storage/sqliteMigrations.ts`: версия схемы - `PRAGMA user_version`;
+  шаги соответствуют версиям `VERSION_STORES` (1 - базовые stores, 2 -
+  stores v2, 3 - `mediaMeta`), DDL только additive (`IF NOT EXISTS`).
+  Открытие с более старой версией - `SCHEMA_DOWNGRADE`, неизвестная
+  версия - `SCHEMA_VERSION_UNKNOWN`, миграция выполняется в транзакции.
+- `storage/contract.test.ts` прогоняет общий контрактный набор на
+  `SqliteStorageBackend` с fake-драйвером
+  (`storage/fakeSqliteDriver.testutil.ts`); `storage/sqliteBackend.test.ts`
+  проверяет схему, `PRAGMA user_version`, апгрейд v2 -> v3, ошибки и откат.
+- `accountId` проверяется до формирования имени SQLite-базы: допустимы
+  только `[A-Za-z0-9_-]+`, иначе `INVALID_INPUT`; это не даёт WP4-драйверу
+  выйти за пределы каталога баз.
+- Реальный драйвер `@op-engineering/op-sqlite@19.1.1` и integration на
+  устройстве - WP4; секреты в БД не хранятся, логи не содержат payload.
+
 ## Dependencies
 
 - Ноль runtime-зависимостей (policy пакета); dev: `fake-indexeddb` (тесты).
@@ -182,6 +214,11 @@ IndexedDB на устройстве (storage). Сети нет (транспор
 
 - Версионирование `onupgradeneeded`, шаги additive (ADR-016 п.5); downgrade
   отклоняется (`SCHEMA_DOWNGRADE`); неизвестная версия - `SCHEMA_VERSION_UNKNOWN`.
+- Схема v3: добавлен device-local store `mediaMeta` (ключ
+  `[mediaType, tmdbId]`, поля показа `title`, `poster`, `year`, `rating`
+  по ADR-030/mobile-ТЗ); не синхронизируется и не входит в export/import
+  (`DEVICE_LOCAL_STORES`, `EXPORT_STORES`). Существующие ключи и индексы
+  stores не менялись (ADR-039); миграция v2 -> v3 только создаёт `mediaMeta`.
 - Per-account изоляция: `omp-userdata-<accountId>`; logout удаляет БД при
   пустом outbox (ADR-016 п.6, срез 2).
 - Контракт ADR-039 (approved 2026-12-30; backend реализован): типы

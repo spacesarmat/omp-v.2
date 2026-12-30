@@ -4,10 +4,10 @@ import { openUserDataDatabase } from './database.js';
 import { UserDataError } from './errors.js';
 import { DB_SCHEMA_VERSION, USER_DATA_STORES } from './schema.js';
 
-// The v2 store contract (spec «User Data and Sync», local store):
-// synced entities + profiles/meta/outbox + device-local stores that are
-// never synchronized (torrserverSources, torrentSources).
-const V2_STORE_NAMES = [
+// The v3 store contract (spec «User Data and Sync», local store): synced
+// entities + profiles/meta/outbox + device-local stores that are never
+// synchronized (torrserverSources, torrentSources, mediaMeta).
+const V3_STORE_NAMES = [
   'progress',
   'history',
   'watchlist',
@@ -23,6 +23,7 @@ const V2_STORE_NAMES = [
   'outbox',
   'torrserverSources',
   'torrentSources',
+  'mediaMeta',
 ];
 
 const EXPECTED_INDEXES: Record<string, string[]> = {
@@ -41,6 +42,7 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
   outbox: ['createdAt', 'entity'],
   torrserverSources: [],
   torrentSources: ['sourceId'],
+  mediaMeta: [],
 };
 
 function dbDone(tx: IDBTransaction): Promise<void> {
@@ -65,12 +67,12 @@ const PROGRESS_RECORD = {
 };
 
 describe('userdata schema and migrations', () => {
-  it('opens a fresh database with every v2 store and index', async () => {
+  it('opens a fresh database with every v3 store and index', async () => {
     const factory = new IDBFactory();
     const { db } = await openUserDataDatabase({ factory, accountId: 'acc1' });
     try {
       expect(db.version).toBe(DB_SCHEMA_VERSION);
-      expect([...db.objectStoreNames].sort()).toEqual([...V2_STORE_NAMES].sort());
+      expect([...db.objectStoreNames].sort()).toEqual([...V3_STORE_NAMES].sort());
       for (const [store, indexes] of Object.entries(EXPECTED_INDEXES)) {
         const tx = db.transaction(store, 'readonly');
         const os = tx.objectStore(store);
@@ -81,7 +83,7 @@ describe('userdata schema and migrations', () => {
       }
       // Schema spec and the database agree.
       expect(USER_DATA_STORES.map((s) => s.name).sort()).toEqual(
-        [...V2_STORE_NAMES].sort(),
+        [...V3_STORE_NAMES].sort(),
       );
     } finally {
       db.close();
@@ -117,7 +119,7 @@ describe('userdata schema and migrations', () => {
     }
   });
 
-  it('upgrades v1 -> v2 without losing data and adds the new stores', async () => {
+  it('upgrades v1 -> current without losing data and adds the new stores', async () => {
     const factory = new IDBFactory();
     const v1 = await openUserDataDatabase({
       factory,
@@ -151,12 +153,74 @@ describe('userdata schema and migrations', () => {
         req.onerror = () => reject(req.error);
       });
       expect(value).toEqual(PROGRESS_RECORD);
-      // ...and every v2 store now exists.
+      // ...and every current store now exists.
       expect([...v2.db.objectStoreNames].sort()).toEqual(
-        [...V2_STORE_NAMES].sort(),
+        [...V3_STORE_NAMES].sort(),
       );
     } finally {
       v2.close();
+    }
+  });
+
+  it('upgrades v2 -> v3 without losing data and adds mediaMeta', async () => {
+    const factory = new IDBFactory();
+    const v2 = await openUserDataDatabase({
+      factory,
+      accountId: 'acc1',
+      version: 2,
+    });
+    expect(v2.db.version).toBe(2);
+    expect([...v2.db.objectStoreNames]).not.toContain('mediaMeta');
+    const putTx = v2.db.transaction('progress', 'readwrite');
+    putTx.objectStore('progress').put(PROGRESS_RECORD);
+    await dbDone(putTx);
+    v2.close();
+
+    const v3 = await openUserDataDatabase({ factory, accountId: 'acc1' });
+    try {
+      expect(v3.db.version).toBe(3);
+      const tx = v3.db.transaction('progress', 'readonly');
+      const value = await new Promise((resolve, reject) => {
+        const req = tx.objectStore('progress').get([
+          'p1',
+          'movie',
+          550,
+          0,
+          0,
+        ]);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      expect(value).toEqual(PROGRESS_RECORD);
+      expect([...v3.db.objectStoreNames].sort()).toEqual(
+        [...V3_STORE_NAMES].sort(),
+      );
+      const metaTx = v3.db.transaction('mediaMeta', 'readwrite');
+      metaTx.objectStore('mediaMeta').put({
+        mediaType: 'movie',
+        tmdbId: 550,
+        title: 'Film',
+        poster: '/poster.jpg',
+        year: 1999,
+        rating: 8.7,
+      });
+      await dbDone(metaTx);
+      const readTx = v3.db.transaction('mediaMeta', 'readonly');
+      const meta = await new Promise((resolve, reject) => {
+        const req = readTx.objectStore('mediaMeta').get(['movie', 550]);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      expect(meta).toEqual({
+        mediaType: 'movie',
+        tmdbId: 550,
+        title: 'Film',
+        poster: '/poster.jpg',
+        year: 1999,
+        rating: 8.7,
+      });
+    } finally {
+      v3.close();
     }
   });
 

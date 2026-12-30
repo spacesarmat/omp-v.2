@@ -7,8 +7,9 @@
  *   lists, listItems, prefs, torrents, torrentMediaLinks, profiles);
  * - device-local infrastructure (meta incl. activeProfileId, outbox, cursor);
  * - device-local and NEVER synchronized: torrserverSources (TorrServer URLs
- *   and credential refs), torrentSources (per-device availability), image
- *   caches. Export/import and sync must respect this split (task 2.4).
+ *   and credential refs), torrentSources (per-device availability), mediaMeta
+ *   (display cache: title, poster, year, rating), image caches. Export/import
+ *   and sync must respect this split (task 2.4).
  *
  * Key layouts follow the spec exactly (composite IDB keyPaths):
  * - progress:      (profileId, mediaType, tmdbId, season, episode)
@@ -21,6 +22,7 @@
  * - profiles:      profileId (FAMILY_PROFILE_ID is virtual, never stored)
  * - meta:          key; outbox: opId
  * - torrserverSources: sourceId; torrentSources: (sourceId, infohash, fileIndex)
+ * - mediaMeta:     (mediaType, tmdbId)
  */
 
 export interface StoreIndexSpec {
@@ -37,7 +39,7 @@ export interface StoreSpec {
 }
 
 /** Schema version this code targets. */
-export const DB_SCHEMA_VERSION = 2;
+export const DB_SCHEMA_VERSION = 3;
 
 const V1_STORES: readonly StoreSpec[] = Object.freeze([
   {
@@ -141,11 +143,23 @@ const V2_STORES: readonly StoreSpec[] = Object.freeze([
   },
 ]);
 
+const V3_STORES: readonly StoreSpec[] = Object.freeze([
+  ...V2_STORES,
+  {
+    // ADR-030 Final Amendment 2 / mobile spec: device-local display cache
+    // (title, poster, year, rating); never synced or exported.
+    name: 'mediaMeta',
+    keyPath: ['mediaType', 'tmdbId'],
+    indexes: [],
+  },
+]);
+
 /** Store layout per schema version (drives the migration chain). */
 export const VERSION_STORES: Readonly<Record<number, readonly StoreSpec[]>> =
   Object.freeze({
     1: V1_STORES,
     2: V2_STORES,
+    3: V3_STORES,
   });
 
 /** Every store of the current schema (task 2.1 assertion target). */
@@ -158,4 +172,5 @@ export const DEVICE_LOCAL_STORES: readonly string[] = Object.freeze([
   'torrentSources',
   'meta',
   'outbox',
+  'mediaMeta',
 ]);
