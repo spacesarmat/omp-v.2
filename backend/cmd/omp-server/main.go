@@ -154,7 +154,9 @@ func run() error {
 	// Janitor (closes follow-up F7): sweep expired login codes and sessions
 	// every 5 minutes. Failures are logged, never fatal.
 	go janitorLoop(ctx, authStore, pool, 5*time.Minute)
-
+	// ADR-039 retention purge: physically remove expired tombstones through
+	// deletion_audit and raise retained_seq. Failures are logged, never fatal.
+	go retentionLoop(ctx, svc, time.Hour)
 	srvErr := make(chan error, 1)
 	// Plaintext HTTP by design: this MVP binary has no TLS listener; production
 	// deployments must terminate TLS at a reverse proxy (see cmd/README.md).
