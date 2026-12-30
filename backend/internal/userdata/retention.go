@@ -68,16 +68,24 @@ func (s *Service) PurgeRetention(ctx context.Context, now time.Time) (RetentionP
 	return total, nil
 }
 
-// retentionAccounts selects accounts with at least one audit row old enough
-// to be a purge candidate. Watchlist uses the shorter cascade cutoff: the SQL
-// delete below still requires 90 days for ordinary watchlist tombstones, so
-// the wider account list never causes an early delete.
+// retentionAccounts selects accounts with at least one current tombstone
+// matching an expired audit row. Joining by the current seq keeps accounts
+// with only historical audit entries out of every hourly run.
 func (s *Service) retentionAccounts(ctx context.Context, cutoff90, cutoff30 time.Time) ([]uuid.UUID, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT DISTINCT account_id FROM deletion_audit
-		 WHERE (entity IN ('history', 'progress') AND at <= $1)
-		    OR (entity = 'watchlist' AND at <= $2)
-		 ORDER BY account_id`,
+		`SELECT DISTINCT a.account_id FROM deletion_audit a
+		 WHERE (a.entity = 'history' AND a.at <= $1
+		        AND EXISTS (SELECT 1 FROM user_history h
+		                    WHERE h.account_id = a.account_id AND h.seq = a.seq AND h.deleted))
+		    OR (a.entity = 'progress' AND a.at <= $1
+		        AND EXISTS (SELECT 1 FROM user_progress p
+		                    WHERE p.account_id = a.account_id AND p.seq = a.seq AND p.deleted))
+		    OR (a.entity = 'watchlist'
+		        AND EXISTS (SELECT 1 FROM user_watchlist w
+		                    WHERE w.account_id = a.account_id AND w.seq = a.seq AND w.deleted
+		                      AND ((w.cascade_deleted_by IS NOT NULL AND a.at <= $2)
+		                           OR (w.cascade_deleted_by IS NULL AND a.at <= $1))))
+		 ORDER BY a.account_id`,
 		cutoff90, cutoff30)
 	if err != nil {
 		return nil, err

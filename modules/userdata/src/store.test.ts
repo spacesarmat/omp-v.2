@@ -1200,6 +1200,24 @@ describe('UserDataStore (ADR-039 delete-ops)', () => {
     });
   });
 
+  it('putWatchlist binds baseSeq on a live row with stored seq', async () => {
+    await putRaw(store.database, 'watchlist', {
+      profileId: 'p1', mediaType: 'movie', tmdbId: 16, addedAt: 1000,
+      status: 'watching', updatedAt: 2000, seq: 55,
+    });
+    await store.putWatchlist(
+      { profileId: 'p1', mediaType: 'movie', tmdbId: 16, status: 'watched' },
+      { opId: 'wl-live-seq' },
+    );
+    const op = (await readAll<OutboxOp>(store.database, 'outbox'))
+      .find((o) => o.opId === 'wl-live-seq');
+    expect(op?.baseSeq).toBe(55);
+    expect(op?.fields).toMatchObject({
+      profileId: 'p1', mediaType: 'movie', tmdbId: 16,
+      addedAt: 1000, status: 'watched', updatedAt: 2000,
+    });
+  });
+
   it('putWatchlist normalizes a legacy live row on partial update', async () => {
     await putRaw(store.database, 'watchlist', {
       profileId: 'p1', mediaType: 'movie', tmdbId: 13, addedAt: 1500,

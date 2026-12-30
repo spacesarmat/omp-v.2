@@ -11,6 +11,8 @@ ALTER TABLE user_watchlist ALTER COLUMN updated_at SET DEFAULT now();
 
 ALTER TABLE user_history ADD COLUMN deleted boolean NOT NULL DEFAULT false;
 ALTER TABLE user_history ADD COLUMN device_name text;
+ALTER TABLE user_history ADD CONSTRAINT user_history_device_name_check
+    CHECK (device_name IS NULL OR char_length(device_name) BETWEEN 1 AND 100);
 
 ALTER TABLE user_progress ADD COLUMN deleted boolean NOT NULL DEFAULT false;
 

@@ -1793,7 +1793,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 			return rejected(op.OpID, CodeEntityUnknown), false, nil
 		}
 		if op.BaseSeq != nil && *op.BaseSeq != st.seq {
-			return stampWinnerSeq(conflictResult(op.OpID, spec, st.keys, st.payload), spec, st.seq), false, nil
+			return stampWinnerSeq(conflictResult(op.OpID, spec, st.keys, st.payload, st.deleted), spec, st.seq), false, nil
 		}
 		seq, err := nextSeqInTx(ctx, tx, accountID)
 		if err != nil {
@@ -1856,7 +1856,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 		switch op.Intent {
 		case "add":
 			if st.hasRow && !st.deleted {
-				return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
+				return conflictResult(op.OpID, spec, st.keys, st.payload, st.deleted), false, nil
 			}
 		case "update":
 			if !st.hasRow {
@@ -1893,14 +1893,14 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 
 	// Append-only (history): an existing event row is never overwritten.
 	if st.hasRow && spec.appendOK {
-		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
+		return conflictResult(op.OpID, spec, st.keys, st.payload, st.deleted), false, nil
 	}
 
 	// Rule 3: stale baseSeq -> conflict with the server winner (LWW). Torrent
 	// conflict responses also carry the winner's seq (ADR-019 amendment) so a
 	// revision-bound ack op can rebind immediately after a stale conflict.
 	if op.BaseSeq != nil && st.hasRow && *op.BaseSeq != st.seq {
-		return stampWinnerSeq(conflictResult(op.OpID, spec, st.keys, st.payload), spec, st.seq), false, nil
+		return stampWinnerSeq(conflictResult(op.OpID, spec, st.keys, st.payload, st.deleted), spec, st.seq), false, nil
 	}
 
 	// Plan task 4.5: profile commit validation - field formats (task 1) plus
@@ -2017,7 +2017,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 		if err != nil {
 			return PushResultItem{}, false, err
 		}
-		res := stampWinnerSeq(conflictResult(op.OpID, spec, winner.keys, winner.payload), spec, winner.seq)
+		res := stampWinnerSeq(conflictResult(op.OpID, spec, winner.keys, winner.payload, winner.deleted), spec, winner.seq)
 		res.Code = CodeTorrentMetadataMismatch
 		res.dataChanged = dataChanged
 		return res, false, nil
@@ -2148,7 +2148,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 				return PushResultItem{}, false, fmt.Errorf(
 					"userdata: history insert %s lost to a conflicting row that is gone", op.OpID)
 			}
-			return conflictResult(op.OpID, spec, winner.keys, winner.payload), false, nil
+			return conflictResult(op.OpID, spec, winner.keys, winner.payload, winner.deleted), false, nil
 		}
 	} else {
 		upsert := fmt.Sprintf(
@@ -2778,11 +2778,15 @@ func rejected(opID, code string) PushResultItem {
 	return PushResultItem{OpID: opID, Status: "rejected", Code: code}
 }
 
-func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushResultItem {
+func conflictResult(opID string, spec entitySpec, keyVals, payload []any, deleted bool) PushResultItem {
+	cols := payload
+	if spec.hasDelete {
+		cols = append(append([]any(nil), payload...), deleted)
+	}
 	return PushResultItem{
 		OpID:   opID,
 		Status: "conflict",
-		Server: reconstructFields(spec, keyVals, payload),
+		Server: reconstructFields(spec, keyVals, cols),
 	}
 }
 

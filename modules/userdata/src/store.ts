@@ -2112,7 +2112,7 @@ export class UserDataStore {
         entityKey: JSON.stringify([row.profileId, row.mediaType, row.tmdbId]),
         fields: { ...row },
         ...(revived ? { revive: true, intent: 'add' } : {}),
-        ...(revived && typeof existing?.seq === 'number' ? { baseSeq: existing.seq } : {}),
+        ...(typeof existing?.seq === 'number' ? { baseSeq: existing.seq } : {}),
         createdAt: now,
       };
       putOpWithQueueOrder(tx, op);

@@ -63,6 +63,16 @@ func TestMigration0011FieldsAndDefaults(t *testing.T) {
 	if deleted {
 		t.Fatal("progress default deleted = true, want false")
 	}
+
+	// ADR-039 migration plan: device_name is NULL or 1-100 characters.
+	for i, name := range []string{"", strings.Repeat("x", 101)} {
+		if _, err := testPool.Exec(ctx, `INSERT INTO user_history
+			(account_id, id, profile_id, media_type, tmdb_id, position_ms, duration_ms, started_at, seq, device_name)
+			VALUES ($1, $2, $3, 'movie', 2, 0, 100, now(), $4, $5)`,
+			account, newUUID(), profile, 2+i, name); err == nil {
+			t.Fatalf("device_name %q accepted, want check violation", name)
+		}
+	}
 }
 
 func TestWatchlistStatusUpdatedAtADR039(t *testing.T) {
@@ -874,6 +884,8 @@ func TestProgressDeleteAndLWWRevivalADR039(t *testing.T) {
 	}
 	if r := pushOne(t, svc, account, reviveStale); r.Status != "conflict" {
 		t.Fatalf("progress revival stale baseSeq = %+v, want conflict", r)
+	} else if r.Server["deleted"] != true {
+		t.Fatalf("progress revival conflict server deleted = %v, want true", r.Server["deleted"])
 	}
 	reviveOK := reviveStale
 	reviveOK.OpID = uuid.NewString()
