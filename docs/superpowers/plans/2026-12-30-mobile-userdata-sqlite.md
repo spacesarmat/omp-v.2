@@ -6,8 +6,8 @@
 >
 > **Статус на 2026-12-30:** WP1 (клиентский контракт ADR-039 в `@omp/userdata`)
 > выполнен и смержен в PR #101 (merge `099a262`). Остаток WP1: `schema.ts` v3
-> и `mediaMeta`. WP0 (решения владельца) открыт. WP2 не начат. Остальные WP
-> не начаты.
+> и `mediaMeta`. WP0 (решения владельца) открыт. WP2 выполнен и смержен в
+> PR #104 (merge `4ea03d7`). Остальные WP не начаты.
 
 **Goal:** Подключить mobile userdata на SQLite за существующей интерфейсной
 моделью `UserDataStore` (ADR-016/ADR-023), добавить локальный контейнер
@@ -162,11 +162,10 @@ store и sync-логике; TV/desktop и mobile используют один �
 
 ## WP2 - Backend-порт `UserDataStore` и IDB-реализация
 
-**Статус: не начат.** Осталось: описать порт транзакций, перенести IDB-логику
-в `IdbBackend`, убрать прямые `IDBTransaction`/`store.database.db` из доменных
-модулей, сохранить атомарность записей и sync-состояния, расширить
-`export.ts`/`import.ts` на backend-порт и `mediaMeta`, прогнать существующие
-тесты и общий контрактный набор для `IdbBackend`.
+**Статус: выполнен и смержен в PR #104 (merge `4ea03d7`).** Порт транзакций
+описан, IDB-логика перенесена в `IdbBackend`, доменные модули работают через
+backend-порт, атомарность и общий контрактный набор для `IdbBackend`
+сохранены. `mediaMeta` и `schema.ts` v3 остаются в WP1.
 
 **Файлы:**
 - новые `modules/userdata/src/storage/types.ts`, `storage/idbBackend.ts`,
@@ -176,20 +175,20 @@ store и sync-логике; TV/desktop и mobile используют один �
   `sync/conflicts.ts`, `sync/pull.ts`, `sync/pushQueue.ts`.
 
 **Задачи:**
-- [ ] Описать порт транзакций: области `readonly|readwrite`, набор stores,
+- [x] Описать порт транзакций: области `readonly|readwrite`, набор stores,
       `get`/`getAll`/`put`/`delete`/`clear`, курсоры по индексам, `meta`,
       commit/abort, ошибки `UserDataError`.
-- [ ] Перенести текущую IDB-логику в `IdbBackend`; `UserDataStore` становится
+- [x] Перенести текущую IDB-логику в `IdbBackend`; `UserDataStore` становится
       фасадом доменных методов поверх backend-порта. Публичные сигнатуры
       `UserDataStore` и sync-модулей сохранить.
-- [ ] Убрать прямые `IDBTransaction`/`store.database.db` из доменных модулей;
+- [x] Убрать прямые `IDBTransaction`/`store.database.db` из доменных модулей;
       оставить их только в `IdbBackend` и тестовых helper'ах.
-- [ ] Сохранить атомарность: запись данных и outbox-op в одной транзакции;
+- [x] Сохранить атомарность: запись данных и outbox-op в одной транзакции;
       `ackOps`, cursor/generation, profile recovery, wipe и snapshot применяются
       атомарно.
-- [ ] Расширить `export.ts`/`import.ts` на backend-порт и device-local список;
+- [x] Расширить `export.ts`/`import.ts` на backend-порт и device-local список;
       `mediaMeta` не синхронизируется и не экспортируется в account sync.
-- [ ] Прогнать все существующие тесты `@omp/userdata` без ослабления
+- [x] Прогнать все существующие тесты `@omp/userdata` без ослабления
       поведения; добавить общий контрактный набор, который запускается и на
       `IdbBackend` (`fake-indexeddb`), и позже на `SqliteBackend`.
 
