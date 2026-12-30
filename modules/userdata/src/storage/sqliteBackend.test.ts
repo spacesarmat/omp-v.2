@@ -541,6 +541,31 @@ describe('SqliteStorageBackend specifics', () => {
     expect(deleted).toBe(true);
   });
 
+  it('does not fail a later delete when closing a handle throws', async () => {
+    const base = new FakeSqliteDriver();
+    const driver: SqliteDriver = {
+      async open(name: string): Promise<SqliteConnection> {
+        const raw = await base.open(name);
+        return {
+          execute: (sql, params) => raw.execute(sql, params),
+          query: <T extends Record<string, unknown>>(
+            sql: string,
+            params?: readonly SqliteValue[],
+          ) => raw.query<T>(sql, params),
+          close: () => {
+            raw.close();
+            throw new Error('close failed');
+          },
+        };
+      },
+      deleteDatabase: (name) => base.deleteDatabase(name),
+    };
+    const backend = new SqliteStorageBackend({ driver });
+    const db = await backend.open('close-failure');
+    db.close();
+    await expect(backend.deleteDatabase('close-failure')).resolves.toBeUndefined();
+  });
+
   it('scopes transactions to declared stores and invalidates the port after settlement', async () => {
     const backend = new SqliteStorageBackend({ driver: new FakeSqliteDriver() });
     const db = await backend.open('transaction-port');

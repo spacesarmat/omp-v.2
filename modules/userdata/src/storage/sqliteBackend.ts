@@ -251,11 +251,6 @@ async function runSqliteMigrations(
     const rollbackError = await rollbackTransaction(connection);
     if (rollbackError !== undefined) {
       mapped = recordCleanupFailure(mapped, rollbackError);
-      try {
-        connection.close();
-      } catch {
-        // the connection is already unusable after the failed rollback
-      }
     }
     throw mapped;
   }
@@ -293,13 +288,13 @@ class SqliteStorageDatabase implements StorageDatabase {
     if (this.closing || this.disposed) return;
     this.closing = true;
     const drain = this.queue.drain().then(() => {
-      const closeError = this.disposeConnection();
-      if (closeError !== undefined) throw closeError;
+      this.disposeConnection();
     });
     this.onClosing(drain);
   }
 
-  private disposeConnection(): unknown | undefined {
+  /** Closes once and returns the close failure, if any, without throwing. */
+  private disposeConnection(): unknown {
     if (this.disposed) return undefined;
     this.disposed = true;
     try {
