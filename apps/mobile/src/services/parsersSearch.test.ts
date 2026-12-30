@@ -157,6 +157,12 @@ describe('WatchSheet title filters (design pass 2026-12-29)', () => {
       packs[2]?.title,
     ]);
     expect(filterResultsBySeason(packs, 4)).toEqual([]);
+    // A quality tag after a dash is not a season range (Greptile PR #95).
+    const quality = [resultFixture({ title: 'Show S01 - 1080p WEB-DL' })];
+    expect(filterResultsBySeason(quality, 2)).toEqual([]);
+    expect(filterResultsBySeason(quality, 1).map((r) => r.title)).toEqual([
+      quality[0]?.title,
+    ]);
   });
 
   it('filters by quality (4K matches 2160p/4K/UHD), keeping order', () => {

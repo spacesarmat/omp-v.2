@@ -47,6 +47,10 @@ const listeners = new Set<() => void>();
 const pendingAdds: HistoryRecord[] = [];
 const pendingRemovals = new Set<string>();
 let pendingClear = false;
+// At most one lazy retryRead at a time: a stale failed retry resolving after a
+// newer successful read must not hydrate an empty list over saved history
+// (CodeRabbit PR #95).
+let retryInFlight = false;
 
 function warnFailure(context: string, error?: unknown): void {
   console.warn('[omp] history ' + context + ':', errorTag(error));
@@ -165,13 +169,22 @@ function applyHydrated(raw: string | null): void {
 function hydrateIfTrusted(): void {
   if (loaded || storage === null) return;
   if (preloadFailed(storage)) {
-    const retryRead = (storage as AppStorage).retryRead;
-    if (!retryRead) return;
-    void retryRead(STORAGE_KEY).then((raw) => {
-      if (loaded || storage === null) return;
-      if (preloadFailed(storage)) return;
-      applyHydrated(raw);
-    });
+    const source = storage;
+    const retryRead = (source as AppStorage).retryRead;
+    if (!retryRead || retryInFlight) return;
+    retryInFlight = true;
+    void retryRead(STORAGE_KEY)
+      .then((raw) => {
+        // Still failed or no longer the active store: ignore this result.
+        if (loaded || storage !== source || preloadFailed(source)) return;
+        applyHydrated(raw);
+      })
+      .catch((error) => {
+        warnFailure('retry load failed', error);
+      })
+      .finally(() => {
+        retryInFlight = false;
+      });
     return;
   }
   try {
@@ -183,6 +196,7 @@ function hydrateIfTrusted(): void {
 
 export async function initHistory(source: StorageLike): Promise<void> {
   storage = source;
+  retryInFlight = false;
   let raw: string | null = null;
   try {
     raw = source.getItem(STORAGE_KEY);

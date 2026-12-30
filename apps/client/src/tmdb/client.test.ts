@@ -335,6 +335,44 @@ describe('createTmdbClient cache', () => {
     });
   });
 
+  it('falls back to an expired cached genre list when offline', () => {
+    const at = 1000;
+    const data: Record<string, string> = {};
+    const storage = {
+      getItem(key: string) {
+        const value = data[key];
+        return value === undefined ? null : value;
+      },
+      setItem(key: string, value: string) {
+        data[key] = value;
+      },
+    };
+    data['omp.tmdb.cache.v1'] = JSON.stringify({
+      '/genre/movie/list?language=ru-RU': {
+        t: at,
+        d: { genres: [{ id: 18, name: 'Драма' }] },
+      },
+    });
+    let calls = 0;
+    const transport: TmdbTransport = {
+      get() {
+        calls += 1;
+        return Promise.reject(new Error('tmdb:network'));
+      },
+    };
+    const client = createTmdbClient({
+      getApiKey: () => 'k',
+      language: () => 'ru',
+      transport,
+      storage,
+      now: () => 5000,
+      ttlMs: 500,
+    });
+    return client.get('/genre/movie/list').then(() => {
+      expect(calls).toBe(1);
+    });
+  });
+
   it('serves a stale cached entry when the transport fails with tmdb:network', () => {
     let at = 1000;
     let offline = false;

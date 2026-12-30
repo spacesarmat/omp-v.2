@@ -33,6 +33,8 @@ import { CatalogOverlayStack } from './CatalogOverlayStack';
 import {
   EMPTY_BACK_STACK,
   nextBackStack,
+  removeBackStackEntry,
+  type BackStackEntry,
   type BackStackState,
 } from './catalog-stack';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
@@ -175,8 +177,10 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
   const mineOpen = mineStack.entries.length > 0;
   const anyOverlayOpen = overlayOpen || mineOpen;
 
-  function popMine() {
-    setMineStack((prev) => nextBackStack(prev, 'pop'));
+  /** Close ONE entry of the «Моё» overlay stack (the layer that finished its
+   * exit animation); a newer entry on top is never popped by an older exit. */
+  function closeMineEntry(entry: BackStackEntry) {
+    setMineStack((prev) => removeBackStackEntry(prev, entry));
   }
 
   async function openMineItem(item: {
@@ -470,7 +474,7 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
           entries={mineStack.entries}
           client={mineClientRef.current}
           deps={detailDeps}
-          onClose={popMine}
+          onClose={closeMineEntry}
           onOpenChip={(chip) => setMineStack((prev) => nextBackStack(prev, 'pushChip', chip))}
           onOpenPerson={(person) =>
             setMineStack((prev) => nextBackStack(prev, 'pushPerson', person))

@@ -200,6 +200,58 @@ describe('history store', () => {
     expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:new', 'movie:old']);
   });
 
+  it('failed preload: one retry at a time; a failed retry cannot erase saved history', async () => {
+    const saved = JSON.stringify([
+      { ...record({ key: 'movie:old', id: 7 }), watchedAt: 1000 },
+    ]);
+    let raw: string | null = saved;
+    let failed = true;
+    let retries = 0;
+    let resolveFirst: ((value: string | null) => void) | null = null;
+    let resolveSecond: ((value: string | null) => void) | null = null;
+    const storage = {
+      getItem: () => (failed ? null : raw),
+      setItem: (_key: string, value: string) => {
+        raw = value;
+      },
+      preFailures: (key: string) => key === 'omp.history.v1' && failed,
+      retryRead: (key: string) => {
+        if (key !== 'omp.history.v1') return Promise.resolve(null);
+        retries += 1;
+        return new Promise<string | null>((resolve) => {
+          if (retries === 1) resolveFirst = resolve;
+          else resolveSecond = resolve;
+        });
+      },
+    };
+    const mod = await freshHistory();
+    await mod.initHistory(storage);
+
+    expect(mod.getHistory()).toEqual([]);
+    expect(retries).toBe(1);
+    // A second access while the retry is pending does not start another read.
+    expect(mod.getHistory()).toEqual([]);
+    expect(retries).toBe(1);
+
+    // The first retry resolves null while the key is still marked failed:
+    // nothing hydrates and the saved list is untouched.
+    resolveFirst!(null);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(raw).toBe(saved);
+
+    // The next access starts a fresh retry; a successful read hydrates.
+    expect(mod.getHistory()).toEqual([]);
+    expect(retries).toBe(2);
+    failed = false;
+    resolveSecond!(raw);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:old']);
+  });
+
   it('failed preload: pending removals and clear apply over the saved list on recovery', async () => {
     const saved = JSON.stringify([
       { ...record({ key: 'movie:1', id: 1 }), watchedAt: 2000 },

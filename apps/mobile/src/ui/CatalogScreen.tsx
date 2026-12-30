@@ -333,11 +333,24 @@ export function CatalogScreen({
   const [yearRange, setYearRange] = useState<YearRange | null>(null);
   const [yearDraft, setYearDraft] = useState('');
   const activeRange = yearRange ?? (decade !== null ? decadeRange(decade) : null);
+  // Latest values for boot(): it runs from the mount effect, so it must read
+  // the CURRENT filters when the client becomes ready (CodeRabbit PR #95).
+  const selectedGenreRef = useRef(selectedGenre);
+  selectedGenreRef.current = selectedGenre;
+  const sortIdRef = useRef(sortId);
+  sortIdRef.current = sortId;
+  const activeRangeRef = useRef(activeRange);
+  activeRangeRef.current = activeRange;
   // Owner 2026-12-29: «Поиск» merged into the «Поиск и фильтры» sheet -
   // searchQuery is the applied title query, searchDraft is what is typed.
   // Search and the genre/year filters are mutually exclusive.
   const [searchQuery, setSearchQuery] = useState('');
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
   const [searchDraft, setSearchDraft] = useState('');
+  // Flips true once the TMDB client exists: effects that need the client
+  // (detailed-mode genres) re-run then (CodeRabbit PR #95).
+  const [clientReady, setClientReady] = useState(false);
   // Owner 2026-12-29: «В тренде» shows TMDB home-page style rails with
   // headings (data/tmdb-home.ts), each fetched in full on open.
   const [homeRails, setHomeRails] = useState<HomeSection[]>([]);
@@ -649,6 +662,7 @@ export function CatalogScreen({
     try {
       const client = await createMobileTmdbClient(apiKey);
       clientRef.current = client;
+      setClientReady(true);
       // Mode-aware (Greptile PR #79): boot/retry reload the SELECTED feed
       // with the current sort/filters, not a hardcoded trending reset.
       // modeRef carries the LATEST selection (CodeRabbit PR #79): a mode
@@ -674,7 +688,19 @@ export function CatalogScreen({
         const currentMode = modeRef.current;
         const feed = currentMode === 'trending' ? 'trending' : kindForMode(currentMode);
         if (feed !== null) {
-          await loadFeed(feed);
+          const currentKind = kindForMode(currentMode);
+          const genre =
+            currentKind !== null && selectedGenreKindRef.current === currentKind
+              ? selectedGenreRef.current
+              : null;
+          const query = searchQueryRef.current;
+          await loadFeed(
+            feed,
+            sortIdRef.current,
+            genre,
+            activeRangeRef.current,
+            query === '' ? null : query,
+          );
         }
       }
     } catch (error) {
@@ -953,14 +979,14 @@ export function CatalogScreen({
   // grid enters detailed mode without waiting for the filter sheet
   // (CodeRabbit PR #95).
   useEffect(() => {
-    if (gridMode !== 'detailed') return;
+    if (!clientReady || gridMode !== 'detailed') return;
     const kind = kindForMode(mode);
     if (kind === null || genresKindRef.current === kind || clientRef.current === null) {
       return;
     }
     genresKindRef.current = kind;
     requestGenres(clientRef.current, kind);
-  }, [gridMode, mode]);
+  }, [gridMode, mode, clientReady]);
 
   function onFilterClose() {
     Keyboard.dismiss();
