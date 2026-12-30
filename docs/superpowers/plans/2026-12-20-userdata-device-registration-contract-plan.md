@@ -1,35 +1,35 @@
-# Клиентский контракт регистрации устройств + X-Client-Version — Implementation Plan
+# Клиентский контракт регистрации устройств + X-Client-Version - Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Закрепить клиентский контракт ADR-030 фазы 3 уровня `modules/userdata`: wire-форма `POST /v1/devices/register` + прокидывание `X-Client-Version` через push-транспорт — с симуляцией и тестами (backend и приложения НЕ меняются).
+**Goal:** Закрепить клиентский контракт ADR-030 фазы 3 уровня `modules/userdata`: wire-форма `POST /v1/devices/register` + прокидывание `X-Client-Version` через push-транспорт - с симуляцией и тестами (backend и приложения НЕ меняются).
 
 **Architecture:** Аддитивные расширения модуля: новый интерфейс `DeviceApi` + wire-типы в `types.ts`, типизированная ошибка `DeviceRegistrationError` в `errors.ts`, опциональный второй параметр `SyncApi.push(req, opts?)` с прокидыванием через `pushPending`/`SyncEngine`, и реализация register-валидации в `SyncServerSim`. Существующие fake-реализации `SyncApi` остаются совместимыми (параметр опционален).
 
 **Tech Stack:** TypeScript (ESM), vitest 4.1.12, fake-indexeddb 6.x; запуск из `modules/userdata` (`npm run typecheck`, `npm test`, `npm run build`).
 
-**Spec:** `docs/superpowers/specs/2026-12-20-userdata-device-registration-contract-design.md` (утверждён владельцем 2026-12-20). Контракт сервера: `docs/knowledge/06-Backend/User Data and Sync.md`, строки 1051–1075 (register) и 451–470 (X-Client-Version).
+**Spec:** `docs/superpowers/specs/2026-12-20-userdata-device-registration-contract-design.md` (утверждён владельцем 2026-12-20). Контракт сервера: `docs/knowledge/06-Backend/User Data and Sync.md`, строки 1051-1075 (register) и 451-470 (X-Client-Version).
 
 ## Global Constraints
 
-- Baseline: **283 теста / 16 файлов, все зелёные** (зафиксирован 2026-12-20 до правок). После каждого задачи full suite должен быть зелёным; итоговый счётчик — в отчёте.
+- Baseline: **283 теста / 16 файлов, все зелёные** (зафиксирован 2026-12-20 до правок). После каждого задачи full suite должен быть зелёным; итоговый счётчик - в отчёте.
 - Все изменения **аддитивны**: никаких правок существующих сигнатур помимо опционального 2-го параметра `SyncApi.push`; никаких удалений экспортов.
 - Новых зависимостей нет; backend/спека 06-Backend/apps НЕ меняются (кроме Task 4: строка follow-up в ADR-030).
-- Байт-безопасность (правило репо): перед правкой файла — `git ls-files --eol -- <file>` (зафиксировать конвенцию); после каждой записи — grep/read-верификация; UTF-8 без BOM; окончания строк не смешивать.
-- Коммиты — conventional style, English, БЕЗ Co-Authored-By. **Явное разрешение владельца на commit требуется до первого коммита** (спросить один раз в начале исполнения; план покрывает 4 коммита). Push — ОТДЕЛЬНОЕ разрешение (в этом плане не выполняется).
+- Байт-безопасность (правило репо): перед правкой файла - `git ls-files --eol -- <file>` (зафиксировать конвенцию); после каждой записи - grep/read-верификация; UTF-8 без BOM; окончания строк не смешивать.
+- Коммиты - conventional style, English, БЕЗ Co-Authored-By. **Явное разрешение владельца на commit требуется до первого коммита** (спросить один раз в начале исполнения; план покрывает 4 коммита). Push - ОТДЕЛЬНОЕ разрешение (в этом плане не выполняется).
 - Исполнение из `modules/userdata`; долгие таймауты для test-команд.
 
 ## Review Focus
 
-1. **Опциональный 2-й параметр `push` ломает существующие fake-реализации `SyncApi`** (~10 литеральных реализаций в 5 тестовых файлах) — ожидаемое поведение: все остаются компилируемыми без правок; пин: Task 2 step «full typecheck + full suite», 0 правок fake-файлов.
-2. **Руны vs байты в лимитах name/platform** (кириллические имена устройств — норма для этого продукта): 100 кириллических символов ОК, 101 — отказ; пин: Task 3 sim-валидация (тесты с кириллицей).
+1. **Опциональный 2-й параметр `push` ломает существующие fake-реализации `SyncApi`** (~10 литеральных реализаций в 5 тестовых файлах) - ожидаемое поведение: все остаются компилируемыми без правок; пин: Task 2 step «full typecheck + full suite», 0 правок fake-файлов.
+2. **Руны vs байты в лимитах name/platform** (кириллические имена устройств - норма для этого продукта): 100 кириллических символов ОК, 101 - отказ; пин: Task 3 sim-валидация (тесты с кириллицей).
 3. **Legacy-форма push без версии** (старые клиенты; гейт на сервере выключен по умолчанию): без `clientVersion` транспортный вызов НЕ получает opts; пин: Task 2 тест `toBeUndefined`.
-4. **Версия с `v`-префиксом молча выключает серверный гейт** (`APP_VERSION` в apps/client = `'v'+semver`; backend `parseVersion` требует босое `major.minor.patch`): модуль НЕ валидирует (fail-safe принцип сервера), но пин: Task 2 — босой semver проходит транспорт-вызов без изменений + doc-комментарий на `PushTransportOptions` + заметка в Review Focus для будущей задачи «HTTP-транспорт» (снимать `v` перед отправкой).
+4. **Версия с `v`-префиксом молча выключает серверный гейт** (`APP_VERSION` в apps/client = `'v'+semver`; backend `parseVersion` требует босое `major.minor.patch`): модуль НЕ валидирует (fail-safe принцип сервера), но пин: Task 2 - босой semver проходит транспорт-вызов без изменений + doc-комментарий на `PushTransportOptions` + заметка в Review Focus для будущей задачи «HTTP-транспорт» (снимать `v` перед отправкой).
 5. **Замещение sim-хелпера `registerDevice(id)` ломает существующий two-device hold-тест** (единственный call-site `pushQueue.test.ts:1531`): пин: Task 3 обновляет call-site (uuid вместо `'dev-B'`), full suite зелёный.
 
 ## Корректировки к дизайн-доку (зафиксированы при написании плана)
 
-- **Sim-поле `lastPushClientVersion` НЕ добавляем** (YAGNI): прокидывание версии пинится записывающими fake'ами в самих тестах (Task 2), сим-состояние не нужно. Остальное — по дизайну.
+- **Sim-поле `lastPushClientVersion` НЕ добавляем** (YAGNI): прокидывание версии пинится записывающими fake'ами в самих тестах (Task 2), сим-состояние не нужно. Остальное - по дизайну.
 - Test-размещение (детализация дизайна): register-контракт/валидация/409-429 → новый файл `src/sync/deviceRegistration.test.ts`; прокидывание версии → доп. describe в существующих `pushQueue.test.ts` и `engine.test.ts` (там готовые setup-помощники: `createFakeApi`/`enqueueProgress`, `setupStore`/`fresh`).
 
 ---
@@ -42,7 +42,7 @@
 - Test: `modules/userdata/src/sync/deviceRegistration.test.ts` (новый файл)
 
 **Interfaces:**
-- Consumes: —
+- Consumes: -
 - Produces (используются Task 3): `RegisterDeviceRequest { deviceId: string; name: string; platform: string }`; `RegisterDeviceResponse { status: 'registered'; deviceId: string }`; `interface DeviceApi { registerDevice(req: RegisterDeviceRequest): Promise<RegisterDeviceResponse> }`; `DeviceRegistrationCode` (union 8 wire-кодов); `class DeviceRegistrationError extends Error { readonly code: DeviceRegistrationCode }`. Экспорт через `index.ts` НЕ требуется (он уже делает `export * from './types.js'` и `'./errors.js'`).
 
 - [ ] **Step 1: Write the failing test**
@@ -106,7 +106,7 @@ describe('register wire contract', () => {
 - [ ] **Step 2: Run test to verify it fails**
 
 Run: `npx vitest run src/sync/deviceRegistration.test.ts` (workdir `modules/userdata`)
-Expected: FAIL — `DeviceRegistrationError` не экспортируется из `../errors.js` (и типы не существуют).
+Expected: FAIL - `DeviceRegistrationError` не экспортируется из `../errors.js` (и типы не существуют).
 
 - [ ] **Step 3: Implement типы в `types.ts`**
 
@@ -192,21 +192,21 @@ git commit -m "feat(userdata): add device registration contract types and Device
 
 ---
 
-### Task 2: Контракт заголовка версии — `PushTransportOptions` + прокидывание
+### Task 2: Контракт заголовка версии - `PushTransportOptions` + прокидывание
 
 **Files:**
-- Modify: `modules/userdata/src/types.ts` (блок `SyncApi`, строки 237–242)
-- Modify: `modules/userdata/src/sync/pushQueue.ts` (`PushQueueOptions` строки 71–83; вызов `api.push` строка 472)
-- Modify: `modules/userdata/src/sync/engine.ts` (`SyncEngineOptions` строки 52–77; поле + конструктор строки 99–127; вызов `pushPending` строки 192–200)
+- Modify: `modules/userdata/src/types.ts` (блок `SyncApi`, строки 237-242)
+- Modify: `modules/userdata/src/sync/pushQueue.ts` (`PushQueueOptions` строки 71-83; вызов `api.push` строка 472)
+- Modify: `modules/userdata/src/sync/engine.ts` (`SyncEngineOptions` строки 52-77; поле + конструктор строки 99-127; вызов `pushPending` строки 192-200)
 - Test: `modules/userdata/src/sync/pushQueue.test.ts` (новый describe), `modules/userdata/src/sync/engine.test.ts` (новый describe)
 
 **Interfaces:**
-- Consumes: — (независим от Task 1)
+- Consumes: - (независим от Task 1)
 - Produces: `PushTransportOptions { clientVersion?: string }`; `SyncApi.push(req: PushRequest, opts?: PushTransportOptions): Promise<PushResponse>`; `PushQueueOptions.clientVersion?: string`; `SyncEngineOptions.clientVersion?: string`.
 
 - [ ] **Step 1: Write the failing tests**
 
-В `pushQueue.test.ts` добавить describe (использовать существующие `createFakeApi`/`enqueueProgress`/`store`/`nowFn` — паттерн файла; fake расширить записью opts: поле `pushOptsCalls: Array<PushTransportOptions | undefined>`, запись в `push`):
+В `pushQueue.test.ts` добавить describe (использовать существующие `createFakeApi`/`enqueueProgress`/`store`/`nowFn` - паттерн файла; fake расширить записью opts: поле `pushOptsCalls: Array<PushTransportOptions | undefined>`, запись в `push`):
 
 ```ts
 describe('X-Client-Version transport contract (ADR-030 phase 3)', () => {
@@ -228,7 +228,7 @@ describe('X-Client-Version transport contract (ADR-030 phase 3)', () => {
 });
 ```
 
-ВАЖНО: в батч должен попадать ≥1 op (иначе `pushPending` делает ранний выход на пустом батче — `pushQueue.ts:455`); использовать готовый `enqueueProgress()` из файла.
+ВАЖНО: в батч должен попадать ≥1 op (иначе `pushPending` делает ранний выход на пустом батче - `pushQueue.ts:455`); использовать готовый `enqueueProgress()` из файла.
 
 В `engine.test.ts` добавить describe (записывающий fake поверх `server`, хелперы `fresh()`/`createEngine()` уже есть; в импорт из `'../types.js'` добавить `type PushTransportOptions`):
 
@@ -257,7 +257,7 @@ describe('SyncEngine clientVersion pass-through (ADR-030 phase 3)', () => {
 - [ ] **Step 2: Run tests to verify they fail**
 
 Run: `npx vitest run src/sync/pushQueue.test.ts src/sync/engine.test.ts`
-Expected: FAIL — `clientVersion` нет в `PushQueueOptions`/`SyncEngineOptions` (typecheck-ошибка в тестах), opts не прокидываются.
+Expected: FAIL - `clientVersion` нет в `PushQueueOptions`/`SyncEngineOptions` (typecheck-ошибка в тестах), opts не прокидываются.
 
 - [ ] **Step 3: Implement в `types.ts`**
 
@@ -325,7 +325,7 @@ git commit -m "feat(userdata): forward X-Client-Version through the push transpo
 ### Task 3: `SyncServerSim` реализует `DeviceApi` + two-device поток через контракт
 
 **Files:**
-- Modify: `modules/userdata/src/sync/simServer.testutil.ts` (class declaration строка 130; `registerDevice` строки 143–146; header-комментарий «Not simulated» строки 56–61)
+- Modify: `modules/userdata/src/sync/simServer.testutil.ts` (class declaration строка 130; `registerDevice` строки 143-146; header-комментарий «Not simulated» строки 56-61)
 - Modify: `modules/userdata/src/sync/pushQueue.test.ts` (call-site строка 1531 + deviceId в этом тесте)
 - Test: `modules/userdata/src/sync/deviceRegistration.test.ts` (расширение: sim-валидация + контрактный поток + 409/429 через fake)
 
@@ -339,7 +339,7 @@ git commit -m "feat(userdata): forward X-Client-Version through the push transpo
 в строке vitest добавить `beforeEach` (`import { beforeEach, describe, expect, it } from 'vitest';`),
 а также `import { IDBFactory } from 'fake-indexeddb';`, `import { UserDataStore } from '../store.js';`,
 `import { pushPending } from './pushQueue.js';`, `import { SyncServerSim } from './simServer.testutil.js';`.
-Setup store — лёгкий паттерн из `engine.test.ts:42-50` (`new UserDataStore({ factory: new IDBFactory(), now: () => now, randomId: () => `op-${(idCounter += 1)}` })` + `init('acc1')`); для push-потока — enqueue profile-creation op (без epoch — creation-op его не требует), паттерн `pushQueue.test.ts:1513-1524`.
+Setup store - лёгкий паттерн из `engine.test.ts:42-50` (`new UserDataStore({ factory: new IDBFactory(), now: () => now, randomId: () => `op-${(idCounter += 1)}` })` + `init('acc1')`); для push-потока - enqueue profile-creation op (без epoch - creation-op его не требует), паттерн `pushQueue.test.ts:1513-1524`.
 
 ```ts
 const REG = { deviceId: UUID, name: 'Гостиная TV', platform: 'webos' };
@@ -426,12 +426,12 @@ describe('wire-code surfacing (fake DeviceApi)', () => {
 - [ ] **Step 2: Run tests to verify they fail**
 
 Run: `npx vitest run src/sync/deviceRegistration.test.ts src/sync/pushQueue.test.ts`
-Expected: FAIL — у sim нет контрактного `registerDevice(req)` (существует старый `registerDevice(id: string)`), `registrations` нет.
+Expected: FAIL - у sim нет контрактного `registerDevice(req)` (существует старый `registerDevice(id: string)`), `registrations` нет.
 
 - [ ] **Step 3: Implement в `simServer.testutil.ts`**
 
 - Class declaration: `export class SyncServerSim implements SyncApi, DeviceApi` (+ импорт типов из `../types.js`: `DeviceApi`, `RegisterDeviceRequest`, `RegisterDeviceResponse`; `DeviceRegistrationError` из `../errors.js`).
-- Удалить старый `registerDevice(id: string)` (строки 143–146); добавить:
+- Удалить старый `registerDevice(id: string)` (строки 143-146); добавить:
 
 ```ts
   /** Записи успешных register-вызовов (для ассертов wire-формы). */
@@ -458,7 +458,7 @@ Expected: FAIL — у sim нет контрактного `registerDevice(req)` 
   }
 ```
 
-- Header-комментарий: в список «Not simulated» (строки 56–61) добавить `device accounts / 409 device_account_conflict, register rate limits, HTTP status codes (pinned by fake DeviceApi tests)`.
+- Header-комментарий: в список «Not simulated» (строки 56-61) добавить `device accounts / 409 device_account_conflict, register rate limits, HTTP status codes (pinned by fake DeviceApi tests)`.
 - `pushQueue.test.ts`: обновить call-site (Step 1).
 
 - [ ] **Step 4: Run tests + full suite**
@@ -481,24 +481,24 @@ git commit -m "feat(userdata): simulate device registration in the sync server s
 ### Task 4: Документация (ADR-030 follow-up + статусы доков)
 
 **Files:**
-- Modify: `docs/knowledge/11-ADR/ADR-030 Offline-First Identity Model.md` (строка follow-up «app-wiring», ~101–105)
+- Modify: `docs/knowledge/11-ADR/ADR-030 Offline-First Identity Model.md` (строка follow-up «app-wiring», ~101-105)
 - Modify: `docs/superpowers/specs/2026-12-20-userdata-device-registration-contract-design.md` (статус: утверждён + реализован)
-- Modify: `.opencode/coordination/board/state.md` (history-запись; локально, НЕ коммитить — gitignored)
+- Modify: `.opencode/coordination/board/state.md` (history-запись; локально, НЕ коммитить - gitignored)
 
 **Interfaces:**
-- Consumes: факт выполнения Task 1–3 (счётчики тестов, хеши коммитов).
+- Consumes: факт выполнения Task 1-3 (счётчики тестов, хеши коммитов).
 
 - [ ] **Step 1: Обновить строку follow-up в ADR-030**
 
-Заменить формулировку «app-wiring (клиенты вызывают register и шлют `X-Client-Version`)» на: «app-wiring (частично выполнено 2026-12-20: клиентский Контракт уровня модуля — DeviceApi/RegisterDeviceRequest + прокидывание clientVersion через push-транспорт, тесты пинят wire-форму; следующий шаг — HTTP-транспорт/слой сессий, после чего transport шлёт босой `major.minor.patch` БЕЗ 'v'-префикса APP_VERSION)».
+Заменить формулировку «app-wiring (клиенты вызывают register и шлют `X-Client-Version`)» на: «app-wiring (частично выполнено 2026-12-20: клиентский Контракт уровня модуля - DeviceApi/RegisterDeviceRequest + прокидывание clientVersion через push-транспорт, тесты пинят wire-форму; следующий шаг - HTTP-транспорт/слой сессий, после чего transport шлёт босой `major.minor.patch` БЕЗ 'v'-префикса APP_VERSION)».
 
 - [ ] **Step 2: Статусы доков**
 
-В дизайн-доке: «Статус: предложен» → «утверждён владельцем 2026-12-20; реализован (коммиты Task 1–3)». Board state.md: history-запись «2026-12-20: app-wiring module-level contract COMPLETE (4 коммита, тесты N→M)».
+В дизайн-доке: «Статус: предложен» → «утверждён владельцем 2026-12-20; реализован (коммиты Task 1-3)». Board state.md: history-запись «2026-12-20: app-wiring module-level contract COMPLETE (4 коммита, тесты N→M)».
 
 - [ ] **Step 3: Финальная верификация**
 
-`npm run typecheck` + `npm test` + `npm run build` из `modules/userdata` — всё зелёное; итоговые счётчики тестов.
+`npm run typecheck` + `npm test` + `npm run build` из `modules/userdata` - всё зелёное; итоговые счётчики тестов.
 
 - [ ] **Step 4: Commit**
 
@@ -511,5 +511,5 @@ git commit -m "docs(adr030): record client registration contract and app-wiring 
 
 ## Post-plan (вне этого плана)
 
-- Push — ОТДЕЛЬНОЕ разрешение владельца (owner-rule).
+- Push - ОТДЕЛЬНОЕ разрешение владельца (owner-rule).
 - Future follow-ups (не здесь): HTTP-транспорт (fetch-клиент к `/v1/*` + сессии; снимает `v`-префикс версии), production session issuance, app call-site register.

@@ -40,12 +40,12 @@
 - Consumes: `StorageLike` from `../settings/settings`; `SourcePersistence`/`SecretStore` from `@omp/torrserver`.
 - Produces: `TORRSERVER_SOURCES_STORAGE_KEY = 'omp.torrserver.sources.v1'`; `createTorrServerSourcePersistence(opts: { storage?: StorageLike; key?: string }): SourcePersistence` (getAll/put/delete, JSON-array backed, fail-safe: unreadable/corrupt state degrades to `[]`); `createMemorySecretStore(): SecretStore` (Map-backed put/get/delete).
 
-- [x] **Step 1: Write the failing test** — cases: round-trip put/getAll/delete; corrupt JSON in storage -> `getAll()` resolves `[]`; missing storage (undefined) -> in-memory only, no throw; delete unknown id is a no-op.
-- [x] **Step 2: Run test to verify it fails** — Run: `pnpm vitest run apps/client/src/services/torrserverPersistence.test.ts` — Expected: FAIL (module missing).
-- [x] **Step 3: Implement** — mirror `session/sessionStore.ts` fail-safe pattern (try/catch around getItem/setItem, `isSession`-style type guard for the array).
-- [x] **Step 4: Run test to verify it passes** — Expected: PASS.
-- [x] **Step 5: Run guard** — `pnpm vitest run apps/client/src/chromium53-api-guard.test.ts` — Expected: PASS.
-- [x] **Step 6: Commit** — `git add apps/client/src/services/torrserverPersistence.ts apps/client/src/services/torrserverPersistence.test.ts; git commit -m "feat(client): TorrServer source persistence adapters (ADR-033 slice)"`
+- [x] **Step 1: Write the failing test** - cases: round-trip put/getAll/delete; corrupt JSON in storage -> `getAll()` resolves `[]`; missing storage (undefined) -> in-memory only, no throw; delete unknown id is a no-op.
+- [x] **Step 2: Run test to verify it fails** - Run: `pnpm vitest run apps/client/src/services/torrserverPersistence.test.ts` - Expected: FAIL (module missing).
+- [x] **Step 3: Implement** - mirror `session/sessionStore.ts` fail-safe pattern (try/catch around getItem/setItem, `isSession`-style type guard for the array).
+- [x] **Step 4: Run test to verify it passes** - Expected: PASS.
+- [x] **Step 5: Run guard** - `pnpm vitest run apps/client/src/chromium53-api-guard.test.ts` - Expected: PASS.
+- [x] **Step 6: Commit** - `git add apps/client/src/services/torrserverPersistence.ts apps/client/src/services/torrserverPersistence.test.ts; git commit -m "feat(client): TorrServer source persistence adapters (ADR-033 slice)"`
 
 ### Task 2: XHR HttpTransport for probing
 
@@ -55,14 +55,14 @@
 
 **Interfaces:**
 - Consumes: `HttpTransport`, `TransportRequest`, `TransportResponse` from `@omp/torrserver` (interface shape: `modules/torrserver/src/transport.ts:48-100` - read before writing).
-- Produces: `createTorrServerHttpTransport(opts: { timeoutMs?: number; xhrFactory?: () => XMLHttpRequest }): HttpTransport` — XHR-based; default timeout 3000ms (`DEFAULT_PROBE_TIMEOUT_MS`); NEVER attaches credentials; maps network failures to a rejected promise (the prober classifies errors).
+- Produces: `createTorrServerHttpTransport(opts: { timeoutMs?: number; xhrFactory?: () => XMLHttpRequest }): HttpTransport` - XHR-based; default timeout 3000ms (`DEFAULT_PROBE_TIMEOUT_MS`); NEVER attaches credentials; maps network failures to a rejected promise (the prober classifies errors).
 
-- [x] **Step 1: Write the failing test** — fake XHR: 200 + body passthrough; 401 passthrough; timeout aborts; thrown onError rejects; assert no Authorization header is ever set.
-- [x] **Step 2: Run test to verify it fails** — Expected: FAIL (module missing).
-- [x] **Step 3: Implement** — minimal XHR wrapper honoring the module interface exactly.
-- [x] **Step 4: Run test to verify it passes** — Expected: PASS.
-- [x] **Step 5: Run guard** — Expected: PASS.
-- [x] **Step 6: Commit** — `feat(client): XHR HttpTransport for TorrServer probing (ADR-033 slice)`
+- [x] **Step 1: Write the failing test** - fake XHR: 200 + body passthrough; 401 passthrough; timeout aborts; thrown onError rejects; assert no Authorization header is ever set.
+- [x] **Step 2: Run test to verify it fails** - Expected: FAIL (module missing).
+- [x] **Step 3: Implement** - minimal XHR wrapper honoring the module interface exactly.
+- [x] **Step 4: Run test to verify it passes** - Expected: PASS.
+- [x] **Step 5: Run guard** - Expected: PASS.
+- [x] **Step 6: Commit** - `feat(client): XHR HttpTransport for TorrServer probing (ADR-033 slice)`
 
 ### Task 3: Discovery service factory
 
@@ -78,12 +78,12 @@
   - Active selection: `omp.torrserver.active.v1` stores `sourceId`; `select` validates the id against `store.list()`; `getActive` returns undefined when stale/missing.
   - Prober: `new HttpCandidateProber({ transport: opts.transport ?? createTorrServerHttpTransport({}) })`.
 
-- [x] **Step 1: Write the failing test** — fake fetcher returning one instance: `refresh()` stores it (source list contains host:port, discovery 'mdns'); fake fetcher 404: `refresh()` resolves with only loopback/manual entries, no throw; `addManual('http://192.168.1.9:8090')` appears in list; `select` + `getActive` round-trip through storage; `select` unknown id rejects; no token -> provider no-op (refresh still works).
-- [x] **Step 2: Run test to verify it fails** — Expected: FAIL.
-- [x] **Step 3: Implement** — factory per the Interfaces block; `.then` chains only.
-- [x] **Step 4: Run test to verify it passes** — Expected: PASS.
-- [x] **Step 5: Run guard** — Expected: PASS.
-- [x] **Step 6: Commit** — `feat(client): TorrServer discovery wiring (ADR-033 endpoint as mdns source)`
+- [x] **Step 1: Write the failing test** - fake fetcher returning one instance: `refresh()` stores it (source list contains host:port, discovery 'mdns'); fake fetcher 404: `refresh()` resolves with only loopback/manual entries, no throw; `addManual('http://192.168.1.9:8090')` appears in list; `select` + `getActive` round-trip through storage; `select` unknown id rejects; no token -> provider no-op (refresh still works).
+- [x] **Step 2: Run test to verify it fails** - Expected: FAIL.
+- [x] **Step 3: Implement** - factory per the Interfaces block; `.then` chains only.
+- [x] **Step 4: Run test to verify it passes** - Expected: PASS.
+- [x] **Step 5: Run guard** - Expected: PASS.
+- [x] **Step 6: Commit** - `feat(client): TorrServer discovery wiring (ADR-033 endpoint as mdns source)`
 
 ### Task 4: Settings UI section
 
@@ -98,12 +98,12 @@
 - Consumes: `TorrServerDiscovery` (Task 3); existing SettingsScreen section patterns (backend URL block ~`SettingsScreen.tsx:494,1008`), focus model usage from Shell.
 - Produces: `TorrServerSection(props: { discovery: TorrServerDiscovery; translate: Translator; onError?: (e: Error) => void })` rendering: source list (instanceName, baseUrl, version, probe/discovery status), Refresh button, manual URL input + Add button, Remove per source, trust warning line for non-loopback sources.
 
-- [x] **Step 1: Write the failing test** — ruling: repo has no DOM test environment (no jsdom, no .test.tsx precedent), so section logic lives in a pure model (`torrserverSectionModel.ts`, tested) and the component stays thin. Probe status labels dropped as YAGNI (probe results are not persisted in the store); rows show kind+version.
-- [x] **Step 2: Run test to verify it fails** — Expected: FAIL.
-- [x] **Step 3: Implement** — mirror the backend block markup/classes (Penpot tokens, `#0D1117`); all strings via translate keys.
-- [x] **Step 4: Run test to verify it passes** — Expected: PASS; full client suite `pnpm test` green.
-- [x] **Step 5: Run guard** — Expected: PASS.
-- [x] **Step 6: Commit** — `feat(client): TorrServer discovery settings section (ADR-033 UI slice)`
+- [x] **Step 1: Write the failing test** - ruling: repo has no DOM test environment (no jsdom, no .test.tsx precedent), so section logic lives in a pure model (`torrserverSectionModel.ts`, tested) and the component stays thin. Probe status labels dropped as YAGNI (probe results are not persisted in the store); rows show kind+version.
+- [x] **Step 2: Run test to verify it fails** - Expected: FAIL.
+- [x] **Step 3: Implement** - mirror the backend block markup/classes (Penpot tokens, `#0D1117`); all strings via translate keys.
+- [x] **Step 4: Run test to verify it passes** - Expected: PASS; full client suite `pnpm test` green.
+- [x] **Step 5: Run guard** - Expected: PASS.
+- [x] **Step 6: Commit** - `feat(client): TorrServer discovery settings section (ADR-033 UI slice)`
 
 ### Task 5: Live TV verification (CDP)
 

@@ -4,7 +4,7 @@
 
 **Goal:** Дать OMP каталог на TMDB через собственный backend gateway с кэшем метаданных и картинок, подключение к существующим серверам Seerr пользователей и собственный модуль заявок с гибридным исполнением.
 
-**Architecture:** Клиент (Preact) получает метаданные только через OMP Backend (`/v1/catalog/*`), который держит ключ TMDB, кэширует ответы в Redis и проксирует картинки через дисковый LRU-кэш. Внешний Seerr вызывается напрямую из нативного HTTP-транспорта клиента (Tauri/OkHttp/URLSession), без форка и без проксирования через OMP Backend; Tizen/webOS исключены. Собственный модуль заявок — домен `requests` в Go-монолите рядом с `billing` (entitlement/квоты), исполнение — гибрид: авто-ветка + ручная очередь.
+**Architecture:** Клиент (Preact) получает метаданные только через OMP Backend (`/v1/catalog/*`), который держит ключ TMDB, кэширует ответы в Redis и проксирует картинки через дисковый LRU-кэш. Внешний Seerr вызывается напрямую из нативного HTTP-транспорта клиента (Tauri/OkHttp/URLSession), без форка и без проксирования через OMP Backend; Tizen/webOS исключены. Собственный модуль заявок - домен `requests` в Go-монолите рядом с `billing` (entitlement/квоты), исполнение - гибрид: авто-ветка + ручная очередь.
 
 **Tech Stack:** TypeScript, Preact, Vite, esbuild (target chrome56 для TV), Go 1.27 (`net/http`, `log/slog`, `go-redis/v9`, `golang.org/x/sync/singleflight`), Redis, PostgreSQL (для Plan 4+), OpenAPI 3.1, openapi-typescript, Redocly CLI, kin-openapi (тесты), vitest.
 
@@ -12,19 +12,19 @@
 
 ## Утверждённые решения
 
-1. TMDB — единственный источник метаданных. Никаких TVDB/IMDb как провайдеров; внешние id допускаются только как поля деталей.
+1. TMDB - единственный источник метаданных. Никаких TVDB/IMDb как провайдеров; внешние id допускаются только как поля деталей.
 2. TMDB вызывается **только** из OMP Backend. Ключ не попадает в клиентские артефакты.
 3. Картинки TMDB кэшируются на backend (proxy + дисковый LRU + HTTP-кэш).
 4. Внешний Seerr: без форка, без встраивания его UI, только REST `/api/v1`; сессия конкретного пользователя (cookie + CSRF), нативный транспорт.
-5. Tizen 4+/webOS 4+ — внешний Seerr не поддерживается (CORS, `SameSite=strict`). Android TV поддерживается.
-6. Свой аналог Seerr — домен `requests` в backend-монолите; биллинг — источник истины по entitlement и квотам; исполнение — гибрид C.
+5. Tizen 4+/webOS 4+ - внешний Seerr не поддерживается (CORS, `SameSite=strict`). Android TV поддерживается.
+6. Свой аналог Seerr - домен `requests` в backend-монолите; биллинг - источник истины по entitlement и квотам; исполнение - гибрид C.
 7. Roadmap переставляется: backend-срез «Catalog Gateway» идёт раньше клиентского каталога и раньше Phase 4 (billing).
 
 ## Global Constraints
 
 - UTF-8 без перекодировок; окончания строк не менять; точечные правки, не массовые замены.
-- Commit/push/merge/release — только с явного разрешения владельца (AGENTS.md).
-- Контракты-first (ADR-011 D2): REST — OpenAPI, события — JSON Schema; сгенерированные типы не коммитятся (`**/src/generated/` в `.gitignore` уже есть).
+- Commit/push/merge/release - только с явного разрешения владельца (AGENTS.md).
+- Контракты-first (ADR-011 D2): REST - OpenAPI, события - JSON Schema; сгенерированные типы не коммитятся (`**/src/generated/` в `.gitignore` уже есть).
 - Код `core/*` и `contracts/*` не использует `node:*` и DOM в рантайме.
 - Секреты только в env backend; логи редактируют `api_key`, `authorization`, `cookie`.
 - Атрибуция TMDB обязательна в UI: логотип + «This product uses the TMDB API but is not endorsed or certified by TMDB».
@@ -34,15 +34,15 @@
 
 ## Review Focus
 
-1. Утечка ключа TMDB через логи, тексты ошибок, query-строки или клиентский бандл — тест на редактирование секретов.
-2. SSRF/path traversal через `/v1/catalog/images/{size}/{file}` — тесты на `..`, абсолютные URL, чужие хосты, редиректы.
-3. Падение на старом Chromium: синтаксис, CSS, память — проверка бандла и smoke на реальном Tizen 4/webOS 4.
+1. Утечка ключа TMDB через логи, тексты ошибок, query-строки или клиентский бандл - тест на редактирование секретов.
+2. SSRF/path traversal через `/v1/catalog/images/{size}/{file}` - тесты на `..`, абсолютные URL, чужие хосты, редиректы.
+3. Падение на старом Chromium: синтаксис, CSS, память - проверка бандла и smoke на реальном Tizen 4/webOS 4.
 4. Отравление кэша: язык, страница и все параметры входят в ключ; пустой/частичный ответ upstream не кэшируется.
-5. Шторм 429/5xx от TMDB и «залипание» ошибок — backoff, отсутствие ретрай-петли, негативный кэш картинок с TTL.
+5. Шторм 429/5xx от TMDB и «залипание» ошибок - backoff, отсутствие ретрай-петли, негативный кэш картинок с TTL.
 
 ---
 
-## План 0 — Решения и документация
+## План 0 - Решения и документация
 
 Выход: research + три ADR + обновлённые индексы. Кода нет.
 
@@ -52,8 +52,8 @@
 - Create: `docs/knowledge/15-Research/Seerr and TMDB Integration.md`
 
 - [ ] Заполнить по `99-Templates/Research Template.md`: Question, Context, Method, Findings, Verified Facts, Assumptions, Options, Recommendation, Risks / Unknowns, Sources, Next Steps.
-- [ ] Зафиксировать проверенные факты с датой 2026-12-08: Seerr — Node 22.19+/24, Next.js 16, Express 5, TypeORM, SQLite/PostgreSQL, порт 5055, MIT, релиз 3.3.0; Docker только linux/amd64 и linux/arm64; Windows — только Docker Desktop + WSL2; UI требует Chrome 111+/Safari 16.4+; API `/api/v1`, OpenAPI 3.0.2, 168 путей, auth — cookie `connect.sid` + CSRF либо глобальный `X-Api-Key`; OIDC/SAML отсутствуют; CORS-middleware отсутствует; `SameSite=strict` при включённой CSRF-защите.
-- [ ] TMDB: бесплатный API — только non-commercial с атрибуцией; коммерческое использование требует письменного соглашения; картинки отдаются CDN `image.tmdb.org`.
+- [ ] Зафиксировать проверенные факты с датой 2026-12-08: Seerr - Node 22.19+/24, Next.js 16, Express 5, TypeORM, SQLite/PostgreSQL, порт 5055, MIT, релиз 3.3.0; Docker только linux/amd64 и linux/arm64; Windows - только Docker Desktop + WSL2; UI требует Chrome 111+/Safari 16.4+; API `/api/v1`, OpenAPI 3.0.2, 168 путей, auth - cookie `connect.sid` + CSRF либо глобальный `X-Api-Key`; OIDC/SAML отсутствуют; CORS-middleware отсутствует; `SameSite=strict` при включённой CSRF-защите.
+- [ ] TMDB: бесплатный API - только non-commercial с атрибуцией; коммерческое использование требует письменного соглашения; картинки отдаются CDN `image.tmdb.org`.
 - [ ] Проверить frontmatter (`type`, `status: research`, `date`, `owner`, `tags`) и относительные ссылки.
 - [ ] Commit: `docs(research): add Seerr and TMDB integration research` (после разрешения владельца).
 
@@ -64,7 +64,7 @@
 - Modify: `docs/knowledge/11-ADR/Decision Log.md`
 
 - [ ] Context: лицензия, отсутствие альтернатив в scope, требования TV и мобильных платформ, риск утечки ключа.
-- [ ] Decision: только TMDB; backend gateway; кэш метаданных и картинок; атрибуция; коммерческая лицензия — precondition релиза, не блокер разработки.
+- [ ] Decision: только TMDB; backend gateway; кэш метаданных и картинок; атрибуция; коммерческая лицензия - precondition релиза, не блокер разработки.
 - [ ] Consequences: backend становится обязательной зависимостью каталога; offline-каталог ограничен локальным кэшем; стоимость кэша и трафика.
 - [ ] Security: ключ только в env; редактирование логов; allowlist размеров картинок; запрет произвольных URL.
 - [ ] Добавить строку в Decision Log.
@@ -75,7 +75,7 @@
 - Create: `docs/knowledge/11-ADR/ADR-013 External Seerr Integration.md`
 - Modify: `docs/knowledge/11-ADR/Decision Log.md`
 
-- [ ] Decision: без форка и без встраивания UI; прямой REST из нативного транспорта; per-user сессия; Tizen/webOS вне scope v1; совместимость — feature detection + минимальная версия (значение фиксируется отдельно, см. Open Decisions).
+- [ ] Decision: без форка и без встраивания UI; прямой REST из нативного транспорта; per-user сессия; Tizen/webOS вне scope v1; совместимость - feature detection + минимальная версия (значение фиксируется отдельно, см. Open Decisions).
 - [ ] Consequences: на Tizen/webOS раздел показывает «недоступно на этой платформе»; на Android TV нужен ввод учётных данных с пульта (UX-риск).
 - [ ] Security: cookie/CSRF в Keychain/Keystore; пароль не хранится; logout очищает; предупреждение о self-signed TLS.
 
@@ -86,13 +86,13 @@
 - Modify: `docs/knowledge/11-ADR/Decision Log.md`, `docs/knowledge/04-Modules/Module Catalog.md`, `docs/knowledge/07-Integrations/Integration Overview.md`, `docs/knowledge/14-Roadmap/Roadmap.md`, `docs/knowledge/02-Architecture/Architecture Overview.md`
 
 - [ ] Decision: домен `requests` в монолите; биллинг через интерфейс `billing.Entitlements`; гибрид C; квоты и аудит с первого дня; заявка создаётся по `tmdbId`.
-- [ ] Roadmap: вставить «Phase 3.5 — Backend Catalog Gateway» до клиентского каталога; Plan 4/5 — после.
+- [ ] Roadmap: вставить «Phase 3.5 - Backend Catalog Gateway» до клиентского каталога; Plan 4/5 - после.
 - [ ] Module Catalog: добавить строки `Catalog` (proposed) и `Requests` (proposed).
 - [ ] Integration Overview: добавить Seerr и TMDB как кандидатов со статусом research.
 
 ---
 
-## План 1 — Контракты + Backend Catalog Gateway
+## План 1 - Контракты + Backend Catalog Gateway
 
 Рабочий результат: REST-каталог с кэшем и картинками, покрытый контрактными и unit-тестами. Клиент не нужен.
 
@@ -125,7 +125,7 @@ backend/internal/imageproxy/negative_cache.go
 
 **Files:**
 - Create: `contracts/api/package.json`, `contracts/api/catalog.openapi.yaml`, `contracts/api/scripts/codegen.mjs`, `contracts/api/src/index.ts`, `contracts/api/src/test-helpers.ts`, `contracts/api/src/contract.test.ts`, `contracts/api/tsconfig.json`
-- Modify: `pnpm-workspace.yaml` (уже включает `contracts/*` — проверить)
+- Modify: `pnpm-workspace.yaml` (уже включает `contracts/*` - проверить)
 
 **Interfaces:**
 - Produces: типы `MediaSummary`, `MovieDetails`, `TVDetails`, `PagedResultMediaSummary`, `Genre`, `CatalogConfig`, `ErrorResponse` в `@omp/api-contracts`.
@@ -158,11 +158,11 @@ describe('catalog.openapi.yaml', () => {
 - [ ] **Step 2: Запустить и убедиться, что падает**
 
 Run: `pnpm --filter @omp/api-contracts test`
-Expected: FAIL — `catalog.openapi.yaml` не существует.
+Expected: FAIL - `catalog.openapi.yaml` не существует.
 
 - [ ] **Step 3: Написать `catalog.openapi.yaml`**
 
-Требования: OpenAPI 3.1; `info.title: OMP Catalog API`; `servers: [{url: '{baseUrl}', variables:{baseUrl:{default:'http://localhost:8080'}}}]` — пути в спеке уже включают префикс `/v1`, поэтому в `servers` префикс не дублируется (иначе получится `/v1/v1/...`); `operationId` у каждого пути; `ErrorResponse {code: enum[tmdb_unavailable, not_found, invalid_request, rate_limited], message, requestId}`.
+Требования: OpenAPI 3.1; `info.title: OMP Catalog API`; `servers: [{url: '{baseUrl}', variables:{baseUrl:{default:'http://localhost:8080'}}}]` - пути в спеке уже включают префикс `/v1`, поэтому в `servers` префикс не дублируется (иначе получится `/v1/v1/...`); `operationId` у каждого пути; `ErrorResponse {code: enum[tmdb_unavailable, not_found, invalid_request, rate_limited], message, requestId}`.
 
 DTO (имена полей фиксированы):
 
@@ -198,7 +198,7 @@ PagedResultMediaSummary:
 - [ ] **Step 4: Codegen и проверка**
 
 Run: `pnpm --filter @omp/api-contracts codegen`
-Expected: создан `src/generated/schema.d.ts`, `pnpm --filter @omp/api-contracts typecheck` — PASS.
+Expected: создан `src/generated/schema.d.ts`, `pnpm --filter @omp/api-contracts typecheck` - PASS.
 
 - [ ] **Step 5: Redocly lint**
 
@@ -242,7 +242,7 @@ func TestLoadRequiresAPIKey(t *testing.T) {
 - [ ] **Step 2: Запустить и убедиться, что падает**
 
 Run: `cd backend && go test ./internal/config -run TestLoad`
-Expected: FAIL — пакет не существует.
+Expected: FAIL - пакет не существует.
 
 - [ ] **Step 3: Реализовать**
 
@@ -388,7 +388,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Тесты хендлера**
 
-httptest: `GET /v1/catalog/search?query=dune&page=1` → 200 и контрактная форма; `query` пустой → 400 `invalid_request`; upstream 429 → 503 `tmdb_unavailable` + `Retry-After`; `X-Request-Id` возвращается; ответы валидируются kin-openapi (`github.com/getkin/kin-openapi/openapi3filter`) против `contracts/api/catalog.openapi.yaml` (путь передаётся через `CATALOG_OPENAPI_PATH`, в CI — относительный).
+httptest: `GET /v1/catalog/search?query=dune&page=1` → 200 и контрактная форма; `query` пустой → 400 `invalid_request`; upstream 429 → 503 `tmdb_unavailable` + `Retry-After`; `X-Request-Id` возвращается; ответы валидируются kin-openapi (`github.com/getkin/kin-openapi/openapi3filter`) против `contracts/api/catalog.openapi.yaml` (путь передаётся через `CATALOG_OPENAPI_PATH`, в CI - относительный).
 
 - [ ] **Step 4: Реализовать и прогнать**
 
@@ -430,7 +430,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Тесты кэша**
 
-Попадание второго запроса без обращения к upstream (счётчик); `ETag` + 304 на `If-None-Match`; `Cache-Control: public, max-age=2592000, immutable`; эвикция при превышении `maxBytes`; атомарная запись (нет частичных файлов при ошибке записи); singleflight — два параллельных запроса дают один upstream-вызов.
+Попадание второго запроса без обращения к upstream (счётчик); `ETag` + 304 на `If-None-Match`; `Cache-Control: public, max-age=2592000, immutable`; эвикция при превышении `maxBytes`; атомарная запись (нет частичных файлов при ошибке записи); singleflight - два параллельных запроса дают один upstream-вызов.
 
 - [ ] **Step 4: Реализовать**
 
@@ -465,12 +465,12 @@ git commit -m "feat(backend): add cached TMDB image proxy"
 - uses: actions/setup-go@<pin SHA> # go 1.27
 - run: cd backend && go test ./...
 ```
-Добавить job `contracts`: две отдельные команды — `pnpm --filter @omp/api-contracts lint` (Redocly) и `pnpm --filter @omp/api-contracts test` (vitest). Не объединять в одну `lint test`: Redocly lint не запускает тесты, команды должны быть раздельными.
+Добавить job `contracts`: две отдельные команды - `pnpm --filter @omp/api-contracts lint` (Redocly) и `pnpm --filter @omp/api-contracts test` (vitest). Не объединять в одну `lint test`: Redocly lint не запускает тесты, команды должны быть раздельными.
 
 - [ ] **Step 3: Проверка**
 
 Run: `cd backend && go vet ./... && go test ./...`
-Expected: PASS. PR — зелёный CI.
+Expected: PASS. PR - зелёный CI.
 
 - [ ] **Step 4: Commit**
 
@@ -489,9 +489,9 @@ git commit -m "chore(backend): add dev compose and CI jobs"
 
 ---
 
-## План 2 — Клиентский каталог
+## План 2 - Клиентский каталог
 
-Зависимость: Plan 1. Рабочий результат — пакет `@omp/catalog` + dev-harness страница; интеграция в app shell — когда появится Phase 2 клиента.
+Зависимость: Plan 1. Рабочий результат - пакет `@omp/catalog` + dev-harness страница; интеграция в app shell - когда появится Phase 2 клиента.
 
 ### Task 2.1: Пакет и workspace
 
@@ -551,19 +551,19 @@ export interface ImageStore {
 }
 ```
 - [ ] Тесты: повторный `get` после `put`; `prune` удаляет старейшие; ошибки хранилища не ломают рендер (fallback на сеть).
-- [ ] Платформенные реализации (IndexedDB/файлы/нативный кэш) — в `apps/*` отдельными задачами.
+- [ ] Платформенные реализации (IndexedDB/файлы/нативный кэш) - в `apps/*` отдельными задачами.
 
 ### Task 2.5: TV-сборка и приёмка
 
-- [ ] Бандл `modules/catalog` собирается с `target: "chrome56"`; в CI — проверка, что в бандле нет `??`, `?.`, `Object.hasOwn`, `structuredClone` (скрипт `tools/ci/check-tv-bundle.mjs`).
+- [ ] Бандл `modules/catalog` собирается с `target: "chrome56"`; в CI - проверка, что в бандле нет `??`, `?.`, `Object.hasOwn`, `structuredClone` (скрипт `tools/ci/check-tv-bundle.mjs`).
 - [ ] Smoke в dev-harness на desktop-браузере.
-- [ ] Реальный Tizen 4 и webOS 4: список, постеры, фокус, back, память. Результат — в `docs/knowledge/05-Platforms/`.
+- [ ] Реальный Tizen 4 и webOS 4: список, постеры, фокус, back, память. Результат - в `docs/knowledge/05-Platforms/`.
 
 ---
 
-## План 3 — Внешний Seerr
+## План 3 - Внешний Seerr
 
-Зависимость: Plan 0 (ADR-013), Plan 2 (UI-паттерны). Рабочий результат — пакет `@omp/seerr-client` с мок-транспортом и фикстурами.
+Зависимость: Plan 0 (ADR-013), Plan 2 (UI-паттерны). Рабочий результат - пакет `@omp/seerr-client` с мок-транспортом и фикстурами.
 
 ### Task 3.1: Транспорт и сессия
 
@@ -604,7 +604,7 @@ export class SeerrSession {
 
 ### Task 3.3: Capability и совместимость
 
-- [ ] `detectCapabilities(version)` → `{requests, discover, watchlist, supportsQuickConnect}`; неизвестная версия — минимальный набор без падения.
+- [ ] `detectCapabilities(version)` → `{requests, discover, watchlist, supportsQuickConnect}`; неизвестная версия - минимальный набор без падения.
 - [ ] Матрица совместимости в `docs/knowledge/07-Integrations/Seerr Compatibility.md`; nightly job против `ghcr.io/seerr-team/seerr` (sqlite, порт 5055): логин, создание, отмена заявки.
 
 ### Task 3.4: Платформенные транспорты (отдельные задачи в apps)
@@ -616,17 +616,17 @@ export class SeerrSession {
 
 ---
 
-## План 4 — OMP Requests + Billing
+## План 4 - OMP Requests + Billing
 
-Зависимость: Plan 1 (backend-каркас). Рабочий результат — домен заявок с ручной очередью и квотами; авто-исполнение — Plan 5.
+Зависимость: Plan 1 (backend-каркас). Рабочий результат - домен заявок с ручной очередью и квотами; авто-исполнение - Plan 5.
 
 ### Task 4.1: Схема и домен
 
 **Files:**
 - Create: `backend/migrations/0001_requests.sql`, `backend/internal/requests/model.go`, `backend/internal/requests/state.go`, `backend/internal/requests/state_test.go`
 
-- [ ] Таблицы: `requests(id uuid pk, account_id uuid not null, tmdb_id int not null, media_type text not null, seasons int[], status text not null, priority int not null default 0, idempotency_key text not null, unique(account_id, idempotency_key), failure_reason text, created_at, updated_at)` — идемпотентность скоупится по аккаунту: один и тот же ключ у разных аккаунтов создаёт разные заявки; `request_events(id bigserial, request_id uuid fk, type text, actor text, payload jsonb, created_at)`; `fulfillment_attempts(id bigserial, request_id uuid fk, source text, candidate jsonb, result text, error text, created_at)`; `request_quota_usage(account_id uuid, period date, used int, primary key(account_id, period))`. FK на `accounts` не ставить до появления домена Account (задокументировать).
-- [ ] State machine табличными тестами: допустимые переходы `submitted→queued→searching→downloading→processing→available`, `*→failed`, `*→manual_review`, `manual_review→queued|rejected`; недопустимые — ошибка `invalid_transition`.
+- [ ] Таблицы: `requests(id uuid pk, account_id uuid not null, tmdb_id int not null, media_type text not null, seasons int[], status text not null, priority int not null default 0, idempotency_key text not null, unique(account_id, idempotency_key), failure_reason text, created_at, updated_at)` - идемпотентность скоупится по аккаунту: один и тот же ключ у разных аккаунтов создаёт разные заявки; `request_events(id bigserial, request_id uuid fk, type text, actor text, payload jsonb, created_at)`; `fulfillment_attempts(id bigserial, request_id uuid fk, source text, candidate jsonb, result text, error text, created_at)`; `request_quota_usage(account_id uuid, period date, used int, primary key(account_id, period))`. FK на `accounts` не ставить до появления домена Account (задокументировать).
+- [ ] State machine табличными тестами: допустимые переходы `submitted→queued→searching→downloading→processing→available`, `*→failed`, `*→manual_review`, `manual_review→queued|rejected`; недопустимые - ошибка `invalid_transition`.
 
 ### Task 4.2: Entitlement-граница
 
@@ -638,7 +638,7 @@ type Entitlements interface {
 }
 type Decision struct { Allowed bool; Reason string; Priority int }
 ```
-- [ ] Заглушка `AllowAllEntitlements` для разработки; реальная реализация — в billing после ADR-009 preconditions.
+- [ ] Заглушка `AllowAllEntitlements` для разработки; реальная реализация - в billing после ADR-009 preconditions.
 - [ ] Тесты: отказ → 402/403 без создания заявки; квота исчерпана → `quota_exceeded`; priority из тарифа попадает в заявку.
 
 ### Task 4.3: API, админка, события
@@ -649,13 +649,13 @@ type Decision struct { Allowed bool; Reason string; Priority int }
 
 ---
 
-## План 5 — Авто-fulfillment (гибрид C)
+## План 5 - Авто-fulfillment (гибрид C)
 
 Зависимость: Plan 4 + отдельный research Jackett/jacred и Cloud TorrServer adapter. До research код не писать.
 
 ### Task 5.1: Адаптеры индексаторов
 
-- [ ] Интерфейс `Indexer {Search(ctx, query string, mediaType string, season int) ([]Candidate, error)}`; реализации Jackett/jacred — после фиксации их API в research.
+- [ ] Интерфейс `Indexer {Search(ctx, query string, mediaType string, season int) ([]Candidate, error)}`; реализации Jackett/jacred - после фиксации их API в research.
 - [ ] Тесты на фикстурах выдачи; таймауты, лимиты, отсутствие утечек URL с ключами.
 
 ### Task 5.2: Выбор релиза и передача в Cloud
@@ -686,17 +686,17 @@ type Decision struct { Allowed bool; Reason string; Priority int }
 
 ## Risks
 
-1. **Лицензия TMDB** — блокер релиза платного продукта; до соглашения разработка возможна, публикация нет.
-2. **Нестабильность API Seerr** — OpenAPI 1.0.0, без версионирования; нужна feature detection и nightly-контрактные тесты.
-3. **Cookie/CSRF-хрупкость Seerr** — изолировать в `SeerrSession`, не размазывать по UI.
-4. **Мультиинстансность backend** — дисковый кэш картинок локальный для инстанса; при модели C холодные промахи на каждом инстансе. Решение (CDN или объектное хранилище) — отдельным ADR, не в v1.
-5. **TV UX Android TV** — ввод логина/пароля с пульта; предусмотреть QR/код или ввод на телефоне позже.
-6. **Юридические и анти-абьюз риски fulfillment** — квоты, аудит и лимиты с первого дня.
-7. **Путаница двух «заявок»** — внешний Seerr и OMP-заявки должны быть явно разделены в UI и в данных (внешние заявки не хранятся в нашей БД).
+1. **Лицензия TMDB** - блокер релиза платного продукта; до соглашения разработка возможна, публикация нет.
+2. **Нестабильность API Seerr** - OpenAPI 1.0.0, без версионирования; нужна feature detection и nightly-контрактные тесты.
+3. **Cookie/CSRF-хрупкость Seerr** - изолировать в `SeerrSession`, не размазывать по UI.
+4. **Мультиинстансность backend** - дисковый кэш картинок локальный для инстанса; при модели C холодные промахи на каждом инстансе. Решение (CDN или объектное хранилище) - отдельным ADR, не в v1.
+5. **TV UX Android TV** - ввод логина/пароля с пульта; предусмотреть QR/код или ввод на телефоне позже.
+6. **Юридические и анти-абьюз риски fulfillment** - квоты, аудит и лимиты с первого дня.
+7. **Путаница двух «заявок»** - внешний Seerr и OMP-заявки должны быть явно разделены в UI и в данных (внешние заявки не хранятся в нашей БД).
 
 ## Open Decisions (фиксировать до соответствующих планов)
 
-1. Минимальная поддерживаемая версия Seerr и политика совместимости (рекомендация: 3.x, тесты — latest + предыдущий minor). До Plan 3.
+1. Минимальная поддерживаемая версия Seerr и политика совместимости (рекомендация: 3.x, тесты - latest + предыдущий minor). До Plan 3.
 2. Способы входа Seerr в v1: local + Plex (рекомендация) или все четыре. До Plan 3.
 3. Подписочность собственных заявок: только по подписке / бесплатно с квотой / гибрид по тарифам. До Plan 4.
 4. Коммерческая лицензия TMDB: владелец подаёт заявку; сроки неизвестны. До релиза.
@@ -712,6 +712,6 @@ type Decision struct { Allowed bool; Reason string; Priority int }
 
 ## Execution Handoff
 
-Рекомендуемый способ для Плана 1: **native** (один контекст) — задачи тесно связаны контрактом, кэшем и обработкой ошибок; мелкая рассинхронизация интерфейсов между суб-агентами дороже, чем выигрыш от параллельности. Для Планов 2–5, после появления стабильных контрактов, допустим subagent-driven с отдельным ревьюером.
+Рекомендуемый способ для Плана 1: **native** (один контекст) - задачи тесно связаны контрактом, кэшем и обработкой ошибок; мелкая рассинхронизация интерфейсов между суб-агентами дороже, чем выигрыш от параллельности. Для Планов 2-5, после появления стабильных контрактов, допустим subagent-driven с отдельным ревьюером.
 
 Порядок: Plan 0 → Plan 1 → Plan 2 → Plan 3 → Plan 4 → Plan 5. Каждый план начинается с ревью его раздела и заканчивается проверками из Verification Matrix.

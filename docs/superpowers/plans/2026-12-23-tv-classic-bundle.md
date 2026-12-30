@@ -1,4 +1,4 @@
-# План: TV-client-phase — classic IIFE bundle для всех платформ
+# План: TV-client-phase - classic IIFE bundle для всех платформ
 
 Дата: 2026-12-23. Спека: `docs/superpowers/specs/2026-12-23-tv-classic-bundle-design.md`
 (APPROVED). Ветка: `fix/tv-classic-bundle` от `origin/main` (0c04a06).
@@ -8,7 +8,7 @@
 ## Context (spike-verified)
 
 - Vite 8: `build.rollupOptions.output.format: 'iife'` + `inlineDynamicImports:
-  true` + `modulePreload: false` собираются без ошибок; чанк — настоящая
+  true` + `modulePreload: false` собираются без ошибок; чанк - настоящая
   IIFE-обёртка; НО Vite всё равно пишет `<script type="module" crossorigin>`
   в index.html → нужен transformIndexHtml-плагин (generic regex, hash
   имени чанка сохраняется).
@@ -19,12 +19,12 @@
 ## Task 1: polyfills.ts + unit-тест
 
 - NEW `apps/client/src/polyfills.ts` (LF, no BOM): Object.entries,
-  Object.values, String.prototype.padStart/padEnd; каждый — только при
+  Object.values, String.prototype.padStart/padEnd; каждый - только при
   отсутствии built-in (`typeof ... !== 'function'`); комментарии в стиле
   остальных Chromium-53 файлов («Chromium 53 baseline: ...»); без
   зависимостей. `noUncheckedIndexedAccess` учтён (keys[i] проверки).
 - NEW `apps/client/src/polyfills.test.ts` (vitest, LF): для каждого
-  полифилла — удалить built-in (`delete`/`undefined`), `vi.resetModules()`,
+  полифилла - удалить built-in (`delete`/`undefined`), `vi.resetModules()`,
   динамический импорт модуля, assert поведение (entries по spec: own
   enumerable; padStart(2,'0') для dedupe-кейса; multi-char fill), затем
   restore в finally (не сломать другие тесты).
@@ -38,14 +38,14 @@
   `/<script type="module" crossorigin (src="\.\/assets\/index-[^"]+\.js")><\/script>/`
   → `<script $1></script>`, с комментарием почему). `target: 'chrome53'`
   не трогать. Комментарии в стиле файла.
-- Проверка: build EXIT=0; `dist/index.html` — script тег БЕЗ
+- Проверка: build EXIT=0; `dist/index.html` - script тег БЕЗ
   `type="module"`/`crossorigin`, hash сохранён; голова чанка
   `(function(){`; полифилл-маркер в чанке; нет ESM-export statement'ов
-  (проверка word-boundary `export` — только строковые литералы).
+  (проверка word-boundary `export` - только строковые литералы).
 
 ## Task 3: main.tsx
 
-- `import './polyfills';` ПЕРВОЙ строкой импортов (до стилей и App) —
+- `import './polyfills';` ПЕРВОЙ строкой импортов (до стилей и App) -
   в single-chunk IIFE порядок исполнения = порядок импортов.
 - Комментарий: почему первым (Chromium 53, execution order).
 
@@ -66,11 +66,11 @@
 - Ветка `fix/tv-classic-bundle` от `origin/main`; explicit-path add;
   conventional message: `feat(client): classic IIFE bundle + Chromium 53
   API polyfills (TV-client-phase)`.
-- PR в main; ревью-цикл (CodeRabbit/Greptile) — фикс всех находок любой
+- PR в main; ревью-цикл (CodeRabbit/Greptile) - фикс всех находок любой
   severity; merge только по явному разрешению владельца.
 
 ## Follow-up (не в этом срезе)
 
 - Реальный Chromium 53 device-тест (device-verification фаза).
-- Обновить README клиента (примечание про classic bundle) — по желанию.
+- Обновить README клиента (примечание про classic bundle) - по желанию.
 - HANDOFF.json/.continue-here.md refresh (отстают на цикл).

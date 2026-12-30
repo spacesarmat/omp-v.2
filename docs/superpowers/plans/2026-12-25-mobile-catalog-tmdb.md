@@ -4,9 +4,9 @@
 
 **Goal:** Таб «Каталог» в `apps/mobile` показывает реальные данные TMDB (сетка постеров), ключ владелец вводит на устройстве.
 
-**Architecture:** Reuse tmdb-ядра `apps/client/src/tmdb/{client,catalog}.ts` через относительный импорт (Metro уже watched корень репо). Тонкий адаптер-слой `apps/mobile/src/data/*`: fetch-транспорт, AsyncStorage-адаптер кэша, резолв ключа с заделом `EMBEDDED_KEY`. UI — `CatalogScreen.tsx` (состояния: no-key form / loading skeleton / grid / empty / error+retry), подключается из `HomeScreen` по табу.
+**Architecture:** Reuse tmdb-ядра `apps/client/src/tmdb/{client,catalog}.ts` через относительный импорт (Metro уже watched корень репо). Тонкий адаптер-слой `apps/mobile/src/data/*`: fetch-транспорт, AsyncStorage-адаптер кэша, резолв ключа с заделом `EMBEDDED_KEY`. UI - `CatalogScreen.tsx` (состояния: no-key form / loading skeleton / grid / empty / error+retry), подключается из `HomeScreen` по табу.
 
-**Tech Stack:** React Native 0.89, `@react-native-async-storage/async-storage` 3.2.1 (новая зависимость, peers `react:*`/`react-native:*` — совместимы), TypeScript, Penpot tokens (`tokens.ts`).
+**Tech Stack:** React Native 0.89, `@react-native-async-storage/async-storage` 3.2.1 (новая зависимость, peers `react:*`/`react-native:*` - совместимы), TypeScript, Penpot tokens (`tokens.ts`).
 
 **Spec:** `docs/superpowers/specs/2026-12-25-mobile-catalog-tmdb-design.md`
 
@@ -15,9 +15,9 @@
 - Только токены из `apps/mobile/src/ui/tokens.ts`; без ad-hoc цветов/радиусов.
 - Ключ не логируется, в репозиторий не коммитится; хранение `omp.tmdb.key.v1`.
 - `apps/client/src/tmdb/*` НЕ менять (только читать/импортировать); его тесты должны остаться зелёными.
-- Нет commit/push без явного разрешения владельца — шаги commit в этом плане пропускаются.
+- Нет commit/push без явного разрешения владельца - шаги commit в этом плане пропускаются.
 - Portrait-only, edge-to-edge (уже сделано), verification-устройство S21 (`R5CR102C5AA`), package `com.omp.mobile`.
-- В `apps/mobile` нет test runner — верификация: `pnpm typecheck` (в apps/mobile) + скриншоты S21 + тесты apps/client (регресс).
+- В `apps/mobile` нет test runner - верификация: `pnpm typecheck` (в apps/mobile) + скриншоты S21 + тесты apps/client (регресс).
 
 ## Review Focus
 
@@ -94,7 +94,7 @@ export async function saveTmdbKey(key: string): Promise<boolean> {
 
 - [ ] **Step 4: `tmdb-cache-storage.ts`**
 
-Синхронный `StorageLike`-адаптер поверх AsyncStorage (клиентский кэш синхронен): one-shot preload `omp.tmdb.cache.v1` в Map; `setItem` — сериализовать весь Map и fire-and-forget write (catch). Парс-ошибки → пустой Map (не throw). При ошибке чтения → `null` (memory-only).
+Синхронный `StorageLike`-адаптер поверх AsyncStorage (клиентский кэш синхронен): one-shot preload `omp.tmdb.cache.v1` в Map; `setItem` - сериализовать весь Map и fire-and-forget write (catch). Парс-ошибки → пустой Map (не throw). При ошибке чтения → `null` (memory-only).
 
 ```ts
 export async function loadTmdbCacheStorage(): Promise<StorageLike | null> {
@@ -106,7 +106,7 @@ export async function loadTmdbCacheStorage(): Promise<StorageLike | null> {
 
 - [ ] **Step 5: `tmdb-transport.ts`**
 
-`createFetchTransport(): TmdbTransport` — `fetch(url)` → `{ status, body: await res.text() }`; сетевое исключение → `reject(new Error('tmdb:network'))` (совпадает с XHR-транспортом клиента).
+`createFetchTransport(): TmdbTransport` - `fetch(url)` → `{ status, body: await res.text() }`; сетевое исключение → `reject(new Error('tmdb:network'))` (совпадает с XHR-транспортом клиента).
 
 - [ ] **Step 6: `tmdb-client.ts`**
 
@@ -137,7 +137,7 @@ export async function createMobileTmdbClient(apiKey: string): Promise<TmdbClient
 
 **Interfaces:**
 - Consumes: `resolveTmdbKey`, `saveTmdbKey` (Task 1); `createMobileTmdbClient` (Task 1); `fetchRailChips`, `Chip` из `apps/client/src/tmdb/catalog.ts`; `OmpButton`, `OmpInput` из `./components.tsx`; `colors/fontSize/fontWeight/radius` из `./tokens.ts`.
-- Produces: `CatalogScreen()` — component без props (использует Task 3).
+- Produces: `CatalogScreen()` - component без props (использует Task 3).
 
 - [ ] **Step 1: Состояния и данные**
 
@@ -169,7 +169,7 @@ export async function createMobileTmdbClient(apiKey: string): Promise<TmdbClient
 
 - [ ] **Step 1: Состояние вкладок**
 
-`const [activeTab, setActiveTab] = useState(ACTIVE_TAB)`; каждый bottomItem → `Pressable onPress={() => setActiveTab(label)}`; активная стилизация по `activeTab === label` (иконка Logo size 21 / accent-лейбл); при `activeTab === 'Каталог'` тело = `<CatalogScreen />` (вместо tabs+demo-scroll), header и bottom bar остаются; остальные табы — текущий демо-контент.
+`const [activeTab, setActiveTab] = useState(ACTIVE_TAB)`; каждый bottomItem → `Pressable onPress={() => setActiveTab(label)}`; активная стилизация по `activeTab === label` (иконка Logo size 21 / accent-лейбл); при `activeTab === 'Каталог'` тело = `<CatalogScreen />` (вместо tabs+demo-scroll), header и bottom bar остаются; остальные табы - текущий демо-контент.
 
 - [ ] **Step 2: Build + install**
 
@@ -177,7 +177,7 @@ export async function createMobileTmdbClient(apiKey: string): Promise<TmdbClient
 
 - [ ] **Step 3: Device screenshots**
 
-Запустить, тап «Каталог» (2-я вкладка bottom bar; координаты: x ≈ 405px, y ≈ 3060px при 1440×3200/density 600; при промахе — `uiautomator dump` для bounds). Скриншот 1: empty-form. Скриншот 2 (опционально, нужен реальный ключ от владельца): ввести ключ → «Сохранить» → скелет → сетка. Скриншот 3: заведомо неверный ключ → «Ключ не принят».
+Запустить, тап «Каталог» (2-я вкладка bottom bar; координаты: x ≈ 405px, y ≈ 3060px при 1440×3200/density 600; при промахе - `uiautomator dump` для bounds). Скриншот 1: empty-form. Скриншот 2 (опционально, нужен реальный ключ от владельца): ввести ключ → «Сохранить» → скелет → сетка. Скриншот 3: заведомо неверный ключ → «Ключ не принят».
 
 ---
 
@@ -185,6 +185,6 @@ export async function createMobileTmdbClient(apiKey: string): Promise<TmdbClient
 
 **Files:** нет изменений (только проверки).
 
-- [ ] **Step 1:** `pnpm test` в `apps/client` — tmdb-тесты зелёные (ядро не менялось).
+- [ ] **Step 1:** `pnpm test` в `apps/client` - tmdb-тесты зелёные (ядро не менялось).
 - [ ] **Step 2:** Полный `pnpm typecheck` mobile + build, повторный install на S21, скриншоты из Task 3 step 3 финальные.
 - [ ] **Step 3:** Отчёт владельцу: результат, файлы, проверки, follow-ups (promote в `core/tmdb`, встроенный ключ, детали/фильтры, persistent-image-cache).

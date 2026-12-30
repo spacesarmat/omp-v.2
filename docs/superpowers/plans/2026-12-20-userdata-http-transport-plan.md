@@ -1,39 +1,39 @@
-# HTTP-транспорт user data (`modules/userdata-transport`) — Implementation Plan
+# HTTP-транспорт user data (`modules/userdata-transport`) - Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Новый пакет `@omp/userdata-transport` — HTTP-клиент к backend `/v1/sync/*` + `/v1/devices/register`, реализующий контракты `SyncApi`/`DeviceApi` пакета `@omp/userdata` поверх внедрённого порта `HttpPort`, с XHR-адаптером для Chromium 53, типизированным маппингом ошибок и `X-Client-Version` (push-only, bare semver).
+**Goal:** Новый пакет `@omp/userdata-transport` - HTTP-клиент к backend `/v1/sync/*` + `/v1/devices/register`, реализующий контракты `SyncApi`/`DeviceApi` пакета `@omp/userdata` поверх внедрённого порта `HttpPort`, с XHR-адаптером для Chromium 53, типизированным маппингом ошибок и `X-Client-Version` (push-only, bare semver).
 
-**Architecture:** Аддитивный новый пакет (существующие пакеты НЕ меняются): типизированный порт-интерфейс (инъекция по прецеденту TMDB `TmdbTransport`), фабрика клиента `createUserDataTransport()` (4 эндпоинта, авторизация fail-fast, валидация форм ответов, делегирование мапперам ошибок), XHR-адаптер `createXhrPort()` (Chromium 53: без fetch/async-await). Ошибки: 409 `FULL_RESYNC_REQUIRED` → `UserDataError` модуля (ловится `isFullResyncRequired` движком); register-коды → транспорт-side наследник `DeviceRegistrationTransportError` с типизированными `status`/`retryAfterSeconds` (не через `cause` — он no-op на Chromium 53).
+**Architecture:** Аддитивный новый пакет (существующие пакеты НЕ меняются): типизированный порт-интерфейс (инъекция по прецеденту TMDB `TmdbTransport`), фабрика клиента `createUserDataTransport()` (4 эндпоинта, авторизация fail-fast, валидация форм ответов, делегирование мапперам ошибок), XHR-адаптер `createXhrPort()` (Chromium 53: без fetch/async-await). Ошибки: 409 `FULL_RESYNC_REQUIRED` → `UserDataError` модуля (ловится `isFullResyncRequired` движком); register-коды → транспорт-side наследник `DeviceRegistrationTransportError` с типизированными `status`/`retryAfterSeconds` (не через `cause` - он no-op на Chromium 53).
 
-**Tech Stack:** TypeScript (ESM, ES2022 target, NodeNext), vitest 4.1.12 (резолвится из корня workspace), `@omp/userdata: workspace:*` — единственная зависимость; ноль внешних зависимостей. Запуск из `modules/userdata-transport` (`npm run typecheck`, `npm test`, `npm run build`).
+**Tech Stack:** TypeScript (ESM, ES2022 target, NodeNext), vitest 4.1.12 (резолвится из корня workspace), `@omp/userdata: workspace:*` - единственная зависимость; ноль внешних зависимостей. Запуск из `modules/userdata-transport` (`npm run typecheck`, `npm test`, `npm run build`).
 
-**Spec:** `docs/superpowers/specs/2026-12-20-userdata-http-transport-design.md` (утверждён владельцем 2026-12-20; NO_TOKEN fail-fast — решение владельца). Wire-источник истины: `backend/internal/userdata/handler.go` (тело ошибки `{"error": "<CODE>"}` :599; 409 `FULL_RESYNC_REQUIRED` :1116/:1187; `Retry-After` целые секунды :637/:692/:749/:800/:859; register-коды :966+), спека `docs/knowledge/06-Backend/User Data and Sync.md` (контракт sync :399–530, X-Client-Version :451–470, register :1051–1075).
+**Spec:** `docs/superpowers/specs/2026-12-20-userdata-http-transport-design.md` (утверждён владельцем 2026-12-20; NO_TOKEN fail-fast - решение владельца). Wire-источник истины: `backend/internal/userdata/handler.go` (тело ошибки `{"error": "<CODE>"}` :599; 409 `FULL_RESYNC_REQUIRED` :1116/:1187; `Retry-After` целые секунды :637/:692/:749/:800/:859; register-коды :966+), спека `docs/knowledge/06-Backend/User Data and Sync.md` (контракт sync :399-530, X-Client-Version :451-470, register :1051-1075).
 
 ## Global Constraints
 
-- Baseline: `modules/userdata` — **299 тестов / 17 файлов, все зелёные** (зафиксировано 2026-12-20). Пакет `modules/userdata` НЕ меняется вообще (ноль правок). После каждого Task full suite нового пакета зелёный; итоговые счётчики — в отчёте.
+- Baseline: `modules/userdata` - **299 тестов / 17 файлов, все зелёные** (зафиксировано 2026-12-20). Пакет `modules/userdata` НЕ меняется вообще (ноль правок). После каждого Task full suite нового пакета зелёный; итоговые счётчики - в отчёте.
 - **Ноль новых внешних зависимостей**: `dependencies` = только `@omp/userdata: workspace:*`; `devDependencies` отсутствует (vitest/typescript резолвятся из корня workspace; `npm test`/`npm run typecheck`/`npm run build` из каталога пакета работают через ancestor `node_modules/.bin`).
-- **Chromium 53 baseline** (Tizen 4+/webOS 4+; прецедент `apps/client/src/tmdb/client.ts:2` «no fetch(), no async/await»): в исходниках пакета запрещены `fetch`, `async/await`, `Error.cause` как носитель данных (cause — только отладка, на Chromium 53 no-op, shipped ~Chrome 93). Только `.then/.catch`. Данные для вызывающей стороны — в типизированных полях ошибок.
-- Импорты: относительные — с суффиксом `.js` (NodeNext); типы — через `import type` (verbatimModuleSyntax); `noUncheckedIndexedAccess` включён (индексация массивов/рекордов — с guard).
-- Байт-безопасность (правило репо): все новые файлы — **CRLF, UTF-8 без BOM**; после каждой записи — проверка (`pwsh -File crlf-normalize.ps1` из temp-сессии или эквивалент) и grep/read-верификация; окончания строк не смешивать.
-- Коммиты — conventional style, English, БЕЗ Co-Authored-By. **Явное разрешение владельца на commit требуется до первого коммита** (спросить один раз в начале исполнения; план покрывает 4 коммита). Push — ОТДЕЛЬНОЕ разрешение (в этом плане не выполняется).
-- После создания `package.json` (Task 1) — один раз `pnpm install` в корне (workspace-link) + `pnpm --filter @omp/userdata build` (кросс-пакетный импорт резолвится через `dist`; `pnpm -r build` в CI соблюдает топологический порядок).
-- Не добавлять зависимости, сервисы, app call-sites, login-контракт, consent/state/devices-эндпоинты, WS, retry-политику — всё это ВНЕ scope (дизайн §1).
+- **Chromium 53 baseline** (Tizen 4+/webOS 4+; прецедент `apps/client/src/tmdb/client.ts:2` «no fetch(), no async/await»): в исходниках пакета запрещены `fetch`, `async/await`, `Error.cause` как носитель данных (cause - только отладка, на Chromium 53 no-op, shipped ~Chrome 93). Только `.then/.catch`. Данные для вызывающей стороны - в типизированных полях ошибок.
+- Импорты: относительные - с суффиксом `.js` (NodeNext); типы - через `import type` (verbatimModuleSyntax); `noUncheckedIndexedAccess` включён (индексация массивов/рекордов - с guard).
+- Байт-безопасность (правило репо): все новые файлы - **CRLF, UTF-8 без BOM**; после каждой записи - проверка (`pwsh -File crlf-normalize.ps1` из temp-сессии или эквивалент) и grep/read-верификация; окончания строк не смешивать.
+- Коммиты - conventional style, English, БЕЗ Co-Authored-By. **Явное разрешение владельца на commit требуется до первого коммита** (спросить один раз в начале исполнения; план покрывает 4 коммита). Push - ОТДЕЛЬНОЕ разрешение (в этом плане не выполняется).
+- После создания `package.json` (Task 1) - один раз `pnpm install` в корне (workspace-link) + `pnpm --filter @omp/userdata build` (кросс-пакетный импорт резолвится через `dist`; `pnpm -r build` в CI соблюдает топологический порядок).
+- Не добавлять зависимости, сервисы, app call-sites, login-контракт, consent/state/devices-эндпоинты, WS, retry-политику - всё это ВНЕ scope (дизайн §1).
 
 ## Review Focus
 
-1. **409 `FULL_RESYNC_REQUIRED` с транспорта обязан приходить как `UserDataError('FULL_RESYNC_REQUIRED')`** — движок ловит его через `isFullResyncRequired` (pull.ts:95) и pushQueue.ts:478; любой другой тип = бесконечный push без resync (outbox залипает, данные не синхронизируются). Пин: Task 1 (маппер: push и pull), Task 2 (клиент: 409 на push И на pull).
-2. **Формат `X-Client-Version`**: `v`-префикс или невалидное значение молча деактивируют серверный гейт верификации устройств (dark launch, спека :451–470, backend parseVersion требует босой `major.minor.patch`) — защита от клонирования устройств тихо выключается. Пин: Task 2 (матрица версий: strip `v`/`V`, невалидное → заголовка нет, push-only).
+1. **409 `FULL_RESYNC_REQUIRED` с транспорта обязан приходить как `UserDataError('FULL_RESYNC_REQUIRED')`** - движок ловит его через `isFullResyncRequired` (pull.ts:95) и pushQueue.ts:478; любой другой тип = бесконечный push без resync (outbox залипает, данные не синхронизируются). Пин: Task 1 (маппер: push и pull), Task 2 (клиент: 409 на push И на pull).
+2. **Формат `X-Client-Version`**: `v`-префикс или невалидное значение молча деактивируют серверный гейт верификации устройств (dark launch, спека :451-470, backend parseVersion требует босой `major.minor.patch`) - защита от клонирования устройств тихо выключается. Пин: Task 2 (матрица версий: strip `v`/`V`, невалидное → заголовка нет, push-only).
 3. **NO_TOKEN fail-fast** (решение владельца 2026-12-20): запрос без токена НЕ должен доходить до порта (без round-trip'а и 401-шума). Пин: Task 2 (тест «порт не вызван»).
-4. **`retryAfterSeconds` для register-429 должен быть программно читаем** — через `cause` он теряется на Chromium 53; вызывающая сторона (будущий session-layer) honour'ит backoff по полю. Пин: Task 1 (поля наследника), Task 2 (клиент прокидывает).
+4. **`retryAfterSeconds` для register-429 должен быть программно читаем** - через `cause` он теряется на Chromium 53; вызывающая сторона (будущий session-layer) honour'ит backoff по полю. Пин: Task 1 (поля наследника), Task 2 (клиент прокидывает).
 5. **Нормализация заголовков ответа XHR** (lower-case ключи, разбор `K: V\r\n`): потеря/искажение `Retry-After` → у клиента нет данных backoff; регистр-зависимый доступ сломается на WebView. Пин: Task 3 (фейковый XHR: разбор, lower-case, дубликаты).
 
 ## Корректировки к дизайн-доку (зафиксированы при написании плана)
 
 - **Фабрика XHR**: дизайн §7 говорил о «внутренней фабрике `createXhr(factory?)`»; план реализует ту же инъектируемость публичной опцией `factory?: () => XMLHttpRequest` в `XhrPortOptions` (меньше поверхность API; тесты подсовывают фейковый XHR через `createXhrPort({ factory })`).
 - **Пустая строка `clientVersion`**: явное значение push-вызова (`!== undefined`, семантика движка pushQueue.ts:476) имеет приоритет над дефолтом фабрики; `''` после strip не проходит regex → заголовка нет (дефолт фабрики НЕ подставляется). Пинится тестом.
-- Остальное — по дизайну (включая `hasMore` в валидации формы pull и снятие `v`-префикса в транспорте).
+- Остальное - по дизайну (включая `hasMore` в валидации формы pull и снятие `v`-префикса в транспорте).
 
 ---
 
@@ -48,7 +48,7 @@
 - Test: `modules/userdata-transport/src/errors.test.ts`
 
 **Interfaces:**
-- Consumes: `UserDataError`, `DeviceRegistrationError`, `type DeviceRegistrationCode` из `@omp/userdata` (runtime-импорты первых двух — для `throw`/`instanceof`).
+- Consumes: `UserDataError`, `DeviceRegistrationError`, `type DeviceRegistrationCode` из `@omp/userdata` (runtime-импорты первых двух - для `throw`/`instanceof`).
 - Produces (используются Task 2):
   - `port.ts`: `HttpPortRequest { method: 'GET' | 'POST'; path: string; body?: unknown; headers?: Record<string, string> }`; `HttpPortResponse { status: number; bodyText: string; headers: Record<string, string> }`; `HttpPort { request(req: HttpPortRequest): Promise<HttpPortResponse> }`.
   - `errors.ts`: `type TransportErrorCode = 'NETWORK_ERROR' | 'BAD_RESPONSE' | 'NO_TOKEN' | 'HTTP'`; `interface UserDataTransportErrorInit { cause?: unknown; status?: number; wireCode?: string; retryAfterSeconds?: number }`; `class UserDataTransportError extends Error { code; status?; wireCode?; retryAfterSeconds?; constructor(code, message, init?) }`; `class DeviceRegistrationTransportError extends DeviceRegistrationError { status?; retryAfterSeconds?; constructor(code: DeviceRegistrationCode, message, init?: { cause?: unknown; status?: number; retryAfterSeconds?: number }) }` (set `name = 'DeviceRegistrationTransportError'`); `parseWireErrorCode(bodyText: string): string | undefined`; `parseRetryAfterSeconds(headers: Record<string, string>): number | undefined`; `mapSyncResponseError(res: HttpPortResponse): Error`; `mapRegisterResponseError(res: HttpPortResponse): Error`.
@@ -109,17 +109,17 @@
 - `pnpm --filter @omp/userdata build` (dist для кросс-пакетного импорта);
 - проверка link: существует `modules/userdata-transport/node_modules/@omp/userdata`.
 
-Из `modules/userdata-transport`: `npm run typecheck` — ожидаем PASS (port.ts — только типы).
+Из `modules/userdata-transport`: `npm run typecheck` - ожидаем PASS (port.ts - только типы).
 
 - [ ] **Step 2: Write the failing test**
 
-Создать `modules/userdata-transport/src/errors.test.ts` (CRLF). representative-тесты (полный код); остальные — поименованы с assertions ниже:
+Создать `modules/userdata-transport/src/errors.test.ts` (CRLF). representative-тесты (полный код); остальные - поименованы с assertions ниже:
 
 ```ts
 /**
  * Transport error contract (design §5): wire-body parsing, Retry-After
  * parsing, 409 FULL_RESYNC_REQUIRED -> UserDataError, register 8 codes ->
- * DeviceRegistrationTransportError (typed status/retryAfterSeconds — NOT
+ * DeviceRegistrationTransportError (typed status/retryAfterSeconds - NOT
  * cause: cause is a no-op on Chromium 53).
  */
 import { describe, expect, it } from 'vitest';
@@ -220,25 +220,25 @@ describe('mapRegisterResponseError', () => {
 ```
 
 Дополнительные тесты (имя + assertions), дописать в соответствующие describe:
-- `mapSyncResponseError`: 409 с другим кодом (`{"error":"device_account_conflict"}`) → НЕ UserDataError, а UserDataTransportError('HTTP') (FULL_RESYNC_REQUIRED — единственный resync-сигнал; остальные 409 не глотать).
+- `mapSyncResponseError`: 409 с другим кодом (`{"error":"device_account_conflict"}`) → НЕ UserDataError, а UserDataTransportError('HTTP') (FULL_RESYNC_REQUIRED - единственный resync-сигнал; остальные 409 не глотать).
 - `mapRegisterResponseError`: 403 `forbidden` (device-token principal) → наследник с `status === 403`.
 
 - [ ] **Step 3: Run test to verify it fails**
 
 Run (из `modules/userdata-transport`): `npx vitest run src/errors.test.ts`
-Expected: FAIL — `Failed to load url ./errors.js` / модуль не найден (errors.ts ещё не существует).
+Expected: FAIL - `Failed to load url ./errors.js` / модуль не найден (errors.ts ещё не существует).
 
 - [ ] **Step 4: Implement `errors.ts` + expand `index.ts`**
 
 Реализовать `src/errors.ts` по сигнатурам из Interfaces:
-- `REGISTER_WIRE_CODES` — приватный `ReadonlySet<string>` из 8 кодов (дословно из `DeviceRegistrationCode` в errors.ts модуля);
+- `REGISTER_WIRE_CODES` - приватный `ReadonlySet<string>` из 8 кодов (дословно из `DeviceRegistrationCode` в errors.ts модуля);
 - `parseWireErrorCode`: `JSON.parse` в try/catch; объект; `typeof error === 'string' && error !== ''` → значение; иначе undefined;
 - `parseRetryAfterSeconds`: значение заголовка `retry-after` (lower-case), `/^\d+$/` → `Number`, иначе undefined;
 - `mapSyncResponseError(res)`: `parseWireErrorCode(res.bodyText) === 'FULL_RESYNC_REQUIRED' && res.status === 409` → `new UserDataError('FULL_RESYNC_REQUIRED', 'server demanded full resync')` (сообщение без пользовательских данных); иначе `new UserDataTransportError('HTTP', ...)` c `status`, `wireCode` (если есть), `retryAfterSeconds` (если есть);
 - `mapRegisterResponseError(res)`: wireCode в `REGISTER_WIRE_CODES` → `new DeviceRegistrationTransportError(code, message, { status, retryAfterSeconds })`; иначе `UserDataTransportError('HTTP', ...)`;
-- `UserDataTransportError`/`DeviceRegistrationTransportError`: конструкторы кладут init-поля в readonly-свойства; `cause` прокидывать в `super(message, { cause })` ТОЛЬКО если задан (на Chromium 53 no-op — данные нести в полях);
-- сообщения ошибок — без пользовательских данных (правило модуля);
-- типы импортировать через `import type` где возможно (verbatimModuleSyntax); `UserDataError`/`DeviceRegistrationError` — runtime-импорты из `@omp/userdata`.
+- `UserDataTransportError`/`DeviceRegistrationTransportError`: конструкторы кладут init-поля в readonly-свойства; `cause` прокидывать в `super(message, { cause })` ТОЛЬКО если задан (на Chromium 53 no-op - данные нести в полях);
+- сообщения ошибок - без пользовательских данных (правило модуля);
+- типы импортировать через `import type` где возможно (verbatimModuleSyntax); `UserDataError`/`DeviceRegistrationError` - runtime-импорты из `@omp/userdata`.
 
 Обновить `src/index.ts`: добавить `export * from './errors.js';`.
 CRLF-конвертация новых/изменённых файлов.
@@ -251,9 +251,9 @@ Expected: PASS (все тесты файла).
 - [ ] **Step 6: Typecheck + build + full suite**
 
 Из `modules/userdata-transport`:
-- `npm run typecheck` — PASS;
-- `npm run build` — PASS (появился `dist/`);
-- `npm test` — PASS (1 файл, все тесты зелёные; зафиксировать счётчик для отчёта).
+- `npm run typecheck` - PASS;
+- `npm run build` - PASS (появился `dist/`);
+- `npm test` - PASS (1 файл, все тесты зелёные; зафиксировать счётчик для отчёта).
 
 - [ ] **Step 7: Commit**
 
@@ -262,7 +262,7 @@ git add modules/userdata-transport/package.json modules/userdata-transport/tscon
 git commit -m "feat(userdata-transport): add package scaffold, HttpPort port and error mapping"
 ```
 
-Верификация: `git log -1 --stat` (ровно те 6 файлов) + `git status --porcelain modules/userdata-transport` (пусто кроме dist/node_modules, если не в .gitignore — проверить: `dist` и `node_modules` должны игнорироваться корневым .gitignore; если НЕТ — добавить паттерн в этом же коммите и сказать владельцу).
+Верификация: `git log -1 --stat` (ровно те 6 файлов) + `git status --porcelain modules/userdata-transport` (пусто кроме dist/node_modules, если не в .gitignore - проверить: `dist` и `node_modules` должны игнорироваться корневым .gitignore; если НЕТ - добавить паттерн в этом же коммите и сказать владельцу).
 
 ---
 
@@ -282,7 +282,7 @@ git commit -m "feat(userdata-transport): add package scaffold, HttpPort port and
 export interface UserDataTransportOptions {
   port: HttpPort;
   /** Текущий auth-токен (session ИЛИ device-token); null/undefined/'' = нет.
-   *  Sync или Promise — оба варианта. */
+   *  Sync или Promise - оба варианта. */
   getToken: () => string | null | undefined | Promise<string | null | undefined>;
   /** Дефолтная версия для X-Client-Version (push-only); см. матрицу ниже. */
   clientVersion?: string;
@@ -293,7 +293,7 @@ export function createUserDataTransport(options: UserDataTransportOptions): User
 
 - [ ] **Step 1: Write the failing test**
 
-Создать `modules/userdata-transport/src/client.test.ts` (CRLF). Фейковый порт — образец TMDB (`apps/client/src/tmdb/client.test.ts:14-25`): записывает вызовы, возвращает заданный ответ.
+Создать `modules/userdata-transport/src/client.test.ts` (CRLF). Фейковый порт - образец TMDB (`apps/client/src/tmdb/client.test.ts:14-25`): записывает вызовы, возвращает заданный ответ.
 
 Representative-тесты (полный код):
 
@@ -388,7 +388,7 @@ describe('push', () => {
 });
 ```
 
-Остальные тесты — имя + assertions (дописать в describe-группы `push` / `pull` / `bootstrap` / `register` / `errors` / `X-Client-Version`):
+Остальные тесты - имя + assertions (дописать в describe-группы `push` / `pull` / `bootstrap` / `register` / `errors` / `X-Client-Version`):
 
 **push / X-Client-Version** (матрица из дизайна §6; версия берётся `opts.clientVersion ?? factoryDefault`, strip одного ведущего `v`/`V`, regex `^\d+\.\d+\.\d+$`):
 - `sends bare semver unchanged`: factory `clientVersion: '1.2.3'` → заголовок `X-Client-Version: 1.2.3`;
@@ -413,9 +413,9 @@ describe('push', () => {
 - `429 carries retryAfterSeconds`: заголовок `retry-after: 5` → поле `=== 5`.
 
 **errors (общие):**
-- `409 FULL_RESYNC_REQUIRED surfaces as UserDataError on push` И `... on pull` (оба — пин Review Focus #1): `err instanceof UserDataError`, `code === 'FULL_RESYNC_REQUIRED'`;
+- `409 FULL_RESYNC_REQUIRED surfaces as UserDataError on push` И `... on pull` (оба - пин Review Focus #1): `err instanceof UserDataError`, `code === 'FULL_RESYNC_REQUIRED'`;
 - `429 carries status/wireCode/retryAfterSeconds` (sync-путь);
-- `port rejection wraps into NETWORK_ERROR with cause`: порт rejects `new Error('boom')` → `UserDataTransportError`, `code === 'NETWORK_ERROR'`, `status === undefined`, `cause` — исходная ошибка (отладочная, не data-carrier);
+- `port rejection wraps into NETWORK_ERROR with cause`: порт rejects `new Error('boom')` → `UserDataTransportError`, `code === 'NETWORK_ERROR'`, `status === undefined`, `cause` - исходная ошибка (отладочная, не data-carrier);
 - `non-JSON 2xx body rejects BAD_RESPONSE`: `bodyText: '<html>'` при status 200;
 - `getToken throw propagates unchanged and port is not called`: провайдер throws `new Error('provider boom')` → тот же объект, `calls` пусто;
 - `4xx without JSON body still maps with status and no wireCode`.
@@ -423,11 +423,11 @@ describe('push', () => {
 - [ ] **Step 2: Run test to verify it fails**
 
 Run: `npx vitest run src/client.test.ts`
-Expected: FAIL — `./client.js` не найден.
+Expected: FAIL - `./client.js` не найден.
 
 - [ ] **Step 3: Implement `client.ts`**
 
-Структура (сигнатуры зафиксированы; тело — по поведению из Step 1; БЕЗ async/await — `.then/.catch` цепочки, Chromium 53):
+Структура (сигнатуры зафиксированы; тело - по поведению из Step 1; БЕЗ async/await - `.then/.catch` цепочки, Chromium 53):
 
 ```ts
 function clientVersionHeader(explicit: string | undefined, fallback: string | undefined): string | undefined
@@ -438,7 +438,7 @@ function parseJsonOrThrow(bodyText: string): unknown  // JSON.parse; бросо�
 
 function requireToken(getToken): Promise<string>  // Promise.resolve(getToken()).then:
 // null/undefined/'' -> throw UserDataTransportError('NO_TOKEN', 'no auth token available');
-// иначе строка. Провайдерский throw — пробросить как есть.
+// иначе строка. Провайдерский throw - пробросить как есть.
 
 function send(port, req, parse): Promise<T>  // ядро: token -> port.request ->
 // !ok (status < 200 || >= 300) -> throw mapSyncResponseError|mapRegisterResponseError(res)
@@ -448,12 +448,12 @@ function send(port, req, parse): Promise<T>  // ядро: token -> port.request 
 ```
 
 Методы:
-- `push(req, opts?)`: path `/v1/sync/push`, body = req; headers: `Content-Type: application/json`, Authorization, `X-Client-Version` ТОЛЬКО если `clientVersionHeader(opts?.clientVersion, options.clientVersion) !== undefined`; shape: `results` массив + `cursor` число (generation — passthrough, tolerant);
+- `push(req, opts?)`: path `/v1/sync/push`, body = req; headers: `Content-Type: application/json`, Authorization, `X-Client-Version` ТОЛЬКО если `clientVersionHeader(opts?.clientVersion, options.clientVersion) !== undefined`; shape: `results` массив + `cursor` число (generation - passthrough, tolerant);
 - `pull(cursor, limit, generation)`: path `/v1/sync/pull?cursor=${encodeURIComponent(cursor)}&limit=${encodeURIComponent(limit)}&generation=${encodeURIComponent(generation)}`; body undefined; shape: `changes` массив + `nextCursor` число + `hasMore` булево;
 - `bootstrap()`: path `/v1/sync/bootstrap`, body `{}`; shape: `snapshot` объект (не массив) + `cursor` число;
 - `registerDevice(req)`: path `/v1/devices/register`, body `{ deviceId: req.deviceId, name: req.name, platform: req.platform }` (ровно три поля); shape: `status === 'registered'` + `deviceId` строка; ошибки через `mapRegisterResponseError`.
 
-Фабрика: `createUserDataTransport(options): UserDataTransport` — валидировать `options.port`/`options.getToken` (отсутствуют → throw `Error('userdata-transport: port and getToken are required')` — programming error, не wire-ошибка).
+Фабрика: `createUserDataTransport(options): UserDataTransport` - валидировать `options.port`/`options.getToken` (отсутствуют → throw `Error('userdata-transport: port and getToken are required')` - programming error, не wire-ошибка).
 
 Обновить `src/index.ts`: `export * from './client.js';`. CRLF-конвертация.
 
@@ -464,9 +464,9 @@ Expected: PASS (все группы).
 
 - [ ] **Step 5: Typecheck + build + full suite**
 
-- `npm run typecheck` — PASS;
-- `npm run build` — PASS;
-- `npm test` — PASS (2 файла; зафиксировать счётчик).
+- `npm run typecheck` - PASS;
+- `npm run build` - PASS;
+- `npm test` - PASS (2 файла; зафиксировать счётчик).
 
 - [ ] **Step 6: Commit**
 
@@ -501,11 +501,11 @@ export function createXhrPort(options?: XhrPortOptions): HttpPort;
 
 - [ ] **Step 1: Write the failing test**
 
-Создать `modules/userdata-transport/src/xhr.test.ts` (CRLF). Фейковый XHR — руками, минимальный surface (без jsdom, без новых deps):
+Создать `modules/userdata-transport/src/xhr.test.ts` (CRLF). Фейковый XHR - руками, минимальный surface (без jsdom, без новых deps):
 
 ```ts
 /**
- * XHR adapter (design §7): Chromium 53 baseline — Promise-wrapped XHR,
+ * XHR adapter (design §7): Chromium 53 baseline - Promise-wrapped XHR,
  * lower-case response headers, explicit responseType, timeout only when > 0.
  * The fake XHR is hand-rolled: no DOM, no new test dependencies.
  */
@@ -570,20 +570,20 @@ function harness() {
 - `duplicate response headers: last wins`: `'X-A: 1\r\nx-a: 2\r\n'` → `{ 'x-a': '2' }`;
 - `sets timeout only when timeoutMs > 0`: `{ timeoutMs: 5000 }` → `xhr.timeout === 5000`; `{}` и `{ timeoutMs: 0 }` → `xhr.timeout === 0`;
 - `rejects on error/timeout/abort`: `fail('error')` → reject `Error` с message `'xhr: network error'`; `'timeout'` → `'xhr: timeout'`; `'abort'` → `'xhr: aborted'`;
-- `resolves non-2xx as-is (dumb port)`: respond(500, '{"error":"internal"}') → resolve c `status === 500` (маппинг — забота клиента, не порта).
+- `resolves non-2xx as-is (dumb port)`: respond(500, '{"error":"internal"}') → resolve c `status === 500` (маппинг - забота клиента, не порта).
 
 - [ ] **Step 2: Run test to verify it fails**
 
 Run: `npx vitest run src/xhr.test.ts`
-Expected: FAIL — `./xhr.js` не найден.
+Expected: FAIL - `./xhr.js` не найден.
 
 - [ ] **Step 3: Implement `xhr.ts`**
 
-Поведение (сигнатуры из Interfaces; тело — по тестам; БЕЗ async/await, без fetch):
-- `createXhrPort(options?)`: `factory = options?.factory ?? (() => new XMLHttpRequest())` (globalThis.XMLHttpRequest — в node-тестах не вызывается, фабрика инжектирована);
-- `request(req)`: создать xhr; `xhr.open(req.method, req.path)`; `xhr.responseType = 'text'`; заголовки: `Content-Type: application/json` при `req.body !== undefined` + все `req.headers` (перекрыть Content-Type, если передан свой — нет: клиент не передаёт; просто установить оба); `timeout` только при `options?.timeoutMs > 0`;
+Поведение (сигнатуры из Interfaces; тело - по тестам; БЕЗ async/await, без fetch):
+- `createXhrPort(options?)`: `factory = options?.factory ?? (() => new XMLHttpRequest())` (globalThis.XMLHttpRequest - в node-тестах не вызывается, фабрика инжектирована);
+- `request(req)`: создать xhr; `xhr.open(req.method, req.path)`; `xhr.responseType = 'text'`; заголовки: `Content-Type: application/json` при `req.body !== undefined` + все `req.headers` (перекрыть Content-Type, если передан свой - нет: клиент не передаёт; просто установить оба); `timeout` только при `options?.timeoutMs > 0`;
 - `xhr.onload = () => resolve({ status: xhr.status, bodyText: xhr.responseText, headers: parseHeaders(xhr.getAllResponseHeaders()) })`;
-- `parseHeaders(raw)`: split по `/\r?\n/`, каждая строка `'Key: Value'` → ключ trim+lowerCase, значение — rest строки; дубликаты — последнее значение побеждает; пустые строки пропускать; `noUncheckedIndexedAccess` — guard на split-результатах;
+- `parseHeaders(raw)`: split по `/\r?\n/`, каждая строка `'Key: Value'` → ключ trim+lowerCase, значение - rest строки; дубликаты - последнее значение побеждает; пустые строки пропускать; `noUncheckedIndexedAccess` - guard на split-результатах;
 - `onerror`/`ontimeout`/`onabort` → reject `new Error('xhr: network error' | 'xhr: timeout' | 'xhr: aborted')`;
 - send: `req.body !== undefined ? xhr.send(JSON.stringify(req.body)) : xhr.send()`.
 
@@ -596,9 +596,9 @@ Expected: PASS (все 8 тестов).
 
 - [ ] **Step 5: Typecheck + build + full suite**
 
-- `npm run typecheck` — PASS; `npm run build` — PASS;
-- `npm test` — PASS (3 файла; зафиксировать счётчик);
-- регрессия: `pnpm --filter @omp/userdata test` из корня — 299/299 зелёные (пакет не менялся, но полная проверка cheap).
+- `npm run typecheck` - PASS; `npm run build` - PASS;
+- `npm test` - PASS (3 файла; зафиксировать счётчик);
+- регрессия: `pnpm --filter @omp/userdata test` из корня - 299/299 зелёные (пакет не менялся, но полная проверка cheap).
 
 - [ ] **Step 6: Commit**
 
@@ -618,7 +618,7 @@ git commit -m "feat(userdata-transport): add XHR port adapter (Chromium 53 basel
 - Modify: `docs/knowledge/04-Modules/Module Catalog.md` (новая строка таблицы)
 
 **Interfaces:**
-- Consumes: публичный API пакета (Task 1–3): `createUserDataTransport`, `UserDataTransportOptions`, `UserDataTransport`, `HttpPort`/`HttpPortRequest`/`HttpPortResponse`, `createXhrPort`, `XhrPortOptions`, `UserDataTransportError`/`TransportErrorCode`/`UserDataTransportErrorInit`, `DeviceRegistrationTransportError`.
+- Consumes: публичный API пакета (Task 1-3): `createUserDataTransport`, `UserDataTransportOptions`, `UserDataTransport`, `HttpPort`/`HttpPortRequest`/`HttpPortResponse`, `createXhrPort`, `XhrPortOptions`, `UserDataTransportError`/`TransportErrorCode`/`UserDataTransportErrorInit`, `DeviceRegistrationTransportError`.
 
 - [ ] **Step 1: Страница модуля**
 
@@ -629,9 +629,9 @@ git commit -m "feat(userdata-transport): add XHR port adapter (Chromium 53 basel
 - Public Contracts: список из Interfaces выше;
 - Dependencies: `@omp/userdata: workspace:*`, ноль внешних;
 - Platform Support: Tizen 4+/webOS 4+ (Chromium 53: без fetch/async-await; XHR+Promise), desktop/phone через тот же порт;
-- Testing: vitest, фейковый порт + фейковый XHR, без DOM/сети; счётчики тестов — из Task 3 Step 5;
-- Related ADRs: ADR-030 (фаза 3), ADR-029 (generation gate), ADR-005 (логин — следующий шаг);
-- Security: токен внедряется провайдером; NO_TOKEN fail-fast; сообщения ошибок без пользовательских данных; cause — только отладка (Chromium 53 no-op);
+- Testing: vitest, фейковый порт + фейковый XHR, без DOM/сети; счётчики тестов - из Task 3 Step 5;
+- Related ADRs: ADR-030 (фаза 3), ADR-029 (generation gate), ADR-005 (логин - следующий шаг);
+- Security: токен внедряется провайдером; NO_TOKEN fail-fast; сообщения ошибок без пользовательских данных; cause - только отладка (Chromium 53 no-op);
 - Open Questions: production session issuance (SessionStore), registerLimiter budget wiring.
 
 CRLF, UTF-8 без BOM.
@@ -644,15 +644,15 @@ CRLF, UTF-8 без BOM.
 | User Data Transport | HTTP-транспорт к /v1/sync/* + devices/register (XHR-порт, Chromium 53) | in-progress |
 ```
 
-Статус `in-progress` — пакет реализован, но зона не завершена (session-layer follow-up); vocabulary каталога: idea/proposed/in-progress. Сохранить окончания строк файла (проверить `git ls-files --eol` до правки).
+Статус `in-progress` - пакет реализован, но зона не завершена (session-layer follow-up); vocabulary каталога: idea/proposed/in-progress. Сохранить окончания строк файла (проверить `git ls-files --eol` до правки).
 
 - [ ] **Step 3: Финальная верификация workspace**
 
 Из корня репо (долгие таймауты):
-- `pnpm -r build` — все пакеты зелёные (топологический порядок: userdata → userdata-transport);
-- `pnpm -r typecheck` — зелёные;
-- `pnpm -r test` — все пакеты зелёные; зафиксировать: userdata 299/299 (без изменений), userdata-transport N/N (из Task 3);
-- байт-верификация изменённых/созданных файлов (CRLF/BOM) — скрипт из Global Constraints.
+- `pnpm -r build` - все пакеты зелёные (топологический порядок: userdata → userdata-transport);
+- `pnpm -r typecheck` - зелёные;
+- `pnpm -r test` - все пакеты зелёные; зафиксировать: userdata 299/299 (без изменений), userdata-transport N/N (из Task 3);
+- байт-верификация изменённых/созданных файлов (CRLF/BOM) - скрипт из Global Constraints.
 
 - [ ] **Step 4: Commit**
 
@@ -661,14 +661,14 @@ git add "docs/knowledge/04-Modules/User Data Transport.md" "docs/knowledge/04-Mo
 git commit -m "docs: add User Data Transport module page and catalog entry"
 ```
 
-Верификация: `git log -1 --stat`; `git status --porcelain` — дерево чистое (кроме untracked `.qwen/` — НЕ трогать) и gitignored dist/node_modules.
+Верификация: `git log -1 --stat`; `git status --porcelain` - дерево чистое (кроме untracked `.qwen/` - НЕ трогать) и gitignored dist/node_modules.
 
 ---
 
 ## Итоговая проверка (после Task 4)
 
-- [ ] 4 коммита на main (локально; push — только по отдельному разрешению владельца);
+- [ ] 4 коммита на main (локально; push - только по отдельному разрешению владельца);
 - [ ] `modules/userdata` не изменён (299/299);
 - [ ] новый пакет: все тесты зелёные, ноль внешних зависимостей, CRLF/без BOM;
-- [ ] Review Focus #1–#5 каждый запинен тестом (маппер 409, матрица версий, NO_TOKEN port-not-called, retryAfterSeconds-поля, lower-case headers);
+- [ ] Review Focus #1-#5 каждый запинен тестом (маппер 409, матрица версий, NO_TOKEN port-not-called, retryAfterSeconds-поля, lower-case headers);
 - [ ] отчёт владельцу по формату AGENTS.md (результат, файлы, проверки+результаты, документы, ограничения, риски, follow-up).
