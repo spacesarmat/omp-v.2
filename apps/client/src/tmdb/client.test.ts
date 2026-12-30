@@ -271,7 +271,7 @@ describe('createTmdbClient cache', () => {
       '/tv/popular?language=ru-RU': null,
       // Malformed: non-numeric timestamp.
       '/movie/top_rated?language=ru-RU': { t: 'x', d: { results: [] } },
-      // Malformed: data without a results array.
+      // Malformed: data without a results array or a numeric id.
       '/movie/upcoming?language=ru-RU': { t: at, d: { page: 1 } },
     });
     const { transport, calls } = fakeTransport(() => OK_RESULT);
@@ -300,6 +300,164 @@ describe('createTmdbClient cache', () => {
           }
           expect(call.url.indexOf('/movie/popular')).toBe(-1);
         }
+      });
+  });
+
+  it('serves a stale cached entry when the transport fails with tmdb:network', () => {
+    let at = 1000;
+    let offline = false;
+    const calls: Call[] = [];
+    const transport: TmdbTransport = {
+      get(url: string, headers: Record<string, string>) {
+        calls.push({ url, headers });
+        if (offline) {
+          return Promise.reject(new Error('tmdb:network'));
+        }
+        return Promise.resolve(OK_RESULT);
+      },
+    };
+    const client = createTmdbClient({
+      getApiKey: () => 'k',
+      language: () => 'ru',
+      transport,
+      now: () => at,
+      ttlMs: 500,
+    });
+    return client
+      .get('/movie/popular')
+      .then(() => {
+        at = 5000; // TTL expired
+        offline = true;
+        return client.get('/movie/popular');
+      })
+      .then((result) => {
+        expect(result.results).toHaveLength(1);
+        expect(result.stale).toBe(true);
+        expect(calls).toHaveLength(2);
+      });
+  });
+
+  it('marks a fresh network response with stale: false', () => {
+    const { transport } = fakeTransport(() => OK_RESULT);
+    const client = createTmdbClient({
+      getApiKey: () => 'k',
+      language: () => 'ru',
+      transport,
+    });
+    return client.get('/movie/popular').then((result) => {
+      expect(result.stale).toBe(false);
+    });
+  });
+
+  it('serves a stale persisted entry on a new client while offline', () => {
+    const data: Record<string, string> = {};
+    const storage = {
+      getItem(key: string) {
+        const value = data[key];
+        return value === undefined ? null : value;
+      },
+      setItem(key: string, value: string) {
+        data[key] = value;
+      },
+    };
+    const online = fakeTransport(() => OK_RESULT);
+    return createTmdbClient({
+      getApiKey: () => 'k',
+      language: () => 'ru',
+      transport: online.transport,
+      storage,
+      now: () => 1000,
+      ttlMs: 500,
+    })
+      .get('/movie/popular')
+      .then(() => {
+        const failing: TmdbTransport = {
+          get() {
+            return Promise.reject(new Error('tmdb:network'));
+          },
+        };
+        return createTmdbClient({
+          getApiKey: () => 'k',
+          language: () => 'ru',
+          transport: failing,
+          storage,
+          now: () => 5000,
+          ttlMs: 500,
+        }).get('/movie/popular');
+      })
+      .then((result) => {
+        expect(result.results).toHaveLength(1);
+      });
+  });
+
+  it('does not serve stale data for tmdb:401', () => {
+    let at = 1000;
+    let mode: 'ok' | '401' = 'ok';
+    const transport: TmdbTransport = {
+      get() {
+        return Promise.resolve(mode === 'ok' ? OK_RESULT : { status: 401, body: '{}' });
+      },
+    };
+    const client = createTmdbClient({
+      getApiKey: () => 'k',
+      language: () => 'ru',
+      transport,
+      now: () => at,
+      ttlMs: 500,
+    });
+    return client
+      .get('/movie/popular')
+      .then(() => {
+        at = 5000;
+        mode = '401';
+        return client.get('/movie/popular');
+      })
+      .then(
+        () => {
+          throw new Error('unreachable: must reject');
+        },
+        (error: Error) => {
+          expect(error.message).toBe('tmdb:401');
+        },
+      );
+  });
+
+  it('keeps persisted detail bodies (numeric id, no results) on reload', () => {
+    const data: Record<string, string> = {};
+    const storage = {
+      getItem(key: string) {
+        const value = data[key];
+        return value === undefined ? null : value;
+      },
+      setItem(key: string, value: string) {
+        data[key] = value;
+      },
+    };
+    const detail = { status: 200, body: JSON.stringify({ id: 550, title: 'Fight Club' }) };
+    return createTmdbClient({
+      getApiKey: () => 'k',
+      language: () => 'ru',
+      transport: fakeTransport(() => detail).transport,
+      storage,
+      now: () => 1000,
+    })
+      .get('/movie/550')
+      .then(() => {
+        const offline: TmdbTransport = {
+          get() {
+            return Promise.reject(new Error('tmdb:network'));
+          },
+        };
+        return createTmdbClient({
+          getApiKey: () => 'k',
+          language: () => 'ru',
+          transport: offline,
+          storage,
+          now: () => 99999999,
+        }).get('/movie/550');
+      })
+      .then((result) => {
+        expect((result as unknown as { id: number }).id).toBe(550);
       });
   });
 });

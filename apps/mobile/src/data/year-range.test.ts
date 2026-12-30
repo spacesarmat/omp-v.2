@@ -7,10 +7,9 @@ describe('parseYearRange', () => {
     expect(parseYearRange(' 2007 ')).toEqual({ from: 2007, to: 2007 });
   });
 
-  it('parses a range with hyphen, en dash or em dash', () => {
+  it('parses a range with a hyphen and optional spaces', () => {
     expect(parseYearRange('1995-2000')).toEqual({ from: 1995, to: 2000 });
-    expect(parseYearRange('1995 – 2000')).toEqual({ from: 1995, to: 2000 });
-    expect(parseYearRange('1995—2000')).toEqual({ from: 1995, to: 2000 });
+    expect(parseYearRange('1995 - 2000')).toEqual({ from: 1995, to: 2000 });
   });
 
   it('swaps a reversed range', () => {

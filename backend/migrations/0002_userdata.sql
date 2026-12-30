@@ -1,4 +1,4 @@
--- 0002_userdata.sql — backend schema for the userdata domain (plan 4, task 4.1).
+-- 0002_userdata.sql - backend schema for the userdata domain (plan 4, task 4.1).
 -- Sources: plan Data Model (Backend/PostgreSQL) + spec docs/knowledge/06-Backend/
 -- "User Data and Sync.md" (entities, backend schema, retention rules).
 -- Conventions: account-scoped composite keys; seq = per-account monotonic sync

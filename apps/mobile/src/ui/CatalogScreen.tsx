@@ -1,10 +1,10 @@
 /**
- * Catalog screen — TMDB feed for the «Каталог» bottom-bar tab (spec
+ * Catalog screen - TMDB feed for the «Каталог» bottom-bar tab (spec
  * docs/superpowers/specs/2026-12-25-mobile-catalog-tmdb-design.md, option A:
  * owner-entered device key). Reuses apps/client tmdb core via
  * createMobileTmdbClient; paged discover feed with infinite scroll (owner
- * 2026-12-25; core untouched — data/tmdb-{trending,discover,people}.ts).
- * Owner 2026-12-25 (rev 2): the old title spot carries the control row —
+ * 2026-12-25; core untouched - data/tmdb-{trending,discover,people}.ts).
+ * Owner 2026-12-25 (rev 2): the old title spot carries the control row -
  * modes Фильмы/Сериалы/Люди, Поиск (variant pending owner choice, no-op),
  * sorting cycle, genre filter panel, and four grid layouts (owner grid task:
  * 2 per row / 3 per row / detailed list / simple list). States per owner
@@ -12,7 +12,7 @@
  * a key exists and data loads; error offers retry; empty when the feed
  * returns nothing.
  * Plan 2026-12-29 (Task 5): people tiles open PersonDetailScreen (spec §1);
- * the detail overlay is a chip stack (catalog-stack helper) — «Похожее» and
+ * the detail overlay is a chip stack (catalog-stack helper) - «Похожее» and
  * «Известно по» taps push, close pops one level (stack top first, person
  * last).
  */
@@ -38,6 +38,8 @@ import {
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton, OmpInput } from './components';
 import { createMobileTmdbClient } from '../data/tmdb-client';
+import { isTmdbNetworkError } from '../data/tmdb-network';
+import { OfflineNotice } from './OfflineNotice';
 import { resolveTmdbKey, saveTmdbKey } from '../data/tmdb-key';
 import { fetchPeoplePage } from '../data/tmdb-people';
 import type { PersonCard } from '../data/tmdb-people';
@@ -60,10 +62,9 @@ import { loadCatalogSettings } from '../data/catalog-settings-store';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
 import type { DetailCollection } from '../data/tmdb-details';
-import { CatalogDetailScreen, type DetailDeps } from './CatalogDetailScreen';
+import type { DetailDeps } from './CatalogDetailScreen';
+import { CatalogOverlayStack } from './CatalogOverlayStack';
 import { capitalizeFirst, truncateByWords } from './card-title';
-import { PersonDetailScreen } from './PersonDetailScreen';
-import { CollectionScreen } from './CollectionScreen';
 import { ModeSegments } from './ModeSegments';
 import { HeroCarousel } from './HeroCarousel';
 import { pickHeroChips } from './catalog-hero';
@@ -81,7 +82,7 @@ type Phase =
   | { name: 'loading' }
   | { name: 'ready' }
   | { name: 'empty' }
-  | { name: 'error' };
+  | { name: 'error'; offline: boolean };
 
 type Mode = 'trending' | 'films' | 'series' | 'people';
 
@@ -115,26 +116,26 @@ const DECADES: number[] = [2020, 2010, 2000, 1990, 1980, 1970];
 
 const GRID_PADDING = 16;
 const GRID_GAP = 8;
-// Owner 2026-12-29: «подробно» rows — thumbnail matches the two text lines
+// Owner 2026-12-29: «подробно» rows - thumbnail matches the two text lines
 // (title/year + rating/genre, 38 dp) and at most this many genres are shown.
 const DETAILED_THUMB_WIDTH = 26;
 const DETAILED_THUMB_HEIGHT = 38;
 const DETAILED_GENRES = 3;
 // Mobile UI audit FIX-15: the window width is read per render inside the
-// component below — a module-load Dimensions constant goes stale on window
+// component below - a module-load Dimensions constant goes stale on window
 // resize. No subscription added (phone grids never resize; the read simply
 // follows any orientation/size change).
 
 // «В тренде» layout: hero + horizontal rails; row tiles are the spec's
 // 52×76 posters, the snap step is tile + gap.
-// Hero chip count — mirrors HeroCarousel's internal cap (pickHeroChips caps
+// Hero chip count - mirrors HeroCarousel's internal cap (pickHeroChips caps
 // at 5 too); used to dedupe the hero chips out of the rows.
 const HERO_CHIP_COUNT = 5;
 const ROW_TILE_WIDTH = 52;
 const ROW_TILE_HEIGHT = 76;
 const ROW_SNAP_STEP = ROW_TILE_WIDTH + GRID_GAP;
 /** Fixed title budgets (simplified follow-up 2026-12-29): constants for the
- * default 3-column card (~17 chars per line), NOT derived from cardWidth —
+ * default 3-column card (~17 chars per line), NOT derived from cardWidth -
  * truncation happens only on word boundaries (card-title.ts).
  * TITLE_MAX_CHARS raised 32 -> 34 after the design review (item 5).
  * Owner 2026-12-29: the original title is no longer shown on cards (kept only
@@ -145,7 +146,7 @@ type GridItem = { kind: 'chip'; chip: Chip } | { kind: 'person'; person: PersonC
 
 /** Icon for the «Сетка» switcher (owner fix 2026-12-29): 2 columns (two
  * tall bars), 3 columns (three bars), «подробно» (rows: poster thumb + line),
- * «список» (three full lines). Pure Views — no icon library in the app. */
+ * «список» (three full lines). Pure Views - no icon library in the app. */
 function GridGlyph({ mode }: { mode: GridMode }) {
   if (mode === 'cols2') {
     return (
@@ -275,28 +276,52 @@ interface CatalogProps {
    * starts this far higher so the card covers the whole screen (from y = 0)
    * while the header stays in layout behind it (no grid jump on swipe). */
   overlayTopInset?: number;
+  /** Owner 2026-12-30: open a genre from another tab («Моё» detail genre
+   * chip) - starts in the matching mode with that genre selected. */
+  initialGenre?: { kind: MediaKind; genreId: number } | null;
+  /** Called once after initialGenre was applied to the initial state, so the
+   * parent can clear it and later tab switches open the default feed. */
+  onInitialGenreConsumed?: () => void;
 }
 
-export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset = 0 }: CatalogProps) {
+export function CatalogScreen({
+  detailDeps,
+  onOverlayOpenChange,
+  overlayTopInset = 0,
+  initialGenre = null,
+  onInitialGenreConsumed,
+}: CatalogProps) {
   const [phase, setPhase] = useState<Phase>({ name: 'boot' });
   // Plan 2026-12-29 (Task 5, spec «Approaches» stack): the open overlay is a
   // chip stack + the person behind it; every transition goes through the
   // catalog-stack helper (empty stack + null person = closed).
   const [backStack, setBackStack] = useState<BackStackState>(EMPTY_BACK_STACK);
-  const [mode, setMode] = useState<Mode>('trending');
+  const [mode, setMode] = useState<Mode>(
+    initialGenre === null ? 'trending' : initialGenre.kind === 'movie' ? 'films' : 'series',
+  );
   const [gridMode, setGridMode] = useState<GridMode>('cols3');
   const [sortId, setSortId] = useState<SortId>('popularity');
   const [filterOpen, setFilterOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
   const [genres, setGenres] = useState<GenreOption[]>([]);
-  const [selectedGenre, setSelectedGenre] = useState<number | null>(null);
+  const [selectedGenre, setSelectedGenre] = useState<number | null>(
+    initialGenre === null ? null : initialGenre.genreId,
+  );
+  // Clear the one-shot initial genre after the initial state above consumed it.
+  const initialGenreConsumedRef = useRef(false);
+  useEffect(() => {
+    if (initialGenre !== null && !initialGenreConsumedRef.current) {
+      initialGenreConsumedRef.current = true;
+      onInitialGenreConsumed?.();
+    }
+  }, [initialGenre, onInitialGenreConsumed]);
   const [decade, setDecade] = useState<number | null>(null);
   // Owner 2026-12-29: custom «Год» typed by the user (one year or a range);
   // mutually exclusive with the decade chips.
   const [yearRange, setYearRange] = useState<YearRange | null>(null);
   const [yearDraft, setYearDraft] = useState('');
   const activeRange = yearRange ?? (decade !== null ? decadeRange(decade) : null);
-  // Owner 2026-12-29: «Поиск» merged into the «Поиск и фильтры» sheet —
+  // Owner 2026-12-29: «Поиск» merged into the «Поиск и фильтры» sheet -
   // searchQuery is the applied title query, searchDraft is what is typed.
   // Search and the genre/year filters are mutually exclusive.
   const [searchQuery, setSearchQuery] = useState('');
@@ -305,7 +330,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
   // headings (data/tmdb-home.ts), each fetched in full on open.
   const [homeRails, setHomeRails] = useState<HomeSection[]>([]);
   // Owner 2026-12-29: catalog-only settings («Каталог и подборки» block in the
-  // Настройки tab) — posters per «В тренде» rail and cards per feed load.
+  // Настройки tab) - posters per «В тренде» rail and cards per feed load.
   // Settings are read on mount (tab switch remounts CatalogScreen).
   const [catalogSettings, setCatalogSettings] = useState<CatalogSettings>(DEFAULT_CATALOG_SETTINGS);
   const catalogSettingsRef = useRef(catalogSettings);
@@ -321,6 +346,10 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState(false);
+  const [moreOffline, setMoreOffline] = useState(false);
+  // Owner 2026-12-30: true when the current feed/people data came from an
+  // expired cache (per-screen; no shared store).
+  const [staleOffline, setStaleOffline] = useState(false);
   // People feed state (mode «Люди»).
   const [people, setPeople] = useState<PersonCard[]>([]);
   const [peoplePage, setPeoplePage] = useState(0);
@@ -331,6 +360,8 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
   // данных» with no way to retry.
   const [peopleLoading, setPeopleLoading] = useState(false);
   const [peopleError, setPeopleError] = useState(false);
+  const [peopleOffline, setPeopleOffline] = useState(false);
+  const peopleOfflineRef = useRef(false);
   // Genre list is per-kind (TMDB movie and TV genre ids differ); the ref
   // tracks which kind `genres` was fetched for so a kind switch refetches.
   const genresKindRef = useRef<MediaKind | null>(null);
@@ -490,7 +521,9 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
     setSearchDraft('');
     setFilterOpen(false);
     setMoreError(false);
+    setMoreOffline(false);
     setPeopleError(false);
+    setPeopleOffline(false);
     if (genresKindRef.current !== kind && clientRef.current !== null) {
       setGenres([]);
       genresKindRef.current = kind;
@@ -500,12 +533,12 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
   }
 
   // Owner 2026-12-29: merges several TMDB pages (fixed 20 items each) into
-  // one feed load — see pagesPerLoad / «Элементов за загрузку ленты».
+  // one feed load - see pagesPerLoad / «Элементов за загрузку ленты».
   async function fetchPages(
     count: number,
     startPage: number,
-    fetchOne: (pageNo: number) => Promise<{ chips: Chip[]; hasMore: boolean }>,
-  ): Promise<{ chips: Chip[]; hasMore: boolean }> {
+    fetchOne: (pageNo: number) => Promise<{ chips: Chip[]; hasMore: boolean; stale: boolean }>,
+  ): Promise<{ chips: Chip[]; hasMore: boolean; stale: boolean }> {
     const results = await Promise.all(
       Array.from({ length: count }, (_, i) => fetchOne(startPage + i)),
     );
@@ -513,6 +546,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
     return {
       chips: results.flatMap((res) => res.chips),
       hasMore: results[results.length - 1]?.hasMore ?? false,
+      stale: results.some((res) => res.stale),
     };
   }
 
@@ -536,20 +570,23 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
     setPage(0);
     setHasMore(false);
     setMoreError(false);
+    setMoreOffline(false);
+    setStaleOffline(false);
     try {
-      let first: { chips: Chip[]; hasMore: boolean };
+      let first: { chips: Chip[]; hasMore: boolean; stale: boolean };
       let loadedPages = 1;
       if (kind === 'trending') {
         if (query === null) {
           // Home rails: hero = first 5 of «Популярное сегодня», rows carry
           // their own headings; no vertical paging (rails are complete).
-          const sections = await fetchHomeSections(client);
+          const { sections, stale } = await fetchHomeSections(client);
           if (gen !== genRef.current) {
             return;
           }
           setHomeRails(sections);
           const top = sections[0]?.chips ?? [];
           setChips(top);
+          setStaleOffline(stale);
           setPhase(top.length === 0 ? { name: 'empty' } : { name: 'ready' });
           return;
         }
@@ -570,13 +607,14 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
       appendChips(first.chips);
       setPage(loadedPages);
       setHasMore(first.hasMore);
+      setStaleOffline(first.stale);
       setPhase(first.chips.length === 0 ? { name: 'empty' } : { name: 'ready' });
     } catch (error) {
-      void error;
       if (gen !== genRef.current) {
         return;
       }
-      setPhase({ name: 'error' });
+      setStaleOffline(false);
+      setPhase({ name: 'error', offline: isTmdbNetworkError(error) });
     }
   }
 
@@ -604,7 +642,11 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
         if (peopleGen !== genRef.current) {
           return;
         }
-        setPhase(ok ? { name: 'ready' } : { name: 'error' });
+        if (ok) {
+          setPhase({ name: 'ready' });
+        } else {
+          setPhase({ name: 'error', offline: peopleOfflineRef.current });
+        }
       } else {
         const currentMode = modeRef.current;
         const feed = currentMode === 'trending' ? 'trending' : kindForMode(currentMode);
@@ -613,11 +655,11 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
         }
       }
     } catch (error) {
-      void error;
       if (gen !== genRef.current) {
         return;
       }
-      setPhase({ name: 'error' });
+      setStaleOffline(false);
+      setPhase({ name: 'error', offline: isTmdbNetworkError(error) });
     }
   }
 
@@ -630,6 +672,9 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
     // late people response must not append into the new feed's state.
     const gen = genRef.current;
     const pages = pagesPerLoad(catalogSettingsRef.current.pageSize);
+    if (pageToLoad === 1) {
+      setStaleOffline(false);
+    }
     try {
       const results = await Promise.all(
         Array.from({ length: pages }, (_, i) => fetchPeoplePage(client, pageToLoad + i)),
@@ -640,34 +685,41 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
       for (const res of results) {
         appendPeople(res.cards);
       }
+      const peopleStale = results.some((res) => res.stale);
+      setStaleOffline((prev) => (pageToLoad === 1 ? peopleStale : prev || peopleStale));
       setPeoplePage(pageToLoad + pages - 1);
       setPeopleHasMore(results[results.length - 1]?.hasMore ?? false);
       // Mobile UI audit FIX-1: a successful first page clears the people
-      // error flag — the render order puts the peopleError branch BEFORE the
+      // error flag - the render order puts the peopleError branch BEFORE the
       // data branches, so a stale «Не удалось загрузить людей» overlay would
       // otherwise render over successfully loaded people rows (e.g. after a
       // retry that succeeded).
       if (pageToLoad === 1) {
         setPeopleError(false);
+    setPeopleOffline(false);
+        setPeopleOffline(false);
       }
       return true;
     } catch (error) {
-      void error;
       if (gen !== genRef.current) {
         return false;
       }
       // First page failure with nothing rendered yet -> dedicated people
       // error state with a visible retry (no footer exists without rows).
       if (pageToLoad === 1 && people.length === 0) {
+        setStaleOffline(false);
         setPeopleError(true);
+        peopleOfflineRef.current = isTmdbNetworkError(error);
+        setPeopleOffline(peopleOfflineRef.current);
       } else {
         setMoreError(true);
+        setMoreOffline(isTmdbNetworkError(error));
       }
       return false;
     }
   }
 
-  // Mobile UI audit FIX-12: synchronous re-entry guard for loadMore — the
+  // Mobile UI audit FIX-12: synchronous re-entry guard for loadMore - the
   // loadingMore STATE alone can miss a same-flush re-entry (two onEndReached
   // calls landing before the state update renders); the ref is set before the
   // first await and cleared in finally.
@@ -692,6 +744,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
       loadInFlightRef.current = true;
       setLoadingMore(true);
       setMoreError(false);
+    setMoreOffline(false);
       try {
         await loadPeople(peoplePage + 1);
       } finally {
@@ -701,13 +754,14 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
       return;
     }
     const client = clientRef.current;
-    // «В тренде» home rails load fully on open — no vertical paging.
+    // «В тренде» home rails load fully on open - no vertical paging.
     if (client === null || !hasMore || mode === 'trending') {
       return;
     }
     loadInFlightRef.current = true;
     setLoadingMore(true);
     setMoreError(false);
+    setMoreOffline(false);
     try {
       const pages = pagesPerLoad(catalogSettingsRef.current.pageSize);
       const next = page + 1;
@@ -729,12 +783,14 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
       appendChips(res.chips);
       setPage(next + pages - 1);
       setHasMore(res.hasMore);
+      setStaleOffline((prev) => prev || res.stale);
     } catch (error) {
       void error;
       if (gen !== genRef.current) {
         return;
       }
       setMoreError(true);
+      setMoreOffline(isTmdbNetworkError(error));
     } finally {
       loadInFlightRef.current = false;
       setLoadingMore(false);
@@ -747,7 +803,9 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
     }
     setMode(id);
     setMoreError(false);
+    setMoreOffline(false);
     setPeopleError(false);
+    setPeopleOffline(false);
     // Title search belongs to the current kind's feed; drop it on a switch.
     setSearchQuery('');
     setSearchDraft('');
@@ -910,7 +968,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
     }
   }
 
-  // Owner 2026-12-29: «Найти» in the combined sheet — search by title via
+  // Owner 2026-12-29: «Найти» in the combined sheet - search by title via
   // /search/{movie|tv}; an empty query clears the search and restores the
   // discover feed. Search drops the genre/year filters.
   function onSearchApply() {
@@ -990,7 +1048,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
         }
       } catch {
         if (!cancelled) {
-          setPhase({ name: 'error' });
+          setPhase({ name: 'error', offline: false });
         }
       }
     })();
@@ -1131,7 +1189,9 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
         <Text style={styles.footerText}>Загрузка…</Text>
       ) : (
         <View style={styles.footerBlock}>
-          <Text style={styles.footerText}>Не удалось загрузить ещё</Text>
+          <Text style={styles.footerText}>
+            {moreOffline ? 'Нет сети. Проверьте подключение' : 'Не удалось загрузить ещё'}
+          </Text>
           <OmpButton
             label="Повторить"
             padHorizontal={24}
@@ -1163,6 +1223,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
 
   function retryPeople() {
     setPeopleError(false);
+    setPeopleOffline(false);
     setPeopleLoading(true);
     void loadPeople(1).finally(() => setPeopleLoading(false));
   }
@@ -1287,13 +1348,13 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
             </View>
           ) : null}
           {/* Owner follow-up 2026-12-29: the title block gets a subtle surface
-              fill (colors.surface — slightly lighter than the page bg) aligned
+              fill (colors.surface - slightly lighter than the page bg) aligned
               with the poster's square bottom corners. */}
           <View style={styles.cardCaption}>
             <Text style={[styles.cardTitle, styles.captionTitle]} numberOfLines={2}>
               {displayTitle}
             </Text>
-            {/* Owner follow-up 2026-12-29: no reserved empty lines — the year
+            {/* Owner follow-up 2026-12-29: no reserved empty lines - the year
                 renders only when it exists, right under the title. */}
             {item.chip.year !== '' ? (
               <Text style={styles.captionMeta} numberOfLines={1}>
@@ -1339,11 +1400,11 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
 
   return (
     <View style={styles.container} {...panHandlers}>
-      {/* Owner 2026-12-25 (rev 2): control row in the old title spot —
+      {/* Owner 2026-12-25 (rev 2): control row in the old title spot -
           modes, search (no-op until variant chosen), sort cycle, genre
           filter, grid layout cycle.
           Redesign Task 3 Step 1: ModeSegments (Task 2) replaces the mode
-          tabs — same MODES ids/labels, people/search unchanged. Its
+          tabs - same MODES ids/labels, people/search unchanged. Its
           onPress is (id: string) => void; ids come from MODES only, so the
           cast back to Mode is safe. */}
       <View style={styles.topRow}>
@@ -1404,6 +1465,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
           ) : null}
         </View>
       </View>
+      <OfflineNotice visible={staleOffline} />
       {/* Reset chip gets its own row only while a filter is selected. */}
       {filtersActive ? (
         <View style={styles.filterRow}>
@@ -1457,7 +1519,9 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
         </KeyboardAvoidingView>
       ) : phase.name === 'error' ? (
         <View style={styles.centerBlock}>
-          <Text style={styles.noKeyHint}>Не удалось загрузить каталог</Text>
+          <Text style={styles.noKeyHint}>
+            {phase.offline ? 'Нет сети. Проверьте подключение' : 'Не удалось загрузить каталог'}
+          </Text>
           <OmpButton
             label="Повторить"
             padHorizontal={24}
@@ -1479,11 +1543,13 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
         skeleton
       ) : mode === 'people' && peopleError ? (
         <View style={styles.centerBlock}>
-          <Text style={styles.noKeyHint}>Не удалось загрузить людей</Text>
+          <Text style={styles.noKeyHint}>
+            {peopleOffline ? 'Нет сети. Проверьте подключение' : 'Не удалось загрузить людей'}
+          </Text>
           <OmpButton label="Повторить" padHorizontal={24} onPress={retryPeople} />
         </View>
       ) : mode === 'trending' && searchQuery === '' && homeRails.length > 0 ? (
-        // Owner 2026-12-29: TMDB home-page style rails — hero (first 5 chips of
+        // Owner 2026-12-29: TMDB home-page style rails - hero (first 5 chips of
         // «Популярное сегодня») plus named rows («Сейчас в кино», «Сейчас на
         // ТВ», «Сегодня в эфире», «Популярные сериалы»), each scrolling by
         // finger. A trending search shows its results in the poster grid
@@ -1502,7 +1568,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
                 style={styles.rowScroll}
                 showsHorizontalScrollIndicator={false}
                 // Fix round 1 (CRITICAL): tiles had zero gap, so tile i
-                // started at 52*i while snap targets were 60*k — every snap
+                // started at 52*i while snap targets were 60*k - every snap
                 // landed off. Gap makes the layout match ROW_SNAP_STEP (52+8).
                 contentContainerStyle={{ gap: GRID_GAP }}
                 snapToInterval={ROW_SNAP_STEP}
@@ -1514,9 +1580,9 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
                     key={chip.key}
                     onPress={() => openChip(chip)}
                     // CodeRabbit PR #93 C5: poster-only tiles carry no text
-                    // (Image or empty fallback View) — name them for a11y.
+                    // (Image or empty fallback View) - name them for a11y.
                     accessibilityLabel={chip.title}
-                    // Owner change 2026-12-29: no outline, no scale — soft-dim
+                    // Owner change 2026-12-29: no outline, no scale - soft-dim
                     // press feedback (outer tile stays 52×76).
                     style={({ pressed }) => (pressed ? styles.tilePressed : undefined)}
                   >
@@ -1566,54 +1632,19 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
           takes input, the layers under it stay mounted and show through while
           the top card slides (swipe right / «Назад»), so the previous screen
           stays visible during the transition. */}
-      {overlayClient !== null
-        ? backStack.entries.map((entry, index) => {
-            const isTop = index === backStack.entries.length - 1;
-            const entryKey =
-              entry.kind === 'chip'
-                ? entry.chip.key
-                : entry.kind === 'person'
-                  ? entry.person.key
-                  : 'collection:' + String(entry.collection.id);
-            return (
-              <View
-                // Greptile PR #94 P1 (F3): a chip/person switch remounts the
-                // screen (fresh title state); the index keeps lower layers
-                // mounted while a new layer is pushed on top.
-                key={String(index) + ':' + entryKey}
-                style={[styles.detailOverlay, { top: -overlayTopInset }]}
-                pointerEvents={isTop ? 'auto' : 'none'}
-              >
-                {entry.kind === 'chip' ? (
-                  <CatalogDetailScreen
-                    chip={entry.chip}
-                    client={overlayClient}
-                    deps={detailDeps}
-                    onOpenChip={openChip}
-                    onOpenPerson={openPerson}
-                    onOpenCollection={openCollection}
-                    onSelectGenre={selectGenreFromDetail}
-                    onClose={popOverlay}
-                  />
-                ) : entry.kind === 'person' ? (
-                  <PersonDetailScreen
-                    person={entry.person}
-                    client={overlayClient}
-                    onOpenChip={openChip}
-                    onClose={popOverlay}
-                  />
-                ) : (
-                  <CollectionScreen
-                    collection={entry.collection}
-                    client={overlayClient}
-                    onOpenChip={openChip}
-                    onClose={popOverlay}
-                  />
-                )}
-              </View>
-            );
-          })
-        : null}
+      {overlayClient !== null ? (
+        <CatalogOverlayStack
+          entries={backStack.entries}
+          client={overlayClient}
+          deps={detailDeps}
+          topInset={overlayTopInset}
+          onClose={popOverlay}
+          onOpenChip={openChip}
+          onOpenPerson={openPerson}
+          onOpenCollection={openCollection}
+          onSelectGenre={selectGenreFromDetail}
+        />
+      ) : null}
       {filterOpen ? (
         <View style={styles.sheetOverlay}>
           <Pressable
@@ -1692,7 +1723,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset
                     />
                   ))}
                 </View>
-                {/* «Год» decades — same filter family as themoviedb.org/movie, /tv. */}
+                {/* «Год» decades - same filter family as themoviedb.org/movie, /tv. */}
                 <Text style={styles.sheetLabel}>Год</Text>
                 <View style={styles.sheetChips}>
                   <SheetChip
@@ -2269,7 +2300,7 @@ const styles = StyleSheet.create({
     borderColor: colors.surface,
     overflow: 'hidden',
   },
-  // Owner follow-up 2026-12-29: no reserved empty caption lines — the old
+  // Owner follow-up 2026-12-29: no reserved empty caption lines - the old
   // minHeight placeholders left an empty line before the year.
   cardCaption: {
     backgroundColor: colors.surface,
@@ -2363,7 +2394,7 @@ const styles = StyleSheet.create({
   rowScroll: {
     flexGrow: 0,
   },
-  // Senior follow-up: first-row section label — small muted heading
+  // Senior follow-up: first-row section label - small muted heading
   // (tokens-only, catalog-screen muted-text convention).
   rowLabel: {
     color: colors.muted,
@@ -2401,12 +2432,5 @@ const styles = StyleSheet.create({
     gap: 8,
     marginVertical: 8,
   },
-  // Owner 2026-12-29: без фона — при свайпе карточки вправо под ней видна сетка.
-  detailOverlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-  },
+  // Owner 2026-12-29: без фона - при свайпе карточки вправо под ней видна сетка.
 });

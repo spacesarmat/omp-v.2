@@ -1,5 +1,5 @@
 // «В тренде» home rails (owner 2026-12-29): TMDB home-page style sections,
-// each with its own heading and endpoint — «Популярное сегодня» (trending
+// each with its own heading and endpoint - «Популярное сегодня» (trending
 // today), «Сейчас в кино» (now playing), «Сейчас на ТВ» (on the air),
 // «Сегодня в эфире» (airing today), «Популярные сериалы» (popular tv).
 // Same mapping rules as tmdb-trending (skip non movie/tv media_type before
@@ -42,11 +42,16 @@ export interface HomeSection {
   chips: Chip[];
 }
 
+export interface HomeRailResult {
+  chips: Chip[];
+  stale: boolean;
+}
+
 export async function fetchHomeRail(
   client: TmdbClient,
   rail: HomeRailSpec,
   page = 1,
-): Promise<Chip[]> {
+): Promise<HomeRailResult> {
   const res = await client.get(rail.path, { page });
   const list = res.results || [];
   const chips: Chip[] = [];
@@ -65,15 +70,23 @@ export async function fetchHomeRail(
       chips.push(withGenreIds(mapChip(item, rail.kind, 'ru'), item));
     }
   }
-  return chips;
+  return { chips, stale: res.stale === true };
+}
+
+export interface HomeSectionsResult {
+  sections: HomeSection[];
+  stale: boolean;
 }
 
 /** All home rails of the «В тренде» tab, first page each, in display order. */
-export async function fetchHomeSections(client: TmdbClient): Promise<HomeSection[]> {
+export async function fetchHomeSections(client: TmdbClient): Promise<HomeSectionsResult> {
   const lists = await Promise.all(HOME_RAILS.map((rail) => fetchHomeRail(client, rail, 1)));
-  return HOME_RAILS.map((rail, index) => ({
-    id: rail.id,
-    title: rail.title,
-    chips: lists[index] ?? [],
-  }));
+  return {
+    sections: HOME_RAILS.map((rail, index) => ({
+      id: rail.id,
+      title: rail.title,
+      chips: lists[index]?.chips ?? [],
+    })),
+    stale: lists.some((rail) => rail.stale),
+  };
 }

@@ -46,7 +46,7 @@ export interface DetailEpisode {
 }
 
 /** TMDB collection the movie belongs to (belongs_to_collection: id, name,
- * poster_path) — tap opens the collection page (/collection/{id}). */
+ * poster_path) - tap opens the collection page (/collection/{id}). */
 export interface DetailCollection {
   id: number;
   name: string;
@@ -221,7 +221,7 @@ export function pickTrailerKey(videos: unknown): string | null {
 }
 
 /** Kind for similar/person-credit entries (spec: kind from media_type,
- * fallback by field presence — name/first_air_date mark a tv item). */
+ * fallback by field presence - name/first_air_date mark a tv item). */
 function creditKind(entry: Record<string, unknown>): MediaKind {
   if (entry.media_type === 'movie' || entry.media_type === 'tv') {
     return entry.media_type;
@@ -255,7 +255,7 @@ export function mapSimilarChips(raw: unknown, excludeId: number): Chip[] {
     const key = kind + ':' + id;
     if (seen[key] === true) continue;
     // CodeRabbit PR #94 F-B (follow-up 5088276426): mapChip gates the rating
-    // badge on vote_count > 0 and calls vote_average.toFixed — a string
+    // badge on vote_count > 0 and calls vote_average.toFixed - a string
     // vote_average there throws and would reject the whole detail load; skip
     // the malformed optional item. vote_count may also arrive as a numeric
     // string ("1" passes mapChip's gate via coercion), so coerce it the same
@@ -298,13 +298,13 @@ export function mapDetailInfo(
   id: number,
 ): MediaDetail {
   const root: Record<string, unknown> = isRecord(raw) ? raw : {};
-  // mapChip title fallback order (catalog.ts:151-156), '—' placeholder.
+  // mapChip title fallback order (catalog.ts:151-156), '-' placeholder.
   const title =
     nonEmptyString(root.title) ??
     nonEmptyString(root.name) ??
     nonEmptyString(root.original_title) ??
     nonEmptyString(root.original_name) ??
-    '—';
+    '-';
   const originalTitle =
     nonEmptyString(root.original_title) ??
     nonEmptyString(root.original_name) ??
@@ -418,22 +418,30 @@ export function mapDetailInfo(
   };
 }
 
+export interface MediaDetailResult {
+  detail: MediaDetail;
+  stale: boolean;
+}
+
 export async function fetchMediaDetail(
   client: TmdbClient,
   kind: MediaKind,
   id: number,
-): Promise<MediaDetail> {
+): Promise<MediaDetailResult> {
   // client.get returns the parsed JSON typed as TmdbResult; a single-item
   // detail body does not match that shape, so it is re-guarded in mapDetailInfo.
   const raw = (await client.get('/' + kind + '/' + id, {
     append_to_response: 'credits,videos,similar',
   })) as unknown;
-  return mapDetailInfo(raw, kind, id);
+  return {
+    detail: mapDetailInfo(raw, kind, id),
+    stale: (raw as { stale?: boolean } | null)?.stale === true,
+  };
 }
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-/** Owner 2026-12-29: episode air date for display — 'YYYY-MM-DD' becomes
+/** Owner 2026-12-29: episode air date for display - 'YYYY-MM-DD' becomes
  * 'DD.MM.YYYY'; empty or malformed input yields ''. */
 export function formatAirDate(airDate: string): string {
   if (!ISO_DATE_RE.test(airDate)) return '';
@@ -441,7 +449,7 @@ export function formatAirDate(airDate: string): string {
 }
 
 /** Owner 2026-12-29: true when a valid ISO air date is strictly after
- * `now`'s local day — the detail card dims not-yet-aired episode rows.
+ * `now`'s local day - the detail card dims not-yet-aired episode rows.
  * Empty/malformed dates count as not future (unknown). */
 export function isFutureAirDate(airDate: string, now: Date = new Date()): boolean {
   if (!ISO_DATE_RE.test(airDate)) return false;
@@ -508,11 +516,19 @@ export function mapSeasonEpisodes(raw: unknown): DetailEpisode[] {
   return episodes;
 }
 
+export interface SeasonEpisodesResult {
+  episodes: DetailEpisode[];
+  stale: boolean;
+}
+
 export async function fetchSeasonEpisodes(
   client: TmdbClient,
   id: number,
   seasonNumber: number,
-): Promise<DetailEpisode[]> {
+): Promise<SeasonEpisodesResult> {
   const raw = (await client.get('/tv/' + id + '/season/' + String(seasonNumber))) as unknown;
-  return mapSeasonEpisodes(raw);
+  return {
+    episodes: mapSeasonEpisodes(raw),
+    stale: (raw as { stale?: boolean } | null)?.stale === true,
+  };
 }

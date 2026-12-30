@@ -49,7 +49,7 @@ export async function fetchDiscoverPage(
   genreId: number | null,
   page: number,
   range: YearRange | null = null,
-): Promise<{ chips: Chip[]; hasMore: boolean }> {
+): Promise<{ chips: Chip[]; hasMore: boolean; stale: boolean }> {
   const params: Record<string, string | number> = {
     page,
     sort_by: sortByFor(kind, sort),
@@ -83,5 +83,6 @@ export async function fetchDiscoverPage(
   return {
     chips,
     hasMore: page < TRENDING_MAX_PAGES && list.length >= TRENDING_PAGE_SIZE,
+    stale: res.stale === true,
   };
 }

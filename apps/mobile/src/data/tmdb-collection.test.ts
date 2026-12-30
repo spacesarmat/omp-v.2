@@ -1,9 +1,9 @@
 // tmdb-collection tests (owner 2026-12-30: collections like TMDB): pins the
-// /collection/{id} mapping — name/overview/image URLs, parts mapped through
+// /collection/{id} mapping - name/overview/image URLs, parts mapped through
 // mapChip, dedupe by chip key, oldest première first with undated parts last,
-// and garbage-safe defaults.
+// rating sort for the screen toggle, and garbage-safe defaults.
 import { describe, expect, it } from 'vitest';
-import { mapCollection } from './tmdb-collection';
+import { mapCollection, sortCollectionParts } from './tmdb-collection';
 
 describe('mapCollection', () => {
   it('maps name, overview and image URLs', () => {
@@ -47,11 +47,40 @@ describe('mapCollection', () => {
     expect(detail.parts[2]?.rating).toBe('');
   });
 
+  it('sortCollectionParts: keeps date order and sorts by rating (unrated last, ties by date)', () => {
+    const detail = mapCollection(
+      {
+        name: 'Коллекция',
+        parts: [
+          { id: 1, title: 'A', release_date: '2001-01-01', vote_average: 6.0, vote_count: 10 },
+          { id: 2, title: 'B', release_date: '2005-01-01', vote_average: 8.5, vote_count: 10 },
+          { id: 3, title: 'C', release_date: '2010-01-01', vote_average: 8.5, vote_count: 10 },
+          { id: 4, title: 'D', release_date: '2015-01-01', vote_average: 0 },
+        ],
+      },
+      9,
+    );
+    expect(sortCollectionParts(detail.parts, 'date').map((p) => p.key)).toEqual([
+      'movie:1',
+      'movie:2',
+      'movie:3',
+      'movie:4',
+    ]);
+    expect(sortCollectionParts(detail.parts, 'rating').map((p) => p.key)).toEqual([
+      'movie:2',
+      'movie:3',
+      'movie:1',
+      'movie:4',
+    ]);
+    // The original array is not mutated.
+    expect(detail.parts.map((p) => p.key)).toEqual(['movie:1', 'movie:2', 'movie:3', 'movie:4']);
+  });
+
   it('garbage-safe: non-object body yields placeholder defaults', () => {
     const detail = mapCollection(null, 5);
     expect(detail).toEqual({
       id: 5,
-      name: '—',
+      name: '-',
       overview: '',
       poster: null,
       backdrop: null,

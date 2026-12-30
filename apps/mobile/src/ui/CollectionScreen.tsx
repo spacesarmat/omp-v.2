@@ -1,13 +1,15 @@
 /**
  * Collection screen (owner 2026-12-30: «коллекции» как на TMDB): opened from
  * the collection block on a movie detail card. Full-screen overlay layer like
- * PersonDetailScreen — loads /collection/{id} (data/tmdb-collection.ts),
+ * PersonDetailScreen - loads /collection/{id} (data/tmdb-collection.ts),
  * shows the blurred collection backdrop (CinematicBackdrop), overview and the
- * «Фильмы» list (oldest première first). A part row taps through the parent's
- * onOpenChip (detail stack push; Back returns to the collection).
+ * «Фильмы» list with «По дате / По рейтингу» chips (date = oldest première
+ * first) and an «Ожидается» badge on not-yet-released parts. A part row taps
+ * through the parent's onOpenChip (detail stack push; Back returns to the
+ * collection).
  *
  * Hardware Back closes only this layer (the parent catalog-stack pops one
- * entry). Fixed-RU strings only — upstream failure messages are never shown
+ * entry). Fixed-RU strings only - upstream failure messages are never shown
  * (ADR-023 hygiene).
  */
 import { useCallback, useEffect, useState } from 'react';
@@ -25,32 +27,46 @@ import { OmpButton, OmpImage } from './components';
 import { CinematicBackdrop } from './CinematicBackdrop';
 import { useSwipeBack } from './use-swipe-back';
 import type { Chip } from '../../../client/src/tmdb/catalog';
+import { isTmdbNetworkError } from '../data/tmdb-network';
+import { OfflineNotice } from './OfflineNotice';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
-import { fetchCollection, type CollectionDetail } from '../data/tmdb-collection';
-import type { DetailCollection } from '../data/tmdb-details';
+import {
+  fetchCollection,
+  sortCollectionParts,
+  type CollectionDetail,
+  type CollectionSort,
+} from '../data/tmdb-collection';
+import { isFutureAirDate, type DetailCollection } from '../data/tmdb-details';
 
 type CollectionPhase =
   | { name: 'loading' }
-  | { name: 'ready'; detail: CollectionDetail }
-  | { name: 'error' };
+  | { name: 'ready'; detail: CollectionDetail; stale: boolean }
+  | { name: 'error'; offline: boolean };
 
 /** Same overview collapse rule as CatalogDetailScreen: shorter texts never
  * show the «Ещё» link. */
 const OVERVIEW_COLLAPSE_CHARS = 220;
 const OVERVIEW_COLLAPSED_LINES = 4;
 
+/** Sort chips in display order. */
+const PART_SORTS: ReadonlyArray<{ key: CollectionSort; label: string }> = [
+  { key: 'date', label: 'По дате' },
+  { key: 'rating', label: 'По рейтингу' },
+];
+
 export function CollectionScreen(props: {
   collection: DetailCollection;
   client: TmdbClient;
   onClose: () => void;
-  /** Part row tap — parent pushes the chip onto the detail stack. Rows render
+  /** Part row tap - parent pushes the chip onto the detail stack. Rows render
    * inert (never dead-pressable) without a handler. */
   onOpenChip?: (chip: Chip) => void;
 }) {
   const { collection, client, onClose, onOpenChip } = props;
   const [phase, setPhase] = useState<CollectionPhase>({ name: 'loading' });
   const [overviewExpanded, setOverviewExpanded] = useState(false);
-  // Owner 2026-12-30: въезд/выезд слоя, свайп вправо и «Назад» — общий хук
+  const [sortMode, setSortMode] = useState<CollectionSort>('date');
+  // Owner 2026-12-30: въезд/выезд слоя, свайп вправо и «Назад» - общий хук
   // useSwipeBack (как у карточки материала и человека).
   const { animatedStyle, panHandlers, close, onLayerLayout } = useSwipeBack({ onClose });
 
@@ -65,10 +81,10 @@ export function CollectionScreen(props: {
   const load = useCallback(async () => {
     setPhase({ name: 'loading' });
     try {
-      const detail = await fetchCollection(client, collection.id);
-      setPhase({ name: 'ready', detail });
-    } catch {
-      setPhase({ name: 'error' });
+      const { detail, stale } = await fetchCollection(client, collection.id);
+      setPhase({ name: 'ready', detail, stale });
+    } catch (error) {
+      setPhase({ name: 'error', offline: isTmdbNetworkError(error) });
     }
   }, [client, collection.id]);
 
@@ -81,6 +97,7 @@ export function CollectionScreen(props: {
   // backdrop; the collection poster fills in while the body loads.
   const heroImage =
     detail !== null ? (detail.backdrop ?? detail.poster) : collection.poster;
+  const sortedParts = detail !== null ? sortCollectionParts(detail.parts, sortMode) : [];
 
   return (
     <Animated.View
@@ -88,6 +105,7 @@ export function CollectionScreen(props: {
       {...panHandlers}
       onLayout={onLayerLayout}
     >
+      <OfflineNotice visible={phase.name === 'ready' && phase.stale} floating />
       <CinematicBackdrop
         posterUri={heroImage}
         blurRadius={40}
@@ -101,7 +119,9 @@ export function CollectionScreen(props: {
           </View>
         ) : phase.name === 'error' ? (
           <View style={styles.center}>
-            <Text style={styles.muted}>Не удалось загрузить описание</Text>
+            <Text style={styles.muted}>
+              {phase.offline ? 'Нет сети. Проверьте подключение' : 'Не удалось загрузить описание'}
+            </Text>
             <View style={styles.retryWrap}>
               <OmpButton label="Повторить" padHorizontal={24} onPress={() => void load()} />
             </View>
@@ -144,7 +164,28 @@ export function CollectionScreen(props: {
               {detail.parts.length > 0 ? (
                 <View style={styles.partsWrap}>
                   <Text style={styles.sectionLabel}>Фильмы</Text>
-                  {detail.parts.map((part) => {
+                  {detail.parts.length > 1 ? (
+                    <View style={styles.sortChips}>
+                      {PART_SORTS.map((option) => {
+                        const active = sortMode === option.key;
+                        return (
+                          <Pressable
+                            key={option.key}
+                            onPress={() => setSortMode(option.key)}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
+                            style={[styles.sortChip, active ? styles.sortChipOn : null]}
+                          >
+                            <Text style={[styles.sortChipText, active ? styles.sortChipTextOn : null]}>
+                              {option.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+                  {sortedParts.map((part) => {
+                    const expected = isFutureAirDate(part.rawDate);
                     const row = (
                       <View style={styles.partRow}>
                         <OmpImage uri={part.poster} style={styles.partPoster} />
@@ -158,6 +199,9 @@ export function CollectionScreen(props: {
                             ) : null}
                             {part.rating !== '' ? (
                               <Text style={styles.partRating}>★ {part.rating}</Text>
+                            ) : null}
+                            {expected ? (
+                              <Text style={styles.partFuture}>Ожидается</Text>
                             ) : null}
                           </View>
                         </View>
@@ -242,6 +286,17 @@ const styles = StyleSheet.create({
   retryWrap: { marginTop: 12 },
   partsWrap: { marginTop: 8, gap: 8 },
   sectionLabel: { color: colors.text, fontSize: fontSize.xl, fontWeight: fontWeight.semibold },
+  // Сортировка частей: чипы 6 px, как чипы сезонов и фильмографии.
+  sortChips: { flexDirection: 'row', gap: 8 },
+  sortChip: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.sm,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  sortChipOn: { backgroundColor: colors.accent },
+  sortChipText: { color: colors.muted, fontSize: fontSize.md },
+  sortChipTextOn: { color: colors.onAccent, fontWeight: fontWeight.semibold },
   partRow: {
     flexDirection: 'row',
     gap: 12,
@@ -256,4 +311,5 @@ const styles = StyleSheet.create({
   partMetaRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   partMeta: { color: colors.muted, fontSize: fontSize.lg },
   partRating: { color: colors.accent, fontSize: fontSize.lg, fontWeight: fontWeight.semibold },
+  partFuture: { color: colors.text, fontSize: fontSize.md, fontWeight: fontWeight.semibold },
 });

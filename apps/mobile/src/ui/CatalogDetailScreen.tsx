@@ -1,20 +1,20 @@
 /**
- * Catalog detail screen (plan 2026-12-28-catalog-detail Task 3) — the
+ * Catalog detail screen (plan 2026-12-28-catalog-detail Task 3) - the
  * «материал» window opened by tapping a catalog card: TMDB-style description
  * (backdrop, titles, year/date, rating, genres, overview, runtime/seasons,
  * top-10 cast) plus the «Смотреть» action: parsersSearch fan-out over the
  * billing registry -> WatchSheet bottom list -> magnet handoff into the
  * SELECTED TorrServer source (torrentHandoff.addMagnetToSource; the handoff
- * target is the user's LATEST selection — the App-shared selection ref,
+ * target is the user's LATEST selection - the App-shared selection ref,
  * Greptile PR #92
- * P1 r2 — seeded from persisted state when nothing was chosen this session).
+ * P1 r2 - seeded from persisted state when nothing was chosen this session).
  *
  * Full-screen overlay rendered by CatalogScreen; closed by swiping right on
  * the card or by the Android hardware back button (BackHandler, registered
  * while mounted). The card slides in from the right, so the previous screen
  * stays visible under it during the transition.
  * Russian labels are hardcoded (CatalogScreen pattern; i18n not in scope).
- * Fixed user-facing strings only — upstream failure messages are never shown
+ * Fixed user-facing strings only - upstream failure messages are never shown
  * (ADR-023 hygiene, detailWatch.ts).
  *
  * Plan 2026-12-29-mobile-catalog-extension (Task 4) adds: the heart toggle
@@ -69,6 +69,8 @@ import {
   type MediaDetail,
 } from '../data/tmdb-details';
 import type { BillingClient } from '../services/billing';
+import { isTmdbNetworkError } from '../data/tmdb-network';
+import { OfflineNotice } from './OfflineNotice';
 import type { StorageLike } from '../services/backendAuth';
 import { errorTag } from '../services/errorTag';
 import {
@@ -77,6 +79,7 @@ import {
   toggleFavorite,
   type FavoriteRecord,
 } from '../services/favorites';
+import { recordWatched } from '../services/history';
 import type { MobileDiscovery } from '../services/torrserverDiscovery';
 import {
   defaultSortKey,
@@ -101,7 +104,7 @@ import {
   type HandoffSelectionRef,
 } from '../services/handoffSelection';
 
-/** Minimal local-engine selection seam — the shape of app/engine.ts
+/** Minimal local-engine selection seam - the shape of app/engine.ts
  * LocalEngineControl.isActive(). Greptile PR #92 P1 (r2): this is now ONLY
  * the fallback seed for the null-selection case (an active engine wins over
  * the saved HTTP source, fail-closed, same rule as the TorrServerScreen seed
@@ -124,15 +127,15 @@ export interface DetailDeps {
    * null-selection fallback (LocalEngineControl, app/engine.ts). */
   localEngine: LocalEngineSelection;
   /** Greptile PR #92 P1 (r2): the App-owned latest-selection ref shared with
-   * TorrServerScreen (services/handoffSelection.ts) — the authoritative
+   * TorrServerScreen (services/handoffSelection.ts) - the authoritative
    * handoff target whenever an explicit selection exists. */
   selection: HandoffSelectionRef;
 }
 
 type DetailPhase =
   | { name: 'loading' }
-  | { name: 'ready'; detail: MediaDetail }
-  | { name: 'error' };
+  | { name: 'ready'; detail: MediaDetail; stale: boolean }
+  | { name: 'error'; offline: boolean };
 
 type WatchPhase =
   | { name: 'idle' }
@@ -142,7 +145,7 @@ type WatchPhase =
 
 type EpisodesPhase =
   | { name: 'idle' | 'loading' | 'error' }
-  | { name: 'ready'; episodes: DetailEpisode[] };
+  | { name: 'ready'; episodes: DetailEpisode[]; stale: boolean };
 
 /** Overview collapse threshold: shorter texts never show the «Ещё» link. */
 const OVERVIEW_COLLAPSE_CHARS = 220;
@@ -156,7 +159,7 @@ const HEART_GLYPH = '\u2665\uFE0E';
 const EPISODES_TOP_BUTTON_MIN = 30;
 
 
-/** Spec 2026-12-29 §5: the handoff that answered `auth_failed` — the pending
+/** Spec 2026-12-29 §5: the handoff that answered `auth_failed` - the pending
  * magnet + its target source stay held HERE (the detail screen, not the App
  * instance) so the AuthModal submit can re-run exactly one handoff. */
 interface AuthPending {
@@ -166,11 +169,11 @@ interface AuthPending {
   serverLabel: string;
   outcome: HandoffOutcome;
   /** Greptile PR #94 P1 (F1): the selection generation the handoff attempt
-   *  STARTED with — onAuthSubmit aborts the retry if the selection moved
+   *  STARTED with - onAuthSubmit aborts the retry if the selection moved
    *  after the attempt began (isSelectionStale), so the retry can never
    *  dispatch to a server the user already left (CodeRabbit PR #94
    *  follow-up: the value is the attempt-start generation, captured BEFORE
-   *  any await — a selection change between dispatch and modal arming must
+   *  any await - a selection change between dispatch and modal arming must
    *  NOT silently re-target the pending object). */
   generation: number;
 }
@@ -180,7 +183,7 @@ export function CatalogDetailScreen(props: {
   client: TmdbClient;
   deps: DetailDeps;
   onClose: () => void;
-  /** Spec 2026-12-29 §3: «Похожее» tile tap — the parent pushes the chip onto
+  /** Spec 2026-12-29 §3: «Похожее» tile tap - the parent pushes the chip onto
    * the detail stack (Task 5 wires CatalogScreen). Optional until then; tiles
    * render inert (never dead-pressable) without a handler. */
   onOpenChip?: (chip: Chip) => void;
@@ -189,7 +192,7 @@ export function CatalogDetailScreen(props: {
   /** Owner design pass 2026-12-29: genre chip tap opens the catalog filtered
    * by that TMDB genre id (same kind's genre id space). */
   onSelectGenre?: (kind: MediaKind, genreId: number) => void;
-  /** Owner 2026-12-30: collection block tap — the parent pushes the
+  /** Owner 2026-12-30: collection block tap - the parent pushes the
    * collection layer on the detail stack. */
   onOpenCollection?: (collection: DetailCollection) => void;
 }) {
@@ -223,15 +226,15 @@ export function CatalogDetailScreen(props: {
   const handoffControllerRef = useRef<AbortController | null>(null);
   // Greptile PR #93 P1 (F2): monotonic attempt counter. Every async state
   // write of an attempt (handoff messages + the finally setWatch) checks
-  // ownership first, so a stale attempt — user closed the sheet and started
-  // a SECOND handoff — can never clobber the running attempt's state with
+  // ownership first, so a stale attempt - user closed the sheet and started
+  // a SECOND handoff - can never clobber the running attempt's state with
   // its captured results/messages.
   const handoffAttemptRef = useRef(0);
 
-  // Plan 2026-12-29 Task 4 (spec §2): the trailer bottom sheet — opened only
+  // Plan 2026-12-29 Task 4 (spec §2): the trailer bottom sheet - opened only
   // from the «Трейлер» CTA (hidden when detail.trailerKey is null).
   const [trailerOpen, setTrailerOpen] = useState(false);
-  // Plan 2026-12-29 Task 4 (spec §4): favorites key set — re-rendered on every
+  // Plan 2026-12-29 Task 4 (spec §4): favorites key set - re-rendered on every
   // toggle so the heart in the poster's top-right corner reflects the local
   // store (offline, no TMDB).
   const [favoriteKeys, setFavoriteKeys] = useState<ReadonlySet<string>>(
@@ -241,12 +244,12 @@ export function CatalogDetailScreen(props: {
   // (null = modal closed). The modal renders INSIDE this detail (builder
   // ruling: excludes the navigate('home') side effect of the App instance).
   const [authPending, setAuthPending] = useState<AuthPending | null>(null);
-  // Greptile PR #94 P1 (F2): mirror of authPending — onAuthSubmit holds the
+  // Greptile PR #94 P1 (F2): mirror of authPending - onAuthSubmit holds the
   // pending across its awaits, so cancel (onCancel) and unmount clear the ref
   // too; the callback re-checks identity after the save resolves and never
   // starts a cancelled retry.
   const authPendingRef = useRef<AuthPending | null>(null);
-  // Spec §5: single-use retry guard — the re-run fires exactly once per
+  // Spec §5: single-use retry guard - the re-run fires exactly once per
   // auth failure (armed fresh when the modal opens for a new failure).
   const retryGuardRef = useRef<RetryGuard | null>(null);
   // Owner design pass 2026-12-29: overview expand toggle + season/episode list.
@@ -263,7 +266,7 @@ export function CatalogDetailScreen(props: {
   const episodesReqRef = useRef(0);
   // Owner 2026-12-29: «Назад» = свайп вправо по карточке (подсказка на
   // постере). Жест выключен, пока открыта шторка (WatchSheet/Trailer/Auth).
-  // Owner 2026-12-30: въезд/выезд слоя и свайп — общий хук useSwipeBack.
+  // Owner 2026-12-30: въезд/выезд слоя и свайп - общий хук useSwipeBack.
   const {
     animatedStyle,
     panHandlers,
@@ -273,7 +276,7 @@ export function CatalogDetailScreen(props: {
     enabled: !sheetOpen && !trailerOpen && authPending === null,
     onClose,
   });
-  // Owner 2026-12-30: подсказка «Свайп вправо — назад» плавно исчезает через
+  // Owner 2026-12-30: подсказка «Свайп вправо - назад» плавно исчезает через
   // 3,5 с после открытия карточки.
   const hintOpacity = useRef(new Animated.Value(1)).current;
   useEffect(() => {
@@ -296,7 +299,7 @@ export function CatalogDetailScreen(props: {
 
   useEffect(
     () => () => {
-      // Greptile PR #94 P1 (F2): unmount disarms the pending auth retry too —
+      // Greptile PR #94 P1 (F2): unmount disarms the pending auth retry too -
       // a settling onAuthSubmit must never start the retry after unmount.
       authPendingRef.current = null;
       handoffControllerRef.current?.abort();
@@ -321,7 +324,7 @@ export function CatalogDetailScreen(props: {
     // watch sheet is open it closes the sheet FIRST (one step per press).
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       // CodeRabbit PR #94 F-C: with the AuthModal visible, Back dismisses the
-      // modal ALONE (the same cancellation as its Cancel button) — it must
+      // modal ALONE (the same cancellation as its Cancel button) - it must
       // never close the sheet/detail behind it.
       if (authPending !== null) {
         authPendingRef.current = null;
@@ -336,7 +339,7 @@ export function CatalogDetailScreen(props: {
       }
       if (sheetOpen) {
         // Greptile PR #93 P1 (F1): the Back path applies the SAME abort rule
-        // as the sheet's onClose — closing the sheet with Back while a
+        // as the sheet's onClose - closing the sheet with Back while a
         // handoff is in flight invalidates the pending attempt through its
         // controller, so the torrent can never dispatch after the user
         // closed the sheet. `watch` is a dep so the handler always reads the
@@ -344,7 +347,7 @@ export function CatalogDetailScreen(props: {
         if (watch.name === 'handingoff') {
           handoffControllerRef.current?.abort();
           // CodeRabbit PR #93 (round 2): dismissal also CLAIMS the next
-          // generation — abort alone does not invalidate ownership, so a stale
+          // generation - abort alone does not invalidate ownership, so a stale
           // attempt settling while the user already started a fresh SEARCH
           // ('searching') would still pass ownsAttempt() and clobber it. The
           // generation bump makes ownsAttempt() false for ALL its later
@@ -366,10 +369,10 @@ export function CatalogDetailScreen(props: {
     if (ref === null) return;
     setPhase({ name: 'loading' });
     try {
-      const detail = await fetchMediaDetail(client, ref.kind, ref.id);
-      setPhase({ name: 'ready', detail });
-    } catch {
-      setPhase({ name: 'error' });
+      const { detail, stale } = await fetchMediaDetail(client, ref.kind, ref.id);
+      setPhase({ name: 'ready', detail, stale });
+    } catch (error) {
+      setPhase({ name: 'error', offline: isTmdbNetworkError(error) });
     }
   }, [client, ref]);
 
@@ -382,9 +385,9 @@ export function CatalogDetailScreen(props: {
       const req = (episodesReqRef.current += 1);
       setEpisodesPhase({ name: 'loading' });
       try {
-        const episodes = await fetchSeasonEpisodes(client, id, season);
+        const { episodes, stale } = await fetchSeasonEpisodes(client, id, season);
         if (episodesReqRef.current !== req) return;
-        setEpisodesPhase({ name: 'ready', episodes });
+        setEpisodesPhase({ name: 'ready', episodes, stale });
       } catch {
         if (episodesReqRef.current !== req) return;
         setEpisodesPhase({ name: 'error' });
@@ -394,6 +397,10 @@ export function CatalogDetailScreen(props: {
   );
 
   const loadedDetail = phase.name === 'ready' ? phase.detail : null;
+  // Owner 2026-12-30: stale comes from this screen's own TMDB responses.
+  const staleOffline =
+    (phase.name === 'ready' && phase.stale) ||
+    (episodesPhase.name === 'ready' && episodesPhase.stale);
 
   // TV only: auto-select the first season once the detail arrives.
   useEffect(() => {
@@ -436,7 +443,7 @@ export function CatalogDetailScreen(props: {
       return;
     }
     // Greptile PR #92 P2: a registry with no runnable parser (empty list, or
-    // every parser disabled/invalid) never starts the search — show the setup
+    // every parser disabled/invalid) never starts the search - show the setup
     // message instead of «ничего не найдено». Same availability rule as
     // searchParsers (enabled + valid base URL; shared isValidParserBaseUrl,
     // one definition).
@@ -461,7 +468,7 @@ export function CatalogDetailScreen(props: {
     });
   }
 
-  /** Spec §5 (builder ruling): the source title for the AuthModal subtitle —
+  /** Spec §5 (builder ruling): the source title for the AuthModal subtitle -
    * discovery-store lookup, falling back to the sourceId when the wiring is
    * absent or the record is gone (never an upstream string, ADR-023). */
   async function sourceTitle(sourceId: string): Promise<string> {
@@ -495,7 +502,7 @@ export function CatalogDetailScreen(props: {
     setWatch({ name: 'handingoff', results: params.results });
     setHandoffMessage('');
     // CodeRabbit PR #92 (Minor) + follow-up (sticky invalidation): one
-    // cancellation token per attempt — the unmount cleanup aborts it when the
+    // cancellation token per attempt - the unmount cleanup aborts it when the
     // overlay closes, and the generation check fires when the user's selection
     // changes mid-flight. addMagnetToSource honors it at its final dispatch.
     const controller = new AbortController();
@@ -522,6 +529,11 @@ export function CatalogDetailScreen(props: {
       if (ownsAttempt()) {
         setHandoffMessage(handoffOutcomeMessage(outcome));
       }
+      // Owner 2026-12-30: a successful handoff (torrent added to TorrServer)
+      // goes to the local watch history; «Моё» shows it in «Продолжить».
+      if (outcome.status === 'added' && loadedDetail !== null) {
+        recordWatched(toStoredRecord(loadedDetail));
+      }
       if (outcome.status === 'auth_failed') {
         // Spec §5: hold the pending magnet + target and open the AuthModal;
         // arm a fresh single-use guard for this failure.
@@ -530,7 +542,7 @@ export function CatalogDetailScreen(props: {
           retryGuardRef.current = createRetryGuard();
           // Greptile PR #94 P1 (F1) + CodeRabbit PR #94 follow-up: carry the
           // generation this attempt STARTED with (startedGeneration above),
-          // NOT the value read after `await sourceTitle` — a selection change
+          // NOT the value read after `await sourceTitle` - a selection change
           // between dispatch and arming must make the pending stale (the
           // onAuthSubmit check aborts the retry), never re-target it.
           // Greptile PR #94 P1 (F2): the same object is mirrored into
@@ -589,7 +601,7 @@ export function CatalogDetailScreen(props: {
     await runHandoffAttempt({ magnet: result.magnet, sourceId: target.sourceId, results });
   }
 
-  /** Spec §5: AuthModal submit — credentials through saveCredentialsAndRetry
+  /** Spec §5: AuthModal submit - credentials through saveCredentialsAndRetry
    * (SecretStore, ADR-018); on `connected` close the modal and re-run the
    * handoff EXACTLY ONCE with the same magnet (single-use guard); any other
    * outcome returns false so the modal shows its built-in error. */
@@ -606,10 +618,10 @@ export function CatalogDetailScreen(props: {
         password,
       );
       // Greptile PR #94 P1 (F2): cancel/unmount during the save disarmed the
-      // pending (ref cleared) — the retry must NOT start.
+      // pending (ref cleared) - the retry must NOT start.
       if (authPendingRef.current !== pending) return false;
       // Greptile PR #94 P1 (F1): the selection generation moved while the
-      // modal was open — the pending sourceId targets a stale server; disarm
+      // modal was open - the pending sourceId targets a stale server; disarm
       // and do not retry.
       if (isSelectionStale(deps.selection, pending.generation)) {
         authPendingRef.current = null;
@@ -636,10 +648,10 @@ export function CatalogDetailScreen(props: {
     }
   }
 
-  /** Spec §4: heart toggle — the record carries display fields next to the
-   * key so the «Моё» tab paints offline (Task 1 FavoriteRecord shape). */
-  function onToggleFavorite(detail: MediaDetail): void {
-    const record: FavoriteRecord = {
+  /** Display fields next to the key, so «Моё» (favorites and history) paints
+   * offline without TMDB (Task 1 FavoriteRecord shape). */
+  function toStoredRecord(detail: MediaDetail): FavoriteRecord {
+    return {
       key: chip.key,
       kind: detail.kind,
       id: detail.id,
@@ -648,7 +660,11 @@ export function CatalogDetailScreen(props: {
       year: detail.year,
       rating: detail.rating,
     };
-    toggleFavorite(record);
+  }
+
+  /** Spec §4: heart toggle - stores the same display record as history. */
+  function onToggleFavorite(detail: MediaDetail): void {
+    toggleFavorite(toStoredRecord(detail));
   }
 
   if (ref === null) {
@@ -693,6 +709,7 @@ export function CatalogDetailScreen(props: {
       {...panHandlers}
       onLayout={onLayerLayout}
     >
+      <OfflineNotice visible={staleOffline} floating />
       {/* Owner 2026-12-29: кинематографический фон из постера (CinematicBackdrop)
           лежит под всем содержимым карточки и не прокручивается. */}
       <CinematicBackdrop
@@ -721,7 +738,9 @@ export function CatalogDetailScreen(props: {
         </View>
       ) : phase.name === 'error' ? (
         <View style={styles.center}>
-          <Text style={styles.muted}>Не удалось загрузить описание</Text>
+          <Text style={styles.muted}>
+            {phase.offline ? 'Нет сети. Проверьте подключение' : 'Не удалось загрузить описание'}
+          </Text>
           <View style={styles.retryWrap}>
             <OmpButton label="Повторить" padHorizontal={24} onPress={() => void load()} />
           </View>
@@ -743,15 +762,15 @@ export function CatalogDetailScreen(props: {
           }}
         >
           {/* Owner 2026-12-29: картинка с самого верха экрана (шапки нет);
-              свайп вправо — «Назад», подсказка слева вверху. Название и год
-              лежат на постере снизу слева, сердечко — у правого края. */}
+              свайп вправо - «Назад», подсказка слева вверху. Название и год
+              лежат на постере снизу слева, сердечко - у правого края. */}
           <View style={styles.backdropWrap}>
             <OmpImage uri={detail.backdrop ?? detail.poster} style={styles.backdrop} />
             <Animated.View style={[styles.swipeHint, { opacity: hintOpacity }]} pointerEvents="none">
-              <Text style={styles.swipeHintText}>Свайп вправо — назад</Text>
+              <Text style={styles.swipeHintText}>Свайп вправо - назад</Text>
             </Animated.View>
-            {/* Owner 2026-12-30: сердечко — в правом верхнем углу постера,
-                статус — слева от него; название занимает всю строку снизу. */}
+            {/* Owner 2026-12-30: сердечко - в правом верхнем углу постера,
+                статус - слева от него; название занимает всю строку снизу. */}
             <View style={styles.topRightRow}>
               {detail.status !== '' ? (
                 <View style={styles.statusBadge} pointerEvents="none">
@@ -799,7 +818,7 @@ export function CatalogDetailScreen(props: {
           <View style={styles.body}>
             {/* Owner 2026-12-29: the original title is not shown in the card
                 (kept only for search). */}
-            {/* Owner 2026-12-29: одна строка — длительность (XXч.YYм или
+            {/* Owner 2026-12-29: одна строка - длительность (XXч.YYм или
                 минуты), затем жанры; для сериалов перед ней сезоны и серии. */}
             {metaHead !== '' || detail.genres.length > 0 ? (
               <ScrollView
@@ -1060,7 +1079,7 @@ export function CatalogDetailScreen(props: {
 
             {detail.similar.length > 0 ? (
               <View style={styles.similarWrap}>
-                {/* Plan 2026-12-29 (spec §3): «Похожее» row — tiles tap
+                {/* Plan 2026-12-29 (spec §3): «Похожее» row - tiles tap
                     through the parent's onOpenChip (detail stack, Task 5);
                     without a handler the tiles render inert (no dead taps). */}
                 <Text style={styles.sectionLabel}>Похожее</Text>
@@ -1130,7 +1149,7 @@ export function CatalogDetailScreen(props: {
             if (watch.name === 'handingoff') {
               handoffControllerRef.current?.abort();
               // CodeRabbit PR #93 (round 2): same dismissal-claims-generation
-              // rule as the hardware-Back path — the dismissed attempt's
+              // rule as the hardware-Back path - the dismissed attempt's
               // ownsAttempt() is false for all its later writes even if a
               // fresh SEARCH has already started.
               ++handoffAttemptRef.current;
@@ -1159,7 +1178,7 @@ export function CatalogDetailScreen(props: {
           }}
         />
       ) : null}
-      {/* Spec §5: AuthModal for handoff auth_failed — rendered INSIDE this
+      {/* Spec §5: AuthModal for handoff auth_failed - rendered INSIDE this
           detail (builder ruling: excludes the App-instance navigate side
           effect); submit re-runs the handoff exactly once. */}
       {authPending !== null ? (
@@ -1194,7 +1213,7 @@ const styles = StyleSheet.create({
   // overlay is open (HomeScreen overlayOpen), so only the Android gesture
   // area + a small margin stay clear (was 260 with the bar visible).
   scrollContent: { paddingBottom: 96 },
-  // Owner 2026-12-30: основной постер — чёткий, поверх фона, с отступом от
+  // Owner 2026-12-30: основной постер - чёткий, поверх фона, с отступом от
   // краёв экрана, скруглёнными углами и лёгкой тенью.
   backdrop: { width: '100%', height: 240 },
   backdropWrap: {
@@ -1211,7 +1230,7 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
   },
   // Owner 2026-12-30: название + год на постере снизу слева; тень текста
-  // держит их читаемыми на светлой картинке (сердечко — в правом верхнем
+  // держит их читаемыми на светлой картинке (сердечко - в правом верхнем
   // углу постера, в строке topRightRow).
   backdropTitleRow: {
     position: 'absolute',
@@ -1232,7 +1251,7 @@ const styles = StyleSheet.create({
     textShadowOffset: { width: 0, height: 2 },
     textShadowRadius: 12,
   },
-  // Owner 2026-12-30: подсказка свайпа — ниже рейтинга (рейтинг сверху,
+  // Owner 2026-12-30: подсказка свайпа - ниже рейтинга (рейтинг сверху,
   // когда подсказка исчезает, он остаётся на своём месте).
   swipeHint: {
     position: 'absolute',
@@ -1253,7 +1272,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   swipeHintText: { color: colors.muted, fontSize: fontSize.sm },
-  // Owner 2026-12-30: rating badge — в левом верхнем углу постера.
+  // Owner 2026-12-30: rating badge - в левом верхнем углу постера.
   ratingBadge: {
     position: 'absolute',
     top: 12,
@@ -1313,7 +1332,7 @@ const styles = StyleSheet.create({
   },
   heartGlyph: { color: colors.muted, fontSize: fontSize.xl },
   heartActive: { color: colors.accent },
-  // Owner 2026-12-30: коллекция — строка-карточка под кнопками действий.
+  // Owner 2026-12-30: коллекция - строка-карточка под кнопками действий.
   collectionCard: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1370,7 +1389,7 @@ const styles = StyleSheet.create({
   episodeName: { flex: 1, color: colors.text, fontSize: fontSize.lg },
   episodeRuntime: { color: colors.muted, fontSize: fontSize.lg },
   episodeDate: { color: colors.muted, fontSize: fontSize.sm },
-  // Owner 2026-12-29: floating «Наверх» — accent fill, 6 px radius.
+  // Owner 2026-12-29: floating «Наверх» - accent fill, 6 px radius.
   topButton: {
     position: 'absolute',
     right: 16,

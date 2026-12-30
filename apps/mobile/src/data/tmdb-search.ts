@@ -37,13 +37,14 @@ export async function fetchSearchPage(
   kind: MediaKind,
   query: string,
   page: number,
-): Promise<{ chips: Chip[]; hasMore: boolean }> {
+): Promise<{ chips: Chip[]; hasMore: boolean; stale: boolean }> {
   const path = kind === 'movie' ? '/search/movie' : '/search/tv';
   const res = await client.get(path, { query, page, include_adult: 'false' });
   const list = res.results || [];
   return {
     chips: pageChips(list, () => kind),
     hasMore: hasNextPage(page, list.length),
+    stale: res.stale === true,
   };
 }
 
@@ -53,7 +54,7 @@ export async function fetchSearchMultiPage(
   client: TmdbClient,
   query: string,
   page: number,
-): Promise<{ chips: Chip[]; hasMore: boolean }> {
+): Promise<{ chips: Chip[]; hasMore: boolean; stale: boolean }> {
   const res = await client.get('/search/multi', {
     query,
     page,
@@ -66,5 +67,6 @@ export async function fetchSearchMultiPage(
       return mediaType === 'movie' || mediaType === 'tv' ? mediaType : null;
     }),
     hasMore: hasNextPage(page, list.length),
+    stale: res.stale === true,
   };
 }

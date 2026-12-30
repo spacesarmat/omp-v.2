@@ -1,5 +1,5 @@
 /**
- * App shell — UI flow from the Penpot «OMP Mobile» boards (2026-12-25):
+ * App shell - UI flow from the Penpot «OMP Mobile» boards (2026-12-25):
  * Splash (logo only) -> gate decision -> Home / TorrServer; the auth modal
  * opens for instances that need a key. Backend wiring (mDNS bridge,
  * TorrServer connect, account binding) is separate tasks.
@@ -40,6 +40,7 @@ import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../se
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
 import { initFavorites, STORAGE_KEY as FAVORITES_STORAGE_KEY } from '../services/favorites';
+import { initHistory, STORAGE_KEY as HISTORY_STORAGE_KEY } from '../services/history';
 import { writeHandoffSelection, type HandoffSelectionRef } from '../services/handoffSelection';
 import {
   NETWORK_BINDINGS_KEY,
@@ -185,6 +186,8 @@ export function App() {
       // Device smoke: preload favorites so initFavorites finds the persisted
       // list on restart (getItem is memory-only; writes DO reach AsyncStorage).
       FAVORITES_STORAGE_KEY,
+      // Owner 2026-12-30: same for the local watch history («Продолжить»).
+      HISTORY_STORAGE_KEY,
     ])
       .then((storage) => {
         storageRef.current = storage;
@@ -262,15 +265,16 @@ export function App() {
 
   // Plan 2026-12-29 (Task 5 senior scope carry): seed the favorites store
   // from the App storage seam (Task 1 initFavorites) so heart seeding and
-  // the «Моё» tab are live from app start. Fire-and-forget with a tag-only
+  // the «Моё» tab are live from app start. Owner 2026-12-30: the watch
+  // history store is seeded the same way. Fire-and-forget with a tag-only
   // catch (ADR-023); the once-ref keeps StrictMode/re-renders from re-seeding
-  // mid-session (initFavorites itself is idempotent).
+  // mid-session (both inits are idempotent).
   const favoritesInitRef = useRef(false);
   useEffect(() => {
     if (favoritesInitRef.current) return;
     favoritesInitRef.current = true;
     void ensureStorage()
-      .then((storage) => initFavorites(storage))
+      .then((storage) => Promise.all([initFavorites(storage), initHistory(storage)]))
       .catch((error) => {
         console.warn('[omp] favorites init failed:', errorTag(error));
       });

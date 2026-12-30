@@ -1,4 +1,4 @@
--- 0010_auth.sql — accounts + passwordless email login schema (ADR-005 MVP).
+-- 0010_auth.sql - accounts + passwordless email login schema (ADR-005 MVP).
 -- Sources: design docs/superpowers/specs/2026-12-21-adr005-auth-mvp-design.md
 -- §2 (owner-approved 2026-12-21).
 -- Numbering note: the design doc originally named this migration

@@ -1,19 +1,19 @@
 /**
  * Person detail screen (plan 2026-12-29-mobile-catalog-extension Task 5,
  * spec §1): the «Люди» tile tap / «В ролях» tap opens this full-screen
- * overlay — TMDB /person/{id} mapped by data/tmdb-person.ts (name, photo,
+ * overlay - TMDB /person/{id} mapped by data/tmdb-person.ts (name, photo,
  * biography, facts, filmography). Filmography rows tap through the parent's
  * onOpenChip (detail stack push, catalog-stack helper); without a handler they
  * render inert (never dead-pressable).
  *
- * Owner 2026-12-30: оформление как у карточки материала — кинематографический
+ * Owner 2026-12-30: оформление как у карточки материала - кинематографический
  * фон из фото (CinematicBackdrop), шапки нет, чёткое фото слева с отступом от
  * краёв и лёгкой тенью, имя поверх фото, справа факты; свайп вправо
  * закрывает слой. Блок «Известно по» убран (owner 2026-12-30): он дублировал
  * верх «Фильмографии», где уже есть постеры, названия и роли.
  *
  * Hardware Back closes only this layer (the parent catalog-stack pops one
- * entry). Fixed-RU strings only — upstream failure messages are never shown
+ * entry). Fixed-RU strings only - upstream failure messages are never shown
  * (ADR-023 hygiene).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -31,20 +31,34 @@ import { OmpButton, OmpImage } from './components';
 import { CinematicBackdrop } from './CinematicBackdrop';
 import { useSwipeBack } from './use-swipe-back';
 import type { Chip } from '../../../client/src/tmdb/catalog';
+import { isTmdbNetworkError } from '../data/tmdb-network';
+import { OfflineNotice } from './OfflineNotice';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { fetchPersonDetail, type PersonDetail, type PersonInfo } from '../data/tmdb-person';
 import type { PersonCard } from '../data/tmdb-people';
 
 type PersonPhase =
   | { name: 'loading' }
-  | { name: 'ready'; detail: PersonDetail }
-  | { name: 'error' };
+  | { name: 'ready'; detail: PersonDetail; stale: boolean }
+  | { name: 'error'; offline: boolean };
 
 const PERSON_KEY_PREFIX = 'person:';
 
 /** Biography collapse rule (same 220-char / 4-line rule as the overview). */
 const BIOGRAPHY_COLLAPSE_CHARS = 220;
 const BIOGRAPHY_COLLAPSED_LINES = 4;
+
+/** Filmography preview: first N rows before the «Показать все» link. */
+const FILMO_PREVIEW_ROWS = 12;
+
+type FilmKind = 'all' | 'movie' | 'tv';
+
+/** Filmography filter chips in display order. */
+const FILM_FILTERS: ReadonlyArray<{ key: FilmKind; label: string }> = [
+  { key: 'all', label: 'Все' },
+  { key: 'movie', label: 'Фильмы' },
+  { key: 'tv', label: 'Сериалы' },
+];
 
 /** Person id from the PersonCard key ('person:<id>'); null when unparseable. */
 function personIdFromKey(key: string): number | null {
@@ -57,16 +71,19 @@ export function PersonDetailScreen(props: {
   person: PersonCard;
   client: TmdbClient;
   onClose: () => void;
-  /** Filmography row tap — the parent pushes the chip onto the detail stack
+  /** Filmography row tap - the parent pushes the chip onto the detail stack
    * (catalog-stack pushChip). Optional; rows render inert without a handler. */
   onOpenChip?: (chip: Chip) => void;
 }) {
   const { person, client, onClose, onOpenChip } = props;
   const [phase, setPhase] = useState<PersonPhase>({ name: 'loading' });
   const [biographyExpanded, setBiographyExpanded] = useState(false);
+  // Фильмография: фильтр «Все / Фильмы / Сериалы» и показ первых 12 строк.
+  const [filmKind, setFilmKind] = useState<FilmKind>('all');
+  const [filmExpanded, setFilmExpanded] = useState(false);
   // A person with an unparseable key can never open: close once on mount.
   const closedRef = useRef(false);
-  // Owner 2026-12-30: въезд/выезд слоя, свайп вправо и «Назад» — общий хук
+  // Owner 2026-12-30: въезд/выезд слоя, свайп вправо и «Назад» - общий хук
   // useSwipeBack (как у карточки материала и коллекции).
   const { animatedStyle, panHandlers, close, onLayerLayout } = useSwipeBack({ onClose });
 
@@ -95,10 +112,10 @@ export function PersonDetailScreen(props: {
     if (personId === null) return;
     setPhase({ name: 'loading' });
     try {
-      const detail = await fetchPersonDetail(client, personId);
-      setPhase({ name: 'ready', detail });
-    } catch {
-      setPhase({ name: 'error' });
+      const { detail, stale } = await fetchPersonDetail(client, personId);
+      setPhase({ name: 'ready', detail, stale });
+    } catch (error) {
+      setPhase({ name: 'error', offline: isTmdbNetworkError(error) });
     }
   }, [client, personId]);
 
@@ -111,9 +128,18 @@ export function PersonDetailScreen(props: {
   }
 
   const detail = phase.name === 'ready' ? phase.detail : null;
-  // Card data (name, photo) bridges loading; '—' means TMDB has no name.
-  const displayName = detail !== null && detail.name !== '—' ? detail.name : person.name;
+  // Card data (name, photo) bridges loading; '-' means TMDB has no name.
+  const displayName = detail !== null && detail.name !== '-' ? detail.name : person.name;
   const backdropUri = detail !== null ? (detail.photo ?? person.photo) : person.photo;
+  // Filmography filter + preview slice (year grouping follows the visible rows).
+  const credits = detail !== null ? detail.credits : [];
+  const movieCount = credits.filter((credit) => credit.chip.kind === 'movie').length;
+  const tvCount = credits.length - movieCount;
+  const filteredCredits =
+    filmKind === 'all' ? credits : credits.filter((credit) => credit.chip.kind === filmKind);
+  const visibleCredits = filmExpanded
+    ? filteredCredits
+    : filteredCredits.slice(0, FILMO_PREVIEW_ROWS);
 
   return (
     <Animated.View
@@ -121,6 +147,7 @@ export function PersonDetailScreen(props: {
       {...panHandlers}
       onLayout={onLayerLayout}
     >
+      <OfflineNotice visible={phase.name === 'ready' && phase.stale} floating />
       <CinematicBackdrop
         posterUri={backdropUri}
         blurRadius={40}
@@ -134,7 +161,9 @@ export function PersonDetailScreen(props: {
           </View>
         ) : phase.name === 'error' ? (
           <View style={styles.center}>
-            <Text style={styles.muted}>Не удалось загрузить описание</Text>
+            <Text style={styles.muted}>
+              {phase.offline ? 'Нет сети. Проверьте подключение' : 'Не удалось загрузить описание'}
+            </Text>
             <View style={styles.retryWrap}>
               <OmpButton label="Повторить" padHorizontal={24} onPress={() => void load()} />
             </View>
@@ -146,7 +175,7 @@ export function PersonDetailScreen(props: {
             showsVerticalScrollIndicator={false}
           >
             {/* Owner 2026-12-30: фото слева (чёткое, с отступом, скруглённое,
-                с тенью, имя поверх), справа — «личная информация» как на
+                с тенью, имя поверх), справа - «личная информация» как на
                 странице человека TMDB. */}
             <View style={styles.heroRow}>
               <View style={styles.photoWrap}>
@@ -190,13 +219,37 @@ export function PersonDetailScreen(props: {
                 <Text style={styles.muted}>Описание отсутствует</Text>
               )}
               {/* Owner 2026-12-30: хронология ролей как на странице человека
-                  TMDB — год слева (один раз на год), постер, название и роль;
+                  TMDB - год слева (один раз на год), постер, название и роль;
                   нажатие открывает материал. */}
               {detail.credits.length > 0 ? (
                 <View style={styles.filmoWrap}>
                   <Text style={styles.sectionLabel}>Фильмография</Text>
-                  {detail.credits.map((credit, index) => {
-                    const prev = index > 0 ? detail.credits[index - 1] : undefined;
+                  <View style={styles.filmChips}>
+                    {FILM_FILTERS.map((filter) => {
+                      // A kind the person has no credits for is not offered.
+                      if (filter.key === 'movie' && movieCount === 0) return null;
+                      if (filter.key === 'tv' && tvCount === 0) return null;
+                      const active = filmKind === filter.key;
+                      return (
+                        <Pressable
+                          key={filter.key}
+                          onPress={() => {
+                            setFilmKind(filter.key);
+                            setFilmExpanded(false);
+                          }}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          style={[styles.filmChip, active ? styles.filmChipOn : null]}
+                        >
+                          <Text style={[styles.filmChipText, active ? styles.filmChipTextOn : null]}>
+                            {filter.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  {visibleCredits.map((credit, index) => {
+                    const prev = index > 0 ? visibleCredits[index - 1] : undefined;
                     const showYear = credit.chip.year !== '' && credit.chip.year !== prev?.chip.year;
                     const row = (
                       <View style={styles.filmoRow}>
@@ -227,6 +280,18 @@ export function PersonDetailScreen(props: {
                       </Pressable>
                     );
                   })}
+                  {filteredCredits.length > FILMO_PREVIEW_ROWS ? (
+                    <Pressable
+                      onPress={() => setFilmExpanded((value) => !value)}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      style={styles.moreLinkWrap}
+                    >
+                      <Text style={styles.moreLink}>
+                        {filmExpanded ? 'Свернуть' : 'Показать все'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               ) : null}
             </View>
@@ -266,7 +331,7 @@ const styles = StyleSheet.create({
   scroll: { flex: 1 },
   // Same bottom clearance as CollectionScreen (gesture area + margin).
   scrollContent: { paddingBottom: 260 },
-  // Owner 2026-12-30: фото слева, справа — информация об актёре.
+  // Owner 2026-12-30: фото слева, справа - информация об актёре.
   heroRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
@@ -311,6 +376,17 @@ const styles = StyleSheet.create({
   retryWrap: { marginTop: 12 },
   // Owner 2026-12-30: хронология ролей (год · постер · название/роль).
   filmoWrap: { marginTop: 8, gap: 6 },
+  // Фильтр фильмографии: чипы 6 px, как чипы сезонов в карточке материала.
+  filmChips: { flexDirection: 'row', gap: 8, paddingVertical: 2 },
+  filmChip: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.sm,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  filmChipOn: { backgroundColor: colors.accent },
+  filmChipText: { color: colors.muted, fontSize: fontSize.md },
+  filmChipTextOn: { color: colors.onAccent, fontWeight: fontWeight.semibold },
   filmoRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 },
   filmoYear: { width: 40, color: colors.muted, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
   filmoPoster: { width: 44, height: 66, borderRadius: radius.sm },

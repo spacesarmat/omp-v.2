@@ -1,4 +1,4 @@
--- 0006_canonical_infohash.sql — canonical lowercase infohash + legacy merge
+-- 0006_canonical_infohash.sql - canonical lowercase infohash + legacy merge
 -- (plan task 4.6 review round, CodeRabbit PR #52 CR1; owner decision
 -- 2026-12-16).
 --

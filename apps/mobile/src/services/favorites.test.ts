@@ -346,4 +346,24 @@ describe('favorites store', () => {
     // Still deferred: the saved list is untouched, no overwrite.
     expect(map.get(mod.STORAGE_KEY)).toBe(saved);
   });
+  it('removeFavorite removes one record, persists and notifies', async () => {
+    const storage = createMemoryStorage();
+    const mod = await freshFavorites();
+    await mod.initFavorites(storage);
+    mod.toggleFavorite(record({ key: 'movie:1', id: 1 }));
+    mod.toggleFavorite(record({ key: 'movie:2', id: 2 }));
+
+    let calls = 0;
+    mod.subscribeFavorites(() => {
+      calls += 1;
+    });
+    mod.removeFavorite('movie:1');
+    expect(mod.getFavorites().map((item) => item.key)).toEqual(['movie:2']);
+    expect(storage.dump().get(mod.STORAGE_KEY)).not.toContain('movie:1');
+    expect(calls).toBe(1);
+
+    mod.removeFavorite('movie:999');
+    expect(calls).toBe(1);
+  });
+
 });

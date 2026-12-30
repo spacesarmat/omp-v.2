@@ -11,6 +11,10 @@
 // Cache (mechanics TZ 3.2): memory + localStorage (StorageLike port, same
 // defensive guards as settings.ts) with a 6 h TTL, keyed by path + sorted
 // params + language. Unavailable storage degrades to memory-only.
+// Offline fallback (owner 2026-12-30): when the transport fails with
+// 'tmdb:network', an expired cached entry is served instead of rejecting, so
+// the screens keep showing saved data without a network. HTTP errors (bad key,
+// 404, parse) never fall back to stale data.
 
 import type { Language, StorageLike } from '../settings/settings';
 
@@ -40,7 +44,7 @@ export interface TmdbItem {
   vote_count?: number;
   popularity?: number;
   poster_path?: string | null;
-  // Greptile PR #93 P2 (F5): wide backdrop for the hero frame (16:9) — the
+  // Greptile PR #93 P2 (F5): wide backdrop for the hero frame (16:9) - the
   // portrait poster_path crops badly there.
   backdrop_path?: string | null;
 }
@@ -48,6 +52,10 @@ export interface TmdbItem {
 export interface TmdbResult {
   page: number;
   results: TmdbItem[];
+  /** Owner 2026-12-30: true when an expired cached entry was served because
+   * the network failed; false on a fresh network response; absent on a fresh
+   * cache hit. Callers use it to show the «Нет сети» notice. */
+  stale?: boolean;
 }
 
 export interface TmdbGetResult {
@@ -155,9 +163,14 @@ export function createTmdbClient(opts: TmdbClientOptions): TmdbClient {
     if (typeof entry.t !== 'number' || !Number.isFinite(entry.t)) {
       return false;
     }
-    const data = entry.d as { results?: unknown } | null;
+    // List bodies carry `results`; detail/person/collection bodies carry a
+    // numeric `id` (owner 2026-12-30: those are cached too, so they must
+    // survive a reload from storage). Anything else is malformed.
+    const data = entry.d as { results?: unknown; id?: unknown } | null;
     return (
-      typeof data === 'object' && data !== null && Array.isArray(data.results)
+      typeof data === 'object' &&
+      data !== null &&
+      (Array.isArray(data.results) || typeof data.id === 'number')
     );
   }
 
@@ -236,6 +249,21 @@ export function createTmdbClient(opts: TmdbClientOptions): TmdbClient {
     }
     const stored = readStorage()[cacheKey];
     if (fresh(stored, at)) {
+      memory[cacheKey] = stored;
+      return stored.d;
+    }
+    return null;
+  }
+
+  // Expired-or-fresh entry, memory first, then storage: used only as an
+  // offline fallback when the network request itself fails.
+  function readStale(cacheKey: string): TmdbResult | null {
+    const mem = memory[cacheKey];
+    if (mem !== undefined) {
+      return mem.d;
+    }
+    const stored = readStorage()[cacheKey];
+    if (stored !== undefined) {
       memory[cacheKey] = stored;
       return stored.d;
     }
@@ -325,20 +353,34 @@ export function createTmdbClient(opts: TmdbClientOptions): TmdbClient {
     const headers: Record<string, string> = isV4
       ? { Authorization: 'Bearer ' + key }
       : {};
-    return transport.get(TMDB_BASE + path + query, headers).then((res) => {
-      if (res.status !== 200) {
-        throw new Error('tmdb:' + res.status);
-      }
-      let data: TmdbResult;
-      try {
-        data = JSON.parse(res.body) as TmdbResult;
-      } catch (error) {
-        void error;
-        throw new Error('tmdb:parse');
-      }
-      writeCache(cacheKey, data);
-      return data;
-    });
+    return transport.get(TMDB_BASE + path + query, headers).then(
+      (res) => {
+        if (res.status !== 200) {
+          throw new Error('tmdb:' + res.status);
+        }
+        let data: TmdbResult;
+        try {
+          data = JSON.parse(res.body) as TmdbResult;
+        } catch (error) {
+          void error;
+          throw new Error('tmdb:parse');
+        }
+        writeCache(cacheKey, data);
+        // Fresh network response: mark it so callers can clear a previous
+        // stale notice; the stored cache copy stays marker-free.
+        return { ...data, stale: false };
+      },
+      (error) => {
+        if (error instanceof Error && error.message === 'tmdb:network') {
+          const stale = readStale(cacheKey);
+          if (stale !== null) {
+            // Copy, never mutate the cached entry.
+            return { ...stale, stale: true };
+          }
+        }
+        throw error;
+      },
+    );
   }
 
   // Lightweight authenticated probe: /configuration answers 200 for a valid

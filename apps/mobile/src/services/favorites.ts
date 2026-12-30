@@ -241,6 +241,24 @@ export function toggleFavorite(record: FavoriteRecord): void {
   notifyListeners();
 }
 
+/** Remove one favorite by key («×» on an «Избранное» card). Mirrors the
+ * remove branch of toggleFavorite, including the unhydrated pending delta. */
+export function removeFavorite(key: string): void {
+  hydrateIfTrusted();
+  const index = favorites.findIndex((fav) => fav.key === key);
+  if (!hydrated) {
+    const addIndex = pendingAdds.findIndex((fav) => fav.key === key);
+    if (addIndex !== -1) pendingAdds.splice(addIndex, 1);
+    pendingRemovals.add(key);
+  }
+  // Absent from the visible list: nothing to redraw (unhydrated case only
+  // records the pending delta for the saved list).
+  if (index === -1) return;
+  favorites.splice(index, 1);
+  if (hydrated) persist();
+  notifyListeners();
+}
+
 export function subscribeFavorites(callback: () => void): () => void {
   listeners.add(callback);
   return () => {

@@ -157,8 +157,8 @@ describe('mapDetailInfo (movie)', () => {
 
   it('falls back to defaults on an empty object', () => {
     const d = mapDetailInfo({}, 'movie', 1);
-    expect(d.title).toBe('—');
-    expect(d.originalTitle).toBe('—');
+    expect(d.title).toBe('-');
+    expect(d.originalTitle).toBe('-');
     expect(d.year).toBe('');
     expect(d.date).toBe('');
     expect(d.rating).toBe('');
@@ -177,7 +177,7 @@ describe('mapDetailInfo (movie)', () => {
     expect(d.cast).toEqual([]);
     expect(d.trailerKey).toBeNull();
     expect(d.similar).toEqual([]);
-    expect(d.searchQuery).toBe('—');
+    expect(d.searchQuery).toBe('-');
   });
 });
 
@@ -369,7 +369,8 @@ describe('mapSeasonEpisodes / fetchSeasonEpisodes', () => {
       },
       checkKey: async () => true,
     };
-    const episodes = await fetchSeasonEpisodes(client, 99, 2);
+    const { episodes, stale } = await fetchSeasonEpisodes(client, 99, 2);
+    expect(stale).toBe(false);
     expect(calls).toEqual([{ path: '/tv/99/season/2', params: undefined }]);
     expect(episodes).toHaveLength(1);
     expect(episodes[0]?.runtime).toBe('45 мин');
@@ -537,7 +538,8 @@ describe('fetchMediaDetail', () => {
       similar: { results: [{ id: 42, media_type: 'movie', title: 'Y' }] },
     };
     const { client, calls } = fakeClient(async () => body as unknown as TmdbResult);
-    const d = await fetchMediaDetail(client, 'movie', 550);
+    const { detail: d, stale } = await fetchMediaDetail(client, 'movie', 550);
+    expect(stale).toBe(false);
     expect(calls[0]).toEqual({
       path: '/movie/550',
       params: { append_to_response: 'credits,videos,similar' },
@@ -546,6 +548,14 @@ describe('fetchMediaDetail', () => {
     expect(d.rating).toBe('7.0');
     expect(d.trailerKey).toBe('t9');
     expect(d.similar.map((c) => c.key)).toEqual(['movie:42']);
+  });
+
+  it('propagates stale=true from the client result', async () => {
+    const body = { id: 550, title: 'X', stale: true };
+    const { client } = fakeClient(async () => body as unknown as TmdbResult);
+    const res = await fetchMediaDetail(client, 'movie', 550);
+    expect(res.stale).toBe(true);
+    expect(res.detail.id).toBe(550);
   });
 
   it('propagates a rejected client', async () => {

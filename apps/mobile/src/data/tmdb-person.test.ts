@@ -17,8 +17,8 @@ describe('mapPersonDetail', () => {
         { id: 550, media_type: 'movie', title: 'Дубль' },
       ],
       crew: [
-        { id: 550, media_type: 'movie', title: 'Дубль из crew' },
-        { id: 13, media_type: 'movie', title: 'Форрест Гамп' },
+        { id: 550, media_type: 'movie', title: 'Дубль из crew', job: 'Producer' },
+        { id: 13, media_type: 'movie', title: 'Форрест Гамп', job: 'Director' },
       ],
     },
   };
@@ -28,9 +28,10 @@ describe('mapPersonDetail', () => {
     expect(p.name).toBe('Брэд Питт');
     expect(p.photo).toBe('https://image.tmdb.org/t/p/w342/p.jpg');
     expect(p.biography).toBe('Американский актёр.');
-    // Filmography is acting-only (cast), deduped by chip key.
-    expect(p.credits.map((c) => c.chip.key)).toEqual(['movie:550']);
+    // Cast first (550 deduped, keeps the character); crew job for 13 follows.
+    expect(p.credits.map((c) => c.chip.key)).toEqual(['movie:550', 'movie:13']);
     expect(p.credits[0]?.chip.title).toBe('Бойцовский клуб');
+    expect(p.credits[1]?.character).toBe('Режиссёр');
   });
 
   it('is null-safe: missing profile_path/biography, empty object', () => {
@@ -40,7 +41,7 @@ describe('mapPersonDetail', () => {
     expect(p.biography).toBe('');
     expect(p.credits).toEqual([]);
     const empty = mapPersonDetail({});
-    expect(empty.name).toBe('—');
+    expect(empty.name).toBe('-');
     expect(empty.photo).toBeNull();
     expect(empty.biography).toBe('');
     expect(empty.credits).toEqual([]);
@@ -72,7 +73,7 @@ describe('mapPersonDetail', () => {
 });
 
 describe('mapPersonCredits', () => {
-  it('builds the acting chronology: movie + tv cast, newest first, undated last, deduped', () => {
+  it('builds the chronology: movie + tv cast and crew, newest first, undated last, deduped', () => {
     const credits = mapPersonCredits({
       movie_credits: {
         cast: [
@@ -80,7 +81,15 @@ describe('mapPersonCredits', () => {
           { id: 1, media_type: 'movie', title: 'Old dup', release_date: '2001-05-01' },
           { id: 2, media_type: 'movie', title: 'Undated' },
         ],
-        crew: [{ id: 9, media_type: 'movie', title: 'Crew only' }],
+        crew: [
+          {
+            id: 9,
+            media_type: 'movie',
+            title: 'Crew only',
+            release_date: '2005-01-01',
+            job: 'Director',
+          },
+        ],
       },
       tv_credits: {
         cast: [
@@ -92,12 +101,43 @@ describe('mapPersonCredits', () => {
     expect(credits.map((c) => c.chip.key)).toEqual([
       'tv:3',
       'tv:4',
+      'movie:9',
       'movie:1',
       'movie:2',
     ]);
     expect(credits[0]?.character).toBe('B');
-    expect(credits[2]?.character).toBe('A');
-    expect(credits[3]?.character).toBe('');
+    expect(credits[2]?.character).toBe('Режиссёр');
+    expect(credits[3]?.character).toBe('A');
+    expect(credits[4]?.character).toBe('');
+  });
+
+  it('shows crew jobs for non-actors, joins several jobs and keeps unknown jobs as-is', () => {
+    const credits = mapPersonCredits({
+      movie_credits: {
+        cast: [],
+        crew: [
+          { id: 1, media_type: 'movie', title: 'Film', release_date: '2010-01-01', job: 'Director' },
+          { id: 1, media_type: 'movie', title: 'Film', release_date: '2010-01-01', job: 'Writer' },
+          { id: 1, media_type: 'movie', title: 'Film', release_date: '2010-01-01', job: 'Writer' },
+          { id: 2, media_type: 'movie', title: 'Other', release_date: '2012-01-01', job: 'Grip' },
+          { id: 3, media_type: 'movie', title: 'No job', release_date: '2013-01-01' },
+        ],
+      },
+    });
+    expect(credits.map((c) => c.chip.key)).toEqual(['movie:2', 'movie:1']);
+    expect(credits[0]?.character).toBe('Grip');
+    expect(credits[1]?.character).toBe('Режиссёр, Сценарист');
+  });
+
+  it('prefers the acting character when the same work is in cast and crew', () => {
+    const credits = mapPersonCredits({
+      movie_credits: {
+        cast: [{ id: 1, media_type: 'movie', title: 'Film', character: 'Hero' }],
+        crew: [{ id: 1, media_type: 'movie', title: 'Film', job: 'Director' }],
+      },
+    });
+    expect(credits).toHaveLength(1);
+    expect(credits[0]?.character).toBe('Hero');
   });
 
   it('is garbage-safe without credit blocks', () => {
@@ -162,7 +202,8 @@ describe('fetchPersonDetail', () => {
       tv_credits: { cast: [{ id: 6, media_type: 'tv', name: 'S', first_air_date: '2020-01-01' }] },
     };
     const { client, calls } = fakeClient(async () => body as unknown as TmdbResult);
-    const p = await fetchPersonDetail(client, 287);
+    const { detail: p, stale } = await fetchPersonDetail(client, 287);
+    expect(stale).toBe(false);
     expect(calls[0]).toEqual({
       path: '/person/287',
       params: { append_to_response: 'movie_credits,tv_credits' },

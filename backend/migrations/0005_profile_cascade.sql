@@ -1,4 +1,4 @@
--- 0005_profile_cascade.sql — rule 16 profile-delete cascade marker (plan 4, task 4.5).
+-- 0005_profile_cascade.sql - rule 16 profile-delete cascade marker (plan 4, task 4.5).
 -- On profile deletion the server tombstones every LIVE row of the tombstone-
 -- capable tables owned by the profile and stamps cascade_deleted_by with the
 -- deleted profile's id, so a later profile revival can resurrect exactly

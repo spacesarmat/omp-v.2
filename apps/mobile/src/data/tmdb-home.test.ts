@@ -51,15 +51,16 @@ describe('fetchHomeRail', () => {
         person,
       ],
     });
-    const chips = await fetchHomeRail(client, trending as (typeof HOME_RAILS)[number]);
+    const { chips, stale } = await fetchHomeRail(client, trending as (typeof HOME_RAILS)[number]);
     expect(calls[0]?.path).toBe('/trending/all/day');
     expect(chips.map((c) => c.key)).toEqual(['movie:1', 'tv:2']);
+    expect(stale).toBe(false);
   });
 
   it('single-kind rails map with their own kind', async () => {
     const { client, calls } = fakeClient({ '/tv/on_the_air': [tv] });
     const rail = HOME_RAILS.find((r) => r.id === 'onTv');
-    const chips = await fetchHomeRail(client, rail as (typeof HOME_RAILS)[number]);
+    const { chips } = await fetchHomeRail(client, rail as (typeof HOME_RAILS)[number]);
     expect(calls[0]?.path).toBe('/tv/on_the_air');
     expect(chips[0]?.key).toBe('tv:2');
     expect(chips[0]?.title).toBe('Сериал');
@@ -72,7 +73,8 @@ describe('fetchHomeSections', () => {
       '/trending/all/day': [{ ...movie, media_type: 'movie' }],
       '/movie/now_playing': [movie],
     });
-    const sections = await fetchHomeSections(client);
+    const { sections, stale } = await fetchHomeSections(client);
+    expect(stale).toBe(false);
     expect(calls.map((c) => c.path)).toEqual(HOME_RAILS.map((r) => r.path));
     expect(sections.map((s) => s.title)).toEqual([
       'Популярное сегодня',

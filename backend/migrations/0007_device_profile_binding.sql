@@ -1,4 +1,4 @@
--- 0007_device_profile_binding.sql — device/profile binding + pairing code
+-- 0007_device_profile_binding.sql - device/profile binding + pairing code
 -- quarantine (plan task 4.8, ADR-021 pairing contract).
 -- Sources: docs/knowledge/06-Backend/"User Data and Sync.md" («Контракт
 -- /v1/pairing/*»); owner decision 2026-12-18 (п.6: the device token is

@@ -1,4 +1,4 @@
--- 0003_deletion_audit.sql — durable deletion audit (plan 4, task 4.4).
+-- 0003_deletion_audit.sql - durable deletion audit (plan 4, task 4.4).
 -- Sources: spec docs/knowledge/06-Backend/"User Data and Sync.md"
 -- (Retention и privacy; DeletionAuditEntry contract).
 -- Append-only log of committed deletions: push tombstones carry the wire
