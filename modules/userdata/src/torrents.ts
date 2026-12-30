@@ -23,6 +23,7 @@ import {
 } from './dedupe.js';
 import { UserDataError } from './errors.js';
 import { storageOf } from './storage/context.js';
+import type { StorageDatabase } from './storage/types.js';
 import { createUuid4, resolveCsprngSource } from './uuid.js';
 import { stampQueueOrders, type UserDataStore } from './store.js';
 import {
@@ -99,26 +100,24 @@ function randomId(): string {
   return cachedId();
 }
 
-async function getAll<T>(store: UserDataStore, name: string): Promise<T[]> {
-  return storageOf(store).transaction(name, 'readonly', (tx) =>
-    tx.getAll<T>(name),
-  );
+async function getAll<T>(storage: StorageDatabase, name: string): Promise<T[]> {
+  return storage.transaction(name, 'readonly', (tx) => tx.getAll<T>(name));
 }
 
 async function getTorrent(
-  store: UserDataStore,
+  storage: StorageDatabase,
   infohash: string,
 ): Promise<Torrent | undefined> {
-  return storageOf(store).transaction('torrents', 'readonly', (tx) =>
+  return storage.transaction('torrents', 'readonly', (tx) =>
     tx.get<Torrent>('torrents', infohash),
   );
 }
 
 async function getLink(
-  store: UserDataStore,
+  storage: StorageDatabase,
   key: readonly (string | number)[],
 ): Promise<TorrentMediaLink | undefined> {
-  return storageOf(store).transaction('torrentMediaLinks', 'readonly', (tx) =>
+  return storage.transaction('torrentMediaLinks', 'readonly', (tx) =>
     tx.get<TorrentMediaLink>('torrentMediaLinks', key),
   );
 }
@@ -232,9 +231,10 @@ export async function upsertTorrent(
     throw new UserDataError('INVALID_INPUT', 'source requires a sourceId');
   }
   const ts = now();
+  const storage = storageOf(store);
 
   // ---- read phase ----
-  const existing = await getTorrent(store, infohash);
+  const existing = await getTorrent(storage, infohash);
   const isLive = existing !== undefined && existing.deleted !== true;
   const isRevive = existing !== undefined && existing.deleted === true;
   const isNew = existing === undefined;
@@ -244,7 +244,7 @@ export async function upsertTorrent(
   let conflictLinks: TorrentMediaLink[] = [];
   let candidates: SimilarCandidate[] = [];
   if (media !== undefined) {
-    sameLink = await getLink(store, [
+    sameLink = await getLink(storage, [
       infohash,
       media.mediaType,
       media.tmdbId,
@@ -252,7 +252,10 @@ export async function upsertTorrent(
       media.episode,
     ]);
     if (isNew || isRevive) {
-      const allLinks = await getAll<TorrentMediaLink>(store, 'torrentMediaLinks');
+      const allLinks = await getAll<TorrentMediaLink>(
+        storage,
+        'torrentMediaLinks',
+      );
       conflictLinks = allLinks.filter(
         (l) =>
           l.deleted !== true &&
@@ -265,7 +268,7 @@ export async function upsertTorrent(
     }
   }
   if (isNew || isRevive) {
-    const all = await getAll<Torrent>(store, 'torrents');
+    const all = await getAll<Torrent>(storage, 'torrents');
     candidates = fuzzyCandidates(all, infohash, title, input.sizeBytes, input.year);
   }
 
@@ -439,7 +442,7 @@ export async function upsertTorrent(
     });
   }
 
-  await storageOf(store).transaction(
+  await storage.transaction(
     ['torrents', 'torrentMediaLinks', 'torrentSources', 'outbox', 'meta'],
     'readwrite',
     async (tx) => {
@@ -471,7 +474,8 @@ export async function removeTorrent(
 ): Promise<void> {
   const now = opts.now ?? (() => Date.now());
   const infohash = normalizeInfohash(infohashInput);
-  const existing = await getTorrent(store, infohash);
+  const storage = storageOf(store);
+  const existing = await getTorrent(storage, infohash);
   if (existing === undefined) {
     throw new UserDataError('INVALID_INPUT', 'torrent not found');
   }
@@ -480,7 +484,10 @@ export async function removeTorrent(
   }
   const ts = now();
 
-  const allLinks = await getAll<TorrentMediaLink>(store, 'torrentMediaLinks');
+  const allLinks = await getAll<TorrentMediaLink>(
+    storage,
+    'torrentMediaLinks',
+  );
   const links = allLinks.filter(
     (l) => l.infohash === infohash && l.deleted !== true,
   );
@@ -507,7 +514,7 @@ export async function removeTorrent(
     });
   }
 
-  await storageOf(store).transaction(
+  await storage.transaction(
     ['torrents', 'torrentMediaLinks', 'outbox', 'meta'],
     'readwrite',
     async (tx) => {

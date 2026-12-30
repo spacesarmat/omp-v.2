@@ -18,7 +18,10 @@
 
 import { UserDataError } from './errors.js';
 import { storageOf } from './storage/context.js';
-import type { StorageTransaction } from './storage/types.js';
+import type {
+  StorageDatabase,
+  StorageTransaction,
+} from './storage/types.js';
 import { createUuid4, resolveCsprngSource } from './uuid.js';
 import {
   DEFAULT_PROFILE_META_KEY,
@@ -80,17 +83,18 @@ function randomId(): string {
   return cachedId();
 }
 
-async function getAll<T>(store: UserDataStore, name: string): Promise<T[]> {
-  return storageOf(store).transaction(name, 'readonly', (tx) =>
-    tx.getAll<T>(name),
-  );
+async function getAll<T>(
+  storage: StorageDatabase,
+  name: string,
+): Promise<T[]> {
+  return storage.transaction(name, 'readonly', (tx) => tx.getAll<T>(name));
 }
 
 async function readProfile(
-  store: UserDataStore,
+  storage: StorageDatabase,
   profileId: string,
 ): Promise<Profile | undefined> {
-  return storageOf(store).transaction('profiles', 'readonly', (tx) =>
+  return storage.transaction('profiles', 'readonly', (tx) =>
     tx.get<Profile>('profiles', profileId),
   );
 }
@@ -123,10 +127,10 @@ function validateKind(kind: string): 'adult' | 'kids' {
 }
 
 async function requireProfile(
-  store: UserDataStore,
+  storage: StorageDatabase,
   profileId: string,
 ): Promise<Profile> {
-  const profile = await readProfile(store, profileId);
+  const profile = await readProfile(storage, profileId);
   if (profile === undefined || profile.deleted === true) {
     throw new UserDataError('PROFILE_NOT_FOUND', 'profile not found');
   }
@@ -144,9 +148,10 @@ function profileOp(profile: Profile, now: number, deleted: boolean): OutboxOp {
   };
 }
 
-/** All personal profiles (tombstoned excluded), oldest first. */
-export async function listProfiles(store: UserDataStore): Promise<Profile[]> {
-  const rows = await getAll<Profile>(store, 'profiles');
+async function listProfilesInStorage(
+  storage: StorageDatabase,
+): Promise<Profile[]> {
+  const rows = await getAll<Profile>(storage, 'profiles');
   return rows
     .filter((p) => p.deleted !== true)
     .sort(
@@ -156,11 +161,19 @@ export async function listProfiles(store: UserDataStore): Promise<Profile[]> {
     );
 }
 
+/** All personal profiles (tombstoned excluded), oldest first. */
+export async function listProfiles(store: UserDataStore): Promise<Profile[]> {
+  return listProfilesInStorage(storageOf(store));
+}
+
 /** meta.activeProfileId (device-local; never synced, never in the outbox). */
 export async function getActiveProfileId(
   store: UserDataStore,
 ): Promise<string | undefined> {
-  const meta = await getAll<{ key: string; value: string }>(store, 'meta');
+  const meta = await getAll<{ key: string; value: string }>(
+    storageOf(store),
+    'meta',
+  );
   return meta.find((m) => m.key === ACTIVE_PROFILE_META_KEY)?.value;
 }
 
@@ -346,8 +359,9 @@ async function createProfileInternal(
 ): Promise<Profile> {
   const kind = validateKind(kindInput);
   const name = validateName(nameInput);
+  const storage = storageOf(store);
 
-  const existing = await listProfiles(store);
+  const existing = await listProfilesInStorage(storage);
   if (existing.length >= MAX_PERSONAL_PROFILES) {
     throw new UserDataError(
       'PROFILE_LIMIT_REACHED',
@@ -373,7 +387,7 @@ async function createProfileInternal(
   };
   const op = profileOp(profile, now, false);
 
-  await storageOf(store).transaction(
+  await storage.transaction(
     ['profiles', 'outbox', 'meta'],
     'readwrite',
     async (tx) => {
@@ -405,10 +419,11 @@ export async function renameProfile(
   name: string,
 ): Promise<Profile> {
   assertNotFamily(profileId);
-  const profile = await requireProfile(store, profileId);
+  const storage = storageOf(store);
+  const profile = await requireProfile(storage, profileId);
   const trimmed = validateName(name);
 
-  const existing = await listProfiles(store);
+  const existing = await listProfilesInStorage(storage);
   const normalized = trimmed.toLowerCase();
   if (
     existing.some(
@@ -424,7 +439,7 @@ export async function renameProfile(
   const now = Date.now();
   const updated: Profile = { ...profile, name: trimmed, updatedAt: now };
   const op = profileOp(updated, now, false);
-  await storageOf(store).transaction(
+  await storage.transaction(
     ['profiles', 'outbox', 'meta'],
     'readwrite',
     async (tx) => {
@@ -446,7 +461,8 @@ export async function deleteProfile(
   profileId: string,
 ): Promise<void> {
   assertNotFamily(profileId);
-  const profile = await requireProfile(store, profileId);
+  const storage = storageOf(store);
+  const profile = await requireProfile(storage, profileId);
 
   // Read-then-write: lists are needed first because listItems reference them
   // by listId (listItems rows carry no profileId).
@@ -454,7 +470,7 @@ export async function deleteProfile(
     PROFILE_SCOPED_STORES.map(async (name) => ({
       name,
       rows: await getAll<Record<string, unknown> & { profileId?: string }>(
-        store,
+        storage,
         name,
       ),
     })),
@@ -462,14 +478,14 @@ export async function deleteProfile(
   const lists = await getAll<Record<string, unknown> & {
     listId: string;
     profileId?: string;
-  }>(store, 'lists');
+  }>(storage, 'lists');
   const listIds = new Set(
     lists.filter((l) => l.profileId === profileId).map((l) => l.listId),
   );
   const listItems =
     listIds.size > 0
       ? await getAll<Record<string, unknown> & { listId: string }>(
-          store,
+          storage,
           'listItems',
         )
       : [];
@@ -478,7 +494,7 @@ export async function deleteProfile(
   const tombstoned: Profile = { ...profile, deleted: true, updatedAt: now };
   const op = profileOp(tombstoned, now, true);
 
-  await storageOf(store).transaction(
+  await storage.transaction(
     [
       'profiles',
       'outbox',
@@ -522,7 +538,8 @@ export async function setFamilyVisible(
   if (typeof visible !== 'boolean') {
     throw new UserDataError('INVALID_INPUT', 'familyVisible must be a boolean');
   }
-  const profile = await requireProfile(store, profileId);
+  const storage = storageOf(store);
+  const profile = await requireProfile(storage, profileId);
   const now = Date.now();
   const updated: Profile = {
     ...profile,
@@ -530,7 +547,7 @@ export async function setFamilyVisible(
     updatedAt: now,
   };
   const op = profileOp(updated, now, false);
-  await storageOf(store).transaction(
+  await storage.transaction(
     ['profiles', 'outbox', 'meta'],
     'readwrite',
     async (tx) => {
@@ -550,8 +567,9 @@ export async function setActiveProfile(
   profileId: string,
 ): Promise<void> {
   assertNotFamily(profileId);
-  await requireProfile(store, profileId);
-  await storageOf(store).transaction('meta', 'readwrite', (tx) =>
+  const storage = storageOf(store);
+  await requireProfile(storage, profileId);
+  await storage.transaction('meta', 'readwrite', (tx) =>
     tx.put('meta', {
       key: ACTIVE_PROFILE_META_KEY,
       value: profileId,

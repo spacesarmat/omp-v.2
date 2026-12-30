@@ -338,21 +338,21 @@ const ERROR_MESSAGES = {
 
 type MappedErrorCode = keyof typeof ERROR_MESSAGES;
 
-const ERROR_CODES: Readonly<Record<string, MappedErrorCode>> = {
-  QuotaExceededError: 'QUOTA_EXCEEDED',
-  VersionError: 'SCHEMA_DOWNGRADE',
-  NotFoundError: 'INVALID_INPUT',
-  ReadOnlyError: 'INVALID_INPUT',
-  DataError: 'INVALID_INPUT',
-  DataCloneError: 'INVALID_INPUT',
-  ConstraintError: 'INVALID_INPUT',
-  InvalidStateError: 'INVALID_INPUT',
-  TransactionInactiveError: 'INVALID_INPUT',
-};
+const ERROR_CODES: ReadonlyMap<string, MappedErrorCode> = new Map([
+  ['QuotaExceededError', 'QUOTA_EXCEEDED'],
+  ['VersionError', 'SCHEMA_DOWNGRADE'],
+  ['NotFoundError', 'INVALID_INPUT'],
+  ['ReadOnlyError', 'INVALID_INPUT'],
+  ['DataError', 'INVALID_INPUT'],
+  ['DataCloneError', 'INVALID_INPUT'],
+  ['ConstraintError', 'INVALID_INPUT'],
+  ['InvalidStateError', 'INVALID_INPUT'],
+  ['TransactionInactiveError', 'INVALID_INPUT'],
+]);
 
 function mapStorageError(error: unknown): unknown {
   if (error instanceof UserDataError) return error;
-  const code = ERROR_CODES[readErrorName(error)];
+  const code = ERROR_CODES.get(readErrorName(error));
   if (code === undefined) return error;
   return new UserDataError(code, ERROR_MESSAGES[code], { cause: error });
 }

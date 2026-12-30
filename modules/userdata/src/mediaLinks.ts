@@ -12,6 +12,7 @@
 import { normalizeInfohash } from './dedupe.js';
 import { UserDataError } from './errors.js';
 import { storageOf } from './storage/context.js';
+import type { StorageDatabase } from './storage/types.js';
 import { putOpWithQueueOrder, type UserDataStore } from './store.js';
 import { compositeKey } from './types.js';
 import type { OutboxOp, TorrentMediaLink } from './types.js';
@@ -86,11 +87,11 @@ function linkKey(link: TorrentMediaLink): string {
 }
 
 async function getLink(
-  store: UserDataStore,
+  storage: StorageDatabase,
   infohash: string,
   media: TorrentMediaRef,
 ): Promise<TorrentMediaLink | undefined> {
-  return storageOf(store).transaction('torrentMediaLinks', 'readonly', (tx) =>
+  return storage.transaction('torrentMediaLinks', 'readonly', (tx) =>
     tx.get<TorrentMediaLink>('torrentMediaLinks', [
       infohash,
       media.mediaType,
@@ -126,8 +127,9 @@ export async function linkTorrent(
     );
   }
   const ts = now();
+  const storage = storageOf(store);
 
-  const existing = await getLink(store, infohash, input.media);
+  const existing = await getLink(storage, infohash, input.media);
   // Re-linking a tombstoned row is a revival (rule 11): the op carries the
   // OBSERVED tombstone seq in baseSeq (never rebased - rule 13 exception).
   const linkRevive = existing !== undefined && existing.deleted === true;
@@ -167,7 +169,7 @@ export async function linkTorrent(
       : {}),
     createdAt: ts,
   } satisfies OutboxOp;
-  await storageOf(store).transaction(
+  await storage.transaction(
     ['torrentMediaLinks', 'outbox', 'meta'],
     'readwrite',
     async (tx) => {
@@ -227,8 +229,9 @@ export async function unlinkTorrent(
   const infohash = normalizeInfohash(input.infohash);
   assertValidMedia(input.media);
   const ts = now();
+  const storage = storageOf(store);
 
-  const existing = await getLink(store, infohash, input.media);
+  const existing = await getLink(storage, infohash, input.media);
   if (existing === undefined || existing.deleted === true) {
     return; // idempotent
   }
@@ -242,7 +245,7 @@ export async function unlinkTorrent(
     deleted: true,
     createdAt: ts,
   } satisfies OutboxOp;
-  await storageOf(store).transaction(
+  await storage.transaction(
     ['torrentMediaLinks', 'outbox', 'meta'],
     'readwrite',
     async (tx) => {

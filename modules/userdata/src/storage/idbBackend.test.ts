@@ -24,4 +24,20 @@ describe('IdbStorageBackend specifics', () => {
       db.close();
     }
   });
+
+  it('keeps an error unchanged when its name matches an inherited property', async () => {
+    const backend = new IdbStorageBackend({ factory: new IDBFactory() });
+    const db = await backend.open('inherited-error-name');
+    try {
+      const error = new DOMException('callback error', 'constructor');
+      const caught = await db
+        .transaction('meta', 'readonly', () => {
+          throw error;
+        })
+        .catch((caughtError: unknown) => caughtError);
+      expect(caught).toBe(error);
+    } finally {
+      db.close();
+    }
+  });
 });
