@@ -8,6 +8,30 @@ import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { TRENDING_MAX_PAGES, TRENDING_PAGE_SIZE } from './tmdb-trending';
 import { withGenreIds } from './chip-genres';
 
+type RawItem = Parameters<typeof mapChip>[0];
+
+// Maps raw search results to chips; kindOf returns null to skip an item.
+function pageChips(
+  items: (RawItem | undefined)[],
+  kindOf: (item: RawItem) => MediaKind | null,
+): Chip[] {
+  const chips: Chip[] = [];
+  for (const item of items) {
+    if (item === undefined) {
+      continue;
+    }
+    const kind = kindOf(item);
+    if (kind !== null) {
+      chips.push(withGenreIds(mapChip(item, kind, 'ru'), item));
+    }
+  }
+  return chips;
+}
+
+function hasNextPage(page: number, listLength: number): boolean {
+  return page < TRENDING_MAX_PAGES && listLength >= TRENDING_PAGE_SIZE;
+}
+
 export async function fetchSearchPage(
   client: TmdbClient,
   kind: MediaKind,
@@ -17,17 +41,9 @@ export async function fetchSearchPage(
   const path = kind === 'movie' ? '/search/movie' : '/search/tv';
   const res = await client.get(path, { query, page, include_adult: 'false' });
   const list = res.results || [];
-  const chips: Chip[] = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const item = list[i];
-    if (item === undefined) {
-      continue;
-    }
-    chips.push(withGenreIds(mapChip(item, kind, 'ru'), item));
-  }
   return {
-    chips,
-    hasMore: page < TRENDING_MAX_PAGES && list.length >= TRENDING_PAGE_SIZE,
+    chips: pageChips(list, () => kind),
+    hasMore: hasNextPage(page, list.length),
   };
 }
 
@@ -44,20 +60,11 @@ export async function fetchSearchMultiPage(
     include_adult: 'false',
   });
   const list = res.results || [];
-  const chips: Chip[] = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const item = list[i];
-    if (item === undefined) {
-      continue;
-    }
-    const mediaType = (item as unknown as { media_type?: unknown }).media_type;
-    if (mediaType !== 'movie' && mediaType !== 'tv') {
-      continue;
-    }
-    chips.push(withGenreIds(mapChip(item, mediaType, 'ru'), item));
-  }
   return {
-    chips,
-    hasMore: page < TRENDING_MAX_PAGES && list.length >= TRENDING_PAGE_SIZE,
+    chips: pageChips(list, (item) => {
+      const mediaType = (item as unknown as { media_type?: unknown }).media_type;
+      return mediaType === 'movie' || mediaType === 'tv' ? mediaType : null;
+    }),
+    hasMore: hasNextPage(page, list.length),
   };
 }

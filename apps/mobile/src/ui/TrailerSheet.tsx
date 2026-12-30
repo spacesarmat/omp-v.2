@@ -80,7 +80,6 @@ export function TrailerSheet({ youtubeKey, onClose, onOpenExternal }: TrailerShe
             <OmpButton
               label="Открыть в YouTube"
               padHorizontal={16}
-              radiusOverride={radius.pill}
               onPress={onOpenExternal}
             />
           </View>

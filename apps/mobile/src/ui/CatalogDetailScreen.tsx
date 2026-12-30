@@ -9,8 +9,10 @@
  * Greptile PR #92
  * P1 r2 — seeded from persisted state when nothing was chosen this session).
  *
- * Full-screen overlay rendered by CatalogScreen; closed by the header button
- * and the Android hardware back button (BackHandler, registered while mounted).
+ * Full-screen overlay rendered by CatalogScreen; closed by swiping right on
+ * the card or by the Android hardware back button (BackHandler, registered
+ * while mounted). The card slides in from the right, so the previous screen
+ * stays visible under it during the transition.
  * Russian labels are hardcoded (CatalogScreen pattern; i18n not in scope).
  * Fixed user-facing strings only — upstream failure messages are never shown
  * (ADR-023 hygiene, detailWatch.ts).
@@ -28,12 +30,12 @@ import {
   useRef,
   useState,
   type ComponentRef,
-  type ReactElement,
 } from 'react';
 import {
+  Animated,
   BackHandler,
+  Easing,
   FlatList,
-  Image,
   Linking,
   Pressable,
   ScrollView,
@@ -43,7 +45,9 @@ import {
 } from 'react-native';
 import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
-import { OmpButton } from './components';
+import { OmpButton, OmpImage } from './components';
+import { CinematicBackdrop } from './CinematicBackdrop';
+import { useSwipeBack } from './use-swipe-back';
 import { capitalizeFirst } from './card-title';
 import { AuthModal } from './AuthModal';
 import { TrailerSheet } from './TrailerSheet';
@@ -56,9 +60,11 @@ import {
   fetchMediaDetail,
   fetchSeasonEpisodes,
   formatAirDate,
-  formatEpisodeDuration,
+  formatDuration,
+  formatSeasonsEpisodes,
   formatVoteCount,
   isFutureAirDate,
+  type DetailCollection,
   type DetailEpisode,
   type MediaDetail,
 } from '../data/tmdb-details';
@@ -183,8 +189,20 @@ export function CatalogDetailScreen(props: {
   /** Owner design pass 2026-12-29: genre chip tap opens the catalog filtered
    * by that TMDB genre id (same kind's genre id space). */
   onSelectGenre?: (kind: MediaKind, genreId: number) => void;
+  /** Owner 2026-12-30: collection block tap — the parent pushes the
+   * collection layer on the detail stack. */
+  onOpenCollection?: (collection: DetailCollection) => void;
 }) {
-  const { chip, client, deps, onClose, onOpenChip, onOpenPerson, onSelectGenre } = props;
+  const {
+    chip,
+    client,
+    deps,
+    onClose,
+    onOpenChip,
+    onOpenPerson,
+    onSelectGenre,
+    onOpenCollection,
+  } = props;
   const [phase, setPhase] = useState<DetailPhase>({ name: 'loading' });
   const [watch, setWatch] = useState<WatchPhase>({ name: 'idle' });
   // Plan 2026-12-28-catalog-redesign Task 4: the results list lives in the
@@ -196,9 +214,6 @@ export function CatalogDetailScreen(props: {
   // 200 rows per parser); «показать ещё» raises it in RESULT_RENDER_CAP
   // steps. Reset on every new result set (onSearch).
   const [resultsShown, setResultsShown] = useState(RESULT_RENDER_CAP);
-  // Image URLs that failed to load fall back to the empty-image placeholder
-  // (CatalogScreen posterBlock pattern).
-  const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(new Set());
   // A chip with an unparseable key can never open: close once on mount.
   const closedRef = useRef(false);
   // CodeRabbit PR #92 (Minor): the in-flight handoff's abort controller, so
@@ -217,7 +232,8 @@ export function CatalogDetailScreen(props: {
   // from the «Трейлер» CTA (hidden when detail.trailerKey is null).
   const [trailerOpen, setTrailerOpen] = useState(false);
   // Plan 2026-12-29 Task 4 (spec §4): favorites key set — re-rendered on every
-  // toggle so the header heart reflects the local store (offline, no TMDB).
+  // toggle so the heart in the poster's top-right corner reflects the local
+  // store (offline, no TMDB).
   const [favoriteKeys, setFavoriteKeys] = useState<ReadonlySet<string>>(
     () => new Set(getFavorites().map((fav) => fav.key)),
   );
@@ -245,6 +261,32 @@ export function CatalogDetailScreen(props: {
   // Request token for the season episode fetch: a late response for a season
   // the user already left must not replace the current list.
   const episodesReqRef = useRef(0);
+  // Owner 2026-12-29: «Назад» = свайп вправо по карточке (подсказка на
+  // постере). Жест выключен, пока открыта шторка (WatchSheet/Trailer/Auth).
+  // Owner 2026-12-30: въезд/выезд слоя и свайп — общий хук useSwipeBack.
+  const {
+    animatedStyle,
+    panHandlers,
+    close: closeAnimated,
+    onLayerLayout,
+  } = useSwipeBack({
+    enabled: !sheetOpen && !trailerOpen && authPending === null,
+    onClose,
+  });
+  // Owner 2026-12-30: подсказка «Свайп вправо — назад» плавно исчезает через
+  // 3,5 с после открытия карточки.
+  const hintOpacity = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      Animated.timing(hintOpacity, {
+        toValue: 0,
+        duration: 400,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: true,
+      }).start();
+    }, 3500);
+    return () => clearTimeout(timer);
+  }, [hintOpacity]);
 
   useEffect(() => {
     return subscribeFavorites(() => {
@@ -312,13 +354,13 @@ export function CatalogDetailScreen(props: {
         setWatch({ name: 'idle' });
         return true;
       }
-      onClose();
+      closeAnimated();
       return true;
     });
     return () => sub.remove();
     // CodeRabbit PR #94 F-C: authPending is a dep so the Back handler always
     // reads the LATEST modal state (one dep per state the handler branches on).
-  }, [ref, onClose, sheetOpen, watch, trailerOpen, authPending]);
+  }, [ref, onClose, closeAnimated, sheetOpen, watch, trailerOpen, authPending]);
 
   const load = useCallback(async () => {
     if (ref === null) return;
@@ -336,7 +378,7 @@ export function CatalogDetailScreen(props: {
   }, [load]);
 
   const loadEpisodes = useCallback(
-    async (kind: MediaKind, id: number, season: number) => {
+    async (id: number, season: number) => {
       const req = (episodesReqRef.current += 1);
       setEpisodesPhase({ name: 'loading' });
       try {
@@ -372,7 +414,7 @@ export function CatalogDetailScreen(props: {
   // Load episodes whenever the selected season changes.
   useEffect(() => {
     if (loadedDetail === null || ref === null || seasonNumber === null) return;
-    void loadEpisodes(loadedDetail.kind, loadedDetail.id, seasonNumber);
+    void loadEpisodes(loadedDetail.id, seasonNumber);
   }, [loadedDetail, ref, seasonNumber, loadEpisodes]);
 
   async function onSearch(): Promise<void> {
@@ -609,26 +651,6 @@ export function CatalogDetailScreen(props: {
     toggleFavorite(record);
   }
 
-  function imageBlock(url: string | null, style: object): ReactElement {
-    if (url !== null && !failedImages.has(url)) {
-      return (
-        <Image
-          source={{ uri: url }}
-          style={style}
-          resizeMode="cover"
-          onError={() =>
-            setFailedImages((prev) => {
-              const next = new Set(prev);
-              next.add(url);
-              return next;
-            })
-          }
-        />
-      );
-    }
-    return <View style={[StyleSheet.flatten(style), styles.imageFallback]} />;
-  }
-
   if (ref === null) {
     return <View style={styles.container} />;
   }
@@ -638,39 +660,48 @@ export function CatalogDetailScreen(props: {
   // Spec §2: the trailer key for the sheet + Linking fallback (narrowed once
   // here; the CTA below stays hidden while null).
   const trailerKey = detail !== null ? detail.trailerKey : null;
+  const collection = detail !== null ? detail.collection : null;
+  // Collection block body; the chevron is added only when the block is
+  // pressable (no dead-pressable card without an onOpenCollection handler).
+  const collectionBody =
+    collection !== null ? (
+      <>
+        <OmpImage uri={collection.poster} style={styles.collectionPoster} />
+        <View style={styles.collectionInfo}>
+          <Text style={styles.collectionLabel}>Коллекция</Text>
+          <Text style={styles.collectionName} numberOfLines={2}>
+            {collection.name}
+          </Text>
+        </View>
+      </>
+    ) : null;
+  // Owner 2026-12-29: одна строка «длительность (XXч.YYм) · жанры» для фильмов
+  // и «N сезонов · M серий · длительность · жанры» для сериалов.
+  const metaParts: string[] = [];
+  if (detail !== null) {
+    if (detail.kind === 'tv') {
+      const counts = formatSeasonsEpisodes(detail.seasonCount, detail.episodeCount);
+      if (counts !== '') metaParts.push(counts);
+    }
+    if (detail.runtime !== '') metaParts.push(formatDuration(detail.runtime));
+  }
+  const metaHead = metaParts.join(' · ');
 
   return (
-    <View style={styles.container}>
-      <View style={styles.header}>
-        <Pressable
-          onPress={onClose}
-          hitSlop={8}
-          style={({ pressed }) => [styles.backPill, pressed ? { opacity: 0.85 } : null]}
-        >
-          <Text style={styles.back}>Назад</Text>
-        </Pressable>
-        {/* Owner design pass 2026-12-29: title shows once (in the body), the
-            header keeps only the back pill and the favorite heart. */}
-        <View style={styles.headerSpacer} />
-        {/* Plan 2026-12-29 (spec §4): heart toggle — accent fill when the
-            chip key is in the local favorites set; a11y role + label per the
-            builder ruling (no icon library, pure RN view). */}
-        {detail !== null ? (
-          <Pressable
-            onPress={() => onToggleFavorite(detail)}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel={isFavorite ? 'Убрать из избранного' : 'В избранное'}
-            accessibilityState={{ checked: isFavorite }}
-            style={({ pressed }) => [styles.heartPill, pressed ? { opacity: 0.85 } : null]}
-          >
-            <Text style={[styles.heartGlyph, isFavorite ? styles.heartActive : null]}>
-              {HEART_GLYPH}
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
-
+    <Animated.View
+      style={[styles.container, animatedStyle]}
+      {...panHandlers}
+      onLayout={onLayerLayout}
+    >
+      {/* Owner 2026-12-29: кинематографический фон из постера (CinematicBackdrop)
+          лежит под всем содержимым карточки и не прокручивается. */}
+      <CinematicBackdrop
+        posterUri={detail !== null ? (detail.backdrop ?? detail.poster) : null}
+        blurRadius={40}
+        overlayOpacity={0.58}
+        transitionDuration={400}
+        ambientGlow
+      >
       {phase.name === 'loading' ? (
         <View style={styles.skeletonWrap}>
           <View style={styles.skeletonBackdrop} />
@@ -711,17 +742,42 @@ export function CatalogDetailScreen(props: {
             }
           }}
         >
-          {/* Owner cleanup 2026-12-29: the backdrop has NO dimming bands; the
-              title + year sit on the poster bottom-left over the image. */}
+          {/* Owner 2026-12-29: картинка с самого верха экрана (шапки нет);
+              свайп вправо — «Назад», подсказка слева вверху. Название и год
+              лежат на постере снизу слева, сердечко — у правого края. */}
           <View style={styles.backdropWrap}>
-            {imageBlock(detail.backdrop, styles.backdrop)}
-            <View style={styles.backdropTitleWrap} pointerEvents="none">
-              {/* Owner 2026-12-29: «Название / год» — the year follows the title
-                  through a slash (series use their first-air year). */}
-              <Text style={styles.backdropTitle} numberOfLines={2}>
-                {detail.title}
-                {detail.year !== '' ? ' / ' + detail.year : ''}
-              </Text>
+            <OmpImage uri={detail.backdrop ?? detail.poster} style={styles.backdrop} />
+            <Animated.View style={[styles.swipeHint, { opacity: hintOpacity }]} pointerEvents="none">
+              <Text style={styles.swipeHintText}>Свайп вправо — назад</Text>
+            </Animated.View>
+            {/* Owner 2026-12-30: сердечко — в правом верхнем углу постера,
+                статус — слева от него; название занимает всю строку снизу. */}
+            <View style={styles.topRightRow}>
+              {detail.status !== '' ? (
+                <View style={styles.statusBadge} pointerEvents="none">
+                  <Text
+                    style={[
+                      styles.metaChipText,
+                      detail.statusTone === 'ok' ? styles.metaChipOk : null,
+                      detail.statusTone === 'danger' ? styles.metaChipDanger : null,
+                    ]}
+                  >
+                    {detail.status}
+                  </Text>
+                </View>
+              ) : null}
+              <Pressable
+                onPress={() => onToggleFavorite(detail)}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={isFavorite ? 'Убрать из избранного' : 'В избранное'}
+                accessibilityState={{ checked: isFavorite }}
+                style={({ pressed }) => [styles.heartPill, pressed ? { opacity: 0.85 } : null]}
+              >
+                <Text style={[styles.heartGlyph, isFavorite ? styles.heartActive : null]}>
+                  {HEART_GLYPH}
+                </Text>
+              </Pressable>
             </View>
             {/* Owner 2026-12-29: rating badge sits in the poster's top-left
                 corner (was a meta chip under the poster). */}
@@ -733,74 +789,62 @@ export function CatalogDetailScreen(props: {
                 </Text>
               </View>
             ) : null}
-            {/* Owner 2026-12-29: production status badge sits in the poster's
-                top-right corner (was a meta chip under the poster). */}
-            {detail.status !== '' ? (
-              <View style={styles.statusBadge} pointerEvents="none">
-                <Text
-                  style={[
-                    styles.metaChipText,
-                    detail.statusTone === 'ok' ? styles.metaChipOk : null,
-                    detail.statusTone === 'danger' ? styles.metaChipDanger : null,
-                  ]}
-                >
-                  {detail.status}
-                </Text>
-              </View>
-            ) : null}
+            <View style={styles.backdropTitleRow}>
+              <Text style={styles.backdropTitle} numberOfLines={2}>
+                {detail.title}
+                {detail.year !== '' ? ' / ' + detail.year : ''}
+              </Text>
+            </View>
           </View>
           <View style={styles.body}>
             {/* Owner 2026-12-29: the original title is not shown in the card
                 (kept only for search). */}
-            {/* Owner design pass 2026-12-29: info chips wrap on their own row
-                (rating + votes, year, runtime, seasons); genres go below as
-                wrapping chips. Nothing scrolls off-screen. */}
-            <View style={styles.metaWrap}>
-              {detail.runtime !== '' ? (
-                <View style={styles.metaChip}>
-                  <Text style={styles.metaChipText}>{detail.runtime}</Text>
-                </View>
-              ) : null}
-              {detail.seasons !== '' ? (
-                <View style={styles.metaChip}>
-                  <Text style={styles.metaChipText}>{detail.seasons}</Text>
-                </View>
-              ) : null}
-            </View>
-            {detail.genreItems.length > 0 ? (
-              <View style={styles.metaWrap}>
-                {detail.genreItems.map((genre) => {
-                  const label = (
-                    <Text style={styles.metaChipText}>{capitalizeFirst(genre.name)}</Text>
-                  );
-                  if (onSelectGenre === undefined) {
-                    return (
-                      <View key={genre.id} style={styles.metaChip}>
-                        {label}
-                      </View>
-                    );
-                  }
-                  return (
-                    <Pressable
-                      key={genre.id}
-                      onPress={() => onSelectGenre(detail.kind, genre.id)}
-                      accessibilityRole="button"
-                      accessibilityLabel={genre.name}
-                      style={({ pressed }) => [styles.metaChip, pressed ? { opacity: 0.85 } : null]}
-                    >
-                      {label}
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : detail.genres.length > 0 ? (
-              <View style={styles.metaWrap}>
-                <View style={styles.metaChip}>
-                  <Text style={styles.metaChipText}>
-                    {detail.genres.map(capitalizeFirst).join(' · ')}
-                  </Text>
-                </View>
-              </View>
+            {/* Owner 2026-12-29: одна строка — длительность (XXч.YYм или
+                минуты), затем жанры; для сериалов перед ней сезоны и серии. */}
+            {metaHead !== '' || detail.genres.length > 0 ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={styles.infoScroll}
+                contentContainerStyle={styles.infoLine}
+              >
+                {metaHead !== '' ? <Text style={styles.infoMeta}>{metaHead}</Text> : null}
+                {detail.genreItems.length > 0
+                  ? detail.genreItems.map((genre, index) => {
+                      const sep =
+                        metaHead === '' && index === 0 ? '' : index === 0 ? ' · ' : ', ';
+                      const name = capitalizeFirst(genre.name);
+                      if (onSelectGenre === undefined) {
+                        return (
+                          <Text key={genre.id} style={styles.infoGenre}>
+                            {sep}
+                            {name}
+                          </Text>
+                        );
+                      }
+                      return (
+                        <Pressable
+                          key={genre.id}
+                          onPress={() => onSelectGenre(detail.kind, genre.id)}
+                          hitSlop={4}
+                          accessibilityRole="button"
+                          accessibilityLabel={genre.name}
+                          style={styles.infoItem}
+                        >
+                          {sep !== '' ? <Text style={styles.infoMeta}>{sep}</Text> : null}
+                          <Text style={styles.infoGenre}>{name}</Text>
+                        </Pressable>
+                      );
+                    })
+                  : detail.genres.length > 0
+                    ? (
+                        <Text style={styles.infoGenre}>
+                          {(metaHead !== '' ? ' · ' : '') +
+                            detail.genres.map(capitalizeFirst).join(', ')}
+                        </Text>
+                      )
+                    : null}
+              </ScrollView>
             ) : null}
             {/* Owner 2026-12-29: «Трейлер» and «Смотреть» sit right under the
                 genres, in one row (trailer hidden without a YouTube key);
@@ -813,7 +857,6 @@ export function CatalogDetailScreen(props: {
                     <OmpButton
                       label="Трейлер"
                       variant="outline"
-                      radiusOverride={radius.pill}
                       onPress={() => setTrailerOpen(true)}
                     />
                   </View>
@@ -823,7 +866,6 @@ export function CatalogDetailScreen(props: {
                     label={watch.name === 'searching' ? 'Ищу…' : '▶ Смотреть'}
                     loading={watch.name === 'searching'}
                     disabled={watch.name === 'searching'}
-                    radiusOverride={radius.pill}
                     onPress={() => void onSearch()}
                   />
                 </View>
@@ -841,6 +883,24 @@ export function CatalogDetailScreen(props: {
                 </Text>
               ) : null}
             </View>
+            {/* Owner 2026-12-30: коллекция TMDB (как на TMDB: блок «Коллекция»
+                на карточке фильма -> страница коллекции со всеми частями). */}
+            {collection !== null ? (
+              onOpenCollection !== undefined ? (
+                <Pressable
+                  onPress={() => onOpenCollection(collection)}
+                  hitSlop={4}
+                  accessibilityRole="button"
+                  accessibilityLabel={'Коллекция: ' + collection.name}
+                  style={({ pressed }) => [styles.collectionCard, pressed ? { opacity: 0.85 } : null]}
+                >
+                  {collectionBody}
+                  <Text style={styles.collectionChevron}>›</Text>
+                </Pressable>
+              ) : (
+                <View style={styles.collectionCard}>{collectionBody}</View>
+              )
+            ) : null}
             {detail.overview !== '' ? (
               <>
                 <Text
@@ -938,7 +998,7 @@ export function CatalogDetailScreen(props: {
                                 </Text>
                                 {episode.runtime !== '' ? (
                                   <Text style={styles.episodeRuntime} numberOfLines={1}>
-                                    {formatEpisodeDuration(episode.runtime)}
+                                    {formatDuration(episode.runtime)}
                                   </Text>
                                 ) : null}
                               </View>
@@ -969,7 +1029,7 @@ export function CatalogDetailScreen(props: {
                     // person screen when the member has a TMDB id.
                     const tile = (
                       <View style={styles.castItem}>
-                        {imageBlock(member.photo, styles.castAvatar)}
+                        <OmpImage uri={member.photo} style={styles.castAvatar} />
                         <Text style={styles.castName} numberOfLines={2}>
                           {member.name}
                         </Text>
@@ -1013,8 +1073,8 @@ export function CatalogDetailScreen(props: {
                   renderItem={({ item }) => {
                     const tile = (
                       <View style={styles.similarItem}>
-                        {imageBlock(item.poster, styles.similarPoster)}
-                        <Text style={styles.similarTitle} numberOfLines={2}>
+                        <OmpImage uri={item.poster} style={styles.similarPoster} />
+                        <Text style={styles.similarTitle} numberOfLines={3}>
                           {item.title}
                         </Text>
                       </View>
@@ -1037,6 +1097,7 @@ export function CatalogDetailScreen(props: {
           </View>
         </ScrollView>
       ) : null}
+      </CinematicBackdrop>
       {/* Owner 2026-12-29: floating «Наверх» for a long episode list once the
           page is scrolled down (hidden when the list is collapsed). */}
       {detail !== null &&
@@ -1112,79 +1173,109 @@ export function CatalogDetailScreen(props: {
           }}
         />
       ) : null}
-    </View>
+    </Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: colors.bg },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+  container: {
+    flex: 1,
+    backgroundColor: colors.bg,
+    // Owner 2026-12-29: тень у левого края видна, пока карточка уезжает вправо.
+    elevation: 8,
+    shadowColor: colors.bg,
+    shadowOffset: { width: -4, height: 0 },
+    shadowOpacity: 0.35,
+    shadowRadius: 12,
   },
-  back: { color: colors.accent, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
-  // Owner cleanup 2026-12-29: the label is «Назад» (it pops one overlay layer,
-  // which may be back to the previous card, not to the catalog).
-  backPill: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.pill,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-  },
-  headerSpacer: { flex: 1 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
   scroll: { flex: 1 },
   // Owner design pass 2026-12-29: the Home bottom bar is hidden while this
   // overlay is open (HomeScreen overlayOpen), so only the Android gesture
   // area + a small margin stay clear (was 260 with the bar visible).
   scrollContent: { paddingBottom: 96 },
+  // Owner 2026-12-30: основной постер — чёткий, поверх фона, с отступом от
+  // краёв экрана, скруглёнными углами и лёгкой тенью.
   backdrop: { width: '100%', height: 240 },
-  backdropWrap: { width: '100%', height: 240 },
-  // Stepped fade into the page background without a gradient dependency:
-  // three bg-colored bands (opacity stacked) over the backdrop's lower part.
-  // Owner 2026-12-29: title + year sit on the poster bottom-left with an inset
-  // (no dimming bands); a text shadow keeps them readable on bright artwork.
-  backdropTitleWrap: { position: 'absolute', left: 16, right: 16, bottom: 12 },
-  // Owner 2026-12-29: rating badge over the poster top-left corner.
+  backdropWrap: {
+    height: 240,
+    marginHorizontal: 16,
+    marginTop: 12,
+    borderRadius: radius.lg,
+    overflow: 'hidden',
+    backgroundColor: colors.surface,
+    elevation: 6,
+    shadowColor: colors.bg,
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.4,
+    shadowRadius: 10,
+  },
+  // Owner 2026-12-30: название + год на постере снизу слева; тень текста
+  // держит их читаемыми на светлой картинке (сердечко — в правом верхнем
+  // углу постера, в строке topRightRow).
+  backdropTitleRow: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  backdropTitle: {
+    flex: 1,
+    color: colors.text,
+    fontSize: fontSize.title,
+    fontWeight: fontWeight.bold,
+    textShadowColor: colors.bg,
+    textShadowOffset: { width: 0, height: 2 },
+    textShadowRadius: 12,
+  },
+  // Owner 2026-12-30: подсказка свайпа — ниже рейтинга (рейтинг сверху,
+  // когда подсказка исчезает, он остаётся на своём месте).
+  swipeHint: {
+    position: 'absolute',
+    top: 40,
+    left: 16,
+    backgroundColor: colors.surface,
+    borderRadius: radius.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  // Owner 2026-12-30: статус + сердечко в правом верхнем углу постера.
+  topRightRow: {
+    position: 'absolute',
+    top: 12,
+    right: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  swipeHintText: { color: colors.muted, fontSize: fontSize.sm },
+  // Owner 2026-12-30: rating badge — в левом верхнем углу постера.
   ratingBadge: {
     position: 'absolute',
     top: 12,
     left: 16,
     backgroundColor: colors.surface,
-    borderRadius: radius.pill,
+    borderRadius: radius.sm,
     paddingHorizontal: 10,
     paddingVertical: 4,
   },
-  // Owner 2026-12-29: status badge over the poster top-right corner.
   statusBadge: {
-    position: 'absolute',
-    top: 12,
-    right: 16,
     backgroundColor: colors.surface,
-    borderRadius: radius.pill,
+    borderRadius: radius.sm,
     paddingHorizontal: 10,
     paddingVertical: 4,
   },
-  backdropTitle: {
-    color: colors.text,
-    fontSize: fontSize.title,
-    fontWeight: fontWeight.bold,
-    textShadowColor: colors.bg,
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 6,
-  },
-  imageFallback: { backgroundColor: colors.surface },
   body: { paddingHorizontal: 16, paddingTop: 12, gap: 8 },
-  metaWrap: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
-  metaChip: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.pill,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-  },
+  // Owner 2026-12-29: одна строка метаданных (сезоны/серии, длительность, жанры).
+  infoScroll: { flexGrow: 0 },
+  infoLine: { flexDirection: 'row', alignItems: 'center' },
+  infoMeta: { color: colors.muted, fontSize: fontSize.lg },
+  infoGenre: { color: colors.text, fontSize: fontSize.lg },
+  infoItem: { flexDirection: 'row', alignItems: 'center' },
   metaChipText: { color: colors.muted, fontSize: fontSize.sm },
   metaChipAccent: {
     color: colors.accent,
@@ -1211,16 +1302,31 @@ const styles = StyleSheet.create({
   watchError: { color: colors.muted, fontSize: fontSize.lg },
   watchOk: { color: colors.ok, fontSize: fontSize.lg, fontWeight: fontWeight.medium },
   retryWrap: { marginTop: 12 },
-  // Plan 2026-12-29 (spec §4): heart toggle — surface pill like «← Каталог»,
-  // muted glyph idle / accent fill active (tokens only, no icon library).
+  // Plan 2026-12-29 (spec §4) / owner 2026-12-30: heart toggle в правом
+  // верхнем углу постера, muted glyph idle / accent fill active (tokens only,
+  // no icon library).
   heartPill: {
     backgroundColor: colors.surface,
-    borderRadius: radius.pill,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    borderRadius: radius.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
   },
   heartGlyph: { color: colors.muted, fontSize: fontSize.xl },
   heartActive: { color: colors.accent },
+  // Owner 2026-12-30: коллекция — строка-карточка под кнопками действий.
+  collectionCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    padding: 8,
+  },
+  collectionPoster: { width: 44, height: 66, borderRadius: radius.sm },
+  collectionInfo: { flex: 1, gap: 2 },
+  collectionLabel: { color: colors.muted, fontSize: fontSize.md },
+  collectionName: { color: colors.text, fontSize: fontSize.xl, fontWeight: fontWeight.semibold },
+  collectionChevron: { color: colors.muted, fontSize: fontSize.title, fontWeight: fontWeight.medium },
   // Plan 2026-12-29 (spec §3): «Похожее» row tiles (poster + title, cap 10
   // from mapSimilarChips).
   similarWrap: { marginTop: 8, gap: 6 },
@@ -1243,7 +1349,7 @@ const styles = StyleSheet.create({
   rowContent: { paddingRight: 16 },
   seasonChip: {
     backgroundColor: colors.surface,
-    borderRadius: radius.pill,
+    borderRadius: radius.sm,
     paddingHorizontal: 12,
     paddingVertical: 6,
   },
@@ -1281,12 +1387,18 @@ const styles = StyleSheet.create({
   },
   // Loading skeleton (owner design pass 2026-12-29).
   skeletonWrap: { flex: 1 },
-  skeletonBackdrop: { width: '100%', height: 240, backgroundColor: colors.surface },
+  skeletonBackdrop: {
+    height: 240,
+    marginHorizontal: 16,
+    marginTop: 12,
+    borderRadius: radius.lg,
+    backgroundColor: colors.surface,
+  },
   skeletonLine: { backgroundColor: colors.surface, borderRadius: radius.sm },
   skeletonTitle: { height: 22, width: '62%' },
   skeletonSub: { height: 12, width: '40%' },
   skeletonChips: { flexDirection: 'row', gap: 8, marginVertical: 4 },
-  skeletonChip: { width: 72, height: 24, borderRadius: radius.pill, backgroundColor: colors.surface },
+  skeletonChip: { width: 72, height: 24, borderRadius: radius.sm, backgroundColor: colors.surface },
   skeletonText: { height: 13, width: '100%' },
   skeletonTextShort: { height: 13, width: '70%' },
 });

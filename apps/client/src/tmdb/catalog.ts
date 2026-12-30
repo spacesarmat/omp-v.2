@@ -132,8 +132,8 @@ export interface Chip {
   key: string;
   kind: MediaKind;
   title: string;
-  /** Original title (original_title/original_name, '' when absent) — shown
-   * under the localized title on catalog posters (owner design 2026-12-29). */
+  /** Original title (original_title/original_name, '' when absent). Kept for
+   * searching/matching; the catalog UI does not show it (owner 2026-12-29). */
   originalTitle?: string;
   year: string;
   date: string;

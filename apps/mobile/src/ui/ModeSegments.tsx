@@ -69,7 +69,7 @@ const styles = StyleSheet.create({
   segment: {
     height: 26,
     paddingHorizontal: 8,
-    borderRadius: radius.xs,
+    borderRadius: radius.sm,
     backgroundColor: colors.surface,
     alignItems: 'center',
     justifyContent: 'center',

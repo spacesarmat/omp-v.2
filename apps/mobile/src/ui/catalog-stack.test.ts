@@ -28,7 +28,13 @@ const person: PersonCard = { key: 'person:7', name: 'Person', photo: null };
 const otherPerson: PersonCard = { key: 'person:8', name: 'Other', photo: null };
 
 function keys(state: BackStackState): string[] {
-  return state.entries.map((e) => (e.kind === 'chip' ? e.chip.key : e.person.key));
+  return state.entries.map((e) =>
+    e.kind === 'chip'
+      ? e.chip.key
+      : e.kind === 'person'
+        ? e.person.key
+        : 'collection:' + String(e.collection.id),
+  );
 }
 
 describe('nextBackStack', () => {
@@ -91,6 +97,34 @@ describe('nextBackStack', () => {
       otherPerson,
     );
     expect(keys(state)).toEqual(['person:7', 'person:8']);
+  });
+
+  it('collection opened from a movie card stacks and pop returns to that card', () => {
+    const collection = { id: 726871, name: 'Дюна: Коллекция', poster: null };
+    const state = nextBackStack(
+      nextBackStack(EMPTY_BACK_STACK, 'pushChip', chip(1)),
+      'pushCollection',
+      collection,
+    );
+    expect(keys(state)).toEqual(['movie:1', 'collection:726871']);
+    expect(keys(nextBackStack(state, 'pop'))).toEqual(['movie:1']);
+  });
+
+  it('chip opened from a collection returns to that collection', () => {
+    const collection = { id: 726871, name: 'Дюна: Коллекция', poster: null };
+    const state = nextBackStack(
+      nextBackStack(EMPTY_BACK_STACK, 'pushCollection', collection),
+      'pushChip',
+      chip(2),
+    );
+    expect(keys(state)).toEqual(['collection:726871', 'movie:2']);
+    expect(keys(nextBackStack(state, 'pop'))).toEqual(['collection:726871']);
+  });
+
+  it('pushCollection does not push the same collection twice on top', () => {
+    const collection = { id: 726871, name: 'Дюна: Коллекция', poster: null };
+    const state = nextBackStack(EMPTY_BACK_STACK, 'pushCollection', collection);
+    expect(nextBackStack(state, 'pushCollection', collection)).toBe(state);
   });
 
   it('pushes do not mutate the previous state', () => {

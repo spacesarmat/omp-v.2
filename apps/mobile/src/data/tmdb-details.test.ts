@@ -9,9 +9,11 @@ import {
   fetchMediaDetail,
   fetchSeasonEpisodes,
   formatAirDate,
-  formatEpisodeDuration,
+  formatDuration,
+  formatSeasonsEpisodes,
   formatVoteCount,
   isFutureAirDate,
+  mapCollectionRef,
   mapDetailInfo,
   mapSeasonEpisodes,
   mapSimilarChips,
@@ -86,7 +88,8 @@ describe('mapDetailInfo (movie)', () => {
     expect(d.genres).toEqual(['Драма', 'Триллер']);
     expect(d.overview).toBe('Мы не работаем, мы живём.');
     expect(d.runtime).toBe('147 мин');
-    expect(d.seasons).toBe('');
+    expect(d.seasonCount).toBe(0);
+    expect(d.episodeCount).toBe(0);
     expect(d.poster).toBe('https://image.tmdb.org/t/p/w342/p.jpg');
     expect(d.backdrop).toBe('https://image.tmdb.org/t/p/w780/b.jpg');
     expect(d.searchQuery).toBe('Fight Club');
@@ -167,7 +170,8 @@ describe('mapDetailInfo (movie)', () => {
     expect(d.seasonsList).toEqual([]);
     expect(d.overview).toBe('');
     expect(d.runtime).toBe('');
-    expect(d.seasons).toBe('');
+    expect(d.seasonCount).toBe(0);
+    expect(d.episodeCount).toBe(0);
     expect(d.poster).toBeNull();
     expect(d.backdrop).toBeNull();
     expect(d.cast).toEqual([]);
@@ -200,7 +204,8 @@ describe('mapDetailInfo (tv)', () => {
     expect(d.year).toBe('2017');
     expect(d.date).toBe('2017-09-01');
     expect(d.runtime).toBe('45 мин');
-    expect(d.seasons).toBe('Сезонов: 3 · Эпизодов: 24');
+    expect(d.seasonCount).toBe(3);
+    expect(d.episodeCount).toBe(24);
     expect(d.searchQuery).toBe('Dark');
   });
 
@@ -226,15 +231,46 @@ describe('mapDetailInfo (tv)', () => {
     expect(mapDetailInfo({ seasons: [{ season_number: 1, name: 'S1' }] }, 'movie', 1).seasonsList).toEqual([]);
   });
 
-  it('omits missing seasons/episodes segments', () => {
+  it('keeps missing season/episode counts at zero', () => {
     const d = mapDetailInfo(
       { name: 'X', number_of_seasons: 3 },
       'tv',
       2,
     );
-    expect(d.seasons).toBe('Сезонов: 3');
+    expect(d.seasonCount).toBe(3);
+    expect(d.episodeCount).toBe(0);
     const d2 = mapDetailInfo({ name: 'X', number_of_episodes: 10 }, 'tv', 3);
-    expect(d2.seasons).toBe('Эпизодов: 10');
+    expect(d2.seasonCount).toBe(0);
+    expect(d2.episodeCount).toBe(10);
+  });
+
+  it('averages episode_run_time for the series runtime', () => {
+    const d = mapDetailInfo({ name: 'X', episode_run_time: [40, 50, 0] }, 'tv', 4);
+    expect(d.runtime).toBe('45 мин');
+  });
+
+  it('formats seasons/episodes with Russian plurals', () => {
+    expect(formatSeasonsEpisodes(2, 16)).toBe('2 сезона · 16 серий');
+    expect(formatSeasonsEpisodes(1, 1)).toBe('1 сезон · 1 серия');
+    expect(formatSeasonsEpisodes(5, 11)).toBe('5 сезонов · 11 серий');
+    expect(formatSeasonsEpisodes(0, 0)).toBe('');
+  });
+});
+
+describe('mapCollectionRef', () => {
+  it('maps belongs_to_collection to id, name and poster URL', () => {
+    expect(mapCollectionRef({ id: 726871, name: 'Дюна: Коллекция', poster_path: '/c.jpg' })).toEqual({
+      id: 726871,
+      name: 'Дюна: Коллекция',
+      poster: 'https://image.tmdb.org/t/p/w342/c.jpg',
+    });
+  });
+
+  it('returns null without a positive id or a name', () => {
+    expect(mapCollectionRef(null)).toBeNull();
+    expect(mapCollectionRef({ id: 0, name: 'X' })).toBeNull();
+    expect(mapCollectionRef({ id: 5 })).toBeNull();
+    expect(mapCollectionRef({ id: 5, name: '', poster_path: null })).toBeNull();
   });
 });
 
@@ -532,17 +568,18 @@ describe('formatAirDate', () => {
   });
 });
 
-describe('formatEpisodeDuration', () => {
-  it('converts minutes to HH.MM', () => {
-    expect(formatEpisodeDuration('85 мин')).toBe('01.25');
-    expect(formatEpisodeDuration('120 мин')).toBe('02.00');
-    expect(formatEpisodeDuration('45 мин')).toBe('00.45');
-    expect(formatEpisodeDuration('7 мин')).toBe('00.07');
+describe('formatDuration', () => {
+  it('formats XXч.YYм, and minutes only under an hour', () => {
+    expect(formatDuration('85 мин')).toBe('01ч.25м');
+    expect(formatDuration('120 мин')).toBe('02ч.00м');
+    expect(formatDuration('147 мин')).toBe('02ч.27м');
+    expect(formatDuration('45 мин')).toBe('45м');
+    expect(formatDuration('7 мин')).toBe('7м');
   });
 
   it('returns unrecognised input unchanged', () => {
-    expect(formatEpisodeDuration('')).toBe('');
-    expect(formatEpisodeDuration('N/A')).toBe('N/A');
+    expect(formatDuration('')).toBe('');
+    expect(formatDuration('N/A')).toBe('N/A');
   });
 });
 

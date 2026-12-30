@@ -45,6 +45,14 @@ export interface DetailEpisode {
   runtime: string;
 }
 
+/** TMDB collection the movie belongs to (belongs_to_collection: id, name,
+ * poster_path) — tap opens the collection page (/collection/{id}). */
+export interface DetailCollection {
+  id: number;
+  name: string;
+  poster: string | null;
+}
+
 export interface MediaDetail {
   kind: MediaKind;
   id: number;
@@ -63,10 +71,12 @@ export interface MediaDetail {
   /** Genres with ids (same order as `genres`; entries without id skipped). */
   genreItems: DetailGenre[];
   overview: string;
-  /** Movie runtime / TV first-episode runtime as 'NN мин'; '' when absent. */
+  /** Movie runtime / TV average episode runtime as 'NN мин'; '' when absent. */
   runtime: string;
-  /** TV only: 'Сезонов: N · Эпизодов: M' (absent segments omitted); '' for movies. */
-  seasons: string;
+  /** TV only: season count; 0 for movies / when absent. */
+  seasonCount: number;
+  /** TV only: episode count; 0 for movies / when absent. */
+  episodeCount: number;
   /** TV only: season list for the season/episode selector (empty for movies). */
   seasonsList: DetailSeason[];
   poster: string | null;
@@ -77,6 +87,9 @@ export interface MediaDetail {
   trailerKey: string | null;
   /** TMDB «similar» titles: cap 10, current id excluded, deduped by chip key. */
   similar: Chip[];
+  /** Movie collection (belongs_to_collection); null when the movie has none
+   * or the body carries no usable id/name. */
+  collection: DetailCollection | null;
   /** Parser-search query: the original title (torrent releases match it), fallback the localized title. */
   searchQuery: string;
 }
@@ -266,6 +279,19 @@ export function mapSimilarChips(raw: unknown, excludeId: number): Chip[] {
   return chips;
 }
 
+/** belongs_to_collection -> DetailCollection; null without a positive id or a name. */
+export function mapCollectionRef(raw: unknown): DetailCollection | null {
+  if (!isRecord(raw)) return null;
+  const id = finiteNumber(raw.id);
+  const name = nonEmptyString(raw.name);
+  if (id === null || id <= 0 || name === null) return null;
+  return {
+    id,
+    name,
+    poster: detailImageUrl(nonEmptyString(raw.poster_path), 'w342'),
+  };
+}
+
 export function mapDetailInfo(
   raw: unknown,
   kind: MediaKind,
@@ -311,24 +337,26 @@ export function mapDetailInfo(
     const mins = finiteNumber(root.runtime);
     if (mins !== null && mins > 0) runtime = mins + ' мин';
   } else {
-    const episodes = Array.isArray(root.episode_run_time)
-      ? root.episode_run_time
-      : [];
-    const first = finiteNumber(episodes[0]);
-    if (first !== null && first > 0) runtime = first + ' мин';
+    // Owner 2026-12-29: average episode runtime from episode_run_time.
+    const list = Array.isArray(root.episode_run_time) ? root.episode_run_time : [];
+    let sum = 0;
+    let count = 0;
+    for (const value of list) {
+      const mins = finiteNumber(value);
+      if (mins !== null && mins > 0) {
+        sum += mins;
+        count += 1;
+      }
+    }
+    if (count > 0) runtime = Math.round(sum / count) + ' мин';
   }
-  let seasons = '';
+  let seasonCount = 0;
+  let episodeCount = 0;
   if (kind === 'tv') {
-    const seasonCount = finiteNumber(root.number_of_seasons);
-    const episodeCount = finiteNumber(root.number_of_episodes);
-    const parts: string[] = [];
-    if (seasonCount !== null && seasonCount > 0) {
-      parts.push('Сезонов: ' + seasonCount);
-    }
-    if (episodeCount !== null && episodeCount > 0) {
-      parts.push('Эпизодов: ' + episodeCount);
-    }
-    seasons = parts.join(' · ');
+    const seasonsRaw = finiteNumber(root.number_of_seasons);
+    if (seasonsRaw !== null && seasonsRaw > 0) seasonCount = Math.floor(seasonsRaw);
+    const episodesRaw = finiteNumber(root.number_of_episodes);
+    if (episodesRaw !== null && episodesRaw > 0) episodeCount = Math.floor(episodesRaw);
   }
   const seasonsList: DetailSeason[] = [];
   if (kind === 'tv' && Array.isArray(root.seasons)) {
@@ -377,13 +405,15 @@ export function mapDetailInfo(
     genreItems,
     overview: nonEmptyString(root.overview) ?? '',
     runtime,
-    seasons,
+    seasonCount,
+    episodeCount,
     seasonsList,
     poster: detailImageUrl(nonEmptyString(root.poster_path), 'w342'),
     backdrop: detailImageUrl(nonEmptyString(root.backdrop_path), 'w780'),
     cast,
     trailerKey: pickTrailerKey(root.videos),
     similar: mapSimilarChips(root.similar, id),
+    collection: kind === 'movie' ? mapCollectionRef(root.belongs_to_collection) : null,
     searchQuery: originalTitle,
   };
 }
@@ -424,16 +454,36 @@ export function isFutureAirDate(airDate: string, now: Date = new Date()): boolea
   return airDate > today;
 }
 
-/** Owner 2026-12-29: episode duration is shown as «чч.мм» — 'NN мин' becomes
- * 'HH.MM' (85 -> '01.25', 120 -> '02.00'). Input without leading minutes is
- * returned unchanged (garbage-safe). */
-export function formatEpisodeDuration(runtime: string): string {
+/** Owner 2026-12-29: duration everywhere is «XXч.YYм» (85 -> '01ч.25м',
+ * 120 -> '02ч.00м'); under an hour only minutes are shown (45 -> '45м').
+ * Input without leading minutes is returned unchanged (garbage-safe). */
+export function formatDuration(runtime: string): string {
   const match = /^(\d+)\s*мин/.exec(runtime.trim());
   if (match === null) return runtime;
   const total = Number(match[1]);
   const hours = Math.floor(total / 60);
   const minutes = total % 60;
-  return String(hours).padStart(2, '0') + '.' + String(minutes).padStart(2, '0');
+  if (hours === 0) return String(minutes) + 'м';
+  return (
+    String(hours).padStart(2, '0') + 'ч.' + String(minutes).padStart(2, '0') + 'м'
+  );
+}
+
+/** Russian plural form for a count: 1 сезон, 2 сезона, 5 сезонов. */
+function pluralRu(count: number, one: string, few: string, many: string): string {
+  const n10 = count % 10;
+  const n100 = count % 100;
+  if (n10 === 1 && n100 !== 11) return one;
+  if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) return few;
+  return many;
+}
+
+/** Owner 2026-12-29: «2 сезона · 16 серий» (zero/absent parts omitted). */
+export function formatSeasonsEpisodes(seasons: number, episodes: number): string {
+  const parts: string[] = [];
+  if (seasons > 0) parts.push(seasons + ' ' + pluralRu(seasons, 'сезон', 'сезона', 'сезонов'));
+  if (episodes > 0) parts.push(episodes + ' ' + pluralRu(episodes, 'серия', 'серии', 'серий'));
+  return parts.join(' · ');
 }
 
 /** Season episodes from /tv/{id}/season/{n} (episode rows: number, name,

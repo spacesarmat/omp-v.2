@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  decadeRange,
-  formatYearRange,
-  parseYearRange,
-} from './year-range';
+import { decadeRange, parseYearRange } from './year-range';
 
 describe('parseYearRange', () => {
   it('parses a single year as a from=to range', () => {
@@ -34,13 +30,8 @@ describe('parseYearRange', () => {
   });
 });
 
-describe('decadeRange / formatYearRange', () => {
+describe('decadeRange', () => {
   it('maps a decade to its ten-year window', () => {
     expect(decadeRange(2020)).toEqual({ from: 2020, to: 2029 });
-  });
-
-  it('formats one year and a range', () => {
-    expect(formatYearRange({ from: 1999, to: 1999 })).toBe('1999');
-    expect(formatYearRange({ from: 1995, to: 2000 })).toBe('1995–2000');
   });
 });

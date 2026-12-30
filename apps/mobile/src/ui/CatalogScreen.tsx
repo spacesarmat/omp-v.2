@@ -59,9 +59,11 @@ import {
 import { loadCatalogSettings } from '../data/catalog-settings-store';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
+import type { DetailCollection } from '../data/tmdb-details';
 import { CatalogDetailScreen, type DetailDeps } from './CatalogDetailScreen';
 import { capitalizeFirst, truncateByWords } from './card-title';
 import { PersonDetailScreen } from './PersonDetailScreen';
+import { CollectionScreen } from './CollectionScreen';
 import { ModeSegments } from './ModeSegments';
 import { HeroCarousel } from './HeroCarousel';
 import { pickHeroChips } from './catalog-hero';
@@ -123,10 +125,8 @@ const DETAILED_GENRES = 3;
 // resize. No subscription added (phone grids never resize; the read simply
 // follows any orientation/size change).
 
-// Redesign Task 3 (brief 2026-12-28): trending layout = hero + rows of
-// ROW_SIZE chips (buildRows, Task 1). Row tiles are the spec's 52×76
-// posters; the snap step is tile + gap. Focus style (Step 3): accent ring
-// + scale 1.05 while pressed.
+// «В тренде» layout: hero + horizontal rails; row tiles are the spec's
+// 52×76 posters, the snap step is tile + gap.
 // Hero chip count — mirrors HeroCarousel's internal cap (pickHeroChips caps
 // at 5 too); used to dedupe the hero chips out of the rows.
 const HERO_CHIP_COUNT = 5;
@@ -271,9 +271,13 @@ interface CatalogProps {
   /** Owner design pass 2026-12-29: tells HomeScreen whether a detail/person
    * overlay is open, so the bottom tab bar hides on detail screens. */
   onOverlayOpenChange?: (open: boolean) => void;
+  /** Height of the Home header block above this screen: the detail overlay
+   * starts this far higher so the card covers the whole screen (from y = 0)
+   * while the header stays in layout behind it (no grid jump on swipe). */
+  overlayTopInset?: number;
 }
 
-export function CatalogScreen({ detailDeps, onOverlayOpenChange }: CatalogProps) {
+export function CatalogScreen({ detailDeps, onOverlayOpenChange, overlayTopInset = 0 }: CatalogProps) {
   const [phase, setPhase] = useState<Phase>({ name: 'boot' });
   // Plan 2026-12-29 (Task 5, spec «Approaches» stack): the open overlay is a
   // chip stack + the person behind it; every transition goes through the
@@ -463,14 +467,14 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange }: CatalogProps)
     setBackStack((prev) => nextBackStack(prev, 'pushPerson', person));
   }
 
-  function popOverlay() {
-    setBackStack((prev) => nextBackStack(prev, 'pop'));
+  /** Owner 2026-12-30: collection block on a movie card pushes the collection
+   * layer on top (Back returns to the movie card). */
+  function openCollection(collection: DetailCollection) {
+    setBackStack((prev) => nextBackStack(prev, 'pushCollection', collection));
   }
 
-  /** Owner 2026-12-29: cast tap in the detail screen opens the person ON TOP
-   * of the card — Back / «Назад» from the person returns to that card. */
-  function openPersonFromDetail(person: PersonCard) {
-    setBackStack((prev) => nextBackStack(prev, 'pushPerson', person));
+  function popOverlay() {
+    setBackStack((prev) => nextBackStack(prev, 'pop'));
   }
 
   /** Owner design pass 2026-12-29: genre chip tap in the detail screen closes
@@ -481,6 +485,9 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange }: CatalogProps)
     const nextMode: Mode = kind === 'tv' ? 'series' : 'films';
     setMode(nextMode);
     setSelectedGenre(genreId);
+    // Genre and title search are mutually exclusive: drop the search.
+    setSearchQuery('');
+    setSearchDraft('');
     setFilterOpen(false);
     setMoreError(false);
     setPeopleError(false);
@@ -489,7 +496,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange }: CatalogProps)
       genresKindRef.current = kind;
       requestGenres(clientRef.current, kind);
     }
-    void loadFeed(kind, sortId, genreId, activeRange);
+    void loadFeed(kind, sortId, genreId, activeRange, null);
   }
 
   // Owner 2026-12-29: merges several TMDB pages (fixed 20 items each) into
@@ -502,17 +509,11 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange }: CatalogProps)
     const results = await Promise.all(
       Array.from({ length: count }, (_, i) => fetchOne(startPage + i)),
     );
-    const seen = new Set<string>();
-    const chips: Chip[] = [];
-    for (const res of results) {
-      for (const chip of res.chips) {
-        if (!seen.has(chip.key)) {
-          seen.add(chip.key);
-          chips.push(chip);
-        }
-      }
-    }
-    return { chips, hasMore: results[results.length - 1]?.hasMore ?? false };
+    // appendChips dedupes by key against seenRef, so no local set is needed.
+    return {
+      chips: results.flatMap((res) => res.chips),
+      hasMore: results[results.length - 1]?.hasMore ?? false,
+    };
   }
 
   async function loadFeed(
@@ -1089,13 +1090,9 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange }: CatalogProps)
       ? people.map((person) => ({ kind: 'person', person }))
       : chips.map((chip) => ({ kind: 'chip', chip }));
 
-  // Owner cleanup 2026-12-29: the LAST stack entry is the visible overlay
-  // layer (chip card or person card); nothing open = both null.
-  const topEntry = backStack.entries[backStack.entries.length - 1];
-  const overlayChip = topEntry !== undefined && topEntry.kind === 'chip' ? topEntry.chip : null;
-  const overlayPerson =
-    topEntry !== undefined && topEntry.kind === 'person' ? topEntry.person : null;
-  const overlayOpen = overlayChip !== null || overlayPerson !== null;
+  // Owner cleanup 2026-12-29: any stack entry means an overlay layer is open
+  // (the LAST entry is the visible one; see the layer map in render).
+  const overlayOpen = backStack.entries.length > 0;
 
   // Owner design pass 2026-12-29: hide the Home bottom bar while an overlay is
   // open; reset on unmount (tab switch unmounts CatalogScreen).
@@ -1106,18 +1103,10 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange }: CatalogProps)
     return () => onOverlayOpenChange?.(false);
   }, [onOverlayOpenChange]);
 
-  // Redesign Task 3 Step 2: trending rows — 8 chips per row (buildRows,
-  // Task 1); loadMore appends into `chips`, so the rows recompute
-  // automatically (infinite scroll preserved).
-  // Senior follow-up (device-smoke ruling): rows EXCLUDE the hero chips —
-  // dedupe by key against the same first-5 set HeroCarousel shows, so row 1
-  // does not repeat hero titles. pickHeroChips (Task 1) reused unchanged.
-  // CodeRabbit PR #93 C4: trending renders only hero + rows, so a dropped
-  // short tail would be unreachable once pagination ends (hasMore ===
-  // false) — keepShortTail retains it then.
   // Owner 2026-12-29: «В тренде» = TMDB home-page style rails, each with its
   // own heading; the hero takes the first 5 chips of «Популярное сегодня»
-  // and those are excluded from its row.
+  // (pickHeroChips, the same set HeroCarousel shows) and those are excluded
+  // from its row.
   const heroChips = mode === 'trending' ? (homeRails[0]?.chips ?? []) : [];
   const heroKeys = new Set(pickHeroChips(heroChips, HERO_CHIP_COUNT).map((chip) => chip.key));
   // Owner 2026-12-29: posters per rail are capped by the catalog setting
@@ -1346,6 +1335,7 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange }: CatalogProps)
   const yearDraftRange = parseYearRange(yearDraft);
   const sortActive = sortId !== 'popularity';
   pinchAllowedRef.current = !overlayOpen && mode !== 'trending' && !filterOpen && !sortOpen;
+  const overlayClient = clientRef.current;
 
   return (
     <View style={styles.container} {...panHandlers}>
@@ -1571,39 +1561,59 @@ export function CatalogScreen({ detailDeps, onOverlayOpenChange }: CatalogProps)
         </Animated.View>
       )}
 
-      {/* Plan 2026-12-28: the detail window covers the catalog while open.
-          Plan 2026-12-29 (Task 5): the overlay renders the stack top (detail)
-          or the person behind it; onClose pops one level via the
-          catalog-stack helper (stack first, person last). */}
-      {overlayChip !== null && clientRef.current !== null ? (
-        <View style={styles.detailOverlay}>
-          <CatalogDetailScreen
-            // Greptile PR #94 P1 (F3): key per chip — React remounts the screen
-            // on a chip switch, resetting all title-specific state (watch
-            // results, detail, heart) instead of reusing stale state.
-            key={overlayChip.key}
-            chip={overlayChip}
-            client={clientRef.current}
-            deps={detailDeps}
-            onOpenChip={openChip}
-            onOpenPerson={openPersonFromDetail}
-            onSelectGenre={selectGenreFromDetail}
-            onClose={popOverlay}
-          />
-        </View>
-      ) : overlayPerson !== null && clientRef.current !== null ? (
-        <View style={styles.detailOverlay}>
-          <PersonDetailScreen
-            // Greptile PR #94 P1 (F3): key per person — remount on switch,
-            // same stale-state rule as the chip overlay above.
-            key={overlayPerson.key}
-            person={overlayPerson}
-            client={clientRef.current}
-            onOpenChip={openChip}
-            onClose={popOverlay}
-          />
-        </View>
-      ) : null}
+      {/* The detail window covers the catalog while open. The stack
+          (catalog-stack.ts) holds the layers; the LAST entry is visible and
+          takes input, the layers under it stay mounted and show through while
+          the top card slides (swipe right / «Назад»), so the previous screen
+          stays visible during the transition. */}
+      {overlayClient !== null
+        ? backStack.entries.map((entry, index) => {
+            const isTop = index === backStack.entries.length - 1;
+            const entryKey =
+              entry.kind === 'chip'
+                ? entry.chip.key
+                : entry.kind === 'person'
+                  ? entry.person.key
+                  : 'collection:' + String(entry.collection.id);
+            return (
+              <View
+                // Greptile PR #94 P1 (F3): a chip/person switch remounts the
+                // screen (fresh title state); the index keeps lower layers
+                // mounted while a new layer is pushed on top.
+                key={String(index) + ':' + entryKey}
+                style={[styles.detailOverlay, { top: -overlayTopInset }]}
+                pointerEvents={isTop ? 'auto' : 'none'}
+              >
+                {entry.kind === 'chip' ? (
+                  <CatalogDetailScreen
+                    chip={entry.chip}
+                    client={overlayClient}
+                    deps={detailDeps}
+                    onOpenChip={openChip}
+                    onOpenPerson={openPerson}
+                    onOpenCollection={openCollection}
+                    onSelectGenre={selectGenreFromDetail}
+                    onClose={popOverlay}
+                  />
+                ) : entry.kind === 'person' ? (
+                  <PersonDetailScreen
+                    person={entry.person}
+                    client={overlayClient}
+                    onOpenChip={openChip}
+                    onClose={popOverlay}
+                  />
+                ) : (
+                  <CollectionScreen
+                    collection={entry.collection}
+                    client={overlayClient}
+                    onOpenChip={openChip}
+                    onClose={popOverlay}
+                  />
+                )}
+              </View>
+            );
+          })
+        : null}
       {filterOpen ? (
         <View style={styles.sheetOverlay}>
           <Pressable
@@ -1835,7 +1845,7 @@ const styles = StyleSheet.create({
   topIcon: {
     width: 26,
     height: 26,
-    borderRadius: radius.xs,
+    borderRadius: radius.sm,
     backgroundColor: colors.surface,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1937,7 +1947,7 @@ const styles = StyleSheet.create({
   filterChip: {
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: radius.xs,
+    borderRadius: radius.sm,
     backgroundColor: colors.surface,
     alignItems: 'center',
     justifyContent: 'center',
@@ -2121,7 +2131,7 @@ const styles = StyleSheet.create({
   yearApply: {
     height: 36,
     paddingHorizontal: 12,
-    borderRadius: radius.xs,
+    borderRadius: radius.sm,
     backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
@@ -2149,7 +2159,7 @@ const styles = StyleSheet.create({
   sheetBtn: {
     flex: 1,
     height: 40,
-    borderRadius: radius.xs,
+    borderRadius: radius.sm,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2282,7 +2292,7 @@ const styles = StyleSheet.create({
     top: 6,
     right: 6,
     backgroundColor: colors.accent,
-    borderRadius: radius.xs,
+    borderRadius: radius.sm,
     borderWidth: 1,
     borderColor: colors.bg,
     paddingHorizontal: 6,
@@ -2391,12 +2401,12 @@ const styles = StyleSheet.create({
     gap: 8,
     marginVertical: 8,
   },
+  // Owner 2026-12-29: без фона — при свайпе карточки вправо под ней видна сетка.
   detailOverlay: {
     position: 'absolute',
     top: 0,
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: colors.bg,
   },
 });

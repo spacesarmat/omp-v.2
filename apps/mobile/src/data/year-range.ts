@@ -37,10 +37,3 @@ export function parseYearRange(input: string): YearRange | null {
   }
   return { from, to };
 }
-
-/** Human-readable label: «1999» for one year, «1995–2000» for a range. */
-export function formatYearRange(range: YearRange): string {
-  return range.from === range.to
-    ? String(range.from)
-    : `${range.from}–${range.to}`;
-}

@@ -210,7 +210,6 @@ export function WatchSheet({
               <OmpButton
                 label={`Показать ещё (${String(filtered.length - visibleCount)})`}
                 padHorizontal={16}
-                radiusOverride={radius.pill}
                 onPress={onMore}
               />
             ) : null}
@@ -302,7 +301,7 @@ const styles = StyleSheet.create({
   filterRowContent: { paddingHorizontal: 16, paddingVertical: 6, gap: 8 },
   filterChip: {
     backgroundColor: colors.bg,
-    borderRadius: radius.pill,
+    borderRadius: radius.sm,
     paddingHorizontal: 12,
     paddingVertical: 6,
   },
@@ -329,7 +328,7 @@ const styles = StyleSheet.create({
   rowMeta: { color: colors.muted, fontSize: fontSize.sm },
   pick: {
     backgroundColor: colors.accent,
-    borderRadius: radius.pill,
+    borderRadius: radius.sm,
     paddingHorizontal: 14,
     paddingVertical: 8,
   },

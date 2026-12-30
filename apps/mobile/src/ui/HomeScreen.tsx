@@ -117,6 +117,10 @@ function TabIcon({ tab, active }: { tab: string; active?: boolean }) {
 // this window; the first press shows the in-app hint instead of a dialog.
 const EXIT_BACK_WINDOW_MS = 2000;
 
+/** Header block height (styles.header: marginTop 12 + height 44) — the detail
+ * overlay starts this far above CatalogScreen to cover the whole screen. */
+const HOME_HEADER_BLOCK_HEIGHT = 12 + 44;
+
 export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, initialTab }: Props) {
   const [activeTab, setActiveTab] = useState(initialTab ?? ACTIVE_TAB);
   // Owner design pass 2026-12-29: a catalog detail/person overlay hides the
@@ -198,10 +202,15 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
   }, [activeTab]);
   return (
     <View style={styles.container}>
-      {/* Owner 2026-12-29: a detail/person overlay is full screen — the Home
-          header (logo + account icon) hides so only the overlay header shows. */}
-      {!overlayOpen ? (
-      <View style={styles.header}>
+      {/* Owner 2026-12-29: a detail/person overlay is full screen and covers
+          the header. The header stays in layout (inert under the overlay) so
+          the catalog grid under the card never shifts when the card opens or
+          slides out — the previous screen is visible without a jump. */}
+      <View
+        style={styles.header}
+        pointerEvents={overlayOpen ? 'none' : 'auto'}
+        importantForAccessibility={overlayOpen ? 'no-hide-descendants' : 'auto'}
+      >
         <Pressable onLongPress={onToggleDevTools} hitSlop={12}>
           <Logo size={28} />
         </Pressable>
@@ -217,10 +226,13 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
           </View>
         </View>
       </View>
-      ) : null}
 
       {activeTab === 'Каталог' ? (
-        <CatalogScreen detailDeps={detailDeps} onOverlayOpenChange={setOverlayOpen} />
+        <CatalogScreen
+          detailDeps={detailDeps}
+          onOverlayOpenChange={setOverlayOpen}
+          overlayTopInset={HOME_HEADER_BLOCK_HEIGHT}
+        />
       ) : activeTab === 'Настройки' ? (
         // Task 16 (spec §6): «Экран всегда доступен из HomeScreen» - the
         // TorrServer entry lives in the settings tab (builder's pick).
@@ -299,8 +311,11 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
         </>
       )}
 
+      {/* Bottom bar hides while an overlay is open: it is drawn after the
+          catalog in z-order and would cover the sliding card. It is absolute
+          (not in layout flow), so hiding it does not shift the grid. */}
       {!overlayOpen ? (
-        <View style={styles.bottomBar}>
+      <View style={styles.bottomBar}>
           {TABS.map((label) => {
           const active = label === activeTab;
           return (
@@ -330,7 +345,7 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
             </Pressable>
           );
         })}
-        </View>
+      </View>
       ) : null}
       {backHint ? (
         <View style={styles.backHint} pointerEvents="none">
@@ -440,7 +455,7 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.medium,
     paddingHorizontal: 14,
     paddingVertical: 8,
-    borderRadius: radius.xs,
+    borderRadius: radius.sm,
     overflow: 'hidden',
   },
   header: {
@@ -530,7 +545,7 @@ const styles = StyleSheet.create({
   optionChip: {
     height: 26,
     paddingHorizontal: 10,
-    borderRadius: radius.xs,
+    borderRadius: radius.sm,
     backgroundColor: colors.bg,
     alignItems: 'center',
     justifyContent: 'center',
@@ -610,7 +625,7 @@ const styles = StyleSheet.create({
     right: 6,
     width: 30,
     height: 16,
-    borderRadius: radius.pill,
+    borderRadius: radius.sm,
     backgroundColor: colors.bg,
     borderWidth: 1,
     borderColor: colors.accent,

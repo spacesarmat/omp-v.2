@@ -179,7 +179,6 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
             <View style={styles.ctaWrap}>
               <OmpButton
                 label="▶ Смотреть"
-                radiusOverride={radius.xs}
                 padHorizontal={20}
                 onPress={openChip}
                 // CodeRabbit PR #93 round 2: pause the rotation for the full

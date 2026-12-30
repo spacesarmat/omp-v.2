@@ -6,13 +6,16 @@
 // person, and a person opened from «В ролях» returns to the film card.
 // Pure state transition owned by CatalogScreen: pop (no-op when empty),
 // pushChip (dedupe when the chip equals the top key), pushPerson (dedupe when
-// the same person is already on top). Never mutates the input state.
+// the same person is already on top), pushCollection (dedupe when the same
+// collection is already on top). Never mutates the input state.
 import type { Chip } from '../../../client/src/tmdb/catalog';
+import type { DetailCollection } from '../data/tmdb-details';
 import type { PersonCard } from '../data/tmdb-people';
 
 export type BackStackEntry =
   | { kind: 'chip'; chip: Chip }
-  | { kind: 'person'; person: PersonCard };
+  | { kind: 'person'; person: PersonCard }
+  | { kind: 'collection'; collection: DetailCollection };
 
 export interface BackStackState {
   /** Overlay layers in open order (the top layer is the last entry). */
@@ -22,7 +25,7 @@ export interface BackStackState {
 /** Empty stack (nothing open). */
 export const EMPTY_BACK_STACK: BackStackState = { entries: [] };
 
-export type BackStackAction = 'pop' | 'pushChip' | 'pushPerson';
+export type BackStackAction = 'pop' | 'pushChip' | 'pushPerson' | 'pushCollection';
 
 // Overloads pin the payload per action; the implementation below is the single
 // body for all three.
@@ -35,8 +38,13 @@ export function nextBackStack(
 ): BackStackState;
 export function nextBackStack(
   state: BackStackState,
+  action: 'pushCollection',
+  collection: DetailCollection,
+): BackStackState;
+export function nextBackStack(
+  state: BackStackState,
   action: BackStackAction,
-  payload?: Chip | PersonCard,
+  payload?: Chip | PersonCard | DetailCollection,
 ): BackStackState {
   if (action === 'pop') {
     if (state.entries.length === 0) {
@@ -52,6 +60,18 @@ export function nextBackStack(
       return state;
     }
     return { entries: state.entries.concat([{ kind: 'chip', chip }]) };
+  }
+  if (action === 'pushCollection') {
+    const collection = payload as DetailCollection;
+    const top = state.entries[state.entries.length - 1];
+    if (
+      top !== undefined &&
+      top.kind === 'collection' &&
+      top.collection.id === collection.id
+    ) {
+      return state;
+    }
+    return { entries: state.entries.concat([{ kind: 'collection', collection }]) };
   }
   // pushPerson: the person opens on top of whatever is below — the detail
   // card stays in the stack, so Back returns from the person to that card.
