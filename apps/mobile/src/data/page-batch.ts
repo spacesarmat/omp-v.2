@@ -6,6 +6,7 @@
 export interface PageBatchPage<T> {
   page: number;
   items: T[];
+  stale: boolean;
 }
 
 export interface PageBatchResult<T> {
@@ -37,7 +38,11 @@ export async function fetchPageBatch<T>(
   settled.forEach((outcome, index) => {
     if (outcome.status === 'fulfilled') {
       anyFulfilled = true;
-      pages.push({ page: startPage + index, items: outcome.value.items });
+      pages.push({
+        page: startPage + index,
+        items: outcome.value.items,
+        stale: outcome.value.stale,
+      });
       for (const item of outcome.value.items) {
         items.push(item);
       }

@@ -396,10 +396,11 @@ export function CatalogScreen({
   const clientRef = useRef<TmdbClient | null>(null);
   const seenRef = useRef<Set<string>>(new Set());
   const seenPeopleRef = useRef<Set<string>>(new Set());
-  // Results kept by page so a retried missing page lands at its proper place
-  // in the feed order instead of at the end (Greptile PR #95).
-  const feedPagesRef = useRef<Map<number, Chip[]>>(new Map());
-  const peoplePagesRef = useRef<Map<number, PersonCard[]>>(new Map());
+  // Results kept by page (with their own stale flag) so a retried missing
+  // page lands at its proper place in the feed order and the offline notice
+  // is recalculated from the pages actually displayed (Greptile PR #95).
+  const feedPagesRef = useRef<Map<number, { items: Chip[]; stale: boolean }>>(new Map());
+  const peoplePagesRef = useRef<Map<number, { items: PersonCard[]; stale: boolean }>>(new Map());
   // Feed generation counter (Greptile PR #79): every feed change
   // (mode/sort/genre/decade/retry/boot) bumps it; async loads capture it
   // at start and discard late results, errors and pagination responses
@@ -503,9 +504,11 @@ export function CatalogScreen({
   function rebuildChipsFromPages() {
     const seen = new Set<string>();
     const list: Chip[] = [];
+    let stale = false;
     const pages = Array.from(feedPagesRef.current.entries()).sort((a, b) => a[0] - b[0]);
-    for (const [, items] of pages) {
-      for (const chip of items) {
+    for (const [, page] of pages) {
+      if (page.stale) stale = true;
+      for (const chip of page.items) {
         if (seen.has(chip.key)) continue;
         seen.add(chip.key);
         list.push(chip);
@@ -513,14 +516,17 @@ export function CatalogScreen({
     }
     seenRef.current = seen;
     setChips(list);
+    setStaleOffline(stale);
   }
 
   function rebuildPeopleFromPages() {
     const seen = new Set<string>();
     const list: PersonCard[] = [];
+    let stale = false;
     const pages = Array.from(peoplePagesRef.current.entries()).sort((a, b) => a[0] - b[0]);
-    for (const [, items] of pages) {
-      for (const p of items) {
+    for (const [, page] of pages) {
+      if (page.stale) stale = true;
+      for (const p of page.items) {
         if (seen.has(p.key)) continue;
         seen.add(p.key);
         list.push(p);
@@ -528,6 +534,7 @@ export function CatalogScreen({
     }
     seenPeopleRef.current = seen;
     setPeople(list);
+    setPeopleStale(stale);
   }
 
   /** Plan 2026-12-29 (Task 5; owner cleanup 2026-12-29 single ordered stack):
@@ -587,7 +594,7 @@ export function CatalogScreen({
     fetchOne: (pageNo: number) => Promise<{ chips: Chip[]; hasMore: boolean; stale: boolean }>,
   ): Promise<{
     chips: Chip[];
-    pages: Array<{ page: number; items: Chip[] }>;
+    pages: Array<{ page: number; items: Chip[]; stale: boolean }>;
     hasMore: boolean;
     stale: boolean;
     nextPage: number | null;
@@ -633,7 +640,7 @@ export function CatalogScreen({
     try {
       let first: {
         chips: Chip[];
-        pages: Array<{ page: number; items: Chip[] }>;
+        pages: Array<{ page: number; items: Chip[]; stale: boolean }>;
         hasMore: boolean;
         stale: boolean;
         nextPage: number | null;
@@ -658,7 +665,7 @@ export function CatalogScreen({
         const single = await fetchSearchMultiPage(client, query, 1);
         first = {
           ...single,
-          pages: [{ page: 1, items: single.chips }],
+          pages: [{ page: 1, items: single.chips, stale: single.stale }],
           nextPage: null,
           error: null,
         };
@@ -676,12 +683,11 @@ export function CatalogScreen({
         return;
       }
       for (const page of first.pages) {
-        feedPagesRef.current.set(page.page, page.items);
+        feedPagesRef.current.set(page.page, { items: page.items, stale: page.stale });
       }
       rebuildChipsFromPages();
       setPage(loadedPages);
       setHasMore(first.hasMore);
-      setStaleOffline(first.stale);
       if (first.nextPage !== null) {
         // Part of the batch failed: show what loaded and retry from the
         // first missing page (Greptile PR #95).
@@ -777,10 +783,9 @@ export function CatalogScreen({
         return false;
       }
       for (const page of batch.pages) {
-        peoplePagesRef.current.set(page.page, page.items);
+        peoplePagesRef.current.set(page.page, { items: page.items, stale: page.stale });
       }
       rebuildPeopleFromPages();
-      setPeopleStale((prev) => (pageToLoad === 1 ? batch.stale : prev || batch.stale));
       if (batch.nextPage !== null) {
         // Keep the pages that loaded; the next load retries from the first
         // missing page instead of skipping results (Greptile PR #95).
@@ -886,7 +891,7 @@ export function CatalogScreen({
         return;
       }
       for (const page of res.pages) {
-        feedPagesRef.current.set(page.page, page.items);
+        feedPagesRef.current.set(page.page, { items: page.items, stale: page.stale });
       }
       rebuildChipsFromPages();
       if (res.nextPage !== null) {
@@ -900,7 +905,6 @@ export function CatalogScreen({
         setPage(next + pages - 1);
         setHasMore(res.hasMore);
       }
-      setStaleOffline((prev) => prev || res.stale);
     } catch (error) {
       void error;
       if (gen !== genRef.current) {

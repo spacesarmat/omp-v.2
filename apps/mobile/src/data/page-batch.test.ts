@@ -9,8 +9,8 @@ describe('fetchPageBatch', () => {
     });
     expect(batch.items).toEqual([1, 3]);
     expect(batch.pages).toEqual([
-      { page: 1, items: [1] },
-      { page: 3, items: [3] },
+      { page: 1, items: [1], stale: false },
+      { page: 3, items: [3], stale: true },
     ]);
     expect(batch.nextPage).toBe(2);
     expect(batch.error).toBeInstanceOf(Error);
