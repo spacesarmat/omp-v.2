@@ -23,6 +23,7 @@ allowBuilds:
 # require(esm) from CJS css-select (repo: local Node 24, CI Node 22).
 minimumReleaseAgeExclude:
   - node-html-parser@9.0.23
+  - minimatch@11.0.31
 
 overrides:
   css-what: "^8.1.0"
