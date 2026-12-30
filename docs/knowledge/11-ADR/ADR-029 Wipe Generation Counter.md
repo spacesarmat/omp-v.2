@@ -7,7 +7,7 @@ decision_owner: spacesarmat (repository owner)
 tags: [adr, userdata, sync, privacy, wipe]
 ---
 
-# ADR-029: Wipe Generation Counter — закрытие residual-окна privacy wipe
+# ADR-029: Wipe Generation Counter - закрытие residual-окна privacy wipe
 
 ## Status
 
@@ -21,8 +21,7 @@ query-параметр `generation` в `GET /v1/sync/pull`).
 ## Context
 
 - Privacy wipe (task 4.4, `DELETE /v1/userdata`) сбрасывает `sync_seq` в
-  `(0,0)` и удаляет все data-строки аккаунта. Сигнал для остальных устройств
-  — гейт верхней границы правила 6 (Greptile PR #46 P1 / CodeRabbit PR #46
+  `(0,0)` и удаляет все data-строки аккаунта. Сигнал для остальных устройств - гейт верхней границы правила 6 (Greptile PR #46 P1 / CodeRabbit PR #46
   Major): pull/push с `cursor > last_seq` отклоняются 409
   `FULL_RESYNC_REQUIRED`, устройство забутстрапится.
 - CodeRabbit PR #46 (Major) зафиксировал остаточное окно (residual window):
@@ -32,7 +31,7 @@ query-параметр `generation` в `GET /v1/sync/pull`).
   пагинацию, считая пост-wipe ревизии инкрементальными правками своего
   pre-wipe локального состояния (или получит пустую страницу, сохранив
   удалённые локальные строки). Полный сигнал в этом окне требует отдельного
-  маркераwipe-события — generation-счётчика.
+  маркераwipe-события - generation-счётчика.
 - Решение владельца 2026-12-15: Per-account счётчик `wipe_generation`,
   wire-расширение sync-контракта, backend-only первым PR.
 
@@ -40,7 +39,7 @@ query-параметр `generation` в `GET /v1/sync/pull`).
 
 - Закрыть residual-окно PR #46 полностью: любой device, чья наблюдаемая
   generation устарела относительно сервера, должен получить
-  `FULL_RESYNC_REQUIRED` — даже если его курсор случайно sits ниже `last_seq`.
+  `FULL_RESYNC_REQUIRED` - даже если его курсор случайно sits ниже `last_seq`.
 - Backward-compat: клиенты без поля `generation` не должны ломаться до
   первого wipe; после wipe они получают сигнал через существующий путь
   (missing == 0 != серверная generation -> 409 -> bootstrap).
@@ -49,17 +48,17 @@ query-параметр `generation` в `GET /v1/sync/pull`).
 
 ## Considered Options
 
-- **A. Generation-счётчик в `sync_seq`** — выбрана (владелец 2026-12-15):
+- **A. Generation-счётчик в `sync_seq`** - выбрана (владелец 2026-12-15):
   колонка `wipe_generation bigint NOT NULL DEFAULT 0`, bump только реальным
   wipe, гейт `clientGen != serverGen` -> `FULL_RESYNC_REQUIRED`.
-- **B. WS-сигнал wipe (`userdata.changed`)** — отвергнут как самостоятельное
+- **B. WS-сигнал wipe (`userdata.changed`)** - отвергнут как самостоятельное
   решение: WS не доставляет данные и не является гарантированным каналом
   (оффлайн-устройства, разрывы соединения); семантика seq события после
   сброса курсора остаётся открытым вопросом task 4.4 (см. spec). WS-сигнал
   может стать УСИЛЕНИЕМ к generation-гейту, но не его заменой.
-- **C. Никогда не сбрасывать `seq` (не обнулять `last_seq` при wipe)** —
+- **C. Никогда не сбрасывать `seq` (не обнулять `last_seq` при wipe)** -
   отвергнута: против решения владельца п.1 реестра task 4.4 (wipe сбрасывает
-  курсор; `cursorReset=true` — контракт 4.4), и не закрывает окно само по
+  курсор; `cursorReset=true` - контракт 4.4), и не закрывает окно само по
   себе (устройство всё равно держит pre-wipe локальные данные).
 
 ## Decision
@@ -74,27 +73,27 @@ query-параметр `generation` в `GET /v1/sync/pull`).
    (сохраняет идемпотентность 4.4: повторный вызов -> 200, состояние не
    меняется).
 3. **Wire-контракт** (amend ADR-017 §3):
-   - `POST /v1/sync/push`: тело дополняется полем `generation` — последней
+   - `POST /v1/sync/push`: тело дополняется полем `generation` - последней
      наблюдавшейся клиентом wipe_generation аккаунта;
    - `GET /v1/sync/pull`: query-параметр `generation` (опциональный; absent
      == 0; garbage/negative -> `400 invalid_generation`);
    - ответы push/pull/bootstrap и ответ wipe (`DELETE /v1/userdata`) несут
-     текущую серверную `generation` — клиент обновляет хранящееся значение
+     текущую серверную `generation` - клиент обновляет хранящееся значение
      каждым обменом;
    - bootstrap НЕ требует `generation` в запросе: recovery-путь обязан
      всегда succeeding'иться, его ответ только освежает generation клиента.
 4. **Гейт `!=`**: push и pull, чей `generation` отличается от серверного
-   (устаревший — устройство до wipe; «будущий» — сломанный клиент или
+   (устаревший - устройство до wipe; «будущий» - сломанный клиент или
    восстановленная БД), отклоняются ЦЕЛИКОМ `ErrFullResyncRequired` ->
-   HTTP 409 + код `FULL_RESYNC_REQUIRED` (транспортная маппинг — обязанность
+   HTTP 409 + код `FULL_RESYNC_REQUIRED` (транспортная маппинг - обязанность
    handler'а, как и для курсорных гейтов). Push не применяет ни одного op'а.
 5. **Backward-compat**: missing `generation` трактуется как 0. До первого
    wipe серверная generation == 0 и поведение старых клиентов не меняется;
    после wipe старый клиент (missing == 0) получает 409 и забирает
-   пост-wipe состояние через bootstrap — сигнал доставляется автоматически
+   пост-wipe состояние через bootstrap - сигнал доставляется автоматически
    без нового клиентского кода.
-6. **Гейты читаются в том же транзакционном снимке**, что и данные: push —
-   внутри advisory-lock аккаунта (сериализуется с wipe), pull — внутри
+6. **Гейты читаются в том же транзакционном снимке**, что и данные: push -
+   внутри advisory-lock аккаунта (сериализуется с wipe), pull - внутри
    REPEATABLE READ snapshot страницы; concurrent wipe не может рассинхронить
    гейт и данные.
 7. **Клиентская часть** (follow-up, ветка `feat/phase4-followup-
@@ -126,10 +125,10 @@ query-параметр `generation` в `GET /v1/sync/pull`).
   даёт `FULL_RESYNC_REQUIRED` независимо от значения `last_seq`;
 - старые клиенты получают сигнал автоматически (missing == 0), без релиза
   клиентского кода;
-- одно лишнее поле в существующей таблице — без новой инфраструктуры.
+- одно лишнее поле в существующей таблице - без новой инфраструктуры.
 
 **Отрицательно / риски:**
-- клиентская часть (хранение и отправка `generation` в `modules/userdata`) —
+- клиентская часть (хранение и отправка `generation` в `modules/userdata`) -
   реализована follow-up'ом (ветка `feat/phase4-followup-client-generation`):
   до его merge клиенты остаются в backward-compat режиме (0 до первого
   wipe, сигнал после);
@@ -139,7 +138,7 @@ query-параметр `generation` в `GET /v1/sync/pull`).
 
 ## Security and Platform Impact
 
-- Privacy: `wipe_generation` — технический счётчик, НЕ персональные данные;
+- Privacy: `wipe_generation` - технический счётчик, НЕ персональные данные;
   в логах и аудите не фигурирует; wipe-аудит (0003) не изменён.
 - Платформенного impact нет: изменение только backend-контракта; клиент
   обновляется отдельным follow-up'ом (типы `modules/userdata`).
@@ -162,18 +161,18 @@ query-параметр `generation` в `GET /v1/sync/pull`).
 
 ## Открытые вопросы
 
-- WS `userdata.changed` при wipe (task 4.4): остаётся открытым — generation
+- WS `userdata.changed` при wipe (task 4.4): остаётся открытым - generation
   закрывает доставку сигнала на следующем sync-обмене, но мгновенный push-
   трейджер всем живым устройствам требует решения по семантике seq события
   после сброса курсора.
 
 ## Related Documents
 
-- ADR-017 (User Data Sync Protocol) — §3 контракт push/pull/bootstrap,
+- ADR-017 (User Data Sync Protocol) - §3 контракт push/pull/bootstrap,
   amend'ится этим ADR.
-- ADR-016 (Device User Data Store) — клиентское хранение sync-состояния.
-- `06-Backend/User Data and Sync.md` — контракт `/v1/sync/*`, правило 6,
+- ADR-016 (Device User Data Store) - клиентское хранение sync-состояния.
+- `06-Backend/User Data and Sync.md` - контракт `/v1/sync/*`, правило 6,
   секция «Контракт `DELETE /v1/userdata`».
-- PR #46 (spacesarmat/omp-v.2) — residual window, CodeRabbit Major /
+- PR #46 (spacesarmat/omp-v.2) - residual window, CodeRabbit Major /
   Greptile P1.
 - [[11-ADR/Decision Log|Decision Log]].

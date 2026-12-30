@@ -130,10 +130,10 @@ Tizen/webOS.
 - Креды: только secure storage (`src/platform/secureStore.ts`, Android
   Keystore); никогда не авто-отправляются (ADR-018).
 - Привязка сети: SSID→источник (`networkBindings`); авто-switch только при
-  probe `ok`; `auth_required`/`self_signed`/`unreachable` — показ экрана
+  probe `ok`; `auth_required`/`self_signed`/`unreachable` - показ экрана
   (`networkSwitch`).
 - Локальный движок (форма A): entry `src/app/engine.ts` (rust-local);
-  enable/select — только явные действия пользователя, автозапуск запрещён.
+  enable/select - только явные действия пользователя, автозапуск запрещён.
 - Backend auth: email-логин (`src/services/backendAuth.ts`).
 - UI: `TorrServerScreen` + `AuthModal`; startup gate `torrserverGate`
   (home iff активный источник reachable ИЛИ локальный движок enabled+healthy).

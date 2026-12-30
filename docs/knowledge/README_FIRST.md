@@ -1,4 +1,4 @@
-# OMP v.2 — Knowledge Vault
+# OMP v.2 - Knowledge Vault
 
 Стартовая база знаний Obsidian для репозитория OMP v.2.
 
@@ -17,4 +17,4 @@
 - GitHub Releases: опубликованные версии.
 - Код репозитория: фактическое поведение реализации.
 
-Все документы — Markdown UTF-8. Статусы `idea`, `research` и `proposed` не означают утверждённое решение.
+Все документы - Markdown UTF-8. Статусы `idea`, `research` и `proposed` не означают утверждённое решение.

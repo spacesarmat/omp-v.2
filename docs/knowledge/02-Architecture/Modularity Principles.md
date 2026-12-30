@@ -6,7 +6,7 @@ tags: [architecture, modules]
 
 # Modularity Principles
 
-OMP — расширяемая модульная платформа. Новые крупные функции по умолчанию являются самостоятельными модулями; Core содержит только фундаментальную инфраструктуру.
+OMP - расширяемая модульная платформа. Новые крупные функции по умолчанию являются самостоятельными модулями; Core содержит только фундаментальную инфраструктуру.
 
 ## Каждый модуль имеет
 - публичный API/contract;
@@ -28,9 +28,9 @@ OMP — расширяемая модульная платформа. Новые
 Публичные интерфейсы, события через контролируемый Event Bus, dependency injection и versioned contracts. Event Bus не заменяет синхронный API.
 
 ## Уровни расширений
-1. Core Modules — официальные системные.
-2. Official Extensions — официальные расширения.
-3. Community Plugins — сторонние плагины с усиленной проверкой.
+1. Core Modules - официальные системные.
+2. Official Extensions - официальные расширения.
+3. Community Plugins - сторонние плагины с усиленной проверкой.
 
 TypeScript API не является sandbox. Недоверенный код требует реальной изоляции.
 
@@ -38,7 +38,7 @@ TypeScript API не является sandbox. Недоверенный код т
 Discovery, registration, lifecycle, dependency resolution, compatibility, enable/disable, permissions, diagnostics и fault isolation.
 
 ## Ограничения платформ
-Динамическая установка кода может быть запрещена магазинами/ОС. Предусмотреть встроенные отключаемые модули, build-time modules, remote/server modules, data-only extensions, themes/locales. Динамические плагины — только где это разрешено и безопасно.
+Динамическая установка кода может быть запрещена магазинами/ОС. Предусмотреть встроенные отключаемые модули, build-time modules, remote/server modules, data-only extensions, themes/locales. Динамические плагины - только где это разрешено и безопасно.
 
 ## CI
 Проверка forbidden imports, циклов, exports, contract compatibility и модульных тестов.

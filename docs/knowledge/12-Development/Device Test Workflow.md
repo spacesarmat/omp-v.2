@@ -6,7 +6,7 @@ tags: [testing, android, device-test]
 
 # Device Test Workflow (test APK)
 
-Сборка, установка и отладка тестового APK (`test-app`) — WebView-хоста,
+Сборка, установка и отладка тестового APK (`test-app`) - WebView-хоста,
 который грузит собранный клиент `apps/client/dist` из assets. Тестовый
 артефакт (не production-хост): без bridge, с включённой remote-отладкой
 WebView. Процессы: [[Engineering Workflow]] (шаг Verify).
@@ -30,7 +30,7 @@ WebView. Процессы: [[Engineering Workflow]] (шаг Verify).
 
 Параметры APK: min-sdk 26, target-sdk 34, d8 `--min-api 26`. Gradle не
 используется (test-only артефакт, сборка напрямую инструментами SDK).
-adb в PATH отсутствует — вызывать по полному пути
+adb в PATH отсутствует - вызывать по полному пути
 `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` (или добавить
 platform-tools в PATH).
 
@@ -41,7 +41,7 @@ platform-tools в PATH).
 
 - storepass и keypass: `android`;
 - build.ps1 подписывает alias-ом `AndroidDebugKey`; стандартный
-  debug-keystore содержит alias `androiddebugkey` — поиск alias в Java
+  debug-keystore содержит alias `androiddebugkey` - поиск alias в Java
   KeyStore регистронезависим (проверено keytool на keystore владельца),
   поэтому оба написания работают.
 
@@ -59,7 +59,7 @@ keytool -genkeypair -keystore "$env:USERPROFILE\.android\debug.keystore" `
 
 ## 3. Сборка APK
 
-Из корня репозитория (если node_modules ещё нет — сначала `pnpm install`):
+Из корня репозитория (если node_modules ещё нет - сначала `pnpm install`):
 
 ```powershell
 pwsh test-app\build.ps1
@@ -69,23 +69,23 @@ pwsh test-app\build.ps1
 
 Что делает build.ps1 internally (по шагам в скрипте):
 
-1. пересобирает веб-клиент (`pnpm --dir $root --filter @omp/client build`) —
+1. пересобирает веб-клиент (`pnpm --dir $root --filter @omp/client build`) -
    без этого в APK попадает устаревший dist;
 2. стейджит `apps/client/dist` в `assets/www` и снимает атрибут
-   `crossorigin` из index.html в стейдж-копии (WebView file://-origin —
+   `crossorigin` из index.html в стейдж-копии (WebView file://-origin -
    «null», crossorigin-атрибут Vite ломает загрузку ES-модулей; сам dist
    не изменяется);
 3. aapt2 link (manifest + assets + R.java, min-sdk 26 / target-sdk 34);
 4. javac (R.java + MainActivity против android.jar);
 5. d8 → classes.dex (все .class, включая анонимные inner-классы);
 6. сборка APK: записи base.apk с forward-slash путями (aapt2 на Windows
-   пишет `\` в путях assets — Android их не принимает; `.arsc` остаётся
+   пишет `\` в путях assets - Android их не принимает; `.arsc` остаётся
    несжатым и выровненным) + classes.dex;
 7. zipalign -f -p -v 4;
 8. apksigner подпись debug-keystore (см. выше).
 
 Корень репозитория скрипт выводит из собственного расположения
-(`Split-Path -Parent $PSScriptRoot`) — сборка работает из любого checkout.
+(`Split-Path -Parent $PSScriptRoot`) - сборка работает из любого checkout.
 
 ## 4. Установка и запуск
 
@@ -99,7 +99,7 @@ $adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
 2026-12-11), package `com.omp.testapp`. Хост грузит
 `https://appassets.androidplatform.net/assets/www/index.html?platform=mobile`
 через shouldInterceptRequest (паттерн WebViewAssetLoader без androidx):
-bundle — ES-модуль, file:// origin «null» его блокирует, поэтому assets
+bundle - ES-модуль, file:// origin «null» его блокирует, поэтому assets
 отдаются с синтетического https-origin.
 
 Логи хоста (asset-ошибки, image-cache):
@@ -132,23 +132,23 @@ node test-app\cdp-probe.mjs "1+1"
 # VALUE 2
 ```
 
-Коды выхода: 0 — выражение вычислено (`VALUE ...`); 1 — исключение в
+Коды выхода: 0 - выражение вычислено (`VALUE ...`); 1 - исключение в
 выражении (`EXCEPTION ...`), нет page-таргетов (`NO_PAGE_TARGETS ...`)
 или таймаут 8 с (`TIMEOUT`). Сброс forward: `& $adb forward --remove tcp:9222`.
 
 Проба полезна для проверки состояния на устройстве без ручного
 взаимодействия: содержимое localStorage (настройки, TMDB-каталог-кэш),
 DOM-состояние экранов, замеры. Пример: проверка наличия TMDB-ключа в
-настройках — `node test-app\cdp-probe.mjs "Boolean(JSON.parse(localStorage.getItem('omp.settings.v1') || '{}').tmdbApiKey)"`
+настройках - `node test-app\cdp-probe.mjs "Boolean(JSON.parse(localStorage.getItem('omp.settings.v1') || '{}').tmdbApiKey)"`
 (печатается только `true`/`false`; значение ключа в вывод пробы не
-попадает — см. ниже).
+попадает - см. ниже).
 
 ## 6. On-device image cache
 
 Механика каталога (mechanics TZ 3.4): постеры image.tmdb.org
 перехватываются хостом, скачиваются один раз (таймауты 10 с) и кладутся
-в `getCacheDir()/omp-img-cache` (лимит 300 файлов, eviction — старые);
-далее отдаются из папки, включая offline. Файлы кэша — `<md5(url)>` +
+в `getCacheDir()/omp-img-cache` (лимит 300 файлов, eviction - старые);
+далее отдаются из папки, включая offline. Файлы кэша - `<md5(url)>` +
 расширение; незавершённая загрузка пишется в `.part` и удаляется при
 ошибке (try-with-resources).
 
@@ -157,12 +157,12 @@ DOM-состояние экранов, замеры. Пример: провер�
 Ключ TMDB владельца хранится только device-local в localStorage тестового
 WebView (Settings → TMDB; ADR-016 device-local settings). Ключ не
 эхо-ится, не логируется и не коммитится: не выводить его целиком в
-logcat/probe-выводы, не добавлять в docs-файлы. Проверка ключа — кнопка
+logcat/probe-выводы, не добавлять в docs-файлы. Проверка ключа - кнопка
 «Проверить» (GET /configuration, без кэширования) или probe на наличие
 записи settings без печати значения.
 
 ## Связанные документы
 
-- [[Engineering Workflow]] — шаг Verify (адресные тесты, CI, платформенные проверки).
-- [[Platform Strategy]] — mobile: Native Host + WebView (тестовый хост следует этой стратегии).
+- [[Engineering Workflow]] - шаг Verify (адресные тесты, CI, платформенные проверки).
+- [[Platform Strategy]] - mobile: Native Host + WebView (тестовый хост следует этой стратегии).
 - Модуль каталога: mechanics TZ «Механика каталога TMDB» (docs/superpowers/specs).

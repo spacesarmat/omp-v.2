@@ -12,7 +12,7 @@ tags: [integrations]
 
 Парсеры Ulov + Jackett развёрнуты server-side (2026-12-26, ветка
 feat/parsers-billing; реестр + health-статусы в omp-billing, открытый
-доступ, поиск в приложении — отдельное ТЗ) —
+доступ, поиск в приложении - отдельное ТЗ) -
 [[07-Integrations/Parsers Ulov and Jackett|Parsers Ulov and Jackett]].
 
 Seerr и TMDB: план интеграции - `docs/superpowers/plans/2026-12-08-seerr-tmdb-integration.md` (статус: proposed; решения фиксируются в ADR-012..014 и research-документе при выполнении Phase 0 этого (Seerr/TMDB) плана).
