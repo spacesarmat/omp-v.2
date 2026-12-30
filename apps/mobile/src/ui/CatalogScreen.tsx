@@ -754,8 +754,9 @@ export function CatalogScreen({
       return;
     }
     const client = clientRef.current;
-    // «В тренде» home rails load fully on open - no vertical paging.
-    if (client === null || !hasMore || mode === 'trending') {
+    // «В тренде» home rails load fully on open - no vertical paging; a
+    // trending SEARCH grid still pages through /search/multi.
+    if (client === null || !hasMore || (mode === 'trending' && searchQuery === '')) {
       return;
     }
     loadInFlightRef.current = true;
@@ -766,9 +767,11 @@ export function CatalogScreen({
       const pages = pagesPerLoad(catalogSettingsRef.current.pageSize);
       const next = page + 1;
       const res = await fetchPages(pages, next, (pageNo) =>
-        searchQuery !== ''
-          ? fetchSearchPage(client, kindForMode(mode) as MediaKind, searchQuery, pageNo)
-          : fetchDiscoverPage(
+        mode === 'trending'
+          ? fetchSearchMultiPage(client, searchQuery, pageNo)
+          : searchQuery !== ''
+            ? fetchSearchPage(client, kindForMode(mode) as MediaKind, searchQuery, pageNo)
+            : fetchDiscoverPage(
               client,
               kindForMode(mode) as MediaKind,
               sortId,

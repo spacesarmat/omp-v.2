@@ -74,8 +74,10 @@ export function PersonDetailScreen(props: {
   /** Filmography row tap - the parent pushes the chip onto the detail stack
    * (catalog-stack pushChip). Optional; rows render inert without a handler. */
   onOpenChip?: (chip: Chip) => void;
+  /** False for a covered layer: hardware Back belongs to the top layer only. */
+  active?: boolean;
 }) {
-  const { person, client, onClose, onOpenChip } = props;
+  const { person, client, onClose, onOpenChip, active = true } = props;
   const [phase, setPhase] = useState<PersonPhase>({ name: 'loading' });
   const [biographyExpanded, setBiographyExpanded] = useState(false);
   // Фильмография: фильтр «Все / Фильмы / Сериалы» и показ первых 12 строк.
@@ -99,6 +101,11 @@ export function PersonDetailScreen(props: {
       }
       return;
     }
+    // Covered layers keep their listener off: hardware Back belongs to the
+    // top layer only (Greptile PR #95).
+    if (!active) {
+      return;
+    }
     // Hardware back closes ONLY this window while it is mounted (one step per
     // press; the parent catalog-stack pops one layer).
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -106,7 +113,7 @@ export function PersonDetailScreen(props: {
       return true;
     });
     return () => sub.remove();
-  }, [personId, onClose, close]);
+  }, [personId, onClose, close, active]);
 
   const load = useCallback(async () => {
     if (personId === null) return;
@@ -198,7 +205,11 @@ export function PersonDetailScreen(props: {
                 <>
                   <Text
                     style={styles.biography}
-                    numberOfLines={biographyExpanded ? undefined : BIOGRAPHY_COLLAPSED_LINES}
+                    numberOfLines={
+                      !biographyExpanded && detail.biography.length > BIOGRAPHY_COLLAPSE_CHARS
+                        ? BIOGRAPHY_COLLAPSED_LINES
+                        : undefined
+                    }
                   >
                     {detail.biography}
                   </Text>

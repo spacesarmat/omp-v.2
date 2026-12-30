@@ -161,6 +161,11 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
   const [mineStack, setMineStack] = useState<BackStackState>(EMPTY_BACK_STACK);
   const mineClientRef = useRef<TmdbClient | null>(null);
   const [mineOpenError, setMineOpenError] = useState('');
+  // Latest card request id and current tab: a pending open that resolves after
+  // a tab switch must not pop a card over the newly selected tab.
+  const mineOpenReqRef = useRef(0);
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
   // One-shot genre request from the «Моё» detail card to the «Каталог» tab;
   // CatalogScreen consumes it on mount and clears it via the callback.
   const [catalogSeed, setCatalogSeed] = useState<{
@@ -183,23 +188,29 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
   }): Promise<void> {
     const ref = chipRefFromKey(item.key);
     if (ref === null) return;
+    const reqId = (mineOpenReqRef.current += 1);
+    const stillCurrent = () =>
+      mineOpenReqRef.current === reqId && activeTabRef.current === 'Моё';
     setMineOpenError('');
     let client = mineClientRef.current;
     if (client === null) {
       try {
         const key = await resolveTmdbKey();
+        if (!stillCurrent()) return;
         if (key === undefined) {
           setMineOpenError('Нужен ключ TMDB: добавьте его в «Каталоге»');
           return;
         }
         client = await createMobileTmdbClient(key);
+        if (!stillCurrent()) return;
         mineClientRef.current = client;
       } catch (error) {
         void error;
-        setMineOpenError('Не удалось открыть карточку');
+        if (stillCurrent()) setMineOpenError('Не удалось открыть карточку');
         return;
       }
     }
+    if (!stillCurrent()) return;
     const chip: Chip = {
       key: item.key,
       kind: ref.kind,
@@ -285,6 +296,8 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
     return () => sub.remove();
   }, [activeTab]);
   useEffect(() => {
+    // Any tab change cancels a pending «Моё» card open.
+    mineOpenReqRef.current += 1;
     // Hide the exit hint on any tab change and clear a pending timer on unmount.
     setBackHint(false);
     return () => {

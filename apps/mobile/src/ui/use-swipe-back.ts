@@ -1,12 +1,12 @@
 /**
- * useSwipeBack — shared slide-in / swipe-right-to-close behavior of the
+ * useSwipeBack - shared slide-in / swipe-right-to-close behavior of the
  * catalog overlay layers (movie card, collection, person). One hook instead of
  * three copies:
  *   - the layer slides in from the right (220 ms ease-out) on its first
- *     layout — not in a mount effect: Fabric attaches native views
+ *     layout - not in a mount effect: Fabric attaches native views
  *     asynchronously, and a native-driver timing started before the view was
  *     attached could be dropped (layer stayed off-screen at translateX=width,
- *     close callbacks never fired — observed 2026-12-30);
+ *     close callbacks never fired - observed 2026-12-30);
  *   - a right swipe drags the layer after the finger (no jump: the finger
  *     offset at capture is subtracted), dims it slightly, closes on a fast
  *     swipe or past 80 px, otherwise springs back;
@@ -22,6 +22,9 @@ const ENTER_DURATION = 220;
 const CLOSE_DURATION = 200;
 const SWIPE_DIM_DISTANCE = 320;
 const SWIPE_DIM_MAX = 0.18;
+/** Back swipe must start near the left edge, so horizontal rows keep their
+ * rightward scroll gestures (Greptile PR #95). */
+const SWIPE_EDGE_START = 24;
 
 export interface SwipeBackOptions {
   /** False disables the gesture (e.g. while a modal/sheet is open). */
@@ -90,6 +93,7 @@ export function useSwipeBack(options: SwipeBackOptions): SwipeBack {
       onMoveShouldSetPanResponderCapture: (_evt, g) =>
         enabledRef.current &&
         enteredRef.current &&
+        g.x0 <= SWIPE_EDGE_START &&
         g.dx > 10 &&
         Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
       onPanResponderGrant: (_evt, g) => {

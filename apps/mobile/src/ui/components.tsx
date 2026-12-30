@@ -168,7 +168,7 @@ const styles = StyleSheet.create({
   buttonSpinner: {
     marginRight: 8,
   },
-  // Owner fix 2026-12-29: label centred in the button — explicit lineHeight
+  // Owner fix 2026-12-29: label centred in the button - explicit lineHeight
   // and no Android font padding (font padding shifts text off-centre).
   buttonText: {
     color: colors.onAccent,

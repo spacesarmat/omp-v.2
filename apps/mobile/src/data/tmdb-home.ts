@@ -78,15 +78,29 @@ export interface HomeSectionsResult {
   stale: boolean;
 }
 
-/** All home rails of the «В тренде» tab, first page each, in display order. */
+/** All home rails of the «В тренде» tab, first page each, in display order.
+ * One failed rail (offline cache miss) must not hide the saved ones
+ * (Greptile PR #95): keep every rail that loaded, and reject only when NO
+ * rail could be loaded (the screen then shows the full error state). */
 export async function fetchHomeSections(client: TmdbClient): Promise<HomeSectionsResult> {
-  const lists = await Promise.all(HOME_RAILS.map((rail) => fetchHomeRail(client, rail, 1)));
-  return {
-    sections: HOME_RAILS.map((rail, index) => ({
-      id: rail.id,
-      title: rail.title,
-      chips: lists[index]?.chips ?? [],
-    })),
-    stale: lists.some((rail) => rail.stale),
-  };
+  const settled = await Promise.allSettled(
+    HOME_RAILS.map((rail) => fetchHomeRail(client, rail, 1)),
+  );
+  const sections: HomeSection[] = [];
+  let stale = false;
+  let firstError: unknown = null;
+  HOME_RAILS.forEach((rail, index) => {
+    const result = settled[index];
+    if (result === undefined) return;
+    if (result.status === 'fulfilled') {
+      sections.push({ id: rail.id, title: rail.title, chips: result.value.chips });
+      if (result.value.stale) stale = true;
+    } else if (firstError === null) {
+      firstError = result.reason;
+    }
+  });
+  if (sections.length === 0 && firstError !== null) {
+    throw firstError;
+  }
+  return { sections, stale };
 }

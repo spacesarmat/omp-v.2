@@ -30,7 +30,7 @@ export function normalizeCatalogSettings(raw: unknown): CatalogSettings {
   return { rowCount, pageSize };
 }
 
-/** TMDB pages fetched per feed load — TMDB pages are a fixed 20 items. */
+/** TMDB pages fetched per feed load - TMDB pages are a fixed 20 items. */
 export function pagesPerLoad(pageSize: number): number {
   return Math.max(1, Math.ceil(pageSize / TMDB_PAGE_SIZE));
 }

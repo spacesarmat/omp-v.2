@@ -159,6 +159,71 @@ describe('history store', () => {
     expect(calls).toBe(1);
   });
 
+  it('failed preload: adapter-marked failed key defers persistence and retryRead merges pending records', async () => {
+    const saved = JSON.stringify([
+      { ...record({ key: 'movie:old', id: 7, title: 'Old' }), watchedAt: 1000 },
+    ]);
+    let failed = true;
+    let raw: string | null = saved;
+    const waiters: Array<() => void> = [];
+    const storage = {
+      getItem: () => (failed ? null : raw),
+      setItem: (_key: string, value: string) => {
+        raw = value;
+      },
+      preFailures: (key: string) => key === 'omp.history.v1' && failed,
+      retryRead: (key: string) => {
+        if (key !== 'omp.history.v1') return Promise.resolve(null);
+        return new Promise<string | null>((resolve) => {
+          waiters.push(() => {
+            failed = false;
+            resolve(raw);
+          });
+        });
+      },
+    };
+    const mod = await freshHistory();
+    await mod.initHistory(storage);
+
+    mod.recordWatched(record({ key: 'movie:new', id: 9, title: 'New' }));
+    // Memory shows the new record, but the saved list is not overwritten yet.
+    expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:new']);
+    expect(raw).toBe(saved);
+
+    // The lazy trusted re-read succeeds: pending records merge over the saved
+    // list and persistence resumes.
+    for (const resume of waiters) resume();
+    await Promise.resolve();
+    await Promise.resolve();
+    const merged = JSON.parse(raw ?? '[]') as Array<{ key: string }>;
+    expect(merged.map((item) => item.key).sort()).toEqual(['movie:new', 'movie:old']);
+    expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:new', 'movie:old']);
+  });
+
+  it('failed preload: pending removals and clear apply over the saved list on recovery', async () => {
+    const saved = JSON.stringify([
+      { ...record({ key: 'movie:1', id: 1 }), watchedAt: 2000 },
+      { ...record({ key: 'movie:2', id: 2 }), watchedAt: 1000 },
+    ]);
+    let raw: string | null = saved;
+    const storage = {
+      getItem: () => null,
+      setItem: (_key: string, value: string) => {
+        raw = value;
+      },
+      preFailures: (key: string) => key === 'omp.history.v1',
+      retryRead: async () => raw,
+    };
+    const mod = await freshHistory();
+    await mod.initHistory(storage);
+
+    mod.removeHistory('movie:1');
+    expect(raw).toBe(saved);
+    mod.clearHistory();
+    expect(mod.getHistory()).toEqual([]);
+    expect(raw).toBe(saved);
+  });
+
   it('clearHistory empties the list, persists and notifies once', async () => {
     const storage = createMemoryStorage();
     const mod = await freshHistory();

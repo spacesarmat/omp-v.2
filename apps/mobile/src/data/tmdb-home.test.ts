@@ -87,4 +87,30 @@ describe('fetchHomeSections', () => {
     expect(sections[1]?.chips).toHaveLength(1);
     expect(sections[2]?.chips).toEqual([]);
   });
+
+  it('keeps loaded rails when one rail fails', async () => {
+    const client = {
+      get: async (path: string) => {
+        if (path === '/tv/on_the_air') throw new Error('offline');
+        return { results: path === '/movie/now_playing' ? [movie] : [] } as unknown as GetResult;
+      },
+    } as unknown as TmdbClient;
+    const { sections } = await fetchHomeSections(client);
+    expect(sections.map((s) => s.id)).toEqual([
+      'trendingToday',
+      'nowPlaying',
+      'airingToday',
+      'seriesPopular',
+    ]);
+    expect(sections[1]?.chips.map((c) => c.key)).toEqual(['movie:1']);
+  });
+
+  it('rejects only when no rail can be loaded', async () => {
+    const client = {
+      get: async () => {
+        throw new Error('offline');
+      },
+    } as unknown as TmdbClient;
+    await expect(fetchHomeSections(client)).rejects.toThrow('offline');
+  });
 });

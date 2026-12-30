@@ -2,7 +2,7 @@
 // spec «Approaches»; owner cleanup 2026-12-29: one ordered stack instead of
 // «chip stack + person behind»). Every overlay layer is an entry: a chip
 // detail card or a person card. The overlay renders the LAST entry; Back pops
-// one entry per press — so a chip opened from «Известно по» returns to the
+// one entry per press - so a chip opened from «Известно по» returns to the
 // person, and a person opened from «В ролях» returns to the film card.
 // Pure state transition owned by CatalogScreen: pop (no-op when empty),
 // pushChip (dedupe when the chip equals the top key), pushPerson (dedupe when
@@ -73,7 +73,7 @@ export function nextBackStack(
     }
     return { entries: state.entries.concat([{ kind: 'collection', collection }]) };
   }
-  // pushPerson: the person opens on top of whatever is below — the detail
+  // pushPerson: the person opens on top of whatever is below - the detail
   // card stays in the stack, so Back returns from the person to that card.
   const person = payload as PersonCard;
   const top = state.entries[state.entries.length - 1];

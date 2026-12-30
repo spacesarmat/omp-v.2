@@ -161,7 +161,7 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
         onPressOut={scheduleResume}
         style={({ pressed }) => [styles.card, pressed ? styles.backdropPressed : null]}
       >
-        {/* Owner 2026-12-29: no shading over the artwork — the picture shows
+        {/* Owner 2026-12-29: no shading over the artwork - the picture shows
             clean, the title/rating/CTA live in a solid surface panel below. */}
         <View style={styles.backdrop}>
           <Animated.View style={[StyleSheet.absoluteFill, { opacity: fade }]}>

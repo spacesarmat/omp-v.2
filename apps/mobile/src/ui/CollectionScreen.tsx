@@ -61,8 +61,10 @@ export function CollectionScreen(props: {
   /** Part row tap - parent pushes the chip onto the detail stack. Rows render
    * inert (never dead-pressable) without a handler. */
   onOpenChip?: (chip: Chip) => void;
+  /** False for a covered layer: hardware Back belongs to the top layer only. */
+  active?: boolean;
 }) {
-  const { collection, client, onClose, onOpenChip } = props;
+  const { collection, client, onClose, onOpenChip, active = true } = props;
   const [phase, setPhase] = useState<CollectionPhase>({ name: 'loading' });
   const [overviewExpanded, setOverviewExpanded] = useState(false);
   const [sortMode, setSortMode] = useState<CollectionSort>('date');
@@ -71,12 +73,15 @@ export function CollectionScreen(props: {
   const { animatedStyle, panHandlers, close, onLayerLayout } = useSwipeBack({ onClose });
 
   useEffect(() => {
+    if (!active) {
+      return undefined;
+    }
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       close();
       return true;
     });
     return () => sub.remove();
-  }, [close]);
+  }, [close, active]);
 
   const load = useCallback(async () => {
     setPhase({ name: 'loading' });
@@ -143,7 +148,11 @@ export function CollectionScreen(props: {
                 <>
                   <Text
                     style={styles.overview}
-                    numberOfLines={overviewExpanded ? undefined : OVERVIEW_COLLAPSED_LINES}
+                    numberOfLines={
+                      !overviewExpanded && detail.overview.length > OVERVIEW_COLLAPSE_CHARS
+                        ? OVERVIEW_COLLAPSED_LINES
+                        : undefined
+                    }
                   >
                     {detail.overview}
                   </Text>

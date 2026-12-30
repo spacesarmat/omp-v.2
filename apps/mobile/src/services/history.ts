@@ -5,7 +5,17 @@
 // TMDB. The newest watch is first; repeats move the record to the front; the
 // list is capped at HISTORY_LIMIT. ADR-023 hygiene: storage errors are
 // swallowed and logged as a tag only (errorTag) - never upstream payloads.
+//
+// Greptile PR #95 (P1): a failed preload read must never erase saved history.
+// When the history key's read fails (thrown) or the adapter marks it failed
+// (AppStorage.preFailures - a degraded null is NOT proof of an empty list),
+// the store stays unhydrated: changes keep working in memory but persistence
+// is deferred until a trusted lazy re-read hydrates the store. Changes made
+// during the failure window are kept as pending deltas (adds / removals /
+// clear) and merged over the saved list on hydrate (same pattern as
+// services/favorites.ts, PR #94).
 import type { MediaKind } from '../../../client/src/tmdb/catalog';
+import type { AppStorage } from '../data/app-storage';
 import type { StorageLike } from './backendAuth';
 import { errorTag } from './errorTag';
 
@@ -28,11 +38,15 @@ export const HISTORY_LIMIT = 30;
 
 let storage: StorageLike | null = null;
 let items: HistoryRecord[] = [];
-// True once the persisted list was read (or storage is absent); while a
-// failed preload is unresolved, new records stay in memory and are not
-// written over the saved list.
+// False while the seed came from a failed/untrusted preload (or no trusted
+// read has happened yet): writes mutate memory only until a trusted read
+// hydrates the store, so an empty seed never overwrites the saved list.
 let loaded = true;
 const listeners = new Set<() => void>();
+// Changes made while unhydrated, applied over the saved list on hydrate.
+const pendingAdds: HistoryRecord[] = [];
+const pendingRemovals = new Set<string>();
+let pendingClear = false;
 
 function warnFailure(context: string, error?: unknown): void {
   console.warn('[omp] history ' + context + ':', errorTag(error));
@@ -109,39 +123,99 @@ function persist(): void {
   }
 }
 
-function loadFromStorage(): void {
-  if (storage === null) {
-    loaded = true;
+// The adapter's optional preFailures marks keys whose preload read failed; for
+// those, getItem returning null is NOT proof of an empty list. StorageLike-only
+// callers (no preFailures) are trusted as-is.
+function preloadFailed(source: StorageLike): boolean {
+  return (source as AppStorage).preFailures?.(STORAGE_KEY) === true;
+}
+
+function newestFirst(records: HistoryRecord[]): HistoryRecord[] {
+  return records
+    .slice()
+    .sort((a, b) => b.watchedAt - a.watchedAt)
+    .slice(0, HISTORY_LIMIT);
+}
+
+// Merge the saved list with the deltas made while the store was unhydrated:
+// a pending clear wipes the saved list, removals drop keys, adds replace same
+// keys and the result is newest first (capped).
+function applyHydrated(raw: string | null): void {
+  let records = parseStored(raw);
+  if (pendingClear) records = [];
+  for (const key of pendingRemovals) {
+    records = records.filter((item) => item.key !== key);
+  }
+  for (const record of pendingAdds) {
+    records = records.filter((item) => item.key !== record.key);
+    records.push({ ...record });
+  }
+  items = newestFirst(records);
+  loaded = true;
+  pendingAdds.length = 0;
+  pendingRemovals.clear();
+  pendingClear = false;
+  persist();
+  notifyListeners();
+}
+
+// Lazy re-read of a failed preload: hydrate on the next access once the read
+// is trusted again; while it fails the store stays unhydrated and persistence
+// stays deferred.
+function hydrateIfTrusted(): void {
+  if (loaded || storage === null) return;
+  if (preloadFailed(storage)) {
+    const retryRead = (storage as AppStorage).retryRead;
+    if (!retryRead) return;
+    void retryRead(STORAGE_KEY).then((raw) => {
+      if (loaded || storage === null) return;
+      if (preloadFailed(storage)) return;
+      applyHydrated(raw);
+    });
     return;
   }
   try {
-    items = parseStored(storage.getItem(STORAGE_KEY));
-    loaded = true;
+    applyHydrated(storage.getItem(STORAGE_KEY));
   } catch (error) {
-    loaded = false;
-    warnFailure('load failed', error);
+    warnFailure('lazy load failed', error);
   }
 }
 
 export async function initHistory(source: StorageLike): Promise<void> {
   storage = source;
-  loadFromStorage();
+  let raw: string | null = null;
+  try {
+    raw = source.getItem(STORAGE_KEY);
+  } catch (error) {
+    loaded = false;
+    warnFailure('load failed', error);
+    return;
+  }
+  if (preloadFailed(source)) {
+    loaded = false;
+    return;
+  }
+  items = parseStored(raw);
+  loaded = true;
 }
 
 export function getHistory(): HistoryRecord[] {
-  if (!loaded) loadFromStorage();
+  hydrateIfTrusted();
   return items.slice();
 }
 
 /** Record a successful handoff: newest first, one entry per key, capped. */
 export function recordWatched(record: HistoryInput): void {
-  if (!loaded) loadFromStorage();
+  hydrateIfTrusted();
   const watchedAt = Date.now();
-  const next: HistoryRecord[] = [
-    { ...record, watchedAt },
-    ...items.filter((item) => item.key !== record.key),
-  ].slice(0, HISTORY_LIMIT);
-  items = next;
+  const nextRecord: HistoryRecord = { ...record, watchedAt };
+  items = [nextRecord, ...items.filter((item) => item.key !== record.key)].slice(0, HISTORY_LIMIT);
+  if (!loaded) {
+    const addIndex = pendingAdds.findIndex((item) => item.key === record.key);
+    if (addIndex !== -1) pendingAdds.splice(addIndex, 1);
+    pendingAdds.push(nextRecord);
+    pendingRemovals.delete(record.key);
+  }
   // Defer persistence while a failed preload is unresolved: never write a
   // memory-only list over the saved one.
   if (loaded) persist();
@@ -150,17 +224,27 @@ export function recordWatched(record: HistoryInput): void {
 
 /** Remove one record («×» on a «Продолжить» card). Unknown keys are a no-op. */
 export function removeHistory(key: string): void {
-  if (!loaded) loadFromStorage();
-  const next = items.filter((item) => item.key !== key);
-  if (next.length === items.length) return;
-  items = next;
+  hydrateIfTrusted();
+  const index = items.findIndex((item) => item.key === key);
+  if (!loaded) {
+    const addIndex = pendingAdds.findIndex((item) => item.key === key);
+    if (addIndex !== -1) pendingAdds.splice(addIndex, 1);
+    pendingRemovals.add(key);
+  }
+  if (index === -1) return;
+  items = items.filter((item) => item.key !== key);
   if (loaded) persist();
   notifyListeners();
 }
 
 /** Clear the whole watch history («Очистить» + confirmation in «Моё»). */
 export function clearHistory(): void {
-  if (!loaded) loadFromStorage();
+  hydrateIfTrusted();
+  if (!loaded) {
+    pendingClear = true;
+    pendingAdds.length = 0;
+    pendingRemovals.clear();
+  }
   if (items.length === 0) return;
   items = [];
   if (loaded) persist();

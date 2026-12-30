@@ -64,6 +64,7 @@ export function CatalogOverlayStack(props: {
                 onOpenPerson={onOpenPerson}
                 onOpenCollection={onOpenCollection}
                 onSelectGenre={onSelectGenre}
+                active={isTop}
                 onClose={onClose}
               />
             ) : entry.kind === 'person' ? (
@@ -71,6 +72,7 @@ export function CatalogOverlayStack(props: {
                 person={entry.person}
                 client={client}
                 onOpenChip={onOpenChip}
+                active={isTop}
                 onClose={onClose}
               />
             ) : (
@@ -78,6 +80,7 @@ export function CatalogOverlayStack(props: {
                 collection={entry.collection}
                 client={client}
                 onOpenChip={onOpenChip}
+                active={isTop}
                 onClose={onClose}
               />
             )}

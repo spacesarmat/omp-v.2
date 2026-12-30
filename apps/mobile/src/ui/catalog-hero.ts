@@ -1,5 +1,5 @@
 // Pure-logic foundation for the mobile catalog hero/rows (redesign Task 1):
-// hero chip picking and rotation index. No RN runtime, no state —
+// hero chip picking and rotation index. No RN runtime, no state -
 // deterministic helpers unit-tested in catalog-hero.test.ts.
 
 import type { Chip } from '../../../client/src/tmdb/catalog';

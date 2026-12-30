@@ -1,6 +1,6 @@
 // Mobile-only genre helpers (owner 2026-12-29: list rows show «рейтинг /
 // жанр»). TMDB list/search items carry genre_ids, but the shared mapChip does
-// not keep them (client core contract untouched) — the id list is attached
+// not keep them (client core contract untouched) - the id list is attached
 // here as an extra property on the chip object.
 import type { Chip } from '../../../client/src/tmdb/catalog';
 

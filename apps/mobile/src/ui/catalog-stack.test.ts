@@ -3,7 +3,7 @@
 // the pop order (last opened layer first, no-op when nothing is open), the
 // pushChip / pushPerson top dedupe and the two owner paths: a chip opened from
 // a person returns to that person, a person opened from a detail card returns
-// to that card. Pure helper — node vitest env.
+// to that card. Pure helper - node vitest env.
 import { describe, expect, it } from 'vitest';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { PersonCard } from '../data/tmdb-people';

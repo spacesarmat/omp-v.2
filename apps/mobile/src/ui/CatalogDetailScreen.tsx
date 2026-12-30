@@ -195,6 +195,8 @@ export function CatalogDetailScreen(props: {
   /** Owner 2026-12-30: collection block tap - the parent pushes the
    * collection layer on the detail stack. */
   onOpenCollection?: (collection: DetailCollection) => void;
+  /** False for a covered layer: hardware Back belongs to the top layer only. */
+  active?: boolean;
 }) {
   const {
     chip,
@@ -205,6 +207,7 @@ export function CatalogDetailScreen(props: {
     onOpenPerson,
     onSelectGenre,
     onOpenCollection,
+    active = true,
   } = props;
   const [phase, setPhase] = useState<DetailPhase>({ name: 'loading' });
   const [watch, setWatch] = useState<WatchPhase>({ name: 'idle' });
@@ -320,6 +323,11 @@ export function CatalogDetailScreen(props: {
       }
       return;
     }
+    // Covered layers keep their listener off: hardware Back belongs to the
+    // top layer only (Greptile PR #95).
+    if (!active) {
+      return;
+    }
     // Hardware back closes ONLY this window while it is mounted; while the
     // watch sheet is open it closes the sheet FIRST (one step per press).
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -363,7 +371,7 @@ export function CatalogDetailScreen(props: {
     return () => sub.remove();
     // CodeRabbit PR #94 F-C: authPending is a dep so the Back handler always
     // reads the LATEST modal state (one dep per state the handler branches on).
-  }, [ref, onClose, closeAnimated, sheetOpen, watch, trailerOpen, authPending]);
+  }, [ref, onClose, closeAnimated, sheetOpen, watch, trailerOpen, authPending, active]);
 
   const load = useCallback(async () => {
     if (ref === null) return;
@@ -924,7 +932,11 @@ export function CatalogDetailScreen(props: {
               <>
                 <Text
                   style={styles.overview}
-                  numberOfLines={overviewExpanded ? undefined : OVERVIEW_COLLAPSED_LINES}
+                  numberOfLines={
+                    !overviewExpanded && detail.overview.length > OVERVIEW_COLLAPSE_CHARS
+                      ? OVERVIEW_COLLAPSED_LINES
+                      : undefined
+                  }
                 >
                   {detail.overview}
                 </Text>

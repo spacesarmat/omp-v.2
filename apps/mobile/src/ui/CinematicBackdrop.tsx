@@ -1,12 +1,12 @@
 /**
- * CinematicBackdrop — full-window background built from a poster (owner TZ
+ * CinematicBackdrop - full-window background built from a poster (owner TZ
  * 2026-12-29). Layers, bottom to top:
- *   1. blurred poster copy (cover, scaled up so blur edges never show) —
+ *   1. blurred poster copy (cover, scaled up so blur edges never show) -
  *      one Image layer per visible poster, native blurRadius, no JS pixel work;
  *   2. flat darkening (overlayOpacity) + smooth top/bottom and side vignette
- *      gradients (owner 2026-12-30: no steps — RN 0.89 backgroundImage
+ *      gradients (owner 2026-12-30: no steps - RN 0.89 backgroundImage
  *      CSS gradients on Fabric, no new dependency);
- *   3. optional soft center bloom (ambientGlow, radial-gradient) — the
+ *   3. optional soft center bloom (ambientGlow, radial-gradient) - the
  *      poster's own blurred colors lighten the center; there is no
  *      dominant-color extraction (that needs a native image-color library),
  *      so the poster colors are the ambient source and the base surface is
@@ -35,7 +35,7 @@ const DEFAULT_BLUR_RADIUS = 40;
 const DEFAULT_OVERLAY_OPACITY = 0.58;
 const DEFAULT_TRANSITION_DURATION = 400;
 
-/** Vertical vignette: dark top, clear middle, dark bottom — one smooth fill. */
+/** Vertical vignette: dark top, clear middle, dark bottom - one smooth fill. */
 const VERTICAL_VIGNETTE =
   'linear-gradient(to bottom, rgba(0, 0, 0, 0.42) 0%, rgba(0, 0, 0, 0.0) 26%, ' +
   'rgba(0, 0, 0, 0.06) 52%, rgba(0, 0, 0, 0.55) 100%)';
@@ -154,7 +154,7 @@ export function CinematicBackdrop(props: CinematicBackdropProps) {
   const onLayerError = useCallback(
     (layer: BackdropLayer) => {
       // Drop the failed layer; the previous one (if still present) or the
-      // flat root background shows through — never a blank flash.
+      // flat root background shows through - never a blank flash.
       applyLayers(layersRef.current.filter((item) => item.id !== layer.id));
     },
     [applyLayers],
