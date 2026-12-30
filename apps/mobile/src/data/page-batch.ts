@@ -76,9 +76,9 @@ export async function fetchPageBatch<T>(
     items,
     pages,
     stale,
-    // A known final page means no more results; otherwise the next load may
-    // still succeed.
-    hasMore: terminalPage === null,
+    // A known final page means no more results, unless an earlier page is
+    // still missing and must stay retryable (CodeRabbit PR #95).
+    hasMore: firstMissing !== null || terminalPage === null,
     nextPage: firstMissing,
     error: firstError,
   };
