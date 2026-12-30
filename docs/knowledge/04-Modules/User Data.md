@@ -102,6 +102,41 @@ decimal-строк epoch'ов outbox без BigInt; из `index.ts` не реэ�
 - Два независимых барьера: guard-тест `sync/bigint-guard.test.ts` (скан
   исходников) + dist-скан при build-верификации клиента (дизайн §3.4/§9).
 
+## Storage Port (WP2)
+
+- Персистентность доменных модулей идёт через storage-порт
+  (`modules/userdata/src/storage/types.ts`): `StorageBackend` открывает
+  `StorageDatabase` на аккаунт, `StorageDatabase.transaction(stores, mode,
+  work)` выполняет одну атомарную транзакцию с `StorageTransaction`
+  (`get`, `getAll`, `getAllKeys`, `getAllByIndex`, `getAllKeysByIndex`,
+  `openCursorByIndex`, `count`, `put`, `delete`, `clear`). Порт не содержит
+  типов IndexedDB. Публичный API `UserDataStore` не меняется.
+- IndexedDB-реализация - `storage/idbBackend.ts` (`IdbStorageBackend`,
+  `runTransaction`). Типы `IDB*` допустимы только в `idbBackend.ts` и
+  тестовых helper'ах. Другой backend (например, SQLite - ADR-023) реализует
+  `StorageBackend` и сам переводит ключи и ошибки (`InvalidStateError` и др.)
+  в ошибки порта/домена.
+- Доменный модуль получает `StorageDatabase` через WeakMap-реестр
+  `storage/context.ts` (`storageOf`, `bindStoreStorage`,
+  `unbindStoreStorage`); `store.ts` привязывает и отвязывает storage при
+  open/close/переключении аккаунта. Сама `StorageDatabase` привязана к
+  аккаунту: все её чтения и записи идут в БД `omp-userdata-<accountId>`.
+- Привязка к аккаунту после `await`: `storageOf(store)` вызывается ДО первого
+  `await`, и этот захваченный `StorageDatabase` используется для всех
+  последующих чтений и записей операции. `await` может переключить store на
+  другой аккаунт; повторный `storageOf(store)` после `await` направит запись
+  в чужую БД. Внутренние helpers работают с переданным `storage`, а не с
+  `store` (`storage/txHelpers.ts`: `listProfilesInStorage`,
+  `getDefaultProfileIdInStorage`, `setDefaultProfileIdInStorage`). Для
+  операций, которые начинаются с нескольких чтений, стартовые чтения
+  вызываются до первого `await` (см. `sync/pull.ts`). Регрессии -
+  `accountBinding.test.ts`.
+- В `work` транзакции можно ожидать только операции собственной транзакции
+  (`tx.*`): IndexedDB может зафиксировать транзакцию, когда управление
+  возвращается в event loop. Вложенный вызов `storage.transaction` внутри
+  `work` недопустим - используйте helpers, принимающие `tx`
+  (`storage/txHelpers.ts`).
+
 ## Dependencies
 
 - Ноль runtime-зависимостей (policy пакета); dev: `fake-indexeddb` (тесты).

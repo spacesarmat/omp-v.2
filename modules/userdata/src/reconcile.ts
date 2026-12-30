@@ -8,9 +8,11 @@
  */
 
 import { UserDataError } from './errors.js';
+import { storageOf } from './storage/context.js';
+import type { StorageTransaction, StorageDatabase } from './storage/types.js';
+import { listProfilesInStorage } from './storage/txHelpers.js';
 import {
   ACTIVE_PROFILE_META_KEY,
-  listProfiles,
   PROFILE_NAME_MAX,
   PROFILE_NAME_MIN,
 } from './profiles.js';
@@ -71,11 +73,12 @@ function toCandidate(profile: Profile): ReconciliationCandidate {
 export async function getReconciliationContext(
   store: UserDataStore,
 ): Promise<ReconciliationContext | undefined> {
-  const pending = await store.getPendingReconciliation();
+  const storage = storageOf(store);
+  const pending = await readPendingReconciliation(storage);
   if (pending === undefined) {
     return undefined;
   }
-  const profiles = await listProfiles(store); // tombstoned excluded
+  const profiles = await listProfilesInStorage(storage); // tombstoned excluded
   const localProfile = profiles.find((p) => p.profileId === pending.localProfileId);
   const serverConfirmed = profiles.filter(
     (p) => p.profileId !== pending.localProfileId && typeof p.dataEpoch === 'string',
@@ -163,30 +166,6 @@ const COMPOSITE_KEY_ENTITIES: readonly string[] = [
   'prefs',
 ];
 
-function done(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('error'));
-  });
-}
-
-function getAllKeys(os: IDBObjectStore): Promise<IDBValidKey[]> {
-  return new Promise((resolve, reject) => {
-    const req = os.getAllKeys();
-    req.onsuccess = () => resolve(req.result as IDBValidKey[]);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-function getAllRows<T>(os: IDBObjectStore): Promise<T[]> {
-  return new Promise((resolve, reject) => {
-    const req = os.getAll();
-    req.onsuccess = () => resolve(req.result as T[]);
-    req.onerror = () => reject(req.error);
-  });
-}
-
 /**
  * Appends audit entries to the bounded persistent rejection log (newest
  * first - `entries` must already be in newest-first order), INSIDE the
@@ -194,40 +173,31 @@ function getAllRows<T>(os: IDBObjectStore): Promise<T[]> {
  * (logRejection semantics, D6.2a/F1: never SILENTLY).
  */
 async function appendAuditTrail(
-  tx: IDBTransaction,
+  tx: StorageTransaction,
   entries: readonly RejectedLogEntry[],
 ): Promise<void> {
   if (entries.length === 0) {
     return;
   }
-  const meta = tx.objectStore('meta');
-  const request = meta.get(REJECTED_LOG_META_KEY);
-  const previous = await new Promise<RejectedLogEntry[]>((resolve, reject) => {
-    request.onsuccess = () => {
-      const value = (request.result as { key: string; value: unknown } | undefined)?.value;
-      resolve(Array.isArray(value) ? (value as RejectedLogEntry[]) : []);
-    };
-    request.onerror = () => reject(request.error);
-  });
-  meta.put({
+  const record = await tx.get<{ key: string; value: unknown }>(
+    'meta',
+    REJECTED_LOG_META_KEY,
+  );
+  const value = record?.value;
+  const previous = Array.isArray(value) ? (value as RejectedLogEntry[]) : [];
+  await tx.put('meta', {
     key: REJECTED_LOG_META_KEY,
     value: [...entries, ...previous].slice(0, REJECTED_LOG_MAX),
   });
 }
 
 async function readProfileRow(
-  store: UserDataStore,
+  storage: StorageDatabase,
   profileId: string,
 ): Promise<Profile | undefined> {
-  const db = store.database;
-  const tx = db.db.transaction('profiles', 'readonly');
-  const request = tx.objectStore('profiles').get(profileId);
-  const row = await new Promise<Profile | undefined>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result as Profile | undefined);
-    request.onerror = () => reject(request.error);
-  });
-  await done(tx);
-  return row;
+  return storage.transaction('profiles', 'readonly', (tx) =>
+    tx.get<Profile>('profiles', profileId),
+  );
 }
 
 /**
@@ -252,55 +222,39 @@ function pendingMatches(
 }
 
 /** Reads the pending reconciliation INSIDE an open transaction (E). */
-function readPendingInTx(tx: IDBTransaction): Promise<PendingReconciliation | undefined> {
-  const request = tx.objectStore('meta').get(PENDING_RECONCILIATION_META_KEY);
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => {
-      const value = (request.result as { key: string; value: unknown } | undefined)?.value;
-      resolve(
-        typeof value === 'object' && value !== null
-          ? (value as PendingReconciliation)
-          : undefined,
-      );
-    };
-    request.onerror = () => reject(request.error);
-  });
+async function readPendingInTx(
+  tx: StorageTransaction,
+): Promise<PendingReconciliation | undefined> {
+  const record = await tx.get<{ key: string; value: unknown }>(
+    'meta',
+    PENDING_RECONCILIATION_META_KEY,
+  );
+  const value = record?.value;
+  return typeof value === 'object' && value !== null
+    ? (value as PendingReconciliation)
+    : undefined;
+}
+
+/** Reads the pending reconciliation through a captured storage handle. */
+async function readPendingReconciliation(
+  storage: StorageDatabase,
+): Promise<PendingReconciliation | undefined> {
+  return storage.transaction('meta', 'readonly', (tx) =>
+    readPendingInTx(tx),
+  );
 }
 
 /**
- * Runs `body` inside ONE readwrite transaction and guarantees atomicity on
- * failure (Greptile P1 / CodeRabbit Major, PR #55): a throw AFTER writes were
- * queued must never let the transaction commit partially - abort it, wait for
- * the rollback to settle, then rethrow the original error. The settlement
- * watcher is armed ONCE at transaction start: done()-style handlers re-armed
- * on an already-settled transaction would never fire (the events are gone),
- * so the abort path must not call done() a second time.
+ * Runs `body` inside ONE readwrite transaction: the storage transaction
+ * commits when `body` resolves and aborts when it throws, so a failed
+ * decision leaves no partial writes behind.
  */
 async function inWriteTransaction<T>(
-  store: UserDataStore,
+  storage: StorageDatabase,
   stores: readonly string[],
-  body: (tx: IDBTransaction) => Promise<T>,
+  body: (tx: StorageTransaction) => Promise<T>,
 ): Promise<T> {
-  const db = store.database;
-  const tx = db.db.transaction(stores as string[], 'readwrite');
-  const settled = new Promise<void>((resolve) => {
-    tx.addEventListener('complete', () => resolve(), { once: true });
-    tx.addEventListener('abort', () => resolve(), { once: true });
-    tx.addEventListener('error', () => resolve(), { once: true });
-  });
-  try {
-    const result = await body(tx);
-    await done(tx);
-    return result;
-  } catch (error) {
-    try {
-      tx.abort();
-    } catch {
-      // Already settled (errored or completed): nothing left to abort.
-    }
-    await settled; // the rollback is complete before the error surfaces
-    throw error;
-  }
+  return storage.transaction(stores, 'readwrite', body);
 }
 
 /**
@@ -341,7 +295,8 @@ export async function resolveReconciliation(
   store: UserDataStore,
   decision: ReconciliationDecision,
 ): Promise<ReconciliationResult> {
-  const pending = await store.getPendingReconciliation();
+  const storage = storageOf(store);
+  const pending = await readPendingReconciliation(storage);
   if (pending === undefined) {
     throw new UserDataError(
       'RECONCILIATION_NOT_PENDING',
@@ -368,7 +323,7 @@ export async function resolveReconciliation(
     // commit a duplicate local name and, when the older creation op applies,
     // the server would reject the renamed profile back into reconciliation.
     // The source profile itself stays excluded (renaming in place is valid).
-    const existing = await listProfiles(store); // tombstoned excluded
+    const existing = await listProfilesInStorage(storage); // tombstoned excluded
     const normalized = trimmed.toLowerCase();
     const collision = existing.find(
       (p) => p.profileId !== localProfileId && p.name.toLowerCase() === normalized,
@@ -379,7 +334,7 @@ export async function resolveReconciliation(
         'a profile with this name already exists',
       );
     }
-    const localRow = await readProfileRow(store, localProfileId);
+    const localRow = await readProfileRow(storage, localProfileId);
     if (localRow === undefined || localRow.deleted === true) {
       throw new UserDataError('PROFILE_NOT_FOUND', 'local default profile row is missing');
     }
@@ -391,7 +346,7 @@ export async function resolveReconciliation(
     const newOpId = store.nextOpId();
 
     const droppedOpIds: string[] = [];
-    await inWriteTransaction(store, ['profiles', 'outbox', 'meta'], async (tx) => {
+    await inWriteTransaction(storage, ['profiles', 'outbox', 'meta'], async (tx) => {
       // E: re-read the pending reconciliation INSIDE the write transaction
       // (raw request on the same tx, NOT a nested store call): a concurrent
       // resolve that consumed or REPLACED the pending record makes this
@@ -410,11 +365,7 @@ export async function resolveReconciliation(
       // BETWEEN the readonly lookup above and this tx. Renaming from the
       // pre-tx snapshot would resurrect the deleted row AND silently drop
       // the deletion op - reject instead, before ANY mutation.
-      const sourceRequest = tx.objectStore('profiles').get(localProfileId);
-      const liveSource = await new Promise<Profile | undefined>((resolve, reject) => {
-        sourceRequest.onsuccess = () => resolve(sourceRequest.result as Profile | undefined);
-        sourceRequest.onerror = () => reject(sourceRequest.error);
-      });
+      const liveSource = await tx.get<Profile>('profiles', localProfileId);
       if (liveSource === undefined || liveSource.deleted === true) {
         throw new UserDataError(
           'PROFILE_NOT_FOUND',
@@ -425,17 +376,16 @@ export async function resolveReconciliation(
       // 1. The local profile row is renamed in place (UUID unchanged - F1),
       // built from the LIVE source row (the pre-tx snapshot may be stale).
       const updated: Profile = { ...liveSource, name: trimmed, updatedAt: now };
-      tx.objectStore('profiles').put(updated);
+      await tx.put('profiles', updated);
 
       // 2. The held creation-op AND any stale profile-update ops under the
       //    local UUID are removed: they carry the old name and must not
       //    re-push it after the rename. Audit trail (D6.2a/F1).
-      const outbox = tx.objectStore('outbox');
-      const ops = await getAllRows<OutboxOp>(outbox);
+      const ops = await tx.getAll<OutboxOp>('outbox');
       const auditEntries: RejectedLogEntry[] = [];
       for (const op of ops) {
         if (op.entity === 'profile' && op.entityKey === localProfileId) {
-          outbox.delete(op.opId);
+          await tx.delete('outbox', op.opId);
           droppedOpIds.push(op.opId);
           auditEntries.push({
             opId: op.opId,
@@ -456,11 +406,11 @@ export async function resolveReconciliation(
         fields: { ...updated },
         createdAt: now,
       };
-      putOpWithQueueOrder(tx, newOp);
+      await putOpWithQueueOrder(tx, newOp);
 
       // 4. The pending reconciliation is consumed; audit trail inside the
       //    SAME transaction (bounded, newest first).
-      tx.objectStore('meta').delete(PENDING_RECONCILIATION_META_KEY);
+      await tx.delete('meta', PENDING_RECONCILIATION_META_KEY);
       await appendAuditTrail(tx, auditEntries.reverse());
     });
 
@@ -481,7 +431,7 @@ export async function resolveReconciliation(
   //    The mapping transaction RE-READS the row and re-validates it inside
   //    its own snapshot (G): a target deleted, tombstoned or epoch-stripped
   //    between the two reads must not slip the mapping through.
-  const target = await readProfileRow(store, serverProfileId);
+  const target = await readProfileRow(storage, serverProfileId);
   if (target === undefined || target.deleted === true) {
     throw new UserDataError('PROFILE_NOT_FOUND', 'reconciliation target profile not found');
   }
@@ -503,7 +453,7 @@ export async function resolveReconciliation(
   const at = Date.now();
   try {
     await inWriteTransaction(
-      store,
+      storage,
       [...COMPOSITE_PROFILE_STORES, ...SCALAR_KEY_PROFILE_STORES, 'outbox', 'profiles', 'meta'],
       async (tx) => {
         // E: re-read the pending reconciliation INSIDE the write transaction
@@ -521,11 +471,7 @@ export async function resolveReconciliation(
         // G: the target row is re-read inside the transaction and re-validated
         // against the transaction's snapshot; stamping below uses the LIVE
         // epoch from this row (never the pre-tx read).
-        const targetRequest = tx.objectStore('profiles').get(serverProfileId);
-        const liveTarget = await new Promise<Profile | undefined>((resolve, reject) => {
-          targetRequest.onsuccess = () => resolve(targetRequest.result as Profile | undefined);
-          targetRequest.onerror = () => reject(targetRequest.error);
-        });
+        const liveTarget = await tx.get<Profile>('profiles', serverProfileId);
         if (liveTarget === undefined || liveTarget.deleted === true) {
           throw new UserDataError('PROFILE_NOT_FOUND', 'reconciliation target profile not found');
         }
@@ -552,11 +498,7 @@ export async function resolveReconciliation(
         // local UUID (including the deletion) and re-keys activity from the
         // deleted source. Reject a missing or tombstoned source BEFORE any
         // mutation; the pending record survives for the deletion flow.
-        const sourceRequest = tx.objectStore('profiles').get(localProfileId);
-        const liveSource = await new Promise<Profile | undefined>((resolve, reject) => {
-          sourceRequest.onsuccess = () => resolve(sourceRequest.result as Profile | undefined);
-          sourceRequest.onerror = () => reject(sourceRequest.error);
-        });
+        const liveSource = await tx.get<Profile>('profiles', localProfileId);
         if (liveSource === undefined || liveSource.deleted === true) {
           throw new UserDataError(
             'PROFILE_NOT_FOUND',
@@ -586,11 +528,8 @@ export async function resolveReconciliation(
         // the server key.
         const lostByEntity = new Map<string, Set<string>>();
         for (const name of COMPOSITE_PROFILE_STORES) {
-          const os = tx.objectStore(name);
-          const [keys, rows] = await Promise.all([
-            getAllKeys(os),
-            getAllRows<Record<string, unknown>>(os),
-          ]);
+          const keys = await tx.getAllKeys(name);
+          const rows = await tx.getAll<Record<string, unknown>>(name);
           for (let i = 0; i < keys.length; i += 1) {
             const key = keys[i];
             const row = rows[i];
@@ -602,11 +541,7 @@ export async function resolveReconciliation(
               continue;
             }
             const newKey = [serverProfileId, ...parts.slice(1)];
-            const existing = await new Promise<unknown>((resolve, reject) => {
-              const req = os.get(newKey as IDBValidKey);
-              req.onsuccess = () => resolve(req.result);
-              req.onerror = () => reject(req.error);
-            });
+            const existing = await tx.get<unknown>(name, newKey);
             if (existing !== undefined) {
               // The schema keyPath order matches compositeKey()'s parts
               // order, so JSON.stringify(key) === the entityKey of the op
@@ -617,7 +552,7 @@ export async function resolveReconciliation(
                 lostByEntity.set(name, lost);
               }
               lost.add(JSON.stringify(key));
-              os.delete(key); // server version wins; local duplicate dropped
+              await tx.delete(name, key); // server version wins; local duplicate dropped
             } else {
               // In-line key: the new key is derived from the value's keyPath
               // fields (the row carries them all; profileId is the replaced
@@ -635,8 +570,8 @@ export async function resolveReconciliation(
               if (name === 'progress' && typeof moved['dataEpoch'] !== 'string') {
                 moved['dataEpoch'] = targetEpoch;
               }
-              os.put(moved);
-              os.delete(key);
+              await tx.put(name, moved);
+              await tx.delete(name, key);
             }
           }
         }
@@ -644,8 +579,7 @@ export async function resolveReconciliation(
         // 2b. Scalar-key records (history/listId): update the profileId field
         // only (their record keys carry no profileId; nothing is lost).
         for (const name of SCALAR_KEY_PROFILE_STORES) {
-          const os = tx.objectStore(name);
-          const rows = await getAllRows<Record<string, unknown>>(os);
+          const rows = await tx.getAll<Record<string, unknown>>(name);
           for (const row of rows) {
             if (row['profileId'] === localProfileId) {
               const moved: Record<string, unknown> = { ...row, profileId: serverProfileId };
@@ -654,7 +588,7 @@ export async function resolveReconciliation(
               if (name === 'history' && typeof moved['dataEpoch'] !== 'string') {
                 moved['dataEpoch'] = targetEpoch;
               }
-              os.put(moved);
+              await tx.put(name, moved);
             }
           }
         }
@@ -664,8 +598,7 @@ export async function resolveReconciliation(
         // server-delivered duplicate (H); re-attach the remaining
         // profile-scoped ops; stamp the epoch-less progress/history
         // placeholders (§16 round 15).
-        const outbox = tx.objectStore('outbox');
-        const ops = await getAllRows<OutboxOp>(outbox);
+        const ops = await tx.getAll<OutboxOp>('outbox');
         const auditEntries: RejectedLogEntry[] = [];
         for (const op of ops) {
           if (op.entity === 'profile') {
@@ -673,7 +606,7 @@ export async function resolveReconciliation(
               // The server profile is the authority for its own fields (§16
               // round 7): the explicit decision removes the local
               // creation/update ops.
-              outbox.delete(op.opId);
+              await tx.delete('outbox', op.opId);
               droppedOpIds.push(op.opId);
               auditEntries.push({
                 opId: op.opId,
@@ -694,7 +627,7 @@ export async function resolveReconciliation(
           // audit code (D6.2a/F1: never SILENTLY).
           const lost = lostByEntity.get(op.entity);
           if (lost !== undefined && lost.has(op.entityKey)) {
-            outbox.delete(op.opId);
+            await tx.delete('outbox', op.opId);
             droppedOpIds.push(op.opId);
             auditEntries.push({
               opId: op.opId,
@@ -740,8 +673,8 @@ export async function resolveReconciliation(
             // without one).
             updated.profileDataEpoch = targetEpoch;
           }
-          outbox.delete(op.opId);
-          outbox.put(updated);
+          await tx.delete('outbox', op.opId);
+          await tx.put('outbox', updated);
           rekeyedOpIds.push(freshOpId);
         }
 
@@ -752,14 +685,13 @@ export async function resolveReconciliation(
 
         // 4. The local default-profile row is removed (the local UUID is
         // discarded - D2.2/F1; the row never synced, no tombstone needed).
-        tx.objectStore('profiles').delete(localProfileId);
+        await tx.delete('profiles', localProfileId);
 
         // 5. Meta: active + default profile point at the server profile; the
         // pending reconciliation is consumed.
-        const meta = tx.objectStore('meta');
-        meta.put({ key: ACTIVE_PROFILE_META_KEY, value: serverProfileId });
-        meta.put({ key: DEFAULT_PROFILE_META_KEY, value: serverProfileId });
-        meta.delete(PENDING_RECONCILIATION_META_KEY);
+        await tx.put('meta', { key: ACTIVE_PROFILE_META_KEY, value: serverProfileId });
+        await tx.put('meta', { key: DEFAULT_PROFILE_META_KEY, value: serverProfileId });
+        await tx.delete('meta', PENDING_RECONCILIATION_META_KEY);
       },
     );
   } catch (error) {

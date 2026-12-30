@@ -16,8 +16,17 @@
  *   outbox ops. The torrent library is account-level and profile-independent.
  */
 
-import type { UserDataDatabase } from './database.js';
 import { UserDataError } from './errors.js';
+import { storageOf } from './storage/context.js';
+import type {
+  StorageDatabase,
+  StorageTransaction,
+} from './storage/types.js';
+import {
+  getDefaultProfileIdInStorage,
+  listProfilesInStorage,
+  setDefaultProfileIdInStorage,
+} from './storage/txHelpers.js';
 import { createUuid4, resolveCsprngSource } from './uuid.js';
 import {
   DEFAULT_PROFILE_META_KEY,
@@ -67,14 +76,6 @@ export interface LegacyRecord {
   updatedAt: number;
 }
 
-function txDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('transaction error'));
-  });
-}
-
 let cachedId: (() => string) | undefined;
 
 function randomId(): string {
@@ -87,29 +88,20 @@ function randomId(): string {
   return cachedId();
 }
 
-async function getAll<T>(db: UserDataDatabase, name: string): Promise<T[]> {
-  const tx = db.db.transaction(name, 'readonly');
-  const request = tx.objectStore(name).getAll();
-  const rows = await new Promise<T[]>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result as T[]);
-    request.onerror = () => reject(request.error);
-  });
-  await txDone(tx);
-  return rows;
+async function getAll<T>(
+  storage: StorageDatabase,
+  name: string,
+): Promise<T[]> {
+  return storage.transaction(name, 'readonly', (tx) => tx.getAll<T>(name));
 }
 
 async function readProfile(
-  db: UserDataDatabase,
+  storage: StorageDatabase,
   profileId: string,
 ): Promise<Profile | undefined> {
-  const tx = db.db.transaction('profiles', 'readonly');
-  const request = tx.objectStore('profiles').get(profileId);
-  const row = await new Promise<Profile | undefined>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result as Profile | undefined);
-    request.onerror = () => reject(request.error);
-  });
-  await txDone(tx);
-  return row;
+  return storage.transaction('profiles', 'readonly', (tx) =>
+    tx.get<Profile>('profiles', profileId),
+  );
 }
 
 function assertNotFamily(profileId: string): void {
@@ -140,10 +132,10 @@ function validateKind(kind: string): 'adult' | 'kids' {
 }
 
 async function requireProfile(
-  db: UserDataDatabase,
+  storage: StorageDatabase,
   profileId: string,
 ): Promise<Profile> {
-  const profile = await readProfile(db, profileId);
+  const profile = await readProfile(storage, profileId);
   if (profile === undefined || profile.deleted === true) {
     throw new UserDataError('PROFILE_NOT_FOUND', 'profile not found');
   }
@@ -163,14 +155,7 @@ function profileOp(profile: Profile, now: number, deleted: boolean): OutboxOp {
 
 /** All personal profiles (tombstoned excluded), oldest first. */
 export async function listProfiles(store: UserDataStore): Promise<Profile[]> {
-  const rows = await getAll<Profile>(store.database, 'profiles');
-  return rows
-    .filter((p) => p.deleted !== true)
-    .sort(
-      (a, b) =>
-        a.createdAt - b.createdAt ||
-        (a.profileId < b.profileId ? -1 : a.profileId > b.profileId ? 1 : 0),
-    );
+  return listProfilesInStorage(storageOf(store));
 }
 
 /** meta.activeProfileId (device-local; never synced, never in the outbox). */
@@ -178,7 +163,7 @@ export async function getActiveProfileId(
   store: UserDataStore,
 ): Promise<string | undefined> {
   const meta = await getAll<{ key: string; value: string }>(
-    store.database,
+    storageOf(store),
     'meta',
   );
   return meta.find((m) => m.key === ACTIVE_PROFILE_META_KEY)?.value;
@@ -190,15 +175,16 @@ export async function getActiveProfileId(
  * without creating a duplicate.
  */
 export async function ensureFirstProfile(store: UserDataStore): Promise<Profile> {
-  const existing = await listProfiles(store);
+  const storage = storageOf(store);
+  const existing = await listProfilesInStorage(storage);
   const first = existing[0];
   if (first !== undefined) {
     // Self-heal for installations created before the meta key existed: stamp
     // ONLY when the marker is undefined (never overwrite a marker pointing at
     // another profile). The creation path stamps the marker atomically inside
     // the creation tx instead (ADR-030 D2.3; Greptile/CodeRabbit PR #55).
-    if ((await store.getDefaultProfileId()) === undefined) {
-      await store.setDefaultProfileId(first.profileId);
+    if ((await getDefaultProfileIdInStorage(storage)) === undefined) {
+      await setDefaultProfileIdInStorage(storage, first.profileId);
     }
     return first;
   }
@@ -209,7 +195,7 @@ export async function ensureFirstProfile(store: UserDataStore): Promise<Profile>
   // (rule 12) and the device-local meta intact, so the marker can outlive
   // its row. Restoring that identity keeps the marker, the active profile
   // and the queued op consistent; re-issuing would lose the original one.
-  const restored = await restorePendingDefaultProfile(store);
+  const restored = await restorePendingDefaultProfile(storage);
   if (restored !== undefined) {
     return restored;
   }
@@ -218,7 +204,7 @@ export async function ensureFirstProfile(store: UserDataStore): Promise<Profile>
   // see a queued first-profile creation without its marker. It also
   // overwrites a stale marker left by a deleted sole profile (a marker at
   // this point can only point at a tombstone: no live profile exists).
-  return createProfileInternal(store, 'adult', FIRST_PROFILE_NAME, {
+  return createProfileInternal(store, storage, 'adult', FIRST_PROFILE_NAME, {
     setActive: true,
     markDefault: true,
   });
@@ -251,78 +237,68 @@ export async function ensureFirstProfile(store: UserDataStore): Promise<Profile>
  * fresh default).
  */
 async function restorePendingDefaultProfile(
-  store: UserDataStore,
+  storage: StorageDatabase,
 ): Promise<Profile | undefined> {
-  const db = store.database;
-  const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
-  let restored: Profile | undefined;
-  const metaRequest = tx.objectStore('meta').get(DEFAULT_PROFILE_META_KEY);
-  metaRequest.onsuccess = () => {
-    const metaRow = metaRequest.result as
-      | { key: string; value: string }
-      | undefined;
-    const marker = metaRow?.value;
-    if (marker === undefined) {
-      return;
-    }
-    // Re-read the marker's row INSIDE the transaction: only a genuinely
-    // absent row is restored; a tombstone goes to the replacement path and
-    // a live row is returned unchanged (CodeRabbit Major, PR #63).
-    const rowRequest = tx.objectStore('profiles').get(marker);
-    rowRequest.onsuccess = () => {
-      const row = rowRequest.result as Profile | undefined;
-      if (row !== undefined) {
-        if (row.deleted !== true) {
-          restored = row; // live row: return unchanged, never overwrite
-        }
-        return; // tombstone: the replacement path re-issues the default
+  return storage.transaction(
+    ['profiles', 'outbox', 'meta'],
+    'readwrite',
+    async (tx) => {
+      const metaRow = await tx.get<{ key: string; value: string }>(
+        'meta',
+        DEFAULT_PROFILE_META_KEY,
+      );
+      const marker = metaRow?.value;
+      if (marker === undefined) {
+        return undefined;
       }
-      const opsRequest = tx.objectStore('outbox').getAll();
-      opsRequest.onsuccess = () => {
-        const ops = (opsRequest.result as OutboxOp[]).filter(
-          (op) => op.entity === 'profile' && op.entityKey === marker,
-        );
-        // The last op carries the latest local state of the profile.
-        // Ordering mirrors the push queue's byQueueOrder (sync/pushQueue.ts):
-        // queueOrder (the durable counter; unstamped ops count as 0, i.e.
-        // oldest) defines replay order and createdAt breaks ties ONLY - a
-        // backward clock jump must not let an older unstamped op win
-        // (Greptile P2 / CodeRabbit Minor, PR #63).
-        const last = ops.reduce<OutboxOp | undefined>((best, op) => {
-          if (best === undefined) {
-            return op;
-          }
-          const bestIsOlder =
-            (best.queueOrder ?? 0) - (op.queueOrder ?? 0) ||
-            best.createdAt - op.createdAt;
-          return bestIsOlder >= 0 ? best : op;
-        }, undefined);
-        if (last === undefined || last.deleted === true) {
-          return; // nothing pending, or the profile was deleted
+      // Re-read the marker's row INSIDE the transaction: only a genuinely
+      // absent row is restored; a tombstone goes to the replacement path and
+      // a live row is returned unchanged (CodeRabbit Major, PR #63).
+      const row = await tx.get<Profile>('profiles', marker);
+      if (row !== undefined) {
+        // Live row: return unchanged, never overwrite. Tombstone: the
+        // replacement path re-issues the default.
+        return row.deleted === true ? undefined : row;
+      }
+      const allOps = await tx.getAll<OutboxOp>('outbox');
+      const ops = allOps.filter(
+        (op) => op.entity === 'profile' && op.entityKey === marker,
+      );
+      // The last op carries the latest local state of the profile.
+      // Ordering mirrors the push queue's byQueueOrder (sync/pushQueue.ts):
+      // queueOrder (the durable counter; unstamped ops count as 0, i.e.
+      // oldest) defines replay order and createdAt breaks ties ONLY - a
+      // backward clock jump must not let an older unstamped op win
+      // (Greptile P2 / CodeRabbit Minor, PR #63).
+      const last = ops.reduce<OutboxOp | undefined>((best, op) => {
+        if (best === undefined) {
+          return op;
         }
-        // A live op means the profile is live: the restored row never
-        // carries the tombstone flag. The op's fields are the full local
-        // row shape.
-        const profile: Profile = {
-          ...(last.fields as unknown as Profile),
-          deleted: false,
-        };
-        tx.objectStore('profiles').put(profile);
-        restored = profile;
-        // Repair a dangling activeProfileId in the SAME transaction
-        // (CodeRabbit Minor, PR #63): an empty bootstrap clears rows but
-        // keeps device-local meta, so the active selection can point at a
-        // row that no longer exists while the restore makes this profile
-        // the only live one.
-        repairActiveProfile(tx, profile.profileId);
+        const bestIsOlder =
+          (best.queueOrder ?? 0) - (op.queueOrder ?? 0) ||
+          best.createdAt - op.createdAt;
+        return bestIsOlder >= 0 ? best : op;
+      }, undefined);
+      if (last === undefined || last.deleted === true) {
+        return undefined; // nothing pending, or the profile was deleted
+      }
+      // A live op means the profile is live: the restored row never
+      // carries the tombstone flag. The op's fields are the full local
+      // row shape.
+      const profile: Profile = {
+        ...(last.fields as unknown as Profile),
+        deleted: false,
       };
-      opsRequest.onerror = () => tx.abort();
-    };
-    rowRequest.onerror = () => tx.abort();
-  };
-  metaRequest.onerror = () => tx.abort();
-  await txDone(tx);
-  return restored;
+      await tx.put('profiles', profile);
+      // Repair a dangling activeProfileId in the SAME transaction
+      // (CodeRabbit Minor, PR #63): an empty bootstrap clears rows but
+      // keeps device-local meta, so the active selection can point at a
+      // row that no longer exists while the restore makes this profile
+      // the only live one.
+      await repairActiveProfile(tx, profile.profileId);
+      return profile;
+    },
+  );
 }
 
 /**
@@ -332,28 +308,30 @@ async function restorePendingDefaultProfile(
  * choice wins (CodeRabbit Minor, PR #63). Runs inside the restore
  * transaction.
  */
-function repairActiveProfile(tx: IDBTransaction, restoredProfileId: string): void {
-  const meta = tx.objectStore('meta');
-  const activeRequest = meta.get(ACTIVE_PROFILE_META_KEY);
-  activeRequest.onsuccess = () => {
-    const active = (activeRequest.result as
-      | { key: string; value: string }
-      | undefined)?.value;
-    if (active === undefined || active === restoredProfileId) {
-      meta.put({ key: ACTIVE_PROFILE_META_KEY, value: restoredProfileId });
-      return;
-    }
-    const activeProfileRequest = tx.objectStore('profiles').get(active);
-    activeProfileRequest.onsuccess = () => {
-      const activeProfile = activeProfileRequest.result as Profile | undefined;
-      if (activeProfile === undefined || activeProfile.deleted === true) {
-        meta.put({ key: ACTIVE_PROFILE_META_KEY, value: restoredProfileId });
-      }
-      // A live active row is preserved: the user's selection wins.
-    };
-    activeProfileRequest.onerror = () => tx.abort();
-  };
-  activeRequest.onerror = () => tx.abort();
+async function repairActiveProfile(
+  tx: StorageTransaction,
+  restoredProfileId: string,
+): Promise<void> {
+  const activeRow = await tx.get<{ key: string; value: string }>(
+    'meta',
+    ACTIVE_PROFILE_META_KEY,
+  );
+  const active = activeRow?.value;
+  if (active === undefined || active === restoredProfileId) {
+    await tx.put('meta', {
+      key: ACTIVE_PROFILE_META_KEY,
+      value: restoredProfileId,
+    });
+    return;
+  }
+  const activeProfile = await tx.get<Profile>('profiles', active);
+  if (activeProfile === undefined || activeProfile.deleted === true) {
+    await tx.put('meta', {
+      key: ACTIVE_PROFILE_META_KEY,
+      value: restoredProfileId,
+    });
+  }
+  // A live active row is preserved: the user's selection wins.
 }
 
 /** Creates a personal profile (name trimmed, 1-40 chars, unique, limit 8). */
@@ -361,22 +339,23 @@ export async function createProfile(
   store: UserDataStore,
   input: ProfileInput,
 ): Promise<Profile> {
-  return createProfileInternal(store, input.kind, input.name, {
+  const storage = storageOf(store);
+  return createProfileInternal(store, storage, input.kind, input.name, {
     setActive: false,
   });
 }
 
 async function createProfileInternal(
   store: UserDataStore,
+  storage: StorageDatabase,
   kindInput: string,
   nameInput: string,
   opts: { setActive: boolean; markDefault?: boolean },
 ): Promise<Profile> {
-  const db = store.database;
   const kind = validateKind(kindInput);
   const name = validateName(nameInput);
 
-  const existing = await listProfiles(store);
+  const existing = await listProfilesInStorage(storage);
   if (existing.length >= MAX_PERSONAL_PROFILES) {
     throw new UserDataError(
       'PROFILE_LIMIT_REACHED',
@@ -402,25 +381,28 @@ async function createProfileInternal(
   };
   const op = profileOp(profile, now, false);
 
-  const stores = ['profiles', 'outbox', 'meta'] as const;
-  const tx = db.db.transaction([...stores], 'readwrite');
-  tx.objectStore('profiles').put(profile);
-  putOpWithQueueOrder(tx, op);
-  if (opts.setActive) {
-    tx.objectStore('meta').put({
-      key: ACTIVE_PROFILE_META_KEY,
-      value: profile.profileId,
-    });
-  }
-  if (opts.markDefault === true) {
-    // Device default marker (ADR-030 D2.3): written in the creation tx so
-    // the profile, its creation op and the marker commit atomically.
-    tx.objectStore('meta').put({
-      key: DEFAULT_PROFILE_META_KEY,
-      value: profile.profileId,
-    });
-  }
-  await txDone(tx);
+  await storage.transaction(
+    ['profiles', 'outbox', 'meta'],
+    'readwrite',
+    async (tx) => {
+      await tx.put('profiles', profile);
+      await putOpWithQueueOrder(tx, op);
+      if (opts.setActive) {
+        await tx.put('meta', {
+          key: ACTIVE_PROFILE_META_KEY,
+          value: profile.profileId,
+        });
+      }
+      if (opts.markDefault === true) {
+        // Device default marker (ADR-030 D2.3): written in the creation tx so
+        // the profile, its creation op and the marker commit atomically.
+        await tx.put('meta', {
+          key: DEFAULT_PROFILE_META_KEY,
+          value: profile.profileId,
+        });
+      }
+    },
+  );
   return profile;
 }
 
@@ -431,11 +413,11 @@ export async function renameProfile(
   name: string,
 ): Promise<Profile> {
   assertNotFamily(profileId);
-  const db = store.database;
-  const profile = await requireProfile(db, profileId);
+  const storage = storageOf(store);
+  const profile = await requireProfile(storage, profileId);
   const trimmed = validateName(name);
 
-  const existing = await listProfiles(store);
+  const existing = await listProfilesInStorage(storage);
   const normalized = trimmed.toLowerCase();
   if (
     existing.some(
@@ -451,10 +433,14 @@ export async function renameProfile(
   const now = Date.now();
   const updated: Profile = { ...profile, name: trimmed, updatedAt: now };
   const op = profileOp(updated, now, false);
-  const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
-  tx.objectStore('profiles').put(updated);
-  putOpWithQueueOrder(tx, op);
-  await txDone(tx);
+  await storage.transaction(
+    ['profiles', 'outbox', 'meta'],
+    'readwrite',
+    async (tx) => {
+      await tx.put('profiles', updated);
+      await putOpWithQueueOrder(tx, op);
+    },
+  );
   return updated;
 }
 
@@ -469,8 +455,8 @@ export async function deleteProfile(
   profileId: string,
 ): Promise<void> {
   assertNotFamily(profileId);
-  const db = store.database;
-  const profile = await requireProfile(db, profileId);
+  const storage = storageOf(store);
+  const profile = await requireProfile(storage, profileId);
 
   // Read-then-write: lists are needed first because listItems reference them
   // by listId (listItems rows carry no profileId).
@@ -478,7 +464,7 @@ export async function deleteProfile(
     PROFILE_SCOPED_STORES.map(async (name) => ({
       name,
       rows: await getAll<Record<string, unknown> & { profileId?: string }>(
-        db,
+        storage,
         name,
       ),
     })),
@@ -486,20 +472,23 @@ export async function deleteProfile(
   const lists = await getAll<Record<string, unknown> & {
     listId: string;
     profileId?: string;
-  }>(db, 'lists');
+  }>(storage, 'lists');
   const listIds = new Set(
     lists.filter((l) => l.profileId === profileId).map((l) => l.listId),
   );
   const listItems =
     listIds.size > 0
-      ? await getAll<Record<string, unknown> & { listId: string }>(db, 'listItems')
+      ? await getAll<Record<string, unknown> & { listId: string }>(
+          storage,
+          'listItems',
+        )
       : [];
 
   const now = Date.now();
   const tombstoned: Profile = { ...profile, deleted: true, updatedAt: now };
   const op = profileOp(tombstoned, now, true);
 
-  const tx = db.db.transaction(
+  await storage.transaction(
     [
       'profiles',
       'outbox',
@@ -509,30 +498,28 @@ export async function deleteProfile(
       'listItems',
     ],
     'readwrite',
-  );
-  tx.objectStore('profiles').put(tombstoned);
-  putOpWithQueueOrder(tx, op);
-  for (const { name, rows } of scoped) {
-    const os = tx.objectStore(name);
-    for (const row of rows) {
-      if (row['profileId'] === profileId) {
-        os.put({ ...row, deleted: true });
+    async (tx) => {
+      await tx.put('profiles', tombstoned);
+      await putOpWithQueueOrder(tx, op);
+      for (const { name, rows } of scoped) {
+        for (const row of rows) {
+          if (row['profileId'] === profileId) {
+            await tx.put(name, { ...row, deleted: true });
+          }
+        }
       }
-    }
-  }
-  const listsOs = tx.objectStore('lists');
-  for (const row of lists) {
-    if (row.profileId === profileId) {
-      listsOs.put({ ...row, deleted: true });
-    }
-  }
-  const itemsOs = tx.objectStore('listItems');
-  for (const row of listItems) {
-    if (listIds.has(row.listId)) {
-      itemsOs.put({ ...row, deleted: true });
-    }
-  }
-  await txDone(tx);
+      for (const row of lists) {
+        if (row.profileId === profileId) {
+          await tx.put('lists', { ...row, deleted: true });
+        }
+      }
+      for (const row of listItems) {
+        if (listIds.has(row.listId)) {
+          await tx.put('listItems', { ...row, deleted: true });
+        }
+      }
+    },
+  );
 }
 
 /** Toggles family-screen visibility for a personal profile (synced). */
@@ -545,8 +532,8 @@ export async function setFamilyVisible(
   if (typeof visible !== 'boolean') {
     throw new UserDataError('INVALID_INPUT', 'familyVisible must be a boolean');
   }
-  const db = store.database;
-  const profile = await requireProfile(db, profileId);
+  const storage = storageOf(store);
+  const profile = await requireProfile(storage, profileId);
   const now = Date.now();
   const updated: Profile = {
     ...profile,
@@ -554,10 +541,14 @@ export async function setFamilyVisible(
     updatedAt: now,
   };
   const op = profileOp(updated, now, false);
-  const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
-  tx.objectStore('profiles').put(updated);
-  putOpWithQueueOrder(tx, op);
-  await txDone(tx);
+  await storage.transaction(
+    ['profiles', 'outbox', 'meta'],
+    'readwrite',
+    async (tx) => {
+      await tx.put('profiles', updated);
+      await putOpWithQueueOrder(tx, op);
+    },
+  );
   return updated;
 }
 
@@ -570,14 +561,14 @@ export async function setActiveProfile(
   profileId: string,
 ): Promise<void> {
   assertNotFamily(profileId);
-  const db = store.database;
-  await requireProfile(db, profileId);
-  const tx = db.db.transaction('meta', 'readwrite');
-  tx.objectStore('meta').put({
-    key: ACTIVE_PROFILE_META_KEY,
-    value: profileId,
-  });
-  await txDone(tx);
+  const storage = storageOf(store);
+  await requireProfile(storage, profileId);
+  await storage.transaction('meta', 'readwrite', (tx) =>
+    tx.put('meta', {
+      key: ACTIVE_PROFILE_META_KEY,
+      value: profileId,
+    }),
+  );
 }
 
 /**

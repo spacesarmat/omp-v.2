@@ -31,9 +31,14 @@
  *   the cursor.
  */
 
-import type { UserDataDatabase } from '../database.js';
 import { compareDecimalStrings } from '../decimal.js';
 import { UserDataError } from '../errors.js';
+import { storageOf } from '../storage/context.js';
+import type {
+  StorageDatabase,
+  StorageKey,
+  StorageTransaction,
+} from '../storage/types.js';
 import {
   markProfilesRecoveryObservedInTx,
   mergePendingTombstoneCleanupInTx,
@@ -142,14 +147,6 @@ function isPullChangeValid(change: PullChange): boolean {
   return true;
 }
 
-function done(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('transaction error'));
-  });
-}
-
 /** The profileId of a profile change (fields first, entityKey as fallback). */
 function profileIdOf(change: PullChange): string | undefined {
   const fromFields = change.fields['profileId'];
@@ -193,8 +190,8 @@ function collectProfileWipes(valid: readonly PullChange[]): Set<string> {
 }
 
 interface WipeTargets {
-  progressKeys: IDBValidKey[];
-  historyKeys: IDBValidKey[];
+  progressKeys: StorageKey[];
+  historyKeys: StorageKey[];
   activeProfileId: string | undefined;
 }
 
@@ -245,32 +242,28 @@ function isStaleRowEpoch(rowEpoch: unknown, wipeEpoch: string): boolean {
 
 /**
  * Collects the primary keys of the profile's STALE rows (epoch < wipe epoch)
- * with ONE cursor over the `byProfile` index, inside the caller's transaction;
- * `onDone` fires from the cursor's terminal request so the transaction stays
- * alive (chain further requests from there; an errored request aborts loudly).
+ * with ONE cursor over the `byProfile` index, inside the caller's transaction.
  */
-function collectStaleActivityKeys(
-  tx: IDBTransaction,
+async function collectStaleActivityKeys(
+  tx: StorageTransaction,
   storeName: 'progress' | 'history',
   profileId: string,
   wipeEpoch: string,
-  keys: IDBValidKey[],
-  onDone: () => void,
-): void {
-  const request = tx.objectStore(storeName).index('byProfile').openCursor(profileId);
-  request.onsuccess = () => {
-    const cursor = request.result;
-    if (cursor === null) {
-      onDone();
-      return;
-    }
-    if (isStaleRowEpoch((cursor.value as { dataEpoch?: unknown }).dataEpoch, wipeEpoch)) {
+  keys: StorageKey[],
+): Promise<void> {
+  let cursor = await tx.openCursorByIndex<{ dataEpoch?: unknown }>(
+    storeName,
+    'byProfile',
+    profileId,
+  );
+  while (cursor !== null) {
+    if (isStaleRowEpoch(cursor.value.dataEpoch, wipeEpoch)) {
       // Index cursors expose the RECORD key via primaryKey (cursor.key is the
       // index key value - profileId - and is NOT a valid delete key).
       keys.push(cursor.primaryKey);
     }
-    cursor.continue();
-  };
+    cursor = await cursor.continue();
+  }
 }
 
 /**
@@ -282,14 +275,14 @@ function collectStaleActivityKeys(
  * (readCursorInTx inside the page transaction) still handles concurrent work
  * on one account.
  */
-function assertRunBound(store: UserDataStore, boundDatabase: UserDataDatabase): void {
-  let current: UserDataDatabase | undefined;
+function assertRunBound(store: UserDataStore, boundStorage: StorageDatabase): void {
+  let current: StorageDatabase | undefined;
   try {
-    current = store.database;
+    current = storageOf(store);
   } catch {
     current = undefined; // store closed/uninitialized: the run is stale
   }
-  if (current !== boundDatabase) {
+  if (current !== boundStorage) {
     throw new UserDataError(
       'ACCOUNT_REBOUND',
       'the account database was re-bound while the pull run was in flight; the stale run is rejected before it writes',
@@ -346,23 +339,18 @@ function preservedTorrentRow(
  * Puts a server torrent revision while PRESERVING a locally pending
  * conflict state (CodeRabbit Minor, PR #41; ADR-019 amendment - see
  * preservedTorrentRow). The get->put runs in the SAME transaction as the
- * rest of the page apply, so the merge is atomic with the cursor update. An
- * errored get aborts the transaction loudly (the unhandled request error
- * propagates to the transaction).
+ * rest of the page apply, so the merge is atomic with the cursor update.
  */
-function putTorrentRevision(tx: IDBTransaction, row: Record<string, unknown>): void {
-  const os = tx.objectStore('torrents');
-  const request = os.get(row['infohash'] as IDBValidKey);
-  request.onsuccess = () => {
-    const existing = request.result as
-      | {
-          metadataConflict?: unknown;
-          conflictingMetadata?: unknown;
-          conflictOrigin?: unknown;
-        }
-      | undefined;
-    os.put(preservedTorrentRow(row, existing));
-  };
+async function putTorrentRevision(
+  tx: StorageTransaction,
+  row: Record<string, unknown>,
+): Promise<void> {
+  const existing = await tx.get<{
+    metadataConflict?: unknown;
+    conflictingMetadata?: unknown;
+    conflictOrigin?: unknown;
+  }>('torrents', row['infohash'] as StorageKey);
+  await tx.put('torrents', preservedTorrentRow(row, existing));
 }
 
 /** Options for one page apply (rule-16 pending cleanup candidate). */
@@ -397,8 +385,8 @@ export interface ApplyPullPageOptions {
 interface MarkerWipe {
   profileId: string;
   epoch: string;
-  progressKeys: IDBValidKey[];
-  historyKeys: IDBValidKey[];
+  progressKeys: StorageKey[];
+  historyKeys: StorageKey[];
 }
 
 /**
@@ -476,21 +464,34 @@ async function applyPullPage(
       storeNames.add('history');
     }
   }
-  const tx = store.database.db.transaction([...storeNames], 'readwrite');
+  return storageOf(store).transaction([...storeNames], 'readwrite', async (tx) => {
+    // Generation binding (Greptile P1 + CodeRabbit Major, PR #48): the stored
+    // generation is re-read INSIDE the write transaction first - the page is
+    // only valid for the generation the run sent. A wipe committed by another
+    // sync consumer while the pull was in flight supersedes the page: it is
+    // rejected untouched (the transaction commits with reads only - no rows,
+    // no cursor/generation writes); the transaction's (cursor, generation) pair
+    // is returned so the caller restarts under ONE snapshot. Ordinary
+    // same-generation pages apply exactly as before.
+    const observedGeneration = await readGenerationInTx(tx);
+    if (observedGeneration !== options.requestGeneration) {
+      const currentCursor = await readCursorInTx(tx);
+      return {
+        applied: 0,
+        skipped: 0,
+        invalidDropped: 0,
+        cursor: currentCursor,
+        deletedProfiles: [],
+        revivedProfiles: [],
+        superseded: true,
+        storedGeneration: observedGeneration,
+      };
+    }
 
-  let applied = 0;
-  let skipped = 0;
-  let invalidDropped = 0;
-  let cursor = 0;
-  let superseded = false;
-  let observedGeneration = 0;
-  const deletedProfiles: Array<{ profileId: string; tombstoneSeq: number }> = [];
-  const revivedProfiles: string[] = [];
-
-  const pageFrom = (cursorBefore: number): void => {
+    const cursorBefore = await readCursorInTx(tx);
     const fresh = changes.filter((change) => change.seq > cursorBefore);
-    skipped = changes.length - fresh.length;
-
+    const skipped = changes.length - fresh.length;
+    let invalidDropped = 0;
     const valid: PullChange[] = [];
     for (const change of fresh) {
       if (isPullChangeValid(change)) {
@@ -547,6 +548,8 @@ async function applyPullPage(
         markerWipes.set(profileId, epoch);
       }
     }
+    const deletedProfiles: Array<{ profileId: string; tombstoneSeq: number }> = [];
+    const revivedProfiles: string[] = [];
     for (const [profileId, state] of finalStates) {
       if (state.deleted) {
         deletedProfiles.push({ profileId, tombstoneSeq: state.seq });
@@ -555,207 +558,142 @@ async function applyPullPage(
       }
     }
 
-    /** Writes every valid row, the wipe cascade, the marker wipes, the
-     * observation markers, the pending cleanup candidate and the cursor - all
-     * in this transaction. */
-    const applyAll = (
-      tombstone: WipeTargets | undefined,
-      markers: readonly MarkerWipe[],
-    ): void => {
-      let maxSeq = cursorBefore;
-      for (const change of valid) {
-        const storeName = ENTITY_STORES[change.entity]!;
-        // No explicit key: the store derives it from the row's keyPath (IDB
-        // forbids explicit keys on keyPath stores). change.fields is the full
-        // server revision, so the keyPath components are present; a malformed
-        // row aborts the whole transaction loudly (atomic apply). Torrent,
-        // torrentMediaLinks and watchlist rows additionally carry the server
-        // seq (revival binding, rule 11).
-        const fields =
-          change.entity === 'torrent' ||
-          change.entity === 'torrentMediaLinks' ||
-          change.entity === 'watchlist'
-            ? { ...change.fields, seq: change.seq }
-            : change.fields;
-        if (change.entity === 'torrent') {
-          putTorrentRevision(tx, fields);
-        } else {
-          tx.objectStore(storeName).put(fields);
-        }
-        if (change.seq > maxSeq) {
-          maxSeq = change.seq;
-        }
-      }
-      // Rule-16 local cascade: delete the collected progress/history rows and
-      // clear activeProfileId when it points at a deleted profile.
-      if (tombstone !== undefined) {
-        const progressOs = tx.objectStore('progress');
-        for (const key of tombstone.progressKeys) {
-          progressOs.delete(key);
-        }
-        const historyOs = tx.objectStore('history');
-        for (const key of tombstone.historyKeys) {
-          historyOs.delete(key);
-        }
-        if (tombstone.activeProfileId !== undefined && profileWipe.has(tombstone.activeProfileId)) {
-          tx.objectStore('meta').delete(ACTIVE_PROFILE_META_KEY);
-        }
-      }
-      // Wipe-marker flow (CodeRabbit Major, PR #41 round 8): remove the stale
-      // pre-deletion rows and record the applied epochs so each wipe epoch
-      // applies exactly once. Unresolved outbox ops are NOT touched - they go
-      // through the explicit keep/discard flow (spec rule 16). ALL epochs are
-      // recorded in ONE read-modify-write (CodeRabbit Minor, PR #41 round 9):
-      // per-profile calls would race and the last put would drop the earlier
-      // profiles' epochs.
-      const wipeEpochEntries: Array<{ profileId: string; epoch: string }> = [];
-      for (const marker of markers) {
-        for (const key of marker.progressKeys) {
-          tx.objectStore('progress').delete(key);
-        }
-        for (const key of marker.historyKeys) {
-          tx.objectStore('history').delete(key);
-        }
-        wipeEpochEntries.push({ profileId: marker.profileId, epoch: marker.epoch });
-      }
-      recordAppliedWipeEpochsInTx(tx, wipeEpochEntries);
-      if (recoveryObserved.size > 0) {
-        markProfilesRecoveryObservedInTx(tx, [...recoveryObserved]);
-      }
-      // Persist the rule-16 pending cleanup candidates atomically with the
-      // page cursor (CodeRabbit Minor, PR #41): the same tombstone seq keeps
-      // its stored boundary (round 8 Major - an overlapping run must not
-      // widen it); a NEW seq is a new tombstone and replaces the identity
-      // (round 9 follow-up - boundary alone is not unique).
-      mergePendingTombstoneCleanupInTx(
-        tx,
-        deletedProfiles,
-        revivedProfiles,
-        options.boundaryCounter,
-      );
-      cursor = Math.max(cursorBefore, nextCursor, maxSeq);
-      setCursorInTx(tx, cursor);
-      // Wipe generation (ADR-029) commits in the SAME transaction as the
-      // cursor: an interrupted apply can never pair the new generation with
-      // the old rows. Tolerant read: a response without generation (pre-
-      // generation backend) normalizes to 0.
-      setGenerationInTx(tx, options.generation ?? 0);
-      applied = valid.length;
-    };
-
-    // Read tasks chained INSIDE the transaction (CodeRabbit Major, PR #41):
-    // tombstone cascade targets, then the wipe-marker stale rows (epoch gate
-    // first). Every request is issued synchronously from the previous
-    // callback; an errored request aborts the transaction loudly.
-    const markers: MarkerWipe[] = [];
+    // Rule-16 local cascade targets (same transaction): both progress and
+    // history index profileId (`byProfile`), so getAllKeysByIndex yields
+    // exactly the keys to delete; activeProfileId is cleared when it points
+    // at a deleted profile.
     let tombstoneTargets: WipeTargets | undefined;
-
-    const runMarkerReads = (): void => {
-      if (markerWipes.size === 0) {
-        applyAll(tombstoneTargets, markers);
-        return;
+    if (profileWipe.size > 0) {
+      const progressKeys: StorageKey[] = [];
+      const historyKeys: StorageKey[] = [];
+      for (const profileId of profileWipe) {
+        progressKeys.push(
+          ...(await tx.getAllKeysByIndex('progress', 'byProfile', profileId)),
+        );
+        historyKeys.push(
+          ...(await tx.getAllKeysByIndex('history', 'byProfile', profileId)),
+        );
       }
-      readSyncStateInTx(tx, (state) => {
-        const gated: Array<{ profileId: string; epoch: string }> = [];
-        for (const [profileId, epoch] of markerWipes) {
-          if (isNewerWipeEpoch(epoch, state.appliedWipeEpochs[profileId])) {
-            gated.push({ profileId, epoch });
-          }
-        }
-        if (gated.length === 0) {
-          applyAll(tombstoneTargets, markers); // every epoch already applied
-          return;
-        }
-        let remaining = gated.length;
-        const onProfileDone = (): void => {
-          remaining -= 1;
-          if (remaining === 0) {
-            applyAll(tombstoneTargets, markers);
-          }
-        };
-        for (const { profileId, epoch } of gated) {
-          const progressKeys: IDBValidKey[] = [];
-          const historyKeys: IDBValidKey[] = [];
-          markers.push({ profileId, epoch, progressKeys, historyKeys });
-          collectStaleActivityKeys(tx, 'progress', profileId, epoch, progressKeys, () => {
-            collectStaleActivityKeys(tx, 'history', profileId, epoch, historyKeys, onProfileDone);
-          });
-        }
-      });
-    };
-
-    if (profileWipe.size === 0) {
-      runMarkerReads();
-      return;
+      const activeRow = await tx.get<{ key: string; value?: unknown }>(
+        'meta',
+        ACTIVE_PROFILE_META_KEY,
+      );
+      const activeProfileId =
+        typeof activeRow?.value === 'string' ? activeRow.value : undefined;
+      tombstoneTargets = { progressKeys, historyKeys, activeProfileId };
     }
 
-    // Wipe-target reads INSIDE the same transaction (CodeRabbit Major, PR #41):
-    // both progress and history index profileId (`byProfile`), so
-    // getAllKeys(profileId) yields exactly the keys to delete. All requests are
-    // issued synchronously from the cursor-read callback; an errored request
-    // aborts the transaction loudly.
-    const progressKeys: IDBValidKey[] = [];
-    const historyKeys: IDBValidKey[] = [];
-    let activeProfileId: string | undefined;
-    let remaining = profileWipe.size * 2 + 1;
-    const doneOne = (): void => {
-      remaining -= 1;
-      if (remaining === 0) {
-        tombstoneTargets = { progressKeys, historyKeys, activeProfileId };
-        runMarkerReads();
+    // Wipe-marker flow (CodeRabbit Major, PR #41 round 8): a new epoch's
+    // stale pre-deletion rows (epoch < wipe epoch) are collected and removed;
+    // already applied epochs are skipped.
+    const markers: MarkerWipe[] = [];
+    if (markerWipes.size > 0) {
+      const state = await readSyncStateInTx(tx);
+      const gated: Array<{ profileId: string; epoch: string }> = [];
+      for (const [profileId, epoch] of markerWipes) {
+        if (isNewerWipeEpoch(epoch, state.appliedWipeEpochs[profileId])) {
+          gated.push({ profileId, epoch });
+        }
       }
-    };
-    for (const profileId of profileWipe) {
-      const pReq = tx.objectStore('progress').index('byProfile').getAllKeys(profileId);
-      pReq.onsuccess = () => {
-        progressKeys.push(...(pReq.result as IDBValidKey[]));
-        doneOne();
-      };
-      const hReq = tx.objectStore('history').index('byProfile').getAllKeys(profileId);
-      hReq.onsuccess = () => {
-        historyKeys.push(...(hReq.result as IDBValidKey[]));
-        doneOne();
-      };
+      for (const { profileId, epoch } of gated) {
+        const progressKeys: StorageKey[] = [];
+        const historyKeys: StorageKey[] = [];
+        await collectStaleActivityKeys(tx, 'progress', profileId, epoch, progressKeys);
+        await collectStaleActivityKeys(tx, 'history', profileId, epoch, historyKeys);
+        markers.push({ profileId, epoch, progressKeys, historyKeys });
+      }
     }
-    const mReq = tx.objectStore('meta').get(ACTIVE_PROFILE_META_KEY);
-    mReq.onsuccess = () => {
-      const row = mReq.result as { key: string; value?: unknown } | undefined;
-      activeProfileId = typeof row?.value === 'string' ? row.value : undefined;
-      doneOne();
-    };
-  };
 
-  // Generation binding (Greptile P1 + CodeRabbit Major, PR #48): the stored
-  // generation is re-read INSIDE the write transaction first - the page is
-  // only valid for the generation the run sent. A wipe committed by another
-  // sync consumer while the pull was in flight supersedes the page: it is
-  // rejected untouched (the transaction commits with reads only - no rows,
-  // no cursor/generation writes); the transaction's (cursor, generation) pair
-  // is returned so the caller restarts under ONE snapshot (Greptile P1 round
-  // 2). Ordinary same-generation pages apply exactly as before.
-  readGenerationInTx(tx, (storedGeneration) => {
-    observedGeneration = storedGeneration;
-    if (storedGeneration !== options.requestGeneration) {
-      superseded = true;
-      readCursorInTx(tx, (currentCursor) => {
-        cursor = currentCursor; // unchanged: report the stored cursor
-      });
-      return;
+    // ---- write phase (still inside the same transaction) ----
+    let maxSeq = cursorBefore;
+    for (const change of valid) {
+      const storeName = ENTITY_STORES[change.entity]!;
+      // No explicit key: the store derives it from the row's keyPath (IDB
+      // forbids explicit keys on keyPath stores). change.fields is the full
+      // server revision, so the keyPath components are present; a malformed
+      // row aborts the whole transaction loudly (atomic apply). Torrent,
+      // torrentMediaLinks and watchlist rows additionally carry the server
+      // seq (revival binding, rule 11).
+      const fields =
+        change.entity === 'torrent' ||
+        change.entity === 'torrentMediaLinks' ||
+        change.entity === 'watchlist'
+          ? { ...change.fields, seq: change.seq }
+          : change.fields;
+      if (change.entity === 'torrent') {
+        await putTorrentRevision(tx, fields);
+      } else {
+        await tx.put(storeName, fields);
+      }
+      if (change.seq > maxSeq) {
+        maxSeq = change.seq;
+      }
     }
-    readCursorInTx(tx, pageFrom);
+    // Rule-16 local cascade: delete the collected progress/history rows and
+    // clear activeProfileId when it points at a deleted profile.
+    if (tombstoneTargets !== undefined) {
+      for (const key of tombstoneTargets.progressKeys) {
+        await tx.delete('progress', key);
+      }
+      for (const key of tombstoneTargets.historyKeys) {
+        await tx.delete('history', key);
+      }
+      if (
+        tombstoneTargets.activeProfileId !== undefined &&
+        profileWipe.has(tombstoneTargets.activeProfileId)
+      ) {
+        await tx.delete('meta', ACTIVE_PROFILE_META_KEY);
+      }
+    }
+    // Wipe-marker flow: remove the stale pre-deletion rows and record the
+    // applied epochs so each wipe epoch applies exactly once. Unresolved
+    // outbox ops are NOT touched - they go through the explicit keep/discard
+    // flow (spec rule 16). ALL epochs are recorded in ONE read-modify-write
+    // (CodeRabbit Minor, PR #41 round 9).
+    const wipeEpochEntries: Array<{ profileId: string; epoch: string }> = [];
+    for (const marker of markers) {
+      for (const key of marker.progressKeys) {
+        await tx.delete('progress', key);
+      }
+      for (const key of marker.historyKeys) {
+        await tx.delete('history', key);
+      }
+      wipeEpochEntries.push({ profileId: marker.profileId, epoch: marker.epoch });
+    }
+    await recordAppliedWipeEpochsInTx(tx, wipeEpochEntries);
+    if (recoveryObserved.size > 0) {
+      await markProfilesRecoveryObservedInTx(tx, [...recoveryObserved]);
+    }
+    // Persist the rule-16 pending cleanup candidates atomically with the
+    // page cursor (CodeRabbit Minor, PR #41): the same tombstone seq keeps
+    // its stored boundary (round 8 Major - an overlapping run must not
+    // widen it); a NEW seq is a new tombstone and replaces the identity
+    // (round 9 follow-up - boundary alone is not unique).
+    await mergePendingTombstoneCleanupInTx(
+      tx,
+      deletedProfiles,
+      revivedProfiles,
+      options.boundaryCounter,
+    );
+    const cursor = Math.max(cursorBefore, nextCursor, maxSeq);
+    await setCursorInTx(tx, cursor);
+    // Wipe generation (ADR-029) commits in the SAME transaction as the
+    // cursor: an interrupted apply can never pair the new generation with
+    // the old rows. Tolerant read: a response without generation (pre-
+    // generation backend) normalizes to 0.
+    await setGenerationInTx(tx, options.generation ?? 0);
+
+    return {
+      applied: valid.length,
+      skipped,
+      invalidDropped,
+      cursor,
+      deletedProfiles,
+      revivedProfiles,
+      superseded: false,
+      storedGeneration: observedGeneration,
+    };
   });
-  await done(tx);
-
-  return {
-    applied,
-    skipped,
-    invalidDropped,
-    cursor,
-    deletedProfiles,
-    revivedProfiles,
-    superseded,
-    storedGeneration: observedGeneration,
-  };
 }
 
 /**
@@ -816,119 +754,100 @@ async function applyBootstrap(
   // 'outbox' is in the scope so the wipe branch can clear it in THIS
   // transaction (a concurrent enqueue serializes on the shared stores).
   const stores = [...EXPORT_STORES, 'meta', 'outbox'];
-  const tx = store.database.db.transaction(stores, 'readwrite');
-  let applied = false;
-  let appliedCursor = 0;
-  let superseded = false;
-
-  // The cursor and generation reads run first, inside the transaction; every
-  // later request is issued from the previous success callback, so the
-  // transaction stays alive until done(tx) resolves; an errored read aborts
-  // the transaction loudly (nothing is replaced).
-  readCursorInTx(tx, (cursorBefore) => {
-    readGenerationInTx(tx, (generationBefore) => {
-      // Generation binding (Greptile P1 + CodeRabbit Major, PR #48): this
-      // recovery run started under `requestGeneration`. If the STORED
-      // generation changed in the meantime, another consumer already moved
-      // the account on (a newer wipe or a restore) and THIS response is
-      // superseded: reject it untouched (the transaction commits with reads
-      // only - no replacement, no outbox clear) and let the caller retry
-      // under the fresh generation. Without the binding, a delayed PRE-wipe
-      // snapshot takes the wipe branch (the stored generation differs),
-      // bypasses the stale-cursor guard, replaces the recovered rows and
-      // CLEARS the post-wipe outbox. Genuine generation changes within one
-      // uncontended run - wipe AND server-backup restore - still apply:
-      // stored === requestGeneration and the wipe branch below accepts ANY
-      // response generation.
-      if (generationBefore !== requestGeneration) {
-        superseded = true;
-        appliedCursor = cursorBefore;
-        return;
+  return storageOf(store).transaction(stores, 'readwrite', async (tx) => {
+    // Generation binding (Greptile P1 + CodeRabbit Major, PR #48): this
+    // recovery run started under `requestGeneration`. If the STORED
+    // generation changed in the meantime, another consumer already moved
+    // the account on (a newer wipe or a restore) and THIS response is
+    // superseded: reject it untouched (no replacement, no outbox clear) and
+    // let the caller retry under the fresh generation. Without the binding,
+    // a delayed PRE-wipe snapshot takes the wipe branch (the stored
+    // generation differs), bypasses the stale-cursor guard, replaces the
+    // recovered rows and CLEARS the post-wipe outbox. Genuine generation
+    // changes within one uncontended run - wipe AND server-backup restore -
+    // still apply: stored === requestGeneration and the wipe branch below
+    // accepts ANY response generation.
+    const cursorBefore = await readCursorInTx(tx);
+    const generationBefore = await readGenerationInTx(tx);
+    if (generationBefore !== requestGeneration) {
+      return { applied: false, cursor: cursorBefore, superseded: true };
+    }
+    const responseGeneration = response.generation ?? 0;
+    // A DIFFERENT generation is a wipe (ADR-029): the stale-snapshot guard
+    // does not apply - the post-wipe snapshot legitimately carries a lower
+    // cursor. An EQUAL generation keeps the guard and the max() cursor.
+    const wipe = responseGeneration !== generationBefore;
+    if (!wipe && response.cursor < cursorBefore) {
+      // stale snapshot: no further requests -> tx commits empty
+      return { applied: false, cursor: cursorBefore, superseded: false };
+    }
+    // Pending conflict state to preserve across the replacement
+    // (preservedTorrentRow; ADR-019 amendment): rows carrying the marker
+    // and/or the client-only conflictingMetadata snapshot.
+    const existingRows = await tx.getAll<Record<string, unknown>>('torrents');
+    const pending = new Map<string, Record<string, unknown>>();
+    for (const row of existingRows) {
+      if (
+        typeof row['infohash'] === 'string' &&
+        (row['metadataConflict'] === true || row['conflictingMetadata'] !== undefined)
+      ) {
+        pending.set(row['infohash'], row);
       }
-      const responseGeneration = response.generation ?? 0;
-      // A DIFFERENT generation is a wipe (ADR-029): the stale-snapshot guard
-      // does not apply - the post-wipe snapshot legitimately carries a lower
-      // cursor. An EQUAL generation keeps the guard and the max() cursor.
-      const wipe = responseGeneration !== generationBefore;
-      if (!wipe && response.cursor < cursorBefore) {
-        appliedCursor = cursorBefore; // stale: the cursor is unchanged
-        return; // stale snapshot: no further requests -> tx commits empty
+    }
+    // Replacement: clear every syncable store, then write the snapshot.
+    for (const name of EXPORT_STORES) {
+      await tx.clear(name);
+    }
+    for (const [name, rows] of Object.entries(response.snapshot)) {
+      if (!EXPORT_STORES.includes(name)) {
+        continue; // unknown store: schema drift, skip (never fail sync over it)
       }
-      // Read the current torrents FIRST (same transaction), then clear + write
-      // the snapshot + cursor in the request's onsuccess.
-      const existingRequest = tx.objectStore('torrents').getAll();
-      existingRequest.onsuccess = () => {
-        // Pending conflict state to preserve across the replacement
-        // (preservedTorrentRow; ADR-019 amendment): rows carrying the
-        // marker and/or the client-only conflictingMetadata snapshot.
-        const pending = new Map<string, Record<string, unknown>>();
-        for (const row of existingRequest.result as Array<Record<string, unknown>>) {
-          if (
-            typeof row['infohash'] === 'string' &&
-            (row['metadataConflict'] === true || row['conflictingMetadata'] !== undefined)
-          ) {
-            pending.set(row['infohash'], row);
-          }
+      for (const row of rows) {
+        await tx.put(
+          name,
+          name === 'torrents' && typeof row['infohash'] === 'string'
+            ? preservedTorrentRow(row, pending.get(row['infohash']))
+            : row,
+        );
+      }
+    }
+    if (wipe) {
+      // Owner decision 2026-12-16 (ADR-029): a wipe bootstrap CLEARS the
+      // pending outbox - stale offline edits written before the wipe must
+      // not resurrect data the user deleted (rule-12 exception, this
+      // branch only). Ops enqueued AFTER this commit survive (the clear
+      // is deterministic for everything in the outbox at tx start).
+      await tx.clear('outbox');
+    }
+    // Wipe branch: the cursor RESETS to response.cursor (the post-wipe
+    // last_seq is the only truth after a wipe). Equal generation: the
+    // existing max() semantics keep the newer local cursor.
+    const cursor = wipe ? response.cursor : Math.max(cursorBefore, response.cursor);
+    // Rule-16 observation: tombstone / wipe-marker rows inside the snapshot
+    // mark the profile recovery-observed (the deletion was observed by this
+    // device): pre-deletion epoch-less ops stay held for explicit resolution.
+    const observed = new Set<string>();
+    const snapshotProfiles = response.snapshot['profiles'];
+    if (Array.isArray(snapshotProfiles)) {
+      for (const row of snapshotProfiles) {
+        const profileId = row['profileId'];
+        if (typeof profileId !== 'string' || profileId === '' || profileId === FAMILY_PROFILE_ID) {
+          continue;
         }
-        // Replacement: clear every syncable store, then write the snapshot.
-        for (const name of EXPORT_STORES) {
-          tx.objectStore(name).clear();
+        if (row['deleted'] === true || row['progressHistoryWiped'] === true) {
+          observed.add(profileId);
         }
-        for (const [name, rows] of Object.entries(response.snapshot)) {
-          if (!EXPORT_STORES.includes(name)) {
-            continue; // unknown store: schema drift, skip (never fail sync over it)
-          }
-          const os = tx.objectStore(name);
-          for (const row of rows) {
-            os.put(
-              name === 'torrents' && typeof row['infohash'] === 'string'
-                ? preservedTorrentRow(row, pending.get(row['infohash']))
-                : row,
-            );
-          }
-        }
-        if (wipe) {
-          // Owner decision 2026-12-16 (ADR-029): a wipe bootstrap CLEARS the
-          // pending outbox - stale offline edits written before the wipe must
-          // not resurrect data the user deleted (rule-12 exception, this
-          // branch only). Ops enqueued AFTER this commit survive (the clear
-          // is deterministic for everything in the outbox at tx start).
-          tx.objectStore('outbox').clear();
-        }
-        // Wipe branch: the cursor RESETS to response.cursor (the post-wipe
-        // last_seq is the only truth after a wipe). Equal generation: the
-        // existing max() semantics keep the newer local cursor.
-        const cursor = wipe ? response.cursor : Math.max(cursorBefore, response.cursor);
-        // Rule-16 observation: tombstone / wipe-marker rows inside the snapshot
-        // mark the profile recovery-observed (the deletion was observed by this
-        // device): pre-deletion epoch-less ops stay held for explicit resolution.
-        const observed = new Set<string>();
-        const snapshotProfiles = response.snapshot['profiles'];
-        if (Array.isArray(snapshotProfiles)) {
-          for (const row of snapshotProfiles) {
-            const profileId = row['profileId'];
-            if (typeof profileId !== 'string' || profileId === '' || profileId === FAMILY_PROFILE_ID) {
-              continue;
-            }
-            if (row['deleted'] === true || row['progressHistoryWiped'] === true) {
-              observed.add(profileId);
-            }
-          }
-        }
-        markProfilesRecoveryObservedInTx(tx, [...observed]);
-        setCursorInTx(tx, cursor);
-        // The generation commits atomically with the rows/cursor it belongs
-        // to (ADR-029): an interrupted apply can never leave the generation
-        // of an unapplied snapshot behind.
-        setGenerationInTx(tx, responseGeneration);
-        recordRecoveryBoundaryInTx(tx);
-        applied = true;
-        appliedCursor = cursor;
-      };
-    });
+      }
+    }
+    await markProfilesRecoveryObservedInTx(tx, [...observed]);
+    await setCursorInTx(tx, cursor);
+    // The generation commits atomically with the rows/cursor it belongs
+    // to (ADR-029): an interrupted apply can never leave the generation
+    // of an unapplied snapshot behind.
+    await setGenerationInTx(tx, responseGeneration);
+    await recordRecoveryBoundaryInTx(tx);
+    return { applied: true, cursor, superseded: false };
   });
-  await done(tx);
-  return { applied, cursor: appliedCursor, superseded };
 }
 
 /**
@@ -977,7 +896,15 @@ export async function pullPending(
   options: PullPendingOptions = {},
 ): Promise<PullOutcome> {
   const limit = options.limit ?? DEFAULT_PULL_LIMIT;
-  const boundDatabase = store.database;
+  const boundDatabase = storageOf(store);
+  // Invoke all starting reads before the first await so each one binds to the
+  // account database captured above, even if the store is re-bound mid-flight.
+  const initialReads = Promise.all([
+    store.getSyncState(),
+    store.getPendingTombstoneCleanup(),
+    store.getGeneration(),
+    store.getCursor(),
+  ] as const);
   // Rule-16 per-profile cleanup candidates (plan: `recoveryBoundaries[profileId]`):
   // each candidate carries {boundary, tombstoneSeq}. The boundary is the queue
   // counter at the START of the run that FIRST delivered the profile's tombstone
@@ -990,8 +917,9 @@ export async function pullPending(
   // profile's OWN boundary; ops written after it stay for the explicit
   // keep/discard choice (spec: «op'и, записанные после начала первого pull
   // ... очисткой не удаляются»).
-  const queueOrderBefore = (await store.getSyncState()).queueCounter;
-  const persisted = await store.getPendingTombstoneCleanup();
+  const [syncState, persisted, initialGeneration, initialCursor] =
+    await initialReads;
+  const queueOrderBefore = syncState.queueCounter;
   const candidates = new Map<string, TombstoneCandidateIdentity>(
     Object.entries(persisted?.candidates ?? {}),
   );
@@ -1008,13 +936,13 @@ export async function pullPending(
   // applies bind their response to this value and a superseded response
   // restarts the run with the fresh value (Greptile P1 + CodeRabbit Major,
   // PR #48) instead of rolling the recovery back.
-  let generation = await store.getGeneration();
+  let generation = initialGeneration;
   const outcome: PullOutcome = {
     rounds: 0,
     applied: 0,
     skipped: 0,
     invalidDropped: 0,
-    cursor: await store.getCursor(),
+    cursor: initialCursor,
     resynced: false,
   };
 
@@ -1034,6 +962,7 @@ export async function pullPending(
       // under the freshly read generation, bounded - a still-contended run
       // gives up and the engine's next round retries.
       for (let attempt = 0; attempt < MAX_BOOTSTRAP_ATTEMPTS; attempt += 1) {
+        assertRunBound(store, boundDatabase);
         generation = await store.getGeneration();
         const snapshot = await api.bootstrap();
         assertRunBound(store, boundDatabase); // before the bootstrap writes
@@ -1051,6 +980,7 @@ export async function pullPending(
         return outcome;
       }
       // Still superseded after the bounded attempts: no progress this round.
+      assertRunBound(store, boundDatabase);
       outcome.cursor = await store.getCursor();
       return outcome;
     }

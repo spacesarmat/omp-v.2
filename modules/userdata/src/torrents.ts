@@ -16,13 +16,14 @@
  *   is untouched (separate explicit action, spec).
  */
 
-import type { UserDataDatabase } from './database.js';
 import {
   assertValidFileIndex,
   assertValidSizeBytes,
   normalizeInfohash,
 } from './dedupe.js';
 import { UserDataError } from './errors.js';
+import { storageOf } from './storage/context.js';
+import type { StorageDatabase } from './storage/types.js';
 import { createUuid4, resolveCsprngSource } from './uuid.js';
 import { stampQueueOrders, type UserDataStore } from './store.js';
 import {
@@ -87,14 +88,6 @@ export interface UpsertOptions {
   now?: () => number;
 }
 
-function txDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('transaction error'));
-  });
-}
-
 let cachedId: (() => string) | undefined;
 
 function randomId(): string {
@@ -107,46 +100,26 @@ function randomId(): string {
   return cachedId();
 }
 
-async function getAll<T>(db: UserDataDatabase, name: string): Promise<T[]> {
-  const tx = db.db.transaction(name, 'readonly');
-  const request = tx.objectStore(name).getAll();
-  const rows = await new Promise<T[]>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result as T[]);
-    request.onerror = () => reject(request.error);
-  });
-  await txDone(tx);
-  return rows;
+async function getAll<T>(storage: StorageDatabase, name: string): Promise<T[]> {
+  return storage.transaction(name, 'readonly', (tx) => tx.getAll<T>(name));
 }
 
 async function getTorrent(
-  db: UserDataDatabase,
+  storage: StorageDatabase,
   infohash: string,
 ): Promise<Torrent | undefined> {
-  const tx = db.db.transaction('torrents', 'readonly');
-  const request = tx.objectStore('torrents').get(infohash);
-  const row = await new Promise<Torrent | undefined>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result as Torrent | undefined);
-    request.onerror = () => reject(request.error);
-  });
-  await txDone(tx);
-  return row;
+  return storage.transaction('torrents', 'readonly', (tx) =>
+    tx.get<Torrent>('torrents', infohash),
+  );
 }
 
 async function getLink(
-  db: UserDataDatabase,
+  storage: StorageDatabase,
   key: readonly (string | number)[],
 ): Promise<TorrentMediaLink | undefined> {
-  const tx = db.db.transaction('torrentMediaLinks', 'readonly');
-  const request = tx.objectStore('torrentMediaLinks').get(key as IDBValidKey);
-  const row = await new Promise<TorrentMediaLink | undefined>(
-    (resolve, reject) => {
-      request.onsuccess = () =>
-        resolve(request.result as TorrentMediaLink | undefined);
-      request.onerror = () => reject(request.error);
-    },
+  return storage.transaction('torrentMediaLinks', 'readonly', (tx) =>
+    tx.get<TorrentMediaLink>('torrentMediaLinks', key),
   );
-  await txDone(tx);
-  return row;
 }
 
 function linkKey(link: TorrentMediaLink): string {
@@ -242,7 +215,6 @@ export async function upsertTorrent(
   input: UpsertTorrentInput,
   opts: UpsertOptions = {},
 ): Promise<UpsertTorrentResult> {
-  const db = store.database;
   const now = opts.now ?? (() => Date.now());
   const infohash = normalizeInfohash(input.infohash);
   assertValidSizeBytes(input.sizeBytes);
@@ -259,9 +231,10 @@ export async function upsertTorrent(
     throw new UserDataError('INVALID_INPUT', 'source requires a sourceId');
   }
   const ts = now();
+  const storage = storageOf(store);
 
   // ---- read phase ----
-  const existing = await getTorrent(db, infohash);
+  const existing = await getTorrent(storage, infohash);
   const isLive = existing !== undefined && existing.deleted !== true;
   const isRevive = existing !== undefined && existing.deleted === true;
   const isNew = existing === undefined;
@@ -271,7 +244,7 @@ export async function upsertTorrent(
   let conflictLinks: TorrentMediaLink[] = [];
   let candidates: SimilarCandidate[] = [];
   if (media !== undefined) {
-    sameLink = await getLink(db, [
+    sameLink = await getLink(storage, [
       infohash,
       media.mediaType,
       media.tmdbId,
@@ -279,7 +252,10 @@ export async function upsertTorrent(
       media.episode,
     ]);
     if (isNew || isRevive) {
-      const allLinks = await getAll<TorrentMediaLink>(db, 'torrentMediaLinks');
+      const allLinks = await getAll<TorrentMediaLink>(
+        storage,
+        'torrentMediaLinks',
+      );
       conflictLinks = allLinks.filter(
         (l) =>
           l.deleted !== true &&
@@ -292,7 +268,7 @@ export async function upsertTorrent(
     }
   }
   if (isNew || isRevive) {
-    const all = await getAll<Torrent>(db, 'torrents');
+    const all = await getAll<Torrent>(storage, 'torrents');
     candidates = fuzzyCandidates(all, infohash, title, input.sizeBytes, input.year);
   }
 
@@ -466,19 +442,20 @@ export async function upsertTorrent(
     });
   }
 
-  const tx = db.db.transaction(
+  await storage.transaction(
     ['torrents', 'torrentMediaLinks', 'torrentSources', 'outbox', 'meta'],
     'readwrite',
+    async (tx) => {
+      await tx.put('torrents', torrent);
+      if (link !== undefined) {
+        await tx.put('torrentMediaLinks', link);
+      }
+      if (sourceRow !== undefined) {
+        await tx.put('torrentSources', sourceRow);
+      }
+      await stampQueueOrders(tx, ops);
+    },
   );
-  tx.objectStore('torrents').put(torrent);
-  if (link !== undefined) {
-    tx.objectStore('torrentMediaLinks').put(link);
-  }
-  if (sourceRow !== undefined) {
-    tx.objectStore('torrentSources').put(sourceRow);
-  }
-  stampQueueOrders(tx, ops);
-  await txDone(tx);
 
   return { status, torrent, existingLinks: conflictLinks, candidates };
 }
@@ -495,10 +472,10 @@ export async function removeTorrent(
   infohashInput: string,
   opts: UpsertOptions = {},
 ): Promise<void> {
-  const db = store.database;
   const now = opts.now ?? (() => Date.now());
   const infohash = normalizeInfohash(infohashInput);
-  const existing = await getTorrent(db, infohash);
+  const storage = storageOf(store);
+  const existing = await getTorrent(storage, infohash);
   if (existing === undefined) {
     throw new UserDataError('INVALID_INPUT', 'torrent not found');
   }
@@ -507,7 +484,10 @@ export async function removeTorrent(
   }
   const ts = now();
 
-  const allLinks = await getAll<TorrentMediaLink>(db, 'torrentMediaLinks');
+  const allLinks = await getAll<TorrentMediaLink>(
+    storage,
+    'torrentMediaLinks',
+  );
   const links = allLinks.filter(
     (l) => l.infohash === infohash && l.deleted !== true,
   );
@@ -534,17 +514,17 @@ export async function removeTorrent(
     });
   }
 
-  const tx = db.db.transaction(
+  await storage.transaction(
     ['torrents', 'torrentMediaLinks', 'outbox', 'meta'],
     'readwrite',
+    async (tx) => {
+      await tx.put('torrents', tombstoned);
+      for (const l of links) {
+        await tx.put('torrentMediaLinks', { ...l, deleted: true });
+      }
+      await stampQueueOrders(tx, ops);
+    },
   );
-  tx.objectStore('torrents').put(tombstoned);
-  const linksStore = tx.objectStore('torrentMediaLinks');
-  for (const l of links) {
-    linksStore.put({ ...l, deleted: true });
-  }
-  stampQueueOrders(tx, ops);
-  await txDone(tx);
 }
 
 /**
@@ -583,7 +563,6 @@ export async function resolveTorrentMetadataConflict(
   resolution: TorrentConflictResolution,
   opts: UpsertOptions = {},
 ): Promise<Torrent> {
-  const db = store.database;
   const now = opts.now ?? (() => Date.now());
   const infohash = normalizeInfohash(infohashInput);
 
@@ -591,20 +570,14 @@ export async function resolveTorrentMetadataConflict(
   // (CodeRabbit Major, PR #52). A separate read followed by a write allowed a
   // pull tombstone committed BETWEEN them to be overwritten by the stale
   // resolution write - a resurrected live row whose later ack the server
-  // rejected TOMBSTONED. The get->check->put now runs inside ONE transaction
-  // with request callbacks (no awaits inside; putTorrentRevision pattern): a
-  // tombstone or a flag change landing concurrently serializes against it, so
-  // the write only happens while the row is still live AND flagged. Errors are
-  // captured and rethrown AFTER the transaction settles (an uncaught throw in
-  // a request callback would only surface as an unhandled error, not a
-  // transaction abort).
-  const tx = db.db.transaction(['torrents', 'outbox', 'meta'], 'readwrite');
-  let failure: { error: unknown } | undefined;
-  let confirmed: Torrent | undefined;
-  const readRequest = tx.objectStore('torrents').get(infohash);
-  readRequest.onsuccess = () => {
-    try {
-      const existing = readRequest.result as Torrent | undefined;
+  // rejected TOMBSTONED. The get->check->put runs inside ONE transaction, so
+  // a tombstone or a flag change landing concurrently serializes against it,
+  // and the write only happens while the row is still live AND flagged.
+  return storageOf(store).transaction(
+    ['torrents', 'outbox', 'meta'],
+    'readwrite',
+    async (tx) => {
+      const existing = await tx.get<Torrent>('torrents', infohash);
       if (existing === undefined) {
         throw new UserDataError('INVALID_INPUT', 'torrent not found');
       }
@@ -659,17 +632,9 @@ export async function resolveTorrentMetadataConflict(
         ...(existing.seq !== undefined ? { baseSeq: existing.seq } : {}),
         createdAt: ts,
       };
-      tx.objectStore('torrents').put(next);
-      stampQueueOrders(tx, [op]);
-      confirmed = next;
-    } catch (err) {
-      failure = { error: err };
-    }
-  };
-  await txDone(tx);
-  if (failure !== undefined) {
-    throw failure.error;
-  }
-  // The success path always assigns confirmed inside the callback.
-  return confirmed as Torrent;
+      await tx.put('torrents', next);
+      await stampQueueOrders(tx, [op]);
+      return next;
+    },
+  );
 }

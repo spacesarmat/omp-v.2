@@ -15,15 +15,9 @@
 
 import { UserDataError } from '../errors.js';
 import type { UserDataStore } from '../store.js';
+import { storageOf } from '../storage/context.js';
+import type { StorageKey } from '../storage/types.js';
 import type { OutboxEntity } from '../types.js';
-
-function done(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('transaction error'));
-  });
-}
 
 /** Outbox entity -> local store name (torrents/torrentMediaLinks differ). */
 export const ENTITY_STORES: Readonly<Record<OutboxEntity, string>> = Object.freeze({
@@ -105,9 +99,9 @@ export async function applyServerState(
   if (storeName === undefined) {
     throw new UserDataError('INVALID_INPUT', `cannot apply unknown sync entity: ${entity}`);
   }
-  const tx = store.database.db.transaction(storeName, 'readwrite');
-  tx.objectStore(storeName).put(server);
-  await done(tx);
+  await storageOf(store).transaction(storeName, 'readwrite', (tx) =>
+    tx.put(storeName, server),
+  );
 }
 
 /**
@@ -125,13 +119,9 @@ export async function hasConfirmedTombstone(
   if (storeName === undefined) {
     return false;
   }
-  const key = idbKeyFor(entity, entityKey);
-  const tx = store.database.db.transaction(storeName, 'readonly');
-  const request = tx.objectStore(storeName).get(key as IDBValidKey);
-  const row = await new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result as Record<string, unknown> | undefined);
-    request.onerror = () => reject(request.error);
-  });
-  await done(tx);
+  const key = idbKeyFor(entity, entityKey) as StorageKey;
+  const row = await storageOf(store).transaction(storeName, 'readonly', (tx) =>
+    tx.get<Record<string, unknown>>(storeName, key),
+  );
   return row?.['deleted'] === true;
 }

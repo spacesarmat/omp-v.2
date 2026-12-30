@@ -9,7 +9,17 @@ import {
   UserDataStore,
 } from './store.js';
 import type { UserDataDatabase } from './database.js';
+import { wrapIdbDatabase } from './storage/idbBackend.js';
+import type { StorageTransaction } from './storage/types.js';
 import type { HistoryEvent, OutboxOp, Progress, WatchlistItem } from './types.js';
+
+function withTx<T>(
+  store: UserDataStore,
+  stores: string | readonly string[],
+  fn: (tx: StorageTransaction) => Promise<T> | T,
+): Promise<T> {
+  return wrapIdbDatabase(store.database).transaction(stores, 'readwrite', fn);
+}
 
 const PROGRESS: Progress = {
   profileId: 'p1',
@@ -265,14 +275,12 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
     // writes are visible only after commit.
     await store.setCursor(11);
     await store.setGeneration(2);
-    const tx = store.database.db.transaction(['meta'], 'readwrite');
     const seen: number[] = [];
-    readGenerationInTx(tx, (generation) => {
-      seen.push(generation);
-      setCursorInTx(tx, 20);
-      setGenerationInTx(tx, 3);
+    await withTx(store, ['meta'], async (tx) => {
+      seen.push(await readGenerationInTx(tx));
+      await setCursorInTx(tx, 20);
+      await setGenerationInTx(tx, 3);
     });
-    await txDone(tx);
     expect(seen).toEqual([2]); // in-tx read: the committed value
     expect(await store.getCursor()).toBe(20);
     expect(await store.getGeneration()).toBe(3);
@@ -638,21 +646,21 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
   });
 
   it('merge: the same tombstone seq keeps the first boundary; a new seq is a new candidate', async () => {
-    const tx1 = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(tx1, [{ profileId: 'p1', tombstoneSeq: 7 }], [], 1);
-    await txDone(tx1);
+    await withTx(store, 'meta', (tx) =>
+      mergePendingTombstoneCleanupInTx(tx, [{ profileId: 'p1', tombstoneSeq: 7 }], [], 1),
+    );
 
     // An overlapping run re-delivers the SAME tombstone (seq 7) with a LATER
     // counter: the persisted boundary wins (CodeRabbit Major, PR #41 round 8);
     // p2 is new and takes the supplied counter.
-    const tx2 = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(
-      tx2,
-      [{ profileId: 'p1', tombstoneSeq: 7 }, { profileId: 'p2', tombstoneSeq: 9 }],
-      [],
-      5,
+    await withTx(store, 'meta', (tx) =>
+      mergePendingTombstoneCleanupInTx(
+        tx,
+        [{ profileId: 'p1', tombstoneSeq: 7 }, { profileId: 'p2', tombstoneSeq: 9 }],
+        [],
+        5,
+      ),
     );
-    await txDone(tx2);
 
     expect((await store.getPendingTombstoneCleanup())?.candidates).toEqual({
       p1: { boundary: 1, tombstoneSeq: 7 },
@@ -662,9 +670,9 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
     // A DIFFERENT seq for p1 (revive -> re-tombstone) is a NEW candidate and
     // replaces the identity with the new delivery's boundary (CodeRabbit
     // follow-up, PR #41 round 9).
-    const tx3 = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(tx3, [{ profileId: 'p1', tombstoneSeq: 12 }], [], 6);
-    await txDone(tx3);
+    await withTx(store, 'meta', (tx) =>
+      mergePendingTombstoneCleanupInTx(tx, [{ profileId: 'p1', tombstoneSeq: 12 }], [], 6),
+    );
 
     expect((await store.getPendingTombstoneCleanup())?.candidates['p1']).toEqual({
       boundary: 6,
@@ -673,14 +681,14 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
   });
 
   it('identity-verified acknowledgement removes only the exact candidate', async () => {
-    const tx = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(
-      tx,
-      [{ profileId: 'p1', tombstoneSeq: 7 }, { profileId: 'p2', tombstoneSeq: 8 }],
-      [],
-      1,
+    await withTx(store, 'meta', (tx) =>
+      mergePendingTombstoneCleanupInTx(
+        tx,
+        [{ profileId: 'p1', tombstoneSeq: 7 }, { profileId: 'p2', tombstoneSeq: 8 }],
+        [],
+        1,
+      ),
     );
-    await txDone(tx);
 
     // A completing run acknowledges ONLY the identity it processed (CodeRabbit
     // Minor + follow-up, PR #41 round 9): another run's candidate survives,
@@ -713,9 +721,9 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
       deleted: true,
     });
     await store.enqueue({ entity: 'progress', entityKey: 'k1', fields: { profileId: 'p1' } }); // queueOrder 1
-    const tx = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(tx, [{ profileId: 'p1', tombstoneSeq: 7 }], [], 1);
-    await txDone(tx);
+    await withTx(store, 'meta', (tx) =>
+      mergePendingTombstoneCleanupInTx(tx, [{ profileId: 'p1', tombstoneSeq: 7 }], [], 1),
+    );
 
     expect(
       await store.deleteProfileOpsForConfirmedDeletion('p1', 1, { boundary: 1, tombstoneSeq: 7 }),
@@ -734,9 +742,9 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
       deleted: true,
     });
     await store.enqueue({ entity: 'progress', entityKey: 'k2', fields: { profileId: 'p2' } }); // queueOrder 2
-    const tx2 = store.database.db.transaction('meta', 'readwrite');
-    mergePendingTombstoneCleanupInTx(tx2, [{ profileId: 'p2', tombstoneSeq: 9 }], [], 2);
-    await txDone(tx2);
+    await withTx(store, 'meta', (tx) =>
+      mergePendingTombstoneCleanupInTx(tx, [{ profileId: 'p2', tombstoneSeq: 9 }], [], 2),
+    );
 
     expect(
       await store.deleteProfileOpsForConfirmedDeletion('p2', 2, { boundary: 2, tombstoneSeq: 8 }),
@@ -751,12 +759,12 @@ describe('UserDataStore (rule-16 tombstone cleanup)', () => {
     // CodeRabbit Minor, PR #41 round 9: per-profile calls raced (all reads
     // queued before the first write) and the last put dropped the earlier
     // profile's epoch. ONE read-modify-write records all entries.
-    const tx = store.database.db.transaction('meta', 'readwrite');
-    recordAppliedWipeEpochsInTx(tx, [
-      { profileId: 'p1', epoch: '2' },
-      { profileId: 'p2', epoch: '3' },
-    ]);
-    await txDone(tx);
+    await withTx(store, 'meta', (tx) =>
+      recordAppliedWipeEpochsInTx(tx, [
+        { profileId: 'p1', epoch: '2' },
+        { profileId: 'p2', epoch: '3' },
+      ]),
+    );
 
     expect((await store.getSyncState()).appliedWipeEpochs).toEqual({ p1: '2', p2: '3' });
   });
