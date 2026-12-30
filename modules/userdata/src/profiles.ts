@@ -22,6 +22,11 @@ import type {
   StorageDatabase,
   StorageTransaction,
 } from './storage/types.js';
+import {
+  getDefaultProfileIdInStorage,
+  listProfilesInStorage,
+  setDefaultProfileIdInStorage,
+} from './storage/txHelpers.js';
 import { createUuid4, resolveCsprngSource } from './uuid.js';
 import {
   DEFAULT_PROFILE_META_KEY,
@@ -148,19 +153,6 @@ function profileOp(profile: Profile, now: number, deleted: boolean): OutboxOp {
   };
 }
 
-async function listProfilesInStorage(
-  storage: StorageDatabase,
-): Promise<Profile[]> {
-  const rows = await getAll<Profile>(storage, 'profiles');
-  return rows
-    .filter((p) => p.deleted !== true)
-    .sort(
-      (a, b) =>
-        a.createdAt - b.createdAt ||
-        (a.profileId < b.profileId ? -1 : a.profileId > b.profileId ? 1 : 0),
-    );
-}
-
 /** All personal profiles (tombstoned excluded), oldest first. */
 export async function listProfiles(store: UserDataStore): Promise<Profile[]> {
   return listProfilesInStorage(storageOf(store));
@@ -183,15 +175,16 @@ export async function getActiveProfileId(
  * without creating a duplicate.
  */
 export async function ensureFirstProfile(store: UserDataStore): Promise<Profile> {
-  const existing = await listProfiles(store);
+  const storage = storageOf(store);
+  const existing = await listProfilesInStorage(storage);
   const first = existing[0];
   if (first !== undefined) {
     // Self-heal for installations created before the meta key existed: stamp
     // ONLY when the marker is undefined (never overwrite a marker pointing at
     // another profile). The creation path stamps the marker atomically inside
     // the creation tx instead (ADR-030 D2.3; Greptile/CodeRabbit PR #55).
-    if ((await store.getDefaultProfileId()) === undefined) {
-      await store.setDefaultProfileId(first.profileId);
+    if ((await getDefaultProfileIdInStorage(storage)) === undefined) {
+      await setDefaultProfileIdInStorage(storage, first.profileId);
     }
     return first;
   }
@@ -202,7 +195,7 @@ export async function ensureFirstProfile(store: UserDataStore): Promise<Profile>
   // (rule 12) and the device-local meta intact, so the marker can outlive
   // its row. Restoring that identity keeps the marker, the active profile
   // and the queued op consistent; re-issuing would lose the original one.
-  const restored = await restorePendingDefaultProfile(store);
+  const restored = await restorePendingDefaultProfile(storage);
   if (restored !== undefined) {
     return restored;
   }
@@ -211,7 +204,7 @@ export async function ensureFirstProfile(store: UserDataStore): Promise<Profile>
   // see a queued first-profile creation without its marker. It also
   // overwrites a stale marker left by a deleted sole profile (a marker at
   // this point can only point at a tombstone: no live profile exists).
-  return createProfileInternal(store, 'adult', FIRST_PROFILE_NAME, {
+  return createProfileInternal(store, storage, 'adult', FIRST_PROFILE_NAME, {
     setActive: true,
     markDefault: true,
   });
@@ -244,9 +237,9 @@ export async function ensureFirstProfile(store: UserDataStore): Promise<Profile>
  * fresh default).
  */
 async function restorePendingDefaultProfile(
-  store: UserDataStore,
+  storage: StorageDatabase,
 ): Promise<Profile | undefined> {
-  return storageOf(store).transaction(
+  return storage.transaction(
     ['profiles', 'outbox', 'meta'],
     'readwrite',
     async (tx) => {
@@ -346,20 +339,21 @@ export async function createProfile(
   store: UserDataStore,
   input: ProfileInput,
 ): Promise<Profile> {
-  return createProfileInternal(store, input.kind, input.name, {
+  const storage = storageOf(store);
+  return createProfileInternal(store, storage, input.kind, input.name, {
     setActive: false,
   });
 }
 
 async function createProfileInternal(
   store: UserDataStore,
+  storage: StorageDatabase,
   kindInput: string,
   nameInput: string,
   opts: { setActive: boolean; markDefault?: boolean },
 ): Promise<Profile> {
   const kind = validateKind(kindInput);
   const name = validateName(nameInput);
-  const storage = storageOf(store);
 
   const existing = await listProfilesInStorage(storage);
   if (existing.length >= MAX_PERSONAL_PROFILES) {

@@ -9,10 +9,10 @@
 
 import { UserDataError } from './errors.js';
 import { storageOf } from './storage/context.js';
-import type { StorageTransaction } from './storage/types.js';
+import type { StorageTransaction, StorageDatabase } from './storage/types.js';
+import { listProfilesInStorage } from './storage/txHelpers.js';
 import {
   ACTIVE_PROFILE_META_KEY,
-  listProfiles,
   PROFILE_NAME_MAX,
   PROFILE_NAME_MIN,
 } from './profiles.js';
@@ -73,11 +73,12 @@ function toCandidate(profile: Profile): ReconciliationCandidate {
 export async function getReconciliationContext(
   store: UserDataStore,
 ): Promise<ReconciliationContext | undefined> {
-  const pending = await store.getPendingReconciliation();
+  const storage = storageOf(store);
+  const pending = await readPendingReconciliation(storage);
   if (pending === undefined) {
     return undefined;
   }
-  const profiles = await listProfiles(store); // tombstoned excluded
+  const profiles = await listProfilesInStorage(storage); // tombstoned excluded
   const localProfile = profiles.find((p) => p.profileId === pending.localProfileId);
   const serverConfirmed = profiles.filter(
     (p) => p.profileId !== pending.localProfileId && typeof p.dataEpoch === 'string',
@@ -191,10 +192,10 @@ async function appendAuditTrail(
 }
 
 async function readProfileRow(
-  store: UserDataStore,
+  storage: StorageDatabase,
   profileId: string,
 ): Promise<Profile | undefined> {
-  return storageOf(store).transaction('profiles', 'readonly', (tx) =>
+  return storage.transaction('profiles', 'readonly', (tx) =>
     tx.get<Profile>('profiles', profileId),
   );
 }
@@ -234,17 +235,26 @@ async function readPendingInTx(
     : undefined;
 }
 
+/** Reads the pending reconciliation through a captured storage handle. */
+async function readPendingReconciliation(
+  storage: StorageDatabase,
+): Promise<PendingReconciliation | undefined> {
+  return storage.transaction('meta', 'readonly', (tx) =>
+    readPendingInTx(tx),
+  );
+}
+
 /**
  * Runs `body` inside ONE readwrite transaction: the storage transaction
  * commits when `body` resolves and aborts when it throws, so a failed
  * decision leaves no partial writes behind.
  */
 async function inWriteTransaction<T>(
-  store: UserDataStore,
+  storage: StorageDatabase,
   stores: readonly string[],
   body: (tx: StorageTransaction) => Promise<T>,
 ): Promise<T> {
-  return storageOf(store).transaction(stores, 'readwrite', body);
+  return storage.transaction(stores, 'readwrite', body);
 }
 
 /**
@@ -285,7 +295,8 @@ export async function resolveReconciliation(
   store: UserDataStore,
   decision: ReconciliationDecision,
 ): Promise<ReconciliationResult> {
-  const pending = await store.getPendingReconciliation();
+  const storage = storageOf(store);
+  const pending = await readPendingReconciliation(storage);
   if (pending === undefined) {
     throw new UserDataError(
       'RECONCILIATION_NOT_PENDING',
@@ -312,7 +323,7 @@ export async function resolveReconciliation(
     // commit a duplicate local name and, when the older creation op applies,
     // the server would reject the renamed profile back into reconciliation.
     // The source profile itself stays excluded (renaming in place is valid).
-    const existing = await listProfiles(store); // tombstoned excluded
+    const existing = await listProfilesInStorage(storage); // tombstoned excluded
     const normalized = trimmed.toLowerCase();
     const collision = existing.find(
       (p) => p.profileId !== localProfileId && p.name.toLowerCase() === normalized,
@@ -323,7 +334,7 @@ export async function resolveReconciliation(
         'a profile with this name already exists',
       );
     }
-    const localRow = await readProfileRow(store, localProfileId);
+    const localRow = await readProfileRow(storage, localProfileId);
     if (localRow === undefined || localRow.deleted === true) {
       throw new UserDataError('PROFILE_NOT_FOUND', 'local default profile row is missing');
     }
@@ -335,7 +346,7 @@ export async function resolveReconciliation(
     const newOpId = store.nextOpId();
 
     const droppedOpIds: string[] = [];
-    await inWriteTransaction(store, ['profiles', 'outbox', 'meta'], async (tx) => {
+    await inWriteTransaction(storage, ['profiles', 'outbox', 'meta'], async (tx) => {
       // E: re-read the pending reconciliation INSIDE the write transaction
       // (raw request on the same tx, NOT a nested store call): a concurrent
       // resolve that consumed or REPLACED the pending record makes this
@@ -420,7 +431,7 @@ export async function resolveReconciliation(
   //    The mapping transaction RE-READS the row and re-validates it inside
   //    its own snapshot (G): a target deleted, tombstoned or epoch-stripped
   //    between the two reads must not slip the mapping through.
-  const target = await readProfileRow(store, serverProfileId);
+  const target = await readProfileRow(storage, serverProfileId);
   if (target === undefined || target.deleted === true) {
     throw new UserDataError('PROFILE_NOT_FOUND', 'reconciliation target profile not found');
   }
@@ -442,7 +453,7 @@ export async function resolveReconciliation(
   const at = Date.now();
   try {
     await inWriteTransaction(
-      store,
+      storage,
       [...COMPOSITE_PROFILE_STORES, ...SCALAR_KEY_PROFILE_STORES, 'outbox', 'profiles', 'meta'],
       async (tx) => {
         // E: re-read the pending reconciliation INSIDE the write transaction

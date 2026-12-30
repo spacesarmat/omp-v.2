@@ -1,14 +1,24 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it } from 'vitest';
 import { UserDataError } from './errors.js';
+import {
+  familyContinueWatching,
+  familyHistory,
+  familyWatchlist,
+} from './family.js';
 import { linkTorrent, unlinkTorrent } from './mediaLinks.js';
 import {
   createProfile,
   deleteProfile,
+  ensureFirstProfile,
   renameProfile,
   setActiveProfile,
   setFamilyVisible,
 } from './profiles.js';
+import {
+  getReconciliationContext,
+  resolveReconciliation,
+} from './reconcile.js';
 import { USER_DATA_STORES } from './schema.js';
 import {
   bindStoreStorage,
@@ -98,6 +108,37 @@ const seedProfile = async (store: UserDataStore): Promise<RebindContext> => {
   return { profileId: profile.profileId };
 };
 
+const seedFamilyProgress = async (
+  store: UserDataStore,
+): Promise<RebindContext> => {
+  const context = await seedProfile(store);
+  await store.putProgress({
+    profileId: context.profileId,
+    mediaType: 'movie',
+    tmdbId: 550,
+    season: 0,
+    episode: 0,
+    positionMs: 100_000,
+    durationMs: 1_000_000,
+    completed: false,
+    updatedAt: 1,
+  });
+  return context;
+};
+
+const seedPendingReconciliation = async (
+  store: UserDataStore,
+): Promise<RebindContext> => {
+  const context = await seedProfile(store);
+  await store.setPendingReconciliation({
+    opId: 'op-1',
+    localProfileId: context.profileId,
+    localName: 'profile',
+    rejectedAt: 1,
+  });
+  return context;
+};
+
 const scenarios: RebindScenario[] = [
   {
     name: 'linkTorrent',
@@ -157,6 +198,36 @@ const scenarios: RebindScenario[] = [
       return EMPTY_CONTEXT;
     },
     run: (store) => removeTorrent(store, HEX),
+  },
+  {
+    name: 'ensureFirstProfile',
+    run: (store) => ensureFirstProfile(store),
+  },
+  {
+    name: 'familyContinueWatching',
+    seed: seedFamilyProgress,
+    run: (store) => familyContinueWatching(store),
+  },
+  {
+    name: 'familyHistory',
+    seed: seedProfile,
+    run: (store) => familyHistory(store, 0, 10),
+  },
+  {
+    name: 'familyWatchlist',
+    seed: seedProfile,
+    run: (store) => familyWatchlist(store),
+  },
+  {
+    name: 'getReconciliationContext',
+    seed: seedPendingReconciliation,
+    run: (store) => getReconciliationContext(store),
+  },
+  {
+    name: 'resolveReconciliation',
+    seed: seedPendingReconciliation,
+    run: (store) =>
+      resolveReconciliation(store, { kind: 'rename', newName: 'Renamed' }),
   },
 ];
 

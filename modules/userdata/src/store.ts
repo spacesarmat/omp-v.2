@@ -36,12 +36,15 @@ import type {
   StorageTransaction,
 } from './storage/types.js';
 import {
+  getDefaultProfileIdInStorage,
   markProfilesRecoveryObservedInTx,
   recordRecoveryBoundaryInTx,
+  setDefaultProfileIdInStorage,
   stampQueueOrders,
 } from './storage/txHelpers.js';
 
 export {
+  DEFAULT_PROFILE_META_KEY,
   markProfilesRecoveryObservedInTx,
   mergePendingTombstoneCleanupInTx,
   putOpWithQueueOrder,
@@ -107,11 +110,9 @@ export const REJECTED_LOG_META_KEY = 'rejectedLog';
  */
 const DEVICE_ID_META_KEY = 'deviceId';
 /**
- * Id of the device DEFAULT profile (ADR-030 D2.3): device-local meta, never
- * synced or exported; stamped idempotently by ensureFirstProfile (self-heal
- * for installations created before the key existed).
+ * DEFAULT_PROFILE_META_KEY is re-exported from storage/txHelpers.js; see the
+ * import/export block above.
  */
-export const DEFAULT_PROFILE_META_KEY = 'defaultProfileId';
 /**
  * Pending default-profile reconciliation (ADR-030 D2.3/D6.2a): device-local
  * meta, never synced; set when the default profile's creation op is rejected
@@ -726,20 +727,12 @@ export class UserDataStore {
 
   /** Id of the device default profile (meta `defaultProfileId`; never synced). */
   async getDefaultProfileId(): Promise<string | undefined> {
-    const storage = this.#storageDatabase();
-    const record = await storage.transaction('meta', 'readonly', (tx) =>
-      tx.get<{ key: string; value?: unknown }>('meta', DEFAULT_PROFILE_META_KEY),
-    );
-    const value = record?.value;
-    return typeof value === 'string' ? value : undefined;
+    return getDefaultProfileIdInStorage(this.#storageDatabase());
   }
 
   /** Stamps the device default profile id (idempotent; ADR-030 D2.3). */
   async setDefaultProfileId(profileId: string): Promise<void> {
-    const storage = this.#storageDatabase();
-    await storage.transaction('meta', 'readwrite', (tx) =>
-      tx.put('meta', { key: DEFAULT_PROFILE_META_KEY, value: profileId }),
-    );
+    await setDefaultProfileIdInStorage(this.#storageDatabase(), profileId);
   }
 
   /** Pending default-profile reconciliation, or undefined when none (meta, device-local). */

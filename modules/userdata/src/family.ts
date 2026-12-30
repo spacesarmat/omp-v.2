@@ -12,6 +12,7 @@
 import { CONTINUE_MIN_POSITION_RATIO } from './store.js';
 import type { UserDataStore } from './store.js';
 import { storageOf } from './storage/context.js';
+import type { StorageDatabase } from './storage/types.js';
 import type {
   Cursor,
   HistoryEvent,
@@ -53,18 +54,19 @@ export interface FamilyQueryOptions {
 
 const DEFAULT_LIMIT = 50;
 
-async function getAll<T>(store: UserDataStore, name: string): Promise<T[]> {
-  return storageOf(store).transaction(name, 'readonly', (tx) =>
-    tx.getAll<T>(name),
-  );
+async function getAll<T>(
+  storage: StorageDatabase,
+  name: string,
+): Promise<T[]> {
+  return storage.transaction(name, 'readonly', (tx) => tx.getAll<T>(name));
 }
 
 /** Live, family-visible profiles (optionally scoped to one profileId). */
 async function visibleProfiles(
-  store: UserDataStore,
+  storage: StorageDatabase,
   opts: FamilyQueryOptions,
 ): Promise<Profile[]> {
-  const rows = await getAll<Profile>(store, 'profiles');
+  const rows = await getAll<Profile>(storage, 'profiles');
   return rows.filter(
     (p) =>
       p.deleted !== true &&
@@ -97,13 +99,14 @@ export async function familyContinueWatching(
   opts: FamilyQueryOptions = {},
 ): Promise<FamilyContinueItem[]> {
   const limit = opts.limit ?? DEFAULT_LIMIT;
-  const profiles = await visibleProfiles(store, opts);
+  const storage = storageOf(store);
+  const profiles = await visibleProfiles(storage, opts);
   if (profiles.length === 0) {
     return [];
   }
   const visible = profileMap(profiles);
 
-  const rows = await getAll<Progress>(store, 'progress');
+  const rows = await getAll<Progress>(storage, 'progress');
   const eligible = rows.filter(
     (p) =>
       p.deleted !== true &&
@@ -151,13 +154,14 @@ export async function familyHistory(
   limit: number,
   opts: FamilyQueryOptions = {},
 ): Promise<HistoryPage> {
-  const profiles = await visibleProfiles(store, opts);
+  const storage = storageOf(store);
+  const profiles = await visibleProfiles(storage, opts);
   if (profiles.length === 0) {
     return { events: [], nextCursor: null };
   }
   const visible = profileMap(profiles);
 
-  const rows = await getAll<HistoryEvent>(store, 'history');
+  const rows = await getAll<HistoryEvent>(storage, 'history');
   const filtered = rows.filter(
     (e) => e.deleted !== true && visible.has(e.profileId),
   );
@@ -188,13 +192,14 @@ export async function familyWatchlist(
   opts: FamilyQueryOptions = {},
 ): Promise<FamilyWatchlistItem[]> {
   const limit = opts.limit ?? DEFAULT_LIMIT;
-  const profiles = await visibleProfiles(store, opts);
+  const storage = storageOf(store);
+  const profiles = await visibleProfiles(storage, opts);
   if (profiles.length === 0) {
     return [];
   }
   const visible = profileMap(profiles);
 
-  const rows = await getAll<WatchlistItem>(store, 'watchlist');
+  const rows = await getAll<WatchlistItem>(storage, 'watchlist');
   const grouped = new Map<
     string,
     { mediaType: MediaType; tmdbId: number; addedAt: number; profileIds: string[] }

@@ -5,7 +5,7 @@
  * the outbox op and the sync-state update commit or abort together.
  */
 
-import type { OutboxOp, SyncState } from '../types.js';
+import type { OutboxOp, Profile, SyncState } from '../types.js';
 import {
   CURSOR_META_KEY,
   GENERATION_META_KEY,
@@ -16,7 +16,47 @@ import {
   SYNC_STATE_META_KEY,
   type PendingTombstoneCleanup,
 } from './syncMeta.js';
-import type { StorageTransaction } from './types.js';
+import type { StorageDatabase, StorageTransaction } from './types.js';
+
+/** Device default profile id meta key (re-exported by store.ts). */
+export const DEFAULT_PROFILE_META_KEY = 'defaultProfileId';
+
+/** Live personal profiles (tombstoned excluded), oldest first. */
+export async function listProfilesInStorage(
+  storage: StorageDatabase,
+): Promise<Profile[]> {
+  const rows = await storage.transaction('profiles', 'readonly', (tx) =>
+    tx.getAll<Profile>('profiles'),
+  );
+  return rows
+    .filter((p) => p.deleted !== true)
+    .sort(
+      (a, b) =>
+        a.createdAt - b.createdAt ||
+        (a.profileId < b.profileId ? -1 : a.profileId > b.profileId ? 1 : 0),
+    );
+}
+
+/** Reads the device default profile id from a captured storage handle. */
+export async function getDefaultProfileIdInStorage(
+  storage: StorageDatabase,
+): Promise<string | undefined> {
+  const record = await storage.transaction('meta', 'readonly', (tx) =>
+    tx.get<{ key: string; value?: unknown }>('meta', DEFAULT_PROFILE_META_KEY),
+  );
+  const value = record?.value;
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** Stamps the device default profile id on a captured storage handle. */
+export async function setDefaultProfileIdInStorage(
+  storage: StorageDatabase,
+  profileId: string,
+): Promise<void> {
+  await storage.transaction('meta', 'readwrite', (tx) =>
+    tx.put('meta', { key: DEFAULT_PROFILE_META_KEY, value: profileId }),
+  );
+}
 
 /**
  * Records observed deletions/wipes inside the caller's transaction (the

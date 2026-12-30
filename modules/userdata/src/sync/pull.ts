@@ -897,6 +897,14 @@ export async function pullPending(
 ): Promise<PullOutcome> {
   const limit = options.limit ?? DEFAULT_PULL_LIMIT;
   const boundDatabase = storageOf(store);
+  // Invoke all starting reads before the first await so each one binds to the
+  // account database captured above, even if the store is re-bound mid-flight.
+  const initialReads = Promise.all([
+    store.getSyncState(),
+    store.getPendingTombstoneCleanup(),
+    store.getGeneration(),
+    store.getCursor(),
+  ] as const);
   // Rule-16 per-profile cleanup candidates (plan: `recoveryBoundaries[profileId]`):
   // each candidate carries {boundary, tombstoneSeq}. The boundary is the queue
   // counter at the START of the run that FIRST delivered the profile's tombstone
@@ -909,8 +917,9 @@ export async function pullPending(
   // profile's OWN boundary; ops written after it stay for the explicit
   // keep/discard choice (spec: «op'и, записанные после начала первого pull
   // ... очисткой не удаляются»).
-  const queueOrderBefore = (await store.getSyncState()).queueCounter;
-  const persisted = await store.getPendingTombstoneCleanup();
+  const [syncState, persisted, initialGeneration, initialCursor] =
+    await initialReads;
+  const queueOrderBefore = syncState.queueCounter;
   const candidates = new Map<string, TombstoneCandidateIdentity>(
     Object.entries(persisted?.candidates ?? {}),
   );
@@ -927,13 +936,13 @@ export async function pullPending(
   // applies bind their response to this value and a superseded response
   // restarts the run with the fresh value (Greptile P1 + CodeRabbit Major,
   // PR #48) instead of rolling the recovery back.
-  let generation = await store.getGeneration();
+  let generation = initialGeneration;
   const outcome: PullOutcome = {
     rounds: 0,
     applied: 0,
     skipped: 0,
     invalidDropped: 0,
-    cursor: await store.getCursor(),
+    cursor: initialCursor,
     resynced: false,
   };
 
@@ -953,6 +962,7 @@ export async function pullPending(
       // under the freshly read generation, bounded - a still-contended run
       // gives up and the engine's next round retries.
       for (let attempt = 0; attempt < MAX_BOOTSTRAP_ATTEMPTS; attempt += 1) {
+        assertRunBound(store, boundDatabase);
         generation = await store.getGeneration();
         const snapshot = await api.bootstrap();
         assertRunBound(store, boundDatabase); // before the bootstrap writes
@@ -970,6 +980,7 @@ export async function pullPending(
         return outcome;
       }
       // Still superseded after the bounded attempts: no progress this round.
+      assertRunBound(store, boundDatabase);
       outcome.cursor = await store.getCursor();
       return outcome;
     }
