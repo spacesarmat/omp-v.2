@@ -1,5 +1,5 @@
 // Minimal QR encoder (re-pairing slice): byte mode, ECC level L, versions
-// 1-10, fixed mask 0 — enough to render the backend's qrPayload (an
+// 1-10, fixed mask 0 - enough to render the backend's qrPayload (an
 // omp://pair URL, ~100-120 bytes) as a scannable matrix on the TV screen.
 // Chromium 53 baseline: no async/await, no spread, no optional chaining.
 // Reference: ISO/IEC 18004 (the encoding pipeline is documented inline at
@@ -11,7 +11,7 @@ const EC_L = 0x01; // format-info ECC bits for level L
 
 // Versions 1-10, ECC L: [totalCodewords, ecPerBlock, [dataPerBlock...]]
 // (ISO/IEC 18004 table: level L). Byte capacity = sum(data) - headers.
-// v10-L is 2x68 + 2x69 data (271 bytes), NOT 2x68 + 2x90 — the wrong
+// v10-L is 2x68 + 2x69 data (271 bytes), NOT 2x68 + 2x90 - the wrong
 // lengths truncated long payloads (Greptile PR #75).
 const VERSION_TABLE: Array<{ total: number; ec: number; blocks: number[] }> = [
   { total: 26, ec: 7, blocks: [19] },
@@ -63,7 +63,7 @@ function gfMul(a: number, b: number): number {
 
 /** Generator polynomial of degree n over GF(256): the product (x + a^i),
  *  built by multiplying the current poly by (x + a^i) each step. The
- *  leading coefficient MUST stay 1 — the previous push-based build left a
+ *  leading coefficient MUST stay 1 - the previous push-based build left a
  *  zero leading coefficient and corrupted every EC codeword (Greptile
  *  PR #75). */
 /** Exported for the divisibility fixture (mirrors findBigIntViolations). */
@@ -89,12 +89,12 @@ export function rsGenerator(n: number): number[] {
 
 /** Synthetic division: remainder of `chunk` (MSB-first codewords) divided
  *  by `gen`. `chunk` is extended with gen.length-1 zero positions, and the
- *  remainder (the last gen.length-1 positions) is returned — appending it
+ *  remainder (the last gen.length-1 positions) is returned - appending it
  *  to the chunk makes the polynomial divisible by gen (the round-trip
  *  fixture pins this). The noUncheckedIndexedAccess guards CANNOT skip the
  *  EC region: it is pre-allocated with zeros, and the loop bound covers
  *  only the data positions (the zero-padded tail was missing in the first
- *  rewrite — every QR shipped without EC bytes; Greptile PR #75). */
+ *  rewrite - every QR shipped without EC bytes; Greptile PR #75). */
 export function rsDivide(chunk: number[], gen: number[]): number[] {
   const rem = chunk.slice();
   for (let i = 0; i < gen.length - 1; i += 1) {
@@ -322,7 +322,7 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
   function placeFinder(r0: number, c0: number): void {
     // Dark ring + core strictly INSIDE the 7x7 finder; the surrounding
     // one-module separator is reserved LIGHT (painting it dark breaks
-    // detection — Greptile PR #75).
+    // detection - Greptile PR #75).
     for (let r = 0; r < 7; r += 1) {
       for (let c = 0; c < 7; c += 1) {
         const rr = r0 + r;
@@ -483,7 +483,7 @@ export function createQrMatrix(payload: string, opts?: { ecc?: 'L' }): QrMatrix 
     setModule(8, size - 15 + i, bit); // bits 8-14: row 8, cols size-7..size-1
   }
   // The dark module (size-8, 8) sits between the two copy-2 halves and was
-  // already set — re-assert it so the format loop cannot overwrite it.
+  // already set - re-assert it so the format loop cannot overwrite it.
   setModule(size - 8, 8, true);
 
   return {

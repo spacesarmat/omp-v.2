@@ -164,7 +164,7 @@ export function App(props: AppProps) {
   // user-data sync; login() already started registration and the service
   // waits for the gate itself. A RETURNING session must NOT start here: its
   // start is owned by the startup effect above, BEHIND
-  // ensureDeviceRegistered() — after a reload loginRegistration is
+  // ensureDeviceRegistered() - after a reload loginRegistration is
   // undefined, so the service gate does not protect this path, and a
   // premature push would earn a durable DEVICE_UNKNOWN hold that nothing
   // releases (CodeRabbit PR #69). On mount wasLoggedIn.current === loggedIn,

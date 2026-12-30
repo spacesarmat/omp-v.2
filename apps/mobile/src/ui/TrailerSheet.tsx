@@ -1,6 +1,6 @@
 /**
  * Trailer bottom sheet for the catalog detail screen (plan
- * 2026-12-29-mobile-catalog-extension, Task 3) — the owner chose an EMBEDDED
+ * 2026-12-29-mobile-catalog-extension, Task 3) - the owner chose an EMBEDDED
  * player (not an external YouTube handoff): the trailer renders inside a
  * react-native-webview YouTube iframe-embed (`https://www.youtube.com/embed/<key>?autoplay=1`).
  *
@@ -11,12 +11,12 @@
  * device-smoke verified clearance over the HomeScreen bottom bar). The panel
  * is content-sized: header «Трейлер» + «×», the 16:9 player, and the
  * «Открыть в YouTube» fallback button (the parent wires Linking via
- * onOpenExternal — the embed can fail on locked-down devices).
+ * onOpenExternal - the embed can fail on locked-down devices).
  *
  * WebView hardening per spec: javaScriptEnabled (the embed requires it),
  * originWhitelist pinned to https://www.youtube.com, and the
  * no-cookie/no-storage requirement ENFORCED explicitly (CodeRabbit PR #94
- * F-F — omitting the props does NOT disable persistence: Android defaults
+ * F-F - omitting the props does NOT disable persistence: Android defaults
  * third-party cookies and DOM storage ON, iOS defaults to the persistent
  * website data store): thirdPartyCookiesEnabled=false + domStorageEnabled=
  * false (Android) and incognito (iOS). Russian labels are hardcoded
@@ -32,7 +32,7 @@ interface TrailerSheetProps {
   youtubeKey: string;
   /** Closes the sheet (scrim tap / «×»; back gesture is the parent's job). */
   onClose: () => void;
-  /** «Открыть в YouTube» fallback — the parent opens the watch URL via Linking. */
+  /** «Открыть в YouTube» fallback - the parent opens the watch URL via Linking. */
   onOpenExternal: () => void;
 }
 
@@ -98,7 +98,7 @@ const styles = StyleSheet.create({
     bottom: 0,
     backgroundColor: colors.overlay,
   },
-  // Absolute-fill scrim behind the panel (WatchSheet pattern) — outside taps
+  // Absolute-fill scrim behind the panel (WatchSheet pattern) - outside taps
   // anywhere close the sheet.
   scrim: {
     position: 'absolute',
@@ -120,7 +120,7 @@ const styles = StyleSheet.create({
     pointerEvents: 'box-none',
     justifyContent: 'flex-end',
   },
-  // Content-sized (header + 16:9 player + fallback button — no ScrollView, so
+  // Content-sized (header + 16:9 player + fallback button - no ScrollView, so
   // WatchSheet's explicit-height budget does not apply); maxHeight keeps the
   // panel inside the zone on short screens.
   panel: {

@@ -1,6 +1,6 @@
 // Form-focus scope tests (CodeRabbit finding, PR #68): Enter activation must
-// focus text-like controls — a synthetic click() does not move DOM focus, so
-// without an explicit focus() the remote could never fill a field — while
+// focus text-like controls - a synthetic click() does not move DOM focus, so
+// without an explicit focus() the remote could never fill a field - while
 // buttons keep click() activation. Also pins the setQuery ring bookkeeping
 // (the scope disengages and clears both the previous and the incoming rings
 // on a step/screen change, so a still-mounted or reused control cannot keep

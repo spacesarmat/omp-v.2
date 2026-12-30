@@ -12,7 +12,7 @@ import type { HandoffOutcome } from './torrentHandoff';
  * Retry decision (spec §5): re-run the handoff only when the ORIGINAL handoff
  * outcome was `auth_failed` AND the credentials just saved actually connected
  * (`credentialsSaved` = saveCredentialsAndRetry outcome `connected`). Any
- * other outcome — or a failed credential save — keeps the modal open with its
+ * other outcome - or a failed credential save - keeps the modal open with its
  * built-in error (the modal never closes on failure).
  */
 export function shouldRetryAfterAuth(

@@ -5,7 +5,7 @@
 // built-in, reset the module registry, import the polyfill module fresh,
 // assert the restored behavior, and put the original descriptor back so
 // the rest of the suite keeps its native implementations.
-// Chromium 53 baseline: promise .then chains not needed here — vitest node
+// Chromium 53 baseline: promise .then chains not needed here - vitest node
 // environment; no DOM (owner decision: no DOM test libraries).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -101,7 +101,7 @@ describe('polyfills (Chromium 53 baseline)', () => {
       expect('ab'.padStart(2, '0')).toBe('ab');
       // Longer target + multi-char fill string.
       expect('x'.padStart(5, 'ab')).toBe('ababx');
-      // Empty fill: native semantics — string unchanged (no infinite loop).
+      // Empty fill: native semantics - string unchanged (no infinite loop).
       expect('x'.padStart(3, '')).toBe('x');
       // No-op when already long enough.
       expect('abc'.padStart(2, '0')).toBe('abc');
@@ -119,7 +119,7 @@ describe('polyfills (Chromium 53 baseline)', () => {
       await import('./polyfills');
       expect('x'.padEnd(3, '0')).toBe('x00');
       expect('x'.padEnd(5, 'ab')).toBe('xabab');
-      // Empty fill: native semantics — string unchanged (no infinite loop).
+      // Empty fill: native semantics - string unchanged (no infinite loop).
       expect('x'.padEnd(3, '')).toBe('x');
       expect('abc'.padEnd(2)).toBe('abc');
       expect('x'.padEnd(3)).toBe('x  ');

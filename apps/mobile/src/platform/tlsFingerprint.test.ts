@@ -274,8 +274,8 @@ describe('createMobileHttpTransport', () => {
     expect(trust.isTrustedCalls.length).toBe(0);
     expect(res.tls).toEqual({ version: 'TLS 1.3', selfSigned: false, fingerprint: 'dd:ee' });
     // Review fix: a CA-valid dispatch must request the platform-default
-    // (validated, real chain-validation) client — never the trust-all
-    // verifier — so a forged-issuer cert fails the handshake before
+    // (validated, real chain-validation) client - never the trust-all
+    // verifier - so a forged-issuer cert fails the handshake before
     // credentials go out. No pin is set for validated dispatches.
     const sent = nativeRequestCalls()[0];
     expect(sent?.trustMode).toBe('validated');

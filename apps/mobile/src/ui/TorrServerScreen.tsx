@@ -1,12 +1,12 @@
 /**
- * TorrServer screen — Penpot board «TorrServer / Mobile» (400,0): single
+ * TorrServer screen - Penpot board «TorrServer / Mobile» (400,0): single
  * screen (owner option A): search / manual input / account. Task 11: the
- * demo instance rows are replaced by the real source list — rows from
+ * demo instance rows are replaced by the real source list - rows from
  * buildTorrServerRows (task 3) over MobileDiscovery (task 6) sources, with
  * statuses from probeAll(); Select/Remove/Refresh/Add-manual all go through
  * discovery (ADR-018: selection is explicit, nothing auto-connects). The
  * native mDNS permission denial (task 9 provider no-op) surfaces as a hint.
- * Owner 2026-12-25: TorrServer update check — the latest GitHub release
+ * Owner 2026-12-25: TorrServer update check - the latest GitHub release
  * (YouROK/TorrServer) is compared with the connected instance version; when
  * it is newer, an update modal asks the owner to update (once per release,
  * dismissals persisted in AsyncStorage). Spec §7: the update modal stays
@@ -229,9 +229,9 @@ function resultMeta(result: TorrentResult): string {
   ];
   if (result.sizeLabel !== null) parts.push(result.sizeLabel);
   // CodeRabbit PR #91: seeds and peers are shown independently - a result
-  // with seeds but no peers still prints its seeds (42/–).
+  // with seeds but no peers still prints its seeds (42/-).
   if (result.seeds !== null || result.peers !== null) {
-    parts.push(`${result.seeds ?? '–'}/${result.peers ?? '–'}`);
+    parts.push(`${result.seeds ?? '-'}/${result.peers ?? '-'}`);
   }
   if (result.date !== null) parts.push(result.date);
   return parts.join(' · ');
@@ -256,7 +256,7 @@ export function TorrServerScreen({
   const [loadError, setLoadError] = useState(false);
   const [nsdDenied, setNsdDenied] = useState(false);
   // Mobile UI audit FIX-2: select re-entry guard (mirrors searchBusy/
-  // localBusy) — a double tap on «Выбрать» must not run discovery.select
+  // localBusy) - a double tap on «Выбрать» must not run discovery.select
   // twice nor double-open onRequireAuth/openTrustPrompt.
   const [selectBusy, setSelectBusy] = useState(false);
   const [manualUrl, setManualUrl] = useState('');
@@ -312,7 +312,7 @@ export function TorrServerScreen({
   // the previous results stay visible.
   const [searchError, setSearchError] = useState(false);
   // Mobile UI audit FIX-9: parser-search results are capped like the
-  // WatchSheet list (RESULT_RENDER_CAP steps via «Показать ещё») — up to
+  // WatchSheet list (RESULT_RENDER_CAP steps via «Показать ещё») - up to
   // 200 rows per parser × N parsers used to all mount at once. Reset on
   // every new result set (onSearch).
   const [resultsShown, setResultsShown] = useState(RESULT_RENDER_CAP);
@@ -346,7 +346,7 @@ export function TorrServerScreen({
   const resumeTriedRef = useRef(false);
   // Mobile UI audit FIX-13: the 401-resume effect below must NOT re-run when
   // the rows list reloads (loadAll lands right after mount, and the App
-  // re-renders pass a fresh onRequireAuth identity) — that used to run the
+  // re-renders pass a fresh onRequireAuth identity) - that used to run the
   // effect cleanup mid-resume and discard the success feedback for a magnet
   // that already dispatched. Rows and the App-injected callback are read
   // lazily through refs instead; the effect deps stay wiring-only, so
@@ -362,7 +362,7 @@ export function TorrServerScreen({
   const addBusyRef = useRef(false);
   const saveEditBusyRef = useRef(false);
   // CodeRabbit PR #94 follow-up (F-2): monotonic run tokens for the two
-  // busy guards — a handler releases its guard ONLY while its own token is
+  // busy guards - a handler releases its guard ONLY while its own token is
   // still the active one, so a run whose queued loadAll is pending can never
   // clear the guard a LATER run already claimed (token mismatch = someone
   // else owns the guard now).
@@ -394,7 +394,7 @@ export function TorrServerScreen({
     return ownBillingRef.current;
   }
 
-  // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic — the
+  // Task 12 «Сервер OMP» section state (ADR-018: nothing automatic - the
   // session is only loaded on mount via init() and the login flow is
   // explicitly user-initiated).
   const [ompUrl, setOmpUrl] = useState('');
@@ -410,7 +410,7 @@ export function TorrServerScreen({
 
   // Task 15 «Локальный движок» (spec §5): EngineManager health status for
   // the rust-local engine ('healthy' | 'degraded' | 'unavailable'; a failed
-  // probe reads as 'unavailable' — worst case, same rule as select()), plus
+  // probe reads as 'unavailable' - worst case, same rule as select()), plus
   // the busy/error flags for the explicit toggle/select actions (ADR-018:
   // the engine is never started automatically).
   const [localHealth, setLocalHealth] = useState<
@@ -621,7 +621,7 @@ export function TorrServerScreen({
     let cancelled = false;
     void (async () => {
       if (discovery !== undefined) {
-        // Task 9: denial makes the mDNS provider a no-op — surface the hint
+        // Task 9: denial makes the mDNS provider a no-op - surface the hint
         // (Android only; iOS has no native module in this slice). Task 11
         // carry: a throwing permission gate must not skip the data load.
         try {
@@ -699,7 +699,7 @@ export function TorrServerScreen({
       pendingDownload = null;
       if (selectionRef.current !== pending.sourceId) return;
       // CodeRabbit PR #94 F-D: capture the selection generation at resume
-      // start — the auth_failed branch opens the credentials modal ONLY while
+      // start - the auth_failed branch opens the credentials modal ONLY while
       // the selection is unchanged (a newer selection supersedes the retained
       // download; a stale resume result must never retarget the modal).
       const generation = selectionRef.generation;
@@ -719,11 +719,11 @@ export function TorrServerScreen({
         if (outcome.status === 'added') {
           setDownloadFeedback({ id: pending.resultId, status: 'added' });
         } else if (outcome.status === 'auth_failed') {
-          // Credentials still rejected: reopen the credentials modal — but
+          // Credentials still rejected: reopen the credentials modal - but
           // only while the selection is unchanged (CodeRabbit PR #94 F-D: a
           // selection made during the resume supersedes the retained download,
           // so the stale modal must never open for the old sourceId).
-          // FIX-13: rows read via the ref (lazy) — a list reload during the
+          // FIX-13: rows read via the ref (lazy) - a list reload during the
           // resume must not cancel this run.
           if (selectionRef.generation === generation) {
             onRequireAuthRef.current(
@@ -748,7 +748,7 @@ export function TorrServerScreen({
     return () => {
       cancelled = true;
     };
-    // FIX-13: deps stay wiring-only — rows/onRequireAuth are read via refs
+    // FIX-13: deps stay wiring-only - rows/onRequireAuth are read via refs
     // (see rowsRef above), so a rows reload or an App re-render cannot
     // cancel an in-flight resume; only unmount / wiring change invalidates.
   }, [discovery, localEngine, ensureStorage, ensureSecrets]);
@@ -980,7 +980,7 @@ export function TorrServerScreen({
       return;
     }
     saveEditBusyRef.current = true;
-    // CodeRabbit PR #94 follow-up (F-2): token-scoped release — the success
+    // CodeRabbit PR #94 follow-up (F-2): token-scoped release - the success
     // path and the finally clear the guard ONLY while this run still owns it;
     // a second edit claiming the guard during this run's queued loadAll keeps
     // its own guard (token mismatch), so a third submit stays blocked.
@@ -992,7 +992,7 @@ export function TorrServerScreen({
       try {
         await discovery.renameSource(target.sourceId, { instanceName, baseUrl });
         // CodeRabbit PR #94 F-E: release the busy guard as soon as the store
-        // mutation SUCCEEDS (the form is already closed below) — the queued
+        // mutation SUCCEEDS (the form is already closed below) - the queued
         // loadAll refresh must not hold the guard, or a second distinct edit
         // during the refresh would return silently. finally stays as the
         // failure-safe release (error path keeps the guard until the error
@@ -1017,7 +1017,7 @@ export function TorrServerScreen({
   }
 
   // CodeRabbit PR #86: the edit-form validation feedback is tied to the
-  // inputs themselves — accessibilityLabel carries the error text (native
+  // inputs themselves - accessibilityLabel carries the error text (native
   // screen readers do not consume accessibilityState.invalid reliably),
   // while the visible Text below keeps sighted users informed.
   const editProblemLabel = editError
@@ -1173,7 +1173,7 @@ export function TorrServerScreen({
     const baseUrl = manualUrl.trim();
     if (baseUrl === '') return;
     addBusyRef.current = true;
-    // CodeRabbit PR #94 follow-up (F-2): token-scoped release — the success
+    // CodeRabbit PR #94 follow-up (F-2): token-scoped release - the success
     // path and the finally clear the guard ONLY while this run still owns it;
     // an add claiming the guard during this run's queued loadAll keeps its
     // own guard (token mismatch), so a third submit stays blocked.
@@ -1185,7 +1185,7 @@ export function TorrServerScreen({
       try {
         await discovery.addManual({ baseUrl });
         // CodeRabbit PR #94 F-E: release the busy guard as soon as the store
-        // mutation SUCCEEDS (the URL field is cleared below) — the queued
+        // mutation SUCCEEDS (the URL field is cleared below) - the queued
         // loadAll refresh must not hold the guard, or adding another distinct
         // URL during the refresh would return silently. finally stays as the
         // failure-safe release (error path keeps the guard until the error
@@ -1572,7 +1572,7 @@ export function TorrServerScreen({
                   ) : null}
                 </View>
               ))}
-              {/* Mobile UI audit FIX-9: cap control (WatchSheet pattern) —
+              {/* Mobile UI audit FIX-9: cap control (WatchSheet pattern) -
                   hidden while a handoff is in flight (downloadBusyId). */}
               {downloadBusyId === null && sortedResults.length > resultsShown ? (
                 <OmpButton
@@ -1715,7 +1715,7 @@ export function TorrServerScreen({
       <Text style={styles.label}>Аккаунт</Text>
       <Text style={styles.accountText}>Telegram: не привязан</Text>
       {/* Mobile UI audit FIX-8: placeholder until the Telegram account
-          binding feature lands — disabled + dimmed so the control reads as
+          binding feature lands - disabled + dimmed so the control reads as
           inert. OmpButton has no disabled prop, so this Pressable mirrors
           the primary button geometry (radius.sm, same as OmpButton),
           same pattern as downloadButton above. */}
@@ -1730,7 +1730,7 @@ export function TorrServerScreen({
           <View style={styles.modalCard}>
             <Text style={styles.modalTitle}>Доступно обновление TorrServer</Text>
             <Text style={styles.modalSubtitle}>
-              Вышла новая версия {update.tag} — обновите TorrServer.
+              Вышла новая версия {update.tag} - обновите TorrServer.
             </Text>
             <OmpButton
               label="Обновить"
@@ -1762,7 +1762,7 @@ export function TorrServerScreen({
       ) : null}
 
       {trustTarget !== null ? (
-        // Task 13 self_signed confirmation — same overlay/card pattern as the
+        // Task 13 self_signed confirmation - same overlay/card pattern as the
         // update modal; «Доверять» is the only trust-writing action (ADR-018).
         <View style={styles.overlay}>
           <View style={styles.modalCard}>
@@ -1991,7 +1991,7 @@ const styles = StyleSheet.create({
     fontSize: fontSize.lg,
     fontWeight: fontWeight.regular,
   },
-  // Mobile UI audit FIX-8: placeholder «Привязать Telegram» — primary-button
+  // Mobile UI audit FIX-8: placeholder «Привязать Telegram» - primary-button
   // geometry (radius.sm, same as OmpButton) dimmed to 0.45 so the
   // inert control reads as disabled until the feature lands.
   telegramPlaceholderButton: {
@@ -2008,7 +2008,7 @@ const styles = StyleSheet.create({
     fontSize: fontSize.xl,
     fontWeight: fontWeight.semibold,
   },
-  // Update modal — same overlay/card pattern as AuthModal (owner 2026-12-25).
+  // Update modal - same overlay/card pattern as AuthModal (owner 2026-12-25).
   overlay: {
     ...StyleSheet.absoluteFill,
     backgroundColor: colors.overlay,

@@ -1,13 +1,13 @@
 /**
  * Hero carousel for the catalog redesign (plan 2026-12-28-catalog-redesign,
- * Task 2) — the Apple-TV-style hero block: a 16:9 backdrop with title +
+ * Task 2) - the Apple-TV-style hero block: a 16:9 backdrop with title +
  * ★ rating, a «▶ Смотреть» accent-pill CTA and dot indicators. Auto-rotates
  * through the hero chips every 4 s; rotation pauses briefly on any touch
  * interaction (backdrop/CTA/dot press) so it never fights the user, and a
  * restrained opacity fade marks each slide change (no parallax, per brief).
  *
  * Rotation logic is REUSED from Task 1 (catalog-hero.ts): pickHeroChips
- * (dedupe + cap 5) and nextHeroIndex (wrap-around) — not reimplemented here.
+ * (dedupe + cap 5) and nextHeroIndex (wrap-around) - not reimplemented here.
  * Image fallback mirrors CatalogDetailScreen.imageBlock (failed-image set ->
  * surface placeholder). Colors/radii only from tokens.ts; an empty hero set
  * renders nothing (the parent owns the empty/error states).
@@ -24,7 +24,7 @@ const HERO_CHIP_COUNT = 5;
 // Auto-rotation period (brief: 4 s).
 const ROTATION_MS = 4000;
 // Rotation stays paused this long after a touch interaction, then resumes
-// (bounded pause — it can never stick paused forever).
+// (bounded pause - it can never stick paused forever).
 const RESUME_MS = 5000;
 // Restrained slide-change fade (opacity only, per the brief's animation rule).
 const FADE_MS = 250;
@@ -32,7 +32,7 @@ const FADE_MS = 250;
 interface HeroCarouselProps {
   /** Full chip feed; the first HERO_CHIP_COUNT (deduped) chips become the hero. */
   chips: Chip[];
-  /** Open the pressed material (backdrop/CTA tap) — parent decides where. */
+  /** Open the pressed material (backdrop/CTA tap) - parent decides where. */
   onPress: (chip: Chip) => void;
 }
 
@@ -95,7 +95,7 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
   const chip: Chip = current;
 
   // Gesture-pause contract (CodeRabbit PR #93 round 2): rotation stays paused
-  // for the FULL gesture — pause on touch START (onPressIn), and the RESUME_MS
+  // for the FULL gesture - pause on touch START (onPressIn), and the RESUME_MS
   // delay only starts on release/cancel via scheduleResume() (onPressOut; RN
   // Pressable fires onPressOut on release/cancel). A hold longer than RESUME_MS
   // therefore can never let a tick rotate under the finger.
@@ -118,11 +118,11 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
 
   // CodeRabbit PR #93 round 3 (R2): RN 0.89 dispatches non-pointer
   // (accessibility) activations straight to onPress WITHOUT onPressIn/
-  // onPressOut — an a11y activation would otherwise not pause rotation at
+  // onPressOut - an a11y activation would otherwise not pause rotation at
   // all. The pairing (pauseRotation() then scheduleResume()) keeps the
   // bounded resume timer armed on BOTH dispatch paths: for touch it is
   // race-safe (onPressOut already armed a timer; re-pausing and re-arming
-  // nets out to paused + bounded resume — no stuck pause, no race), for
+  // nets out to paused + bounded resume - no stuck pause, no race), for
   // a11y it supplies the missing pause.
   function openChip() {
     pauseRotation();
@@ -155,7 +155,7 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
       <Pressable
         onPress={openChip}
         // Greptile PR #93 P2 (F4) + CodeRabbit PR #93 round 2: pause on touch
-        // START, resume delay starts on release/cancel (onPressOut) — a hold
+        // START, resume delay starts on release/cancel (onPressOut) - a hold
         // longer than RESUME_MS must not rotate under the finger.
         onPressIn={pauseRotation}
         onPressOut={scheduleResume}
@@ -197,7 +197,7 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
               key={item.key}
               hitSlop={12}
               // CodeRabbit PR #93 round 3 (R1): a bare dot View has no
-              // accessible name — expose the chip title and the selection
+              // accessible name - expose the chip title and the selection
               // state to screen readers.
               accessibilityLabel={item.title}
               accessibilityState={{ selected: dotIndex === index }}
@@ -207,7 +207,7 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
               onPressOut={scheduleResume}
               // CodeRabbit PR #93 round 3 (R2): a11y clicks skip
               // onPressIn/onPressOut (RN 0.89), so the onPress body pairs
-              // pauseRotation() + scheduleResume() itself — same pairing as
+              // pauseRotation() + scheduleResume() itself - same pairing as
               // openChip: race-safe for touch presses (net effect identical:
               // paused + bounded resume armed), required for a11y dispatch.
               onPress={() => {

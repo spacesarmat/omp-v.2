@@ -1,5 +1,5 @@
 /**
- * ajv smoke test — audit §9.2 risk: @omp/event-contracts compiles its
+ * ajv smoke test - audit §9.2 risk: @omp/event-contracts compiles its
  * validator via ajv codegen (new Function) at import time. If Hermes forbids
  * new Function, the import fails immediately (detectable via logcat); this
  * module covers the full validate path on a real device.

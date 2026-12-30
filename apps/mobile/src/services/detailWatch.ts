@@ -8,7 +8,7 @@ import type { TorrentResult } from './parsersSearch';
 
 /** Mobile UI audit FIX-5: single source of truth for the handoff success
  * message. The UI screens (WatchSheet, CatalogDetailScreen) compare against
- * this constant to pick the ok style — never retype the literal. */
+ * this constant to pick the ok style - never retype the literal. */
 export const HANDOFF_ADDED_MESSAGE = 'Добавлено в TorrServer';
 
 export function handoffOutcomeMessage(outcome: HandoffOutcome): string {
@@ -25,7 +25,7 @@ export function handoffOutcomeMessage(outcome: HandoffOutcome): string {
 }
 
 /** Empty-search message (review F1): a total parser failure must not read as
- * «ничего не существует» — the failed-parser count is signalled. */
+ * «ничего не существует» - the failed-parser count is signalled. */
 export function emptySearchMessage(failedCount: number): string {
   if (failedCount <= 0) return 'Ничего не найдено';
   const parserWord = failedCount === 1 ? 'парсер' : 'парсера';
@@ -33,7 +33,7 @@ export function emptySearchMessage(failedCount: number): string {
 }
 
 /** Greptile PR #92 P2: the registry answered but NO parser can run (empty
- * list, or every parser disabled/invalid), so the search never starts — a
+ * list, or every parser disabled/invalid), so the search never starts - a
  * setup message must not read as «ничего не найдено» (a completed search with
  * zero hits). Fixed string only (ADR-023; the detail screen's hardcoded-RU
  * pattern, same convention as emptySearchMessage). */

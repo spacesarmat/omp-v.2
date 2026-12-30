@@ -1,5 +1,5 @@
 /**
- * Design tokens for the OMP mobile UI — 1:1 with Penpot «OMP Mobile» boards
+ * Design tokens for the OMP mobile UI - 1:1 with Penpot «OMP Mobile» boards
  * (Splash / TorrServer / Auth modal / Home, page «Page 1») and client mobile
  * TZ section 5.4 / apps/client/src/styles/tokens.css. Values only from the
  * token set; do not introduce ad-hoc colors here.
@@ -41,7 +41,7 @@ export const fontSize = {
   xl: 14,
   xxl: 16,
   title: 20,
-  // Mobile UI audit FIX-14: bottom-bar tab label size — the previous inline
+  // Mobile UI audit FIX-14: bottom-bar tab label size - the previous inline
   // expression was fontSize.xs * 1.15 (owner 2026-12-25: bottom-bar labels
   // +15%); computed once here so both HomeScreen labels keep the exact same
   // value as the inline expression they replace.

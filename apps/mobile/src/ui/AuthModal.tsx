@@ -1,8 +1,8 @@
 /**
- * Auth modal — Penpot board «Auth modal / Mobile» (800,0): overlay
+ * Auth modal - Penpot board «Auth modal / Mobile» (800,0): overlay
  * rgba(0,0,0,0.6), card 328x304 surface radius 12 at x16 y248 (owner
  * decision). Two fields (логин/пароль), Подключить + Отмена.
- * Task 13: the submit path is live — the parent binds onSubmit to the source
+ * Task 13: the submit path is live - the parent binds onSubmit to the source
  * (saveCredentialsAndRetry: the password goes to the platform SecretStore
  * under an opaque secretRef and the source record keeps user+ref only;
  * ADR-018: credentials are stored only on this explicit user action).

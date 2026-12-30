@@ -11,7 +11,7 @@
 //
 // Dependency Control (step 1; evidence collected 2026-12-26):
 // Requirement: runtime access to the peer certificate (fingerprint + self-signed
-// detection) for arbitrary LAN hosts — no npm library in this stack exposes it.
+// detection) for arbitrary LAN hosts - no npm library in this stack exposes it.
 // | Candidate                     | npm view evidence                                   | Verdict |
 // |-------------------------------|-----------------------------------------------------|---------|
 // | react-native-ssl-pinning 1.6.0| MIT, mod 2025-07-02, peerDeps react-native:*; README| REJECT: |
@@ -29,11 +29,11 @@
 // |                               | in React Native" -> issuerCertificate always absent. |         |
 // | react-native-quick-crypto X509| Parses certs only; no TLS context in RN (its docs).  | REJECT: cannot reach |
 // |                               |                                                     | peer cert from JS. |
-// Decision: NATIVE TurboModule on OkHttp — RN 0.89 Android core already bundles
+// Decision: NATIVE TurboModule on OkHttp - RN 0.89 Android core already bundles
 // OkHttp 4.9.2 (`api(libs.okhttp3)` in ReactAndroid/build.gradle.kts,
 // gradle/libs.versions.toml okhttp = "4.9.2"), so `handshake.peerCertificate`
 // gives full peer-cert access with ZERO new dependencies (design R2-Q3=b:
-// нативный TLS/fingerprint-модуль; Android-only this slice, iOS future —
+// нативный TLS/fingerprint-модуль; Android-only this slice, iOS future -
 // docs/superpowers/specs/2026-12-26-mobile-torrserver-design.md).
 //
 // Security model: self-signed LAN peers need a trust-all handshake verifier;
@@ -44,13 +44,13 @@
 // observed fingerprint is pinned natively, so a fingerprint change between
 // probe and request fails the handshake (TOCTOU-safe, fail-closed).
 // CA-valid dispatches ('validated' trust mode) use the platform default
-// SSLContext — real certificate-chain validation — so a forged-issuer cert
+// SSLContext - real certificate-chain validation - so a forged-issuer cert
 // fails the handshake before any credentials go out (review fix: trust-all
 // must never carry a CA-valid dispatch). Both native clients disable
 // redirects, so every 3xx reaches SecureTransport's redirect policy
 // (assertSafeRedirect, auth-strip, hop cap) instead of OkHttp following it
 // with credentials attached. Plaintext http passes through global fetch
-// (no TLS info); no deadline there — mirrors the task-6 fetch default,
+// (no TLS info); no deadline there - mirrors the task-6 fetch default,
 // SecureTransport/caller owns timeout policy for http.
 //
 // `secrets` is intentionally not read here: credentials reach the transport as
@@ -96,7 +96,7 @@ function native(): Spec {
 
 /**
  * SHA-256 hex fingerprint of the peer public key for an https baseUrl.
- * Returns null for plaintext (http), invalid URLs and any probe failure —
+ * Returns null for plaintext (http), invalid URLs and any probe failure -
  * callers (discovery/probe UI) treat null as "no fingerprint to confirm".
  */
 export async function getPeerFingerprint(baseUrl: string): Promise<string | null> {
@@ -176,7 +176,7 @@ async function dispatch(
   if (req.body !== undefined) options.body = req.body;
   // Trust mode: self-signed dispatches keep the trust-all handshake with the
   // observed fingerprint pinned (OkHttp CertificatePinner fails the handshake
-  // on any change before request bytes, including Authorization, go out —
+  // on any change before request bytes, including Authorization, go out -
   // TOCTOU-safe, fail-closed). CA-valid dispatches select the platform default
   // SSLContext (real chain validation) so a forged certificate never reaches
   // the credentials (review fix: trust-all is for self-signed only).

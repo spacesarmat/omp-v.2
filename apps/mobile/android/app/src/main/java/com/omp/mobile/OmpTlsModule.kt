@@ -25,13 +25,13 @@ import javax.net.ssl.X509TrustManager
  * TorrServer instances. No npm library in this stack exposes the peer cert
  * (see apps/mobile/src/platform/tlsFingerprint.ts Dependency Control table);
  * React Native 0.89 Android core bundles OkHttp 4.9.2 (`api(libs.okhttp3)` in
- * ReactAndroid/build.gradle.kts), so this module uses it directly — zero new
+ * ReactAndroid/build.gradle.kts), so this module uses it directly - zero new
  * dependencies.
  *
  * Security model (mirrors modules/torrserver/src/auth.ts assertTransportSecurity):
  * - Self-signed dispatches ([trustMode] == "trustAll"): the handshake uses a
  *   trust-all [X509TrustManager] because LAN peers are typically self-signed,
- *   and the observed fingerprint is pinned via OkHttp [CertificatePinner] —
+ *   and the observed fingerprint is pinned via OkHttp [CertificatePinner] -
  *   a pin mismatch fails the handshake BEFORE any request bytes (including
  *   Authorization) are written (fail-closed). The trust DECISION lives in JS
  *   (FingerprintTrustStore), never here.
@@ -46,7 +46,7 @@ import javax.net.ssl.X509TrustManager
  *   same-host HTTPS->HTTP downgrade with credentials attached (review fix).
  * - [getPeerFingerprint] opens one connection and reports the peer certificate
  *   (version, self-signed, SHA-256 hex fingerprint of the public key SPKI DER,
- *   colon-separated lowercase — the openssl `x509 -fingerprint -sha256` form
+ *   colon-separated lowercase - the openssl `x509 -fingerprint -sha256` form
  *   shown to the user). Probes are unauthenticated, so the trust-all client
  *   is safe here; redirects disabled applies to the probe too (fail-closed).
  * - [request] performs the HTTP request and reports the negotiated TLS info
@@ -135,7 +135,7 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
 
     /**
      * Performs the HTTP request. `trustMode` selects the client: "trustAll"
-     * keeps the trust-all handshake (self-signed peers) — pair it with
+     * keeps the trust-all handshake (self-signed peers) - pair it with
      * `pinFingerprint`, which the OkHttp CertificatePinner enforces so the
      * call fails before any request bytes go out on a mismatch. Any other
      * value (including absent) uses the platform-default validated client
@@ -201,7 +201,7 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
         }
         val body = if (options.hasKey("body")) options.getString("body") else null
         builder.method(method, body?.toRequestBody(null))
-        // Note: no Content-Type override — TorrServer endpoints accept the
+        // Note: no Content-Type override - TorrServer endpoints accept the
         // defaults; callers pass explicit headers when needed.
 
         client.newCall(builder.build()).enqueue(object : okhttp3.Callback {

@@ -1,5 +1,5 @@
 // Runtime API polyfills for the Chromium 53 baseline (webOS 4.0 / Tizen 4+).
-// esbuild `target: 'chrome53'` transpiles SYNTAX only — built-in METHODS stay
+// esbuild `target: 'chrome53'` transpiles SYNTAX only - built-in METHODS stay
 // missing. This module must be imported FIRST in the entry: in the single
 // classic IIFE chunk execution order follows import order, so these
 // definitions run before any app or module code touches the APIs.
@@ -97,7 +97,7 @@ if (typeof String.prototype.padEnd !== 'function') {
 }
 
 // queueMicrotask (Chrome 71+; live TV finding 2026-12-24): Preact 11
-// schedules every re-render through it — on the real webOS 4.0 TV the first
+// schedules every re-render through it - on the real webOS 4.0 TV the first
 // setState threw `queueMicrotask is not defined` as an unhandled rejection
 // and the splash phase machine never left 'initializing'. Promise-based
 // install preserves the microtask ordering the native API guarantees.

@@ -358,7 +358,7 @@ describe('createUserDataSync', () => {
       expect(store.calls.releaseDeviceHoldsCount).toBe(1);
       expect(events.indexOf('store:releaseDeviceHolds')).toBeGreaterThan(-1);
       // Fail-safe: a release failure is recorded as syncError but does NOT
-      // block startup — engine created and started anyway.
+      // block startup - engine created and started anyway.
       expect(seams.createEngineCalls).toHaveLength(1);
       expect(engine.calls.startCount).toBe(1);
       expect(sync.getSyncError()).not.toBe(null);
@@ -400,7 +400,7 @@ describe('createUserDataSync', () => {
       gate.resolve(1);
       return tick();
     }).then(() => {
-      // Settled: startup proceeds — engine created and started.
+      // Settled: startup proceeds - engine created and started.
       expect(seams.createEngineCalls).toHaveLength(1);
       expect(engine.calls.startCount).toBe(1);
       expect(sync.getSyncError()).toBe(null);
@@ -486,7 +486,7 @@ describe('createUserDataSync', () => {
 
   it('a failed registration for account B still clears the stale syncError', () => {
     // CodeRabbit PR #73 round 2: the stale-error clear must happen BEFORE
-    // the registration-error early return — account B with a 409 must not
+    // the registration-error early return - account B with a 409 must not
     // see account A's release failure.
     const events: string[] = [];
     const engine = makeEngineSeam(events);
@@ -526,7 +526,7 @@ describe('createUserDataSync', () => {
 
   it('startup ownership handoff clears the pending markers (no false unpushed)', () => {
     // Greptile PR #73: after a successful publish the pendingStore marker
-    // must be cleared — otherwise a LATER logout (after a 'cleared' logout
+    // must be cleared - otherwise a LATER logout (after a 'cleared' logout
     // deleted the DB and a registration-failed re-login) would see the
     // stale closed store and report a false 'unpushed'. The SAME service
     // instance is reused (App lifetime), so the stale marker is really
@@ -584,7 +584,7 @@ describe('createUserDataSync', () => {
 
   it('a stale sweep does not hide a newer startup pending store', () => {
     // Greptile PR #73: A's superseded continuation must clear the shared
-    // pendingStore ONLY if it still points at A's store — otherwise it
+    // pendingStore ONLY if it still points at A's store - otherwise it
     // would hide B's pending store and B's logout would report 'cleared'
     // while B's sweep is still in flight.
     const events: string[] = [];
@@ -807,7 +807,7 @@ describe('createUserDataSync', () => {
         expect('count' in outcome).toBe(false);
         expect(sync.getSyncError()).not.toBe(null);
         // Greptile PR #69 (Fix B): the drain failure must not strand the
-        // engine — a same-account re-login restarts sync (the engine state
+        // engine - a same-account re-login restarts sync (the engine state
         // is reset, so the already-started check no longer early-returns).
         sync.start('account-login');
         return tick();
@@ -1046,7 +1046,7 @@ describe('createUserDataSync', () => {
       .then(() => {
         expect(seams.openStoreCalls).toHaveLength(2);
         // The leftover store from the unpushed logout is closed BEFORE the
-        // second open (design §6.1 step 4) — ordering, not just a count.
+        // second open (design §6.1 step 4) - ordering, not just a count.
         expect(store.calls.closeCount).toBe(1);
         const closeIdx = events.indexOf('store:close');
         expect(closeIdx).toBeGreaterThanOrEqual(0);
@@ -1057,7 +1057,7 @@ describe('createUserDataSync', () => {
   // CodeRabbit PR #69 (Fix I): after an unpushed logout the store is
   // retained (engine state reset). A SECOND logout (user left Settings and
   // returned) enters the no-engine branch and must NOT close the retained
-  // store or report it cleared — the DB still holds unpushed data.
+  // store or report it cleared - the DB still holds unpushed data.
   it('a second logout after an unpushed one keeps the retained store unpushed', () => {
     const events: string[] = [];
     const store = makeStoreSeam(events, { countOutboxResult: 1 });

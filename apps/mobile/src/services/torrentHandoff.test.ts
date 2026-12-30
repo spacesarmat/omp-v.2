@@ -2,7 +2,7 @@
 // seam replaces the real TorrServerApiClient (same opts shape), and the
 // platform deps are fakes with the same shapes as src/platform/trustFlowPlatform.ts,
 // so the assertions cover the real orchestration (findSource -> credentials ->
-// trust seeding -> transport construction -> addTorrent outcome mapping) —
+// trust seeding -> transport construction -> addTorrent outcome mapping) -
 // no mocks of the unit under test.
 import { describe, expect, it, vi } from 'vitest';
 import {

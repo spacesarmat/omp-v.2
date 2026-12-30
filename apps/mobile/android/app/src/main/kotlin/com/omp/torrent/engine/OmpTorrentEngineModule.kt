@@ -25,7 +25,7 @@ import uniffi.omp_ffi.TorrentStatus
  *   Codegen-generated `NativeOmpTorrentEngineSpec` (TS spec:
  *   `apps/mobile/src/platform/torrent-engine/NativeOmpTorrentEngine.ts`;
  *   the `Native` file prefix and the registry name `OmpTorrentEngine` are
- *   independent — see the spec file header).
+ *   independent - see the spec file header).
  * - Registered manually via [OmpTorrentEnginePackage] (RN 0.89 codegen does
  *   not generate a ReactPackage for app-embedded specs); added to
  *   `MainApplication`'s PackageList.
@@ -36,7 +36,7 @@ import uniffi.omp_ffi.TorrentStatus
  *   calls fail TLS verification until Task 15 stage 2 (lifecycle methods
  *   themselves work regardless).
  *
- * TODO(ENC-3B, Task 15 — do NOT implement here): initialize
+ * TODO(ENC-3B, Task 15 - do NOT implement here): initialize
  *   `rustls-platform-verifier` from the Kotlin bootstrap BEFORE the first
  *   HTTPS tracker call (design §ENC-3B: reqwest 0.13 rustls on Android has
  *   no system trust store otherwise). Device-gated: the feature-off
@@ -69,7 +69,7 @@ import uniffi.omp_ffi.TorrentStatus
  *
  * FfiException variants are mapped exhaustively in [rejectFfi] (contract
  * EngineErrorCode). Every method additionally carries a final
- * `RuntimeException` catch-all — a deliberate defensive safety net rejecting
+ * `RuntimeException` catch-all - a deliberate defensive safety net rejecting
  * `unknown` (documented in JNI note 4 below); `Error` is not caught.
  */
 class OmpTorrentEngineModule(reactContext: ReactApplicationContext) :
@@ -291,7 +291,7 @@ class OmpTorrentEngineModule(reactContext: ReactApplicationContext) :
          *
          * The bindings use JNA direct mapping (`Native.register`) and resolve
          * the library by name. On Android the `.so` must be registered with
-         * the classloader first — `System.loadLibrary` does that (the library
+         * the classloader first - `System.loadLibrary` does that (the library
          * is packaged under `jniLibs/<abi>/` in `apps/mobile`).
          *
          * When the override property `uniffi.component.omp_ffi.libraryOverride`
@@ -385,7 +385,7 @@ private fun TorrentFile.toWritableMap(): WritableMap =
     }
 
 /*
- * JNI / threading notes — the pitfall list (R-1), kept through the
+ * JNI / threading notes - the pitfall list (R-1), kept through the
  * `apps/mobile` move (notes 2 and 4 updated with the decided mappings):
  *
  * 1. **AttachCurrentThread on every Rust -> JVM path.** The current
@@ -397,14 +397,14 @@ private fun TorrentFile.toWritableMap(): WritableMap =
  *    thread's `on_thread_start` (pattern: uniffi book, "Advise on Rust ->
  *    Java interop"). Skipping this = JVM crash, not an exception.
  *
- * 2. **u64 -> `kotlin.ULong` -> JS number precision — DECIDED: string.** The
+ * 2. **u64 -> `kotlin.ULong` -> JS number precision - DECIDED: string.** The
  *    bindings expose u64 fields (`downloadRateBps`, `totalSizeBytes`,
  *    `progressBytes`, ...) as `kotlin.ULong`. The RN JS bridge converts
  *    numbers to IEEE-754 doubles: values above 2^53 lose precision silently.
  *    Decision (R14-8): the TS Codegen spec carries every u64 field as a
  *    **string** and this wrapper serialises `ULong.toString()`; do NOT pass
  *    `ULong` raw across the bridge. The TS adapter converts string -> number
- *    to satisfy the contract's `number` fields — >2^53 remains a
+ *    to satisfy the contract's `number` fields - >2^53 remains a
  *    contract-level limit (the contract is JS-native), documented there.
  *
  * 3. **Thread safety.** `RustEngine` methods may be called from several JVM
@@ -439,7 +439,7 @@ private fun TorrentFile.toWritableMap(): WritableMap =
  *    calls `Reference.reachabilityFence` (API 28+), but these bindings are
  *    generated with `java_8_compatible = true`
  *    (`core/rust/crates/omp-ffi/uniffi.toml`), which toggles a `@Volatile`
- *    workaround instead — no API 28 floor (Android TV on API 26–27 works).
+ *    workaround instead - no API 28 floor (Android TV on API 26-27 works).
  *    Keep `uniffi.toml` when regenerating (CodeRabbit PR #25, thread 2;
  *    resolved by owner decision 2026-12-11).
  */

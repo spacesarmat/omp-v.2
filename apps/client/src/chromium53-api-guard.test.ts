@@ -3,14 +3,14 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-// Chromium 53 API guard (webOS 4.0 is the TV baseline — hard requirement).
+// Chromium 53 API guard (webOS 4.0 is the TV baseline - hard requirement).
 // esbuild `target: 'chrome53'` transpiles SYNTAX only; runtime APIs added
 // after Chromium 53 stay missing and crash on device (Promise.finally in
-// engine.ts was exactly this bug — Greptile PR #73). This guard scans all
+// engine.ts was exactly this bug - Greptile PR #73). This guard scans all
 // shipped TypeScript for known post-53 API tokens. APIs already covered by
 // src/polyfills.ts (Object.entries/values, padStart/padEnd, queueMicrotask
-// — Preact 11 schedules every re-render through it; the real TV died on the
-// first setState, live finding 2026-12-24 — and globalThis) are NOT listed:
+// - Preact 11 schedules every re-render through it; the real TV died on the
+// first setState, live finding 2026-12-24 - and globalThis) are NOT listed:
 // they are safe anywhere in shipped code.
 // Scan set: the TypeScript trees that ship to the device (client + the
 // workspace modules the client imports), production files only
@@ -122,7 +122,7 @@ const TOKENS: Array<{ name: string; re: RegExp; bad: string; good: string }> = [
   },
   // queueMicrotask (Chrome 71+) intentionally NOT listed: src/polyfills.ts
   // installs it (Preact 11 schedules every re-render through it; the real
-  // webOS 4.0 TV died on the first setState — live finding 2026-12-24).
+  // webOS 4.0 TV died on the first setState - live finding 2026-12-24).
   // Same rule as Object.entries/padStart above.
 ];
 

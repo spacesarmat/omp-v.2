@@ -10,7 +10,7 @@
 // Text-like controls that Enter activation must focus. A synthetic click()
 // does not move DOM focus (focus-on-click is user agent behaviour for trusted
 // interactions only), so activating such a control with the remote has to call
-// focus() explicitly — otherwise the on-screen keyboard never appears and the
+// focus() explicitly - otherwise the on-screen keyboard never appears and the
 // field cannot be filled (CodeRabbit Major, PR #68). Button-like controls keep
 // click() activation. Chromium 53 baseline: array + indexOf, no Set.
 const TEXT_CONTROL_TYPES = [

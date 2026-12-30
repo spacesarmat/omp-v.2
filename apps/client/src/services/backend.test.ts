@@ -25,7 +25,7 @@ function makeStorage(): {
 }
 
 // Storage whose writes always throw (quota-exceeded / restricted WebView):
-// the session still lives in memory, but a persisted clear cannot stick —
+// the session still lives in memory, but a persisted clear cannot stick -
 // the shared-TV logout hazard (spec section 2). Parameters are omitted: a
 // function with fewer params is assignable to StorageLike.
 function makeThrowingStorage() {
@@ -391,7 +391,7 @@ describe('createBackendServices', () => {
     // The in-memory session is cleared even though the persisted clear failed
     // (sessionStore.clear() nulls the state before attempting the storage
     // write), and the more severe storage failure replaces the recorded
-    // server error — the token would otherwise remain on disk (shared-TV).
+    // server error - the token would otherwise remain on disk (shared-TV).
     expect(services.session.get()).toBeNull();
     const err = services.getLogoutError();
     expect(err).not.toBeNull();

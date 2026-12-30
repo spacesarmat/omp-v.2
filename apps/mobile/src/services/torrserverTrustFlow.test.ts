@@ -2,7 +2,7 @@
 // (native fingerprint probe + native HTTPS transport) are fakes with the same
 // shapes as src/platform/tlsFingerprint.ts, so the assertions cover the real
 // orchestration (record mutation, trust seeding, credential pass-through via
-// SecureTransport, ping outcome mapping) — no mocks of the unit under test.
+// SecureTransport, ping outcome mapping) - no mocks of the unit under test.
 import { describe, expect, it } from 'vitest';
 import {
   createBasicAuthHeader,

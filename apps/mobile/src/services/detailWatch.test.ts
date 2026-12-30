@@ -48,7 +48,7 @@ describe('emptySearchMessage', () => {
   });
 });
 
-// Greptile PR #92 P2: an empty/all-disabled registry never runs the search —
+// Greptile PR #92 P2: an empty/all-disabled registry never runs the search -
 // the setup message must be distinct from a completed empty search.
 describe('noParsersSearchMessage', () => {
   it('is distinct from the empty-search message', () => {

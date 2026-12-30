@@ -42,7 +42,7 @@
  *
  * u64 fields cross the bridge as strings (see the spec file header); the
  * converters below turn them back into `number` for the contract. Values
- * above 2^53 lose precision — a contract-level limit (the contract is
+ * above 2^53 lose precision - a contract-level limit (the contract is
  * JS-native), not something the bridge can fix.
  */
 import { deriveHealth, type EngineConfigTs, type TorrentEngineAdapter } from '@omp/engine-manager';
@@ -97,12 +97,12 @@ const RETRYABLE: Record<EngineErrorCode, boolean> = {
 };
 
 /**
- * rust-local capabilities — mirrors
+ * rust-local capabilities - mirrors
  * `contracts/torrent-engine/fixtures/valid/engine-capabilities.json`.
  *
  * The FFI surface (api.rs) exposes add/list/status only: remove/pause/
  * resume/stream are not part of the minimal contract (R-2), yet the
- * capabilities fixture declares them true for the production backend —
+ * capabilities fixture declares them true for the production backend -
  * kept byte-identical to the fixture so the two never drift; revisit when
  * the contract surface grows.
  */
@@ -241,7 +241,7 @@ export class RustLocalEngineAdapter implements TorrentEngineAdapter {
   /**
    * Adds a torrent; resolves with its info-hash (40 hex chars). The
    * contract and spec request shapes are identical (options.seedRatio is a
-   * plain number on both sides — not a u64), so the request passes through.
+   * plain number on both sides - not a u64), so the request passes through.
    */
   async addTorrent(request: AddTorrentRequest): Promise<string> {
     try {
@@ -279,11 +279,11 @@ export class RustLocalEngineAdapter implements TorrentEngineAdapter {
   }
 
   /**
-   * No-op: the FFI surface (api.rs) has no dispose — the engine is torn
+   * No-op: the FFI surface (api.rs) has no dispose - the engine is torn
    * down via stop(), and the native module's lifetime is managed by RN.
    * Kept because the contract interface requires it (R26 surface stability).
    */
   async dispose(): Promise<void> {
-    // Intentionally empty — see KDoc.
+    // Intentionally empty - see KDoc.
   }
 }

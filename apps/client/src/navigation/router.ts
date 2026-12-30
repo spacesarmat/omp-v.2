@@ -18,8 +18,8 @@
 export type RouteId = 'catalog' | 'new' | 'mine' | 'remote' | 'settings';
 
 // Nav order (owner live decision 2026-12-25, TV design iteration):
-// Моё / Каталог / Новинки / Пульт / Настройки. (The previous order —
-// Каталог / Новинки / Моё / Пульт / Настройки — was design spec
+// Моё / Каталог / Новинки / Пульт / Настройки. (The previous order -
+// Каталог / Новинки / Моё / Пульт / Настройки - was design spec
 // Extension 2, owner-approved 2026-12-08; reordered by the owner.)
 // 'catalog' remains DEFAULT_ROUTE: the app still OPENS on the catalog;
 // only the nav item order changes.

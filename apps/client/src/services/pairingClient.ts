@@ -1,8 +1,8 @@
 // Pairing transport (re-pairing slice): the client side of the ADR-021
-// device-code flow over the EXISTING backend endpoints — no backend changes.
+// device-code flow over the EXISTING backend endpoints - no backend changes.
 // Same port architecture as the transport/auth (one prefixed HttpPort for
-// ALL backend calls — backend.ts:54-57). Chromium 53 baseline: promise
-// .then chains only — no async/await, no optional chaining, no nullish
+// ALL backend calls - backend.ts:54-57). Chromium 53 baseline: promise
+// .then chains only - no async/await, no optional chaining, no nullish
 // coalescing, no object spread.
 // Secrets hygiene: the poll secret and any device token NEVER appear in
 // error messages (fail-safe surface: wire codes only).
@@ -35,7 +35,7 @@ export interface PairingPreviewResult {
   expiresAt: string;
 }
 
-/** Preview answers 200 {status:'rejected', code} for invalid codes — DATA,
+/** Preview answers 200 {status:'rejected', code} for invalid codes - DATA,
  *  not a transport failure (handler.go:786-789). */
 export interface PairingPreviewRejected {
   status: 'rejected';
@@ -115,7 +115,7 @@ function wireError(
 }
 
 /** 429 with Retry-After: a dedicated error the poll loop backs off on
- *  (the pairing pollLimiter is 5/min/IP — a 1-2s client poll exhausts it;
+ *  (the pairing pollLimiter is 5/min/IP - a 1-2s client poll exhausts it;
  *  ADR-021 rate-limit mitigation requires respecting the budget). */
 export class PairingRateLimitedError extends Error {
   retryAfterSeconds: number;
@@ -171,7 +171,7 @@ function request(
     .then(null, (cause: unknown) => {
       void cause;
       // Tagged transient failure: the poll loop retries these (a server
-      // restart / Wi-Fi blip must not kill QR login — live finding
+      // restart / Wi-Fi blip must not kill QR login - live finding
       // 2026-12-25), while HTTP-status errors reject immediately.
       throw new PairingTransientError('pairing: network unavailable');
     })
@@ -393,10 +393,10 @@ export function createPairingClient(deps: PairingClientDeps): PairingClient {
     cancel(pairingId, pollSecret) {
       // The backend cancel handler reads the TV credential from the
       // X-Pairing-Secret HEADER and the approving identity from the
-      // Authorization header (handler.go:887-889) — a JSON body is ignored
+      // Authorization header (handler.go:887-889) - a JSON body is ignored
       // (Greptile PR #75). Both callers send their credential: the TV sends
       // the poll secret; the companion's Reject sends the session token
-      // (empty secret — the service falls back to the session identity).
+      // (empty secret - the service falls back to the session identity).
       return request(
         deps.port,
         'POST',
@@ -477,9 +477,9 @@ export function createPairingClient(deps: PairingClientDeps): PairingClient {
             })
             .catch((pollError: unknown) => {
               // 429 rate_limited: back off by Retry-After (the pairing poll
-              // limiter is 5/min/IP — a 1-2s client poll exhausts it; the
+              // limiter is 5/min/IP - a 1-2s client poll exhausts it; the
               // ADR-021 flow REQUIRES respecting the budget instead of
-              // failing the loop — Greptile/CodeRabbit UAT finding).
+              // failing the loop - Greptile/CodeRabbit UAT finding).
               if (
                 pollError instanceof PairingRateLimitedError &&
                 pollError.retryAfterSeconds > 0

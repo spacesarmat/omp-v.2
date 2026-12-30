@@ -98,7 +98,7 @@ async function pingSource(
 
 /**
  * Probes the peer certificate fingerprint for a baseUrl; null for plaintext
- * (http), invalid URLs and any probe failure — the UI treats null as "no
+ * (http), invalid URLs and any probe failure - the UI treats null as "no
  * fingerprint to confirm" and keeps the «Доверять» action inert.
  */
 export async function probePeerFingerprint(

@@ -1,5 +1,5 @@
 // Catalog screen - horizontal rails per tab (design TZ «Дизайн
-// каталога TMDB» 2026-12-10, variant C; Penpot «Каталог TMDB — рельсы»).
+// каталога TMDB» 2026-12-10, variant C; Penpot «Каталог TMDB - рельсы»).
 // Rail lists (owner decision 2026-12-11): «Все» shows nine rails in the
 // owner's order (trending, popular movies/series, cinema now/upcoming,
 // on TV, airing today, top rated movies/series); «Фильмы»/«Сериалы» keep

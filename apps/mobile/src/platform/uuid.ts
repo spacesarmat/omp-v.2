@@ -3,7 +3,7 @@
  *
  * KJ: the core event bridge must stay environment-agnostic (no DOM/Hermes
  * globals), and the reported Hermes runtime has NO `crypto.randomUUID`
- * (react-native 0.89 polyfills no WebCrypto global either — verified against
+ * (react-native 0.89 polyfills no WebCrypto global either - verified against
  * the installed package: no `getRandomValues`/`randomUUID` anywhere in
  * react-native). The bridge therefore accepts an injected `uuidProvider`
  * (`EventBridgeDeps.uuidProvider`, core/engine-manager), and the mobile

@@ -15,7 +15,7 @@ import com.omp.mobile.generated.NativeOmpTorrentEngineSpec
  * registered here by hand and added to `MainApplication`'s PackageList.
  *
  * Deviation from the dispatch text, documented in the Task 14 report:
- * [BaseReactPackage] is used, not `TurboReactPackage` — in RN 0.89
+ * [BaseReactPackage] is used, not `TurboReactPackage` - in RN 0.89
  * `TurboReactPackage` is `@Deprecated("Use BaseReactPackage instead")` and
  * is just an alias of `BaseReactPackage`. The turbo-module delegate
  * registers `BaseReactPackage` providers via [getModule] +

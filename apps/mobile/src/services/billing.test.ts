@@ -157,7 +157,7 @@ describe('createBillingClient', () => {
     }
   });
 
-  // CodeRabbit PR #86: a 200 with a malformed shape must stay observable —
+  // CodeRabbit PR #86: a 200 with a malformed shape must stay observable -
   // fixed BAD_RESPONSE tag on both exits, response body NEVER logged.
   it('malformed 200 shapes log the fixed BAD_RESPONSE tag without the body', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);

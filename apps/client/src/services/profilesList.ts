@@ -1,7 +1,7 @@
 // Active profiles for the approving side (re-pairing slice, companion UI):
 // the approving account picks WHICH profile to bind the incoming device to
-// (ADR-021 approve requires profileId — backend 422 without one). Chromium
-// 53 baseline: promise .then chains only — no async/await, no spread.
+// (ADR-021 approve requires profileId - backend 422 without one). Chromium
+// 53 baseline: promise .then chains only - no async/await, no spread.
 // The real store is opened/initialized/closed per call (readonly semantics);
 // tests inject a fake store factory instead of fake-indexeddb (owner
 // decision: no new test dependencies).

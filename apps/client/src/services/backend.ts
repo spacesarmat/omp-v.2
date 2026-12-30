@@ -140,7 +140,7 @@ export function createBackendServices(
 
   // Clear the local session after a logout attempt and record a failed clear.
   // A failed clear is the most severe logout outcome (the token would remain
-  // on disk — shared-TV hazard), so it takes precedence over an already
+  // on disk - shared-TV hazard), so it takes precedence over an already
   // recorded server-revoke failure.
   function clearSessionAndRecord(): void {
     const cleared = session.clear();
@@ -187,7 +187,7 @@ export function createBackendServices(
       // then clear local storage (spec §2). Failures are recorded for the
       // caller to surface via getLogoutError() instead of being swallowed:
       // a network/HTTP revoke failure still clears locally (fail-safe) and is
-      // recorded; a failed storage clear is recorded too (shared-TV hazard —
+      // recorded; a failed storage clear is recorded too (shared-TV hazard -
       // the token would otherwise remain on disk).
       logoutError = null;
       // CodeRabbit PR #79: QR-paired sessions carry a DEVICE token

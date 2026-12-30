@@ -1,5 +1,5 @@
 // QR encoder unit tests (re-pairing slice): the matrix MUST be a valid
-// QR symbol per ISO/IEC 18004 for the byte-mode payload — TV webOS 4 renders
+// QR symbol per ISO/IEC 18004 for the byte-mode payload - TV webOS 4 renders
 // it as a <table>. The fixtures pin structural invariants (finder patterns,
 // timing, quiet zone, size/version floor) and the known-vector from the
 // spec's spike gate. Chromium 53 baseline: no async/await, no spread.
@@ -19,7 +19,7 @@ describe('createQrMatrix', () => {
     expect(qr.get(1, 1)).toBe(false);
     expect(qr.get(3, 3)).toBe(true);
     // Separator: one LIGHT module around the finder (dark there breaks
-    // detection — Greptile PR #75).
+    // detection - Greptile PR #75).
     expect(qr.get(7, 0)).toBe(false);
     expect(qr.get(0, 7)).toBe(false);
     expect(qr.get(7, 7)).toBe(false);
@@ -93,7 +93,7 @@ describe('createQrMatrix', () => {
 
   it('v10-L uses the correct block structure (271 payload bytes fit)', () => {
     // Greptile PR #75: [68,68,90,90] was wrong (316 data codewords vs the
-    // real 274) — a 271-byte payload (the v10-L byte capacity) truncated.
+    // real 274) - a 271-byte payload (the v10-L byte capacity) truncated.
     const payload = 'A'.repeat(271);
     const qr = createQrMatrix(payload);
     expect(qr.size).toBe(21 + 4 * 9); // version 10 -> 57

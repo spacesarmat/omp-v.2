@@ -91,7 +91,7 @@ interface InputProps {
   secure?: boolean;
   onClear?: () => void;
   /** Screen-reader label; used to carry validation feedback on inputs
-   * (CodeRabbit PR #86 — native readers don't consume accessibilityState.invalid). */
+   * (CodeRabbit PR #86 - native readers don't consume accessibilityState.invalid). */
   accessibilityLabel?: string;
 }
 
