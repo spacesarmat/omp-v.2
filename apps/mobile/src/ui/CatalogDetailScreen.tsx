@@ -144,7 +144,8 @@ type WatchPhase =
   | { name: 'handingoff'; results: TorrentResult[] };
 
 type EpisodesPhase =
-  | { name: 'idle' | 'loading' | 'error' }
+  | { name: 'idle' | 'loading' }
+  | { name: 'error'; offline: boolean }
   | { name: 'ready'; episodes: DetailEpisode[]; stale: boolean };
 
 /** Overview collapse threshold: shorter texts never show the «Ещё» link. */
@@ -401,9 +402,9 @@ export function CatalogDetailScreen(props: {
         const { episodes, stale } = await fetchSeasonEpisodes(client, id, season);
         if (episodesReqRef.current !== req) return;
         setEpisodesPhase({ name: 'ready', episodes, stale });
-      } catch {
+      } catch (error) {
         if (episodesReqRef.current !== req) return;
-        setEpisodesPhase({ name: 'error' });
+        setEpisodesPhase({ name: 'error', offline: isTmdbNetworkError(error) });
       }
     },
     [client],
@@ -1016,7 +1017,11 @@ export function CatalogDetailScreen(props: {
                     ) : null}
                     {episodesPhase.name === 'error' ? (
                       <>
-                        <Text style={styles.muted}>Не удалось загрузить серии</Text>
+                        <Text style={styles.muted}>
+                          {episodesPhase.offline
+                            ? 'Нет сети. Проверьте подключение'
+                            : 'Не удалось загрузить серии'}
+                        </Text>
                         {seasonNumber !== null ? (
                           <Pressable
                             onPress={() => void loadEpisodes(detail.id, seasonNumber)}

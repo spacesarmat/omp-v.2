@@ -73,8 +73,10 @@ describe('fetchHomeSections', () => {
       '/trending/all/day': [{ ...movie, media_type: 'movie' }],
       '/movie/now_playing': [movie],
     });
-    const { sections, stale } = await fetchHomeSections(client);
+    const { sections, stale, missing, offline } = await fetchHomeSections(client);
     expect(stale).toBe(false);
+    expect(missing).toEqual([]);
+    expect(offline).toBe(false);
     expect(calls.map((c) => c.path)).toEqual(HOME_RAILS.map((r) => r.path));
     expect(sections.map((s) => s.title)).toEqual([
       'Популярное сегодня',
@@ -95,7 +97,7 @@ describe('fetchHomeSections', () => {
         return { results: path === '/movie/now_playing' ? [movie] : [] } as unknown as GetResult;
       },
     } as unknown as TmdbClient;
-    const { sections } = await fetchHomeSections(client);
+    const { sections, missing, offline } = await fetchHomeSections(client);
     expect(sections.map((s) => s.id)).toEqual([
       'trendingToday',
       'nowPlaying',
@@ -103,6 +105,31 @@ describe('fetchHomeSections', () => {
       'seriesPopular',
     ]);
     expect(sections[1]?.chips.map((c) => c.key)).toEqual(['movie:1']);
+    expect(missing).toEqual(['onTv']);
+    expect(offline).toBe(false);
+  });
+
+  it('reports offline when a failed rail rejects with tmdb:network', async () => {
+    const client = {
+      get: async (path: string) => {
+        if (path === '/tv/on_the_air') throw new Error('tmdb:network');
+        return { results: [] } as unknown as GetResult;
+      },
+    } as unknown as TmdbClient;
+    const { missing, offline } = await fetchHomeSections(client);
+    expect(missing).toEqual(['onTv']);
+    expect(offline).toBe(true);
+  });
+
+  it('retries only the given rails', async () => {
+    const { client, calls } = fakeClient({ '/tv/on_the_air': [tv] });
+    const rail = HOME_RAILS.find((r) => r.id === 'onTv');
+    const { sections, missing } = await fetchHomeSections(client, [
+      rail as (typeof HOME_RAILS)[number],
+    ]);
+    expect(calls.map((c) => c.path)).toEqual(['/tv/on_the_air']);
+    expect(sections.map((s) => s.id)).toEqual(['onTv']);
+    expect(missing).toEqual([]);
   });
 
   it('rejects only when no rail can be loaded', async () => {
@@ -112,5 +139,31 @@ describe('fetchHomeSections', () => {
       },
     } as unknown as TmdbClient;
     await expect(fetchHomeSections(client)).rejects.toThrow('offline');
+  });
+
+  it('allowEmpty preserves the aggregate offline classification when every retried rail fails', async () => {
+    const client = {
+      get: async (path: string) => {
+        if (path === '/tv/on_the_air') throw new Error('tmdb:network');
+        throw new Error('http:500');
+      },
+    } as unknown as TmdbClient;
+    const rails = HOME_RAILS.filter((r) => r.id === 'onTv' || r.id === 'airingToday');
+    const result = await fetchHomeSections(client, rails, { allowEmpty: true });
+    expect(result.sections).toEqual([]);
+    expect(result.missing).toEqual(['onTv', 'airingToday']);
+    expect(result.offline).toBe(false);
+  });
+
+  it('allowEmpty reports offline when every failed rail is a network error', async () => {
+    const client = {
+      get: async () => {
+        throw new Error('tmdb:network');
+      },
+    } as unknown as TmdbClient;
+    const rails = HOME_RAILS.filter((r) => r.id === 'onTv' || r.id === 'airingToday');
+    const result = await fetchHomeSections(client, rails, { allowEmpty: true });
+    expect(result.missing).toEqual(['onTv', 'airingToday']);
+    expect(result.offline).toBe(true);
   });
 });

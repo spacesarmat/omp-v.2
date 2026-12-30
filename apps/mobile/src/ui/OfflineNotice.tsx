@@ -8,13 +8,19 @@ import { colors, fontSize, radius } from './tokens';
 export function OfflineNotice({
   visible,
   floating = false,
+  compact = false,
 }: {
   visible: boolean;
   floating?: boolean;
+  /** No outer margins: for containers that already pad their content. */
+  compact?: boolean;
 }) {
   if (!visible) return null;
   return (
-    <View style={floating ? styles.floating : styles.inline} pointerEvents="none">
+    <View
+      style={floating ? styles.floating : compact ? styles.compact : styles.inline}
+      pointerEvents="none"
+    >
       <View style={styles.pill}>
         <Text style={styles.text}>Нет сети - показаны сохранённые данные</Text>
       </View>
@@ -26,6 +32,9 @@ const styles = StyleSheet.create({
   inline: {
     marginHorizontal: 16,
     marginTop: 8,
+    alignItems: 'flex-start',
+  },
+  compact: {
     alignItems: 'flex-start',
   },
   floating: {

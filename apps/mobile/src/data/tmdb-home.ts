@@ -8,6 +8,7 @@ import { mapChip } from '../../../client/src/tmdb/catalog';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { TmdbClient } from '../../../client/src/tmdb/client';
 import { withGenreIds } from './chip-genres';
+import { isTmdbNetworkError } from './tmdb-network';
 
 export type HomeRailId =
   | 'trendingToday'
@@ -76,31 +77,57 @@ export async function fetchHomeRail(
 export interface HomeSectionsResult {
   sections: HomeSection[];
   stale: boolean;
+  /** Rails that failed in this load (no section for them). */
+  missing: HomeRailId[];
+  /** True when every failed rail failed for a network reason. */
+  offline: boolean;
+}
+
+export interface FetchHomeSectionsOptions {
+  /** Return an empty result instead of throwing when every rail fails. */
+  allowEmpty?: boolean;
 }
 
 /** All home rails of the «В тренде» tab, first page each, in display order.
  * One failed rail (offline cache miss) must not hide the saved ones
  * (Greptile PR #95): keep every rail that loaded, and reject only when NO
  * rail could be loaded (the screen then shows the full error state). */
-export async function fetchHomeSections(client: TmdbClient): Promise<HomeSectionsResult> {
+export async function fetchHomeSections(
+  client: TmdbClient,
+  rails: HomeRailSpec[] = HOME_RAILS,
+  options: FetchHomeSectionsOptions = {},
+): Promise<HomeSectionsResult> {
   const settled = await Promise.allSettled(
-    HOME_RAILS.map((rail) => fetchHomeRail(client, rail, 1)),
+    rails.map((rail) => fetchHomeRail(client, rail, 1)),
   );
   const sections: HomeSection[] = [];
+  const missing: HomeRailId[] = [];
   let stale = false;
   let firstError: unknown = null;
-  HOME_RAILS.forEach((rail, index) => {
+  let networkFailures = 0;
+  rails.forEach((rail, index) => {
     const result = settled[index];
     if (result === undefined) return;
     if (result.status === 'fulfilled') {
       sections.push({ id: rail.id, title: rail.title, chips: result.value.chips });
       if (result.value.stale) stale = true;
-    } else if (firstError === null) {
-      firstError = result.reason;
+    } else {
+      missing.push(rail.id);
+      if (isTmdbNetworkError(result.reason)) {
+        networkFailures += 1;
+      }
+      if (firstError === null) {
+        firstError = result.reason;
+      }
     }
   });
-  if (sections.length === 0 && firstError !== null) {
+  if (sections.length === 0 && firstError !== null && options.allowEmpty !== true) {
     throw firstError;
   }
-  return { sections, stale };
+  return {
+    sections,
+    stale,
+    missing,
+    offline: missing.length > 0 && networkFailures === missing.length,
+  };
 }
