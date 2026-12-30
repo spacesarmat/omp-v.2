@@ -52,6 +52,7 @@ import {
 import type { GenreOption, SortId } from '../data/tmdb-discover';
 import { fetchSearchMultiPage, fetchSearchPage } from '../data/tmdb-search';
 import { fetchHomeSections, type HomeSection } from '../data/tmdb-home';
+import { fetchPageBatch } from '../data/page-batch';
 import { genreNames } from '../data/chip-genres';
 import {
   DEFAULT_CATALOG_SETTINGS,
@@ -574,15 +575,23 @@ export function CatalogScreen({
     count: number,
     startPage: number,
     fetchOne: (pageNo: number) => Promise<{ chips: Chip[]; hasMore: boolean; stale: boolean }>,
-  ): Promise<{ chips: Chip[]; hasMore: boolean; stale: boolean }> {
-    const results = await Promise.all(
-      Array.from({ length: count }, (_, i) => fetchOne(startPage + i)),
-    );
-    // appendChips dedupes by key against seenRef, so no local set is needed.
+  ): Promise<{
+    chips: Chip[];
+    hasMore: boolean;
+    stale: boolean;
+    nextPage: number | null;
+    error: unknown;
+  }> {
+    const batch = await fetchPageBatch(count, startPage, async (pageNo) => {
+      const res = await fetchOne(pageNo);
+      return { items: res.chips, hasMore: res.hasMore, stale: res.stale };
+    });
     return {
-      chips: results.flatMap((res) => res.chips),
-      hasMore: results[results.length - 1]?.hasMore ?? false,
-      stale: results.some((res) => res.stale),
+      chips: batch.items,
+      hasMore: batch.hasMore,
+      stale: batch.stale,
+      nextPage: batch.nextPage,
+      error: batch.error,
     };
   }
 
@@ -609,7 +618,13 @@ export function CatalogScreen({
     setMoreOffline(false);
     setStaleOffline(false);
     try {
-      let first: { chips: Chip[]; hasMore: boolean; stale: boolean };
+      let first: {
+        chips: Chip[];
+        hasMore: boolean;
+        stale: boolean;
+        nextPage: number | null;
+        error: unknown;
+      };
       let loadedPages = 1;
       if (kind === 'trending') {
         if (query === null) {
@@ -626,7 +641,7 @@ export function CatalogScreen({
           setPhase(top.length === 0 ? { name: 'empty' } : { name: 'ready' });
           return;
         }
-        first = await fetchSearchMultiPage(client, query, 1);
+        first = { ...(await fetchSearchMultiPage(client, query, 1)), nextPage: null, error: null };
       } else {
         // «Элементов за загрузку ленты»: pagesPerLoad TMDB pages per load.
         const pages = pagesPerLoad(catalogSettingsRef.current.pageSize);
@@ -635,7 +650,7 @@ export function CatalogScreen({
             ? fetchSearchPage(client, kind, query, pageNo)
             : fetchDiscoverPage(client, kind, sort, genreId, pageNo, range),
         );
-        loadedPages = pages;
+        loadedPages = first.nextPage !== null ? first.nextPage - 1 : pages;
       }
       if (gen !== genRef.current) {
         return;
@@ -644,6 +659,12 @@ export function CatalogScreen({
       setPage(loadedPages);
       setHasMore(first.hasMore);
       setStaleOffline(first.stale);
+      if (first.nextPage !== null) {
+        // Part of the batch failed: show what loaded and retry from the
+        // first missing page (Greptile PR #95).
+        setMoreError(true);
+        setMoreOffline(isTmdbNetworkError(first.error));
+      }
       setPhase(first.chips.length === 0 ? { name: 'empty' } : { name: 'ready' });
     } catch (error) {
       if (gen !== genRef.current) {
@@ -725,19 +746,26 @@ export function CatalogScreen({
       setPeopleStale(false);
     }
     try {
-      const results = await Promise.all(
-        Array.from({ length: pages }, (_, i) => fetchPeoplePage(client, pageToLoad + i)),
-      );
+      const batch = await fetchPageBatch(pages, pageToLoad, async (pageNo) => {
+        const res = await fetchPeoplePage(client, pageNo);
+        return { items: res.cards, hasMore: res.hasMore, stale: res.stale };
+      });
       if (gen !== genRef.current) {
         return false;
       }
-      for (const res of results) {
-        appendPeople(res.cards);
+      appendPeople(batch.items);
+      setPeopleStale((prev) => (pageToLoad === 1 ? batch.stale : prev || batch.stale));
+      if (batch.nextPage !== null) {
+        // Keep the pages that loaded; the next load retries from the first
+        // missing page instead of skipping results (Greptile PR #95).
+        setPeoplePage(batch.nextPage - 1);
+        setPeopleHasMore(true);
+        setMoreError(true);
+        setMoreOffline(isTmdbNetworkError(batch.error));
+      } else {
+        setPeoplePage(pageToLoad + pages - 1);
+        setPeopleHasMore(batch.hasMore);
       }
-      const stale = results.some((res) => res.stale);
-      setPeopleStale((prev) => (pageToLoad === 1 ? stale : prev || stale));
-      setPeoplePage(pageToLoad + pages - 1);
-      setPeopleHasMore(results[results.length - 1]?.hasMore ?? false);
       // Mobile UI audit FIX-1: a successful first page clears the people
       // error flag - the render order puts the peopleError branch BEFORE the
       // data branches, so a stale «Не удалось загрузить людей» overlay would
@@ -745,7 +773,6 @@ export function CatalogScreen({
       // retry that succeeded).
       if (pageToLoad === 1) {
         setPeopleError(false);
-    setPeopleOffline(false);
         setPeopleOffline(false);
       }
       return true;
@@ -833,8 +860,17 @@ export function CatalogScreen({
         return;
       }
       appendChips(res.chips);
-      setPage(next + pages - 1);
-      setHasMore(res.hasMore);
+      if (res.nextPage !== null) {
+        // A page in this batch failed: keep the pages that loaded and retry
+        // from the first missing page on the next load (Greptile PR #95).
+        setPage(res.nextPage - 1);
+        setHasMore(true);
+        setMoreError(true);
+        setMoreOffline(isTmdbNetworkError(res.error));
+      } else {
+        setPage(next + pages - 1);
+        setHasMore(res.hasMore);
+      }
       setStaleOffline((prev) => prev || res.stale);
     } catch (error) {
       void error;

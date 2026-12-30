@@ -60,6 +60,8 @@ export function CatalogOverlayStack(props: {
             key={String(index) + ':' + entryKey}
             style={[styles.layer, { top: -topInset }]}
             pointerEvents={isTop ? 'auto' : 'none'}
+            importantForAccessibility={isTop ? 'auto' : 'no-hide-descendants'}
+            accessibilityElementsHidden={!isTop}
           >
             {entry.kind === 'chip' ? (
               <CatalogDetailScreen
