@@ -86,8 +86,8 @@ export class SqliteStorageBackend implements StorageBackend {
       );
     }
 
-    this.reserve(name);
     return this.lifecycleQueue(name).run(async () => {
+      this.reserve(name);
       let connection: SqliteConnection | undefined;
       try {
         await this.waitForClosingDrains(name);
@@ -247,10 +247,10 @@ async function runSqliteMigrations(
     }
     await connection.execute('COMMIT');
   } catch (error) {
-    const mapped = mapSqliteError(error);
+    let mapped = mapSqliteError(error);
     const rollbackError = await rollbackTransaction(connection);
     if (rollbackError !== undefined) {
-      recordCleanupFailure(mapped, rollbackError);
+      mapped = recordCleanupFailure(mapped, rollbackError);
       try {
         connection.close();
       } catch {
@@ -292,15 +292,21 @@ class SqliteStorageDatabase implements StorageDatabase {
   close(): void {
     if (this.closing || this.disposed) return;
     this.closing = true;
-    const drain = this.queue.drain().then(() => this.disposeConnection());
+    const drain = this.queue.drain().then(() => {
+      const closeError = this.disposeConnection();
+      if (closeError !== undefined) throw closeError;
+    });
     this.onClosing(drain);
   }
 
-  private disposeConnection(): void {
-    if (this.disposed) return;
+  private disposeConnection(): unknown | undefined {
+    if (this.disposed) return undefined;
     this.disposed = true;
     try {
       this.connection.close();
+      return undefined;
+    } catch (error) {
+      return error;
     } finally {
       this.onClose();
     }
@@ -356,11 +362,14 @@ class SqliteStorageDatabase implements StorageDatabase {
         await this.connection.execute('COMMIT');
         return result;
       } catch (error) {
-        const mapped = mapSqliteError(error);
+        let mapped = mapSqliteError(error);
         const rollbackError = await rollbackTransaction(this.connection);
         if (rollbackError !== undefined) {
-          recordCleanupFailure(mapped, rollbackError);
-          this.disposeConnection();
+          mapped = recordCleanupFailure(mapped, rollbackError);
+          const closeError = this.disposeConnection();
+          if (closeError !== undefined) {
+            mapped = recordCleanupFailure(mapped, closeError, 'closeError');
+          }
         }
         throw mapped;
       } finally {
@@ -615,16 +624,47 @@ async function rollbackTransaction(
   }
 }
 
-function recordCleanupFailure(error: unknown, cleanupError: unknown): void {
-  if (typeof error !== 'object' || error === null) return;
-  try {
-    Object.defineProperty(error, 'rollbackError', {
-      value: cleanupError,
-      configurable: true,
-    });
-  } catch {
-    // the original error stays observable even if it cannot be extended
+function copyCleanupFailureError(error: unknown): Error {
+  if (error instanceof UserDataError) {
+    return new UserDataError(error.code, error.message, { cause: error });
   }
+  if (error instanceof Error) {
+    const copy = new Error(error.message, { cause: error });
+    copy.name = error.name;
+    const code = (error as Error & { code?: unknown }).code;
+    if (typeof code === 'string' || typeof code === 'number') {
+      Object.defineProperty(copy, 'code', { value: code, configurable: true });
+    }
+    return copy;
+  }
+  return new Error(
+    typeof error === 'string' ? error : 'storage transaction failed',
+    { cause: error },
+  );
+}
+
+function recordCleanupFailure(
+  error: unknown,
+  cleanupError: unknown,
+  key = 'rollbackError',
+): unknown {
+  if (typeof error === 'object' && error !== null) {
+    try {
+      Object.defineProperty(error, key, {
+        value: cleanupError,
+        configurable: true,
+      });
+      return error;
+    } catch {
+      // wrap non-extensible errors below so the original stays reachable via cause
+    }
+  }
+  const wrapped = copyCleanupFailureError(error);
+  Object.defineProperty(wrapped, key, {
+    value: cleanupError,
+    configurable: true,
+  });
+  return wrapped;
 }
 
 function uniqueColumns(columns: readonly string[]): string[] {

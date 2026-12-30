@@ -448,6 +448,41 @@ describe('SqliteStorageBackend specifics', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('lets an earlier delete finish before a later queued open', async () => {
+    const driver = new FakeSqliteDriver();
+    const backend = new SqliteStorageBackend({ driver });
+    const db = await backend.open('delete-before-reopen');
+    let releaseWork: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseWork = resolve;
+    });
+    const pending = db.transaction('meta', 'readwrite', async (tx) => {
+      await tx.put('meta', { key: 'stale', value: 1 });
+      await gate;
+    });
+    db.close();
+    let deleted = false;
+    const deletion = backend.deleteDatabase('delete-before-reopen').then(() => {
+      deleted = true;
+    });
+    const reopening = backend.open('delete-before-reopen');
+    await Promise.resolve();
+    expect(deleted).toBe(false);
+    releaseWork();
+    await pending;
+    await deletion;
+    const reopened = await reopening;
+    try {
+      expect(
+        await reopened.transaction('meta', 'readonly', (tx) =>
+          tx.get('meta', 'stale'),
+        ),
+      ).toBeUndefined();
+    } finally {
+      reopened.close();
+    }
+  });
+
   it('drains accepted transactions on close before closing the connection', async () => {
     const driver = new FakeSqliteDriver();
     const backend = new SqliteStorageBackend({ driver });
@@ -537,6 +572,86 @@ describe('SqliteStorageBackend specifics', () => {
       ).toBeUndefined();
     } finally {
       db.close();
+    }
+  });
+
+  it('keeps the original error when rollback and close both fail', async () => {
+    const base = new FakeSqliteDriver();
+    let failRollback = false;
+    const driver: SqliteDriver = {
+      async open(name: string): Promise<SqliteConnection> {
+        const raw = await base.open(name);
+        return {
+          execute: async (sql, params) => {
+            if (failRollback && sql === 'ROLLBACK') {
+              throw new Error('rollback failed');
+            }
+            await raw.execute(sql, params);
+          },
+          query: <T extends Record<string, unknown>>(
+            sql: string,
+            params?: readonly SqliteValue[],
+          ) => raw.query<T>(sql, params),
+          close: () => {
+            throw new Error('close failed');
+          },
+        };
+      },
+      deleteDatabase: (name) => base.deleteDatabase(name),
+    };
+    const backend = new SqliteStorageBackend({ driver });
+    const db = await backend.open('rollback-close-failure');
+    failRollback = true;
+    const error = await db
+      .transaction('meta', 'readwrite', async (tx) => {
+        await tx.put('meta', { key: 'rolled-back', value: 1 });
+        throw new DOMException('quota exceeded', 'QuotaExceededError');
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(UserDataError);
+    expect((error as UserDataError).code).toBe('QUOTA_EXCEEDED');
+    expect(
+      (error as UserDataError & { rollbackError?: unknown }).rollbackError,
+    ).toBeInstanceOf(Error);
+    expect(
+      (error as UserDataError & { closeError?: unknown }).closeError,
+    ).toBeInstanceOf(Error);
+    const closed = await db
+      .transaction('meta', 'readonly', (tx) => tx.getAll('meta'))
+      .catch((caught: unknown) => caught);
+    expect(closed).toBeInstanceOf(UserDataError);
+    expect((closed as UserDataError).code).toBe('INVALID_INPUT');
+  });
+
+  it('records rollback failures for primitive and non-extensible errors', async () => {
+    const thrownValues: unknown[] = [
+      'primitive failure',
+      Object.freeze(new Error('frozen error')),
+      Object.freeze(new UserDataError('PROFILE_NOT_FOUND', 'frozen user data error')),
+    ];
+    for (const [index, thrown] of thrownValues.entries()) {
+      const driver = new FakeSqliteDriver({
+        failExecute: (sql) =>
+          sql === 'ROLLBACK' ? new Error('disk I/O error') : undefined,
+      });
+      const backend = new SqliteStorageBackend({ driver });
+      const db = await backend.open(`rollback-unwritable-${index}`);
+      const error = await db
+        .transaction('meta', 'readwrite', () => {
+          throw thrown;
+        })
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error & { cause?: unknown }).cause).toBe(thrown);
+      expect(
+        (error as Error & { rollbackError?: unknown }).rollbackError,
+      ).toBeInstanceOf(Error);
+      if (thrown instanceof UserDataError) {
+        expect((error as UserDataError).code).toBe(thrown.code);
+      }
+      await expect(
+        backend.deleteDatabase(`rollback-unwritable-${index}`),
+      ).resolves.toBeUndefined();
     }
   });
 
