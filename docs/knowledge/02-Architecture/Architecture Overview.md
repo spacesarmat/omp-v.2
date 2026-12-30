@@ -7,9 +7,9 @@ tags: [architecture]
 # Architecture Overview
 
 ## Логические подсистемы
-1. **OMP Client** — UI, Core, модули, платформенные адаптеры.
-2. **OMP Services** — TorrServer, Jackett, jacred, DHT и интеграционные адаптеры.
-3. **OMP Account & Billing** — аккаунты, аутентификация, подписки, entitlement, платежи.
+1. **OMP Client** - UI, Core, модули, платформенные адаптеры.
+2. **OMP Services** - TorrServer, Jackett, jacred, DHT и интеграционные адаптеры.
+3. **OMP Account & Billing** - аккаунты, аутентификация, подписки, entitlement, платежи.
 
 ## Технологические ориентиры
 - Клиент (TV/desktop): TypeScript, Preact, Vite.
@@ -21,7 +21,7 @@ tags: [architecture]
 - Backend: Go, REST + WebSocket, PostgreSQL, Redis, Docker.
 
 ## Архитектурный стиль
-Клиент — модульный монолит. Backend на старте — модульный монолит Go с доменными границами. Не переходить к микросервисам автоматически. Межмодульное взаимодействие — через публичные contracts и события. Платформенные функции — через adapters.
+Клиент - модульный монолит. Backend на старте - модульный монолит Go с доменными границами. Не переходить к микросервисам автоматически. Межмодульное взаимодействие - через публичные contracts и события. Платформенные функции - через adapters.
 
 ## Целевая схема
 `apps/`, `core/`, `modules/`, `platform/`, `plugins/`, `backend/`, `tests/`, `docs/`, `infrastructure/`.

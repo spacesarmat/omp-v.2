@@ -121,7 +121,7 @@ AAR. ADR-003 уже разделяет TorrServer Local и Cloud адаптер�
 - ADR-018 (Discovery and Local Engine), ADR-021 (QR Pairing and TV Discovery)
 - `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (План 0, План 1)
 
-## Поправка (proposed — не в силе)
+## Поправка (proposed - не в силе)
 
 > Черновик от 2026-12-11 (гибрид-аудит §7.2; фаза 0 плана
 > `docs/superpowers/plans/2026-12-11-torrserver-companion-plan.md`). Статус файла
@@ -132,20 +132,20 @@ AAR. ADR-003 уже разделяет TorrServer Local и Cloud адаптер�
   официального APK/AAR не существует (резис-рекон 2026-12-11), OMP собирает
   companion сам из закреплённого тега upstream TorrServer (gomobile bind → AAR →
   Foreground Service, in-process, loopback-only), публикует его в отдельном
-  репозитории и устанавливает/обновляет внутри приложения (ADR-024). Предусловие —
-  положительный результат Android-спайка (план companion, фаза 1); при провале —
+  репозитории и устанавливает/обновляет внутри приложения (ADR-024). Предусловие -
+  положительный результат Android-спайка (план companion, фаза 1); при провале -
   только сетевой режим.
-- **D3/D4 (дистрибуция).** Companion-APK — derivative work TorrServer (GPL-3.0):
-  публичный релиз — только после юрзаключения GPL; internal builds и sideload на
+- **D3/D4 (дистрибуция).** Companion-APK - derivative work TorrServer (GPL-3.0):
+  публичный релиз - только после юрзаключения GPL; internal builds и sideload на
   свои устройства допустимы до него. В APK OMP нет кода/бинарников TorrServer
   (arms-length: отдельное приложение + localhost HTTP; ADR-022 D7). Требование D4
-  «источник загрузки — только официальный GitHub/ghcr» относится к desktop форме B
-  (managed sidecar) и на companion-модель не распространяется: companion — сборка
+  «источник загрузки - только официальный GitHub/ghcr» относится к desktop форме B
+  (managed sidecar) и на companion-модель не распространяется: companion - сборка
   проекта OMP из исходников upstream с закреплённым пином тега.
 - **Фактическая корректировка (раздел Security).** Утверждение «embedded-режим
   upstream (`StartServer`) тоже только loopback» неточно (проверено по MatriX.152:
-  `127.0.0.1`-bind в `StartServer` — только проверка доступности порта, слушатель
+  `127.0.0.1`-bind в `StartServer` - только проверка доступности порта, слушатель
   сразу закрывается; фактический слушатель биндится через `settings.IPs`, по
   умолчанию все интерфейсы). Loopback-only фиксируется как обязательное требование
   к companion с гейтом спайка (ADR-024, решение #6). Корректировка утверждённого
-  текста — при утверждении поправки.
+  текста - при утверждении поправки.

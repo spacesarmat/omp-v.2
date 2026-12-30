@@ -7,64 +7,64 @@ decision_owner: spacesarmat (repository owner)
 tags: [adr, identity, uuid, userdata, sync, device, profile, offline-first]
 ---
 
-# ADR-030: Offline-First Identity — Device/Entity/Account UUID; отказ от серверной генерации первого профиля
+# ADR-030: Offline-First Identity - Device/Entity/Account UUID; отказ от серверной генерации первого профиля
 
 ## Status
 
-Approved 2026-12-16 (владелец, чат: по всем открытым вопросам Q1–Q11
-выбран вариант А; ADR-030 утверждён как есть — client-only создание первого
+Approved 2026-12-16 (владелец, чат: по всем открытым вопросам Q1-Q11
+выбран вариант А; ADR-030 утверждён как есть - client-only создание первого
 профиля, отказ от серверной генерации). Подготовлен по ТЗ владельца
-(вариант E: коллизия оффлайн-созданного первого профиля; триггер — review
+(вариант E: коллизия оффлайн-созданного первого профиля; триггер - review
 Finding E, CodeRabbit PR #51 Major, тред `PRRT_kwDOWGLb7M7E7v7w`).
 ADR amend'ит: правило bootstrap-создания спеки
 `06-Backend/User Data and Sync.md` (строки 141-145) и предпосылку ADR-020
 §16 «при отсутствии личного профиля сервер создаёт его при bootstrap»
 (ADR-020, строки 118-119); поток reconciliation ADR-020 §16 сохраняется и
-становится первоклассным клиентским флоу. Реализация — отдельная задача
-(см. «Implementation / Migration», порядок: батч A–G PR #51 сначала); до её
+становится первоклассным клиентским флоу. Реализация - отдельная задача
+(см. «Implementation / Migration», порядок: батч A-G PR #51 сначала); до её
 выполнения действует текущее поведение (спека 141-145; `EnsureFirstProfile`,
 backend/internal/userdata/service.go). Противоречия с утверждёнными
-документами закрыты решениями владельца (Q1/Q3/Q8 — вариант А).
+документами закрыты решениями владельца (Q1/Q3/Q8 - вариант А).
 
-Статус реализации (2026-12-17): фаза 1 — модульная часть пункта 1
+Статус реализации (2026-12-17): фаза 1 - модульная часть пункта 1
 «Implementation / Migration» (клиент, `modules/userdata`, backward-
-compatible) — выполнена и смержена: PR #55 → merge `34a7ff4` (head
+compatible) - выполнена и смержена: PR #55 → merge `34a7ff4` (head
 `285ecb2`; 276/276 тестов, wire-контракты не изменились, сервер не тронут).
 В рамках пункта 1 ещё не выполнены (app-слой; follow-up #3 плана):
 инъекция CSPRNG-провайдера через composition root (Hermes, D4.1),
 подключение `ensureDeviceId` → SyncEngine и UI reconciliation-флоу.
 Трекер Finding E (тред CodeRabbit PR #51 `PRRT_kwDOWGLb7M7E7v7w`) закрыт
 на клиенте: ответ со ссылками на ADR-030 + план + PR #55, затем resolve
-(2026-12-17). Пункты 2–4 — отдельные задачи с разрешением владельца.
+(2026-12-17). Пункты 2-4 - отдельные задачи с разрешением владельца.
 
-Статус реализации (2026-12-18): фаза 2 — пункт 2 «Implementation /
-Migration» (backend) — выполнена и смержена: PR #57 → merge `5138de7`
+Статус реализации (2026-12-18): фаза 2 - пункт 2 «Implementation /
+Migration» (backend) - выполнена и смержена: PR #57 → merge `5138de7`
 (head `f46a082`; TDD RED→GREEN, 5 новых тестов, 124 top-level; wire-
 контракт `BootstrapResponse` не изменился, клиентский модуль не тронут).
 Удалены `EnsureFirstProfile`/`ProfileCreation`, retry-цикл, 503-маппинг и
 publish'ы создания (п.5 санкционирует); `Bootstrap` возвращает
 `(BootstrapResponse, error)`; пустой/tombstone-only snapshot легален
 (D6.2c/Q6); «Мой профиль» сервером не резервируется. Спека 06-Backend
-(amend правила bootstrap + преамбула identity-модели) — тем же PR.
+(amend правила bootstrap + преамбула identity-модели) - тем же PR.
 Greptile clean; CodeRabbit: 1 Minor (клиентский сценарий двух sync-
-консьюмеров на одном store — предусловие в приложении отсутствует),
+консьюмеров на одном store - предусловие в приложении отсутствует),
 no-code ответ опубликован по решению владельца, клиентский guard
 зарегистрирован follow-up'ом (борд adr030-002). Клиентский guard
 реализован 2026-12-19 (борд adr030-002): ветка
-`feat/adr030-002-default-creation-guard` — `ensureFirstProfile`
+`feat/adr030-002-default-creation-guard` - `ensureFirstProfile`
 восстанавливает строку дефолтного профиля из последнего живого op'а, пока
 creation-op не ack'нута (решение владельца 2026-12-19; tombstone/acked op
 не блокируют перевыпуск); TDD RED→GREEN, 7 новых тестов (весь модуль:
 283 теста); findings ревью PR #63 (Greptile P1/P2 + CodeRabbit Major и
-2 Minor) исправлены в этом же PR; спека 06-Backend обновлена; PR — по
+2 Minor) исправлены в этом же PR; спека 06-Backend обновлена; PR - по
 разрешению владельца. Пункт 3 (endpoint
-регистрации устройств + верификация deviceId, ротация `device_token`) —
-следующая задача; пункт 4 (legacy-миграция 4.7) — отложен решением
+регистрации устройств + верификация deviceId, ротация `device_token`) -
+следующая задача; пункт 4 (legacy-миграция 4.7) - отложен решением
 владельца 2026-12-18 (п.5): legacy-источника нет (backend не в production);
-при появлении источника — миграция клиентски (принцип 5).
+при появлении источника - миграция клиентски (принцип 5).
 
-Статус реализации (2026-12-19; обновлено 2026-12-20): фаза 3 — пункт 3
-«Implementation / Migration» (backend) — выполнена: ветка
+Статус реализации (2026-12-19; обновлено 2026-12-20): фаза 3 - пункт 3
+«Implementation / Migration» (backend) - выполнена: ветка
 `feat/adr030-phase3-device-registration`, 8 коммитов: `e2614c4`
 DeviceRegistry.Register с ротацией токенов, `bf47a90` fire token watchers
 на ротации Register + абсорбция гонки 23505, `a066108` endpoint
@@ -102,36 +102,36 @@ semver-хелпер (без внешних зависимостей). Findings-�
 (в production нет call-site `NewHandler`/`Service`;
 `SetDeviceVerifyMinVersion` не вызывается; бюджет register-лимита 10/мин
 заведён только тестами); app-wiring (частично выполнено 2026-12-20:
-клиентский контракт уровня модуля — DeviceApi/RegisterDeviceRequest +
+клиентский контракт уровня модуля - DeviceApi/RegisterDeviceRequest +
 прокидывание clientVersion через push-транспорт, тесты пинят wire-форму;
-HTTP-транспорт выполнен 2026-12-21 — PR #64, см. статус ниже;
-следующий шаг — app-wiring, после чего transport
+HTTP-транспорт выполнен 2026-12-21 - PR #64, см. статус ниже;
+следующий шаг - app-wiring, после чего transport
 шлёт босой `major.minor.patch` БЕЗ 'v'-префикса APP_VERSION);
-production-issuance сессий (SessionStore) — выполнено 2026-12-21
+production-issuance сессий (SessionStore) - выполнено 2026-12-21
 (ADR-005 MVP, ветка `feat/adr005-auth-mvp`, см. статус ниже). Спека
 06-Backend обновлена тем же коммитом. Integration: смерджено в main
 2026-12-19 (fast-forward `f8a66f5`→`2845d07`; решение владельца
-«Смерджить в main локально» — без PR/CodeRabbit-гейта, внутренние
+«Смерджить в main локально» - без PR/CodeRabbit-гейта, внутренние
 ревью пройдены); запушено 2026-12-20 (решение владельца «Запушить
-main»): origin/main = `2845d07`, CI architecture-checks — все 6 jobs
+main»): origin/main = `2845d07`, CI architecture-checks - все 6 jobs
 зелёные; feature-ветка удалена после merge (восстановима:
 `git branch feat/adr030-phase3-device-registration 2845d07`).
 
-Статус реализации (2026-12-21): фаза 3 — клиентский HTTP-транспорт
+Статус реализации (2026-12-21): фаза 3 - клиентский HTTP-транспорт
 (пакет `modules/userdata-transport`; дизайн
-`docs/superpowers/specs/2026-12-20-userdata-http-transport-design.md`) —
+`docs/superpowers/specs/2026-12-20-userdata-http-transport-design.md`) -
 выполнен: клиент `createUserDataTransport` (push/pull/bootstrap/register,
 Bearer, NO_TOKEN fail-fast, X-Client-Version bare-semver, `baseUrl`) +
 XHR-адаптер `createXhrPort` (Chromium 53 baseline); 56 тестов; страница
-модуля + каталог. Доставка — ветка + PR #64 (конвенция репо): все 10
-тредов findings (CodeRabbit 6 + Greptile 4) закрыты — фиксы в коммите
+модуля + каталог. Доставка - ветка + PR #64 (конвенция репо): все 10
+тредов findings (CodeRabbit 6 + Greptile 4) закрыты - фиксы в коммите
 `66b7e55` (baseUrl по дизайну §3, валидация `generation` present→number
 защита от ложного wipe, sync-throw getToken через Promise, lint;
-timeout-default оставлен по утверждённому дизайну — решение владельца
-2026-12-20, Greptile отозвал finding; 2 комментария плана — no-code
+timeout-default оставлен по утверждённому дизайну - решение владельца
+2026-12-20, Greptile отозвал finding; 2 комментария плана - no-code
 ответы с обоснованием). Смерджено в main 2026-12-21 merge-коммитом
 `fdb04b7` (решение владельца «Слить»); CI все checks зелёные; ветка
-оставлена на remote (конвенция). Follow-up'ы: слой сессий (ADR-005) —
+оставлена на remote (конвенция). Follow-up'ы: слой сессий (ADR-005) -
 выполнено 2026-12-21 (email-MVP: ветка `feat/adr005-auth-mvp`,
 `backend/internal/auth`, сессии персистентные в Postgres, sliding TTL
 30 дней; см. `06-Backend/Accounts Billing and Entitlements.md`),
@@ -140,7 +140,7 @@ app-wiring (в т.ч. явный `timeoutMs`), отдельное ТЗ пров�
 бюджет register-лимита.
 
 Статус реализации (2026-12-21; backend production-wiring): follow-up
-production-wiring фазы 3 выполнен — серверный бинарь
+production-wiring фазы 3 выполнен - серверный бинарь
 `backend/cmd/omp-server` (composition root, ветка `feat/server-binary`):
 появился production call-site `userdata.NewHandler`/`NewService`/
 `NewPairingService`/`NewDeviceRegistry` (ранее в production не вызывались);
@@ -151,45 +151,45 @@ production-wiring фазы 3 выполнен — серверный бинар�
 живучести WS `/v1/events`; graceful shutdown по SIGINT/SIGTERM. Остаются
 follow-up'ы: production email-провайдер (ADR-005), `SetDeviceVerifyMinVersion`
 (после деплоя клиента).
-App-wiring (клиент): срез 1 выполнен 2026-12-22 — email-логин, сессионный слой
+App-wiring (клиент): срез 1 выполнен 2026-12-22 - email-логин, сессионный слой
 в localStorage, userdata-транспорт с `timeoutMs=15000` и `X-Client-Version` из
 `APP_VERSION`, регистрация устройства, экран входа и auth-gate в `apps/client`.
 Logout при сетевом сбое очищает сессию fail-safe и логирует ошибку; сбой
-очистки storage приоритетнее ошибки revoke (детали — в спеке среза §2).
+очистки storage приоритетнее ошибки revoke (детали - в спеке среза §2).
 
-App-wiring (клиент): срез 2 выполнен 2026-12-23 — SyncEngine + IndexedDB на
+App-wiring (клиент): срез 2 выполнен 2026-12-23 - SyncEngine + IndexedDB на
 клиенте: composition root `userDataSync` в `apps/client` (ожидание
 registration gate, идемпотентный start по accountId, logout drain по
-ADR-016 §6: stop → awaitIdle → финальный push → countOutbox; при count===0 —
-полное удаление per-account БД `omp-userdata-<accountId>`, при остатке —
+ADR-016 §6: stop → awaitIdle → финальный push → countOutbox; при count===0 -
+полное удаление per-account БД `omp-userdata-<accountId>`, при остатке -
 предупреждение + backup-экспорт (desktop: download, tv/mobile: overlay-
-fallback); blocked/error при удалении — консервативно: syncError +
-`{state:'unpushed', exportAvailable:false}` (blocked НЕ отменяет удаление —
+fallback); blocked/error при удалении - консервативно: syncError +
+`{state:'unpushed', exportAvailable:false}` (blocked НЕ отменяет удаление -
 запрос в очереди стирает БД после закрытия блокирующих соединений, spec
 §5.3; same-name open ждёт за ним (spec §2.8.2); retention НЕ гарантируется,
 экспорт не предлагается), fail-safe). Engine:
-start app-start/account-login, interval 5 мин + событие online. Device id —
+start app-start/account-login, interval 5 мин + событие online. Device id -
 app-level UUIDv7 (`omp.device.v1`, per-install, переживает смену аккаунта);
 D4.1 НЕ изменялся: тот же инъектированный CSPRNG, тот же layout, fail-closed;
-BigInt-free baseline — guard-тест `bigint-guard.test.ts` + dist-скан как
+BigInt-free baseline - guard-тест `bigint-guard.test.ts` + dist-скан как
 барьеры; 409 `device_account_conflict` → статус в Настройках + sync
-откладывается (перепривязка — follow-up).
+откладывается (перепривязка - follow-up).
 
-Ветка `feat/app-wiring-slice2`, PR — по готовности владельцу. Pairing и
-apps/mobile — отдельные ТЗ. Факты —
-`06-Backend/Accounts Billing and Entitlements.md`, запуск и лимиты —
+Ветка `feat/app-wiring-slice2`, PR - по готовности владельцу. Pairing и
+apps/mobile - отдельные ТЗ. Факты -
+`06-Backend/Accounts Billing and Entitlements.md`, запуск и лимиты -
 `backend/cmd/README.md`.
 
 Amendment 1 (2026-12-16, утверждено владельцем): уточнения по 4 findings
 CodeRabbit re-review коммита `30848d9` (PR #51; dbId 4947296465,
-4947296482, 4947296498, 4947296516) — docs-only, решения D1–D7 не
+4947296482, 4947296498, 4947296516) - docs-only, решения D1-D7 не
 изменяются: (F1) единое правило пуша UUID дефолтного профиля пустого
 аккаунта (D2.2); (F2) модель переноса Device при глобальном PK
-`devices.id` (D3.5); (F3) источник случайности UUIDv7 — инжектируемый
+`devices.id` (D3.5); (F3) источник случайности UUIDv7 - инжектируемый
 платформенный CSPRNG, fail-closed при отсутствии (D4.1, Platforms, Q5);
-(F4) `DEVICE_UNKNOWN` — hold-код, op'ы сохраняются до успешной
+(F4) `DEVICE_UNKNOWN` - hold-код, op'ы сохраняются до успешной
 регистрации устройства; rollout clients-first (D5.2, D6.2d, Q2).
-Правки кода (hold в pushQueue, CSPRNG-провайдер) — часть отдельной
+Правки кода (hold в pushQueue, CSPRNG-провайдер) - часть отдельной
 задачи реализации ADR-030.
 
 ## Context
@@ -197,30 +197,30 @@ CodeRabbit re-review коммита `30848d9` (PR #51; dbId 4947296465,
 ### Текущая модель идентичности (верифицировано 2026-12-16)
 
 - **Account**: таблиц accounts/users/sessions нет (миграции 0002-0005);
-  `account_id` — тип `uuid` во всех таблицах (0002_userdata.sql:10 и далее);
+  `account_id` - тип `uuid` во всех таблицах (0002_userdata.sql:10 и далее);
   берётся ТОЛЬКО из bearer-сессии (in-memory `SessionStore`,
-  handler.go:44-95; ADR-005); production-issuance сессий — follow-up
+  handler.go:44-95; ADR-005); production-issuance сессий - follow-up
   (handler.go:8-10). Account/Auth-домен спроектирован как planned
   (`06-Backend/Accounts Billing and Entitlements.md`, status: proposed).
 - **Device**: таблицы `devices` (0002:193-200), `device_tokens`
-  (0002:202-211), `device_pairings` (0002:213-236) существуют — SQL
+  (0002:202-211), `device_pairings` (0002:213-236) существуют - SQL
   scaffold, production-код их не читает/не пишет. `PushRequest.DeviceID`
   (sync.go:30) сервером НЕ потребляется; сессия хранит `deviceID`
-  (handler.go:44-48) но не возвращает. Клиентский `deviceId` — вход
+  (handler.go:44-48) но не возвращает. Клиентский `deviceId` - вход
   конструктора sync engine (engine.ts:52-54), нигде не генерируется и не
-  персистится (0 hits `deviceId|device_id` вне modules/userdata; внутри —
+  персистится (0 hits `deviceId|device_id` вне modules/userdata; внутри -
   только consume/pass-through). Pairing-контракт (`/v1/pairing/*`,
-  `GET/DELETE /v1/devices`, spec:695-775; ADR-021) — спроектирован, НЕ
+  `GET/DELETE /v1/devices`, spec:695-775; ADR-021) - спроектирован, НЕ
   реализован.
 - **Entity**: все user-data UUID генерирует клиент (`crypto.randomUUID()`,
   v4): profiles.ts:73-81 (profileId, profile ops), store.ts:518-528 (opId),
   torrents.ts:97-105, mediaLinks.ts:42-50. Единственный серверно-порождённый
-  identity UUID во всём backend — `EnsureFirstProfile` (service.go:59,
+  identity UUID во всём backend - `EnsureFirstProfile` (service.go:59,
   `uuid.New()`).
 - **Sync**: ADR-017 (server-authoritative LWW по `seq`, opId-идемпотентность
   через `sync_ops` 0002:185-191, tombstones, outbox+cursor, wipe
-  generation ADR-029) — реализован на обеих сторонах (backend/internal/userdata
-  ~2000 строк + 96 тестов; modules/userdata — outbox/pull/bootstrap/epoch).
+  generation ADR-029) - реализован на обеих сторонах (backend/internal/userdata
+  ~2000 строк + 96 тестов; modules/userdata - outbox/pull/bootstrap/epoch).
 
 ### Первопричина Finding E (цепочка, верифицирована)
 
@@ -234,47 +234,47 @@ CodeRabbit re-review коммита `30848d9` (PR #51; dbId 4947296465,
    серверным UUID с тем же именем (service.go:37-59; advisory lock
    service.go:28-35; `ON CONFLICT` прикрывает только PK, не name-индекс).
 3. Устройство B bootstrap'ит раньше, чем A запушит свой creation: серверный
-   профиль (UUID S) выигрывает имя — unique-индекс
+   профиль (UUID S) выигрывает имя - unique-индекс
    `profiles_name_unique UNIQUE (account_id, lower(name)) WHERE
    deleted=false` (0002:26-28).
 4. Устройство A пушит creation (UUID C, то же имя) → `rejected
    PROFILE_NAME_TAKEN` (sync.go:1125-1138) → клиентский plain-rejection
-   путь УДАЛЯЕТ op (pushQueue.ts:392-403), причина — только в bounded-логе
+   путь УДАЛЯЕТ op (pushQueue.ts:392-403), причина - только в bounded-логе
    (50 записей, store.ts:1136-1151).
 5. Локальный профиль C остаётся без `dataEpoch` навсегда → dependent op'ы
    висят в outbox бесконечно (эскалации нет); оффлайн-данные пользователя
-   (progress/history под C) не синхронизируются; профиль C — сирота (локально
+   (progress/history под C) не синхронизируются; профиль C - сирота (локально
    есть, на сервере нет).
 
 ### Утверждённый, но не реализованный дизайн
 
 ADR-020 §16 (approved 2026-12-08, уточнён CodeRabbit PR #8):
-placeholder-reconciliation — профиль, созданный на устройстве до привязки
-аккаунта, — placeholder; при первой авторизованной синхронизации клиент
+placeholder-reconciliation - профиль, созданный на устройстве до привязки
+аккаунта, - placeholder; при первой авторизованной синхронизации клиент
 сопоставляет его с серверным «Мой профиль» (по имени + явное подтверждение),
 переписывает локальные ключи profileId и пушит данные под серверным UUID;
-placeholder-UUID никогда не пушится; fallback — явный выбор из списка
+placeholder-UUID никогда не пушится; fallback - явный выбор из списка
 профилей аккаунта; прочие оффлайн-профили синкаются обычным add. Реализация:
 0 hits `placeholder|reconcil` в modules/userdata и backend (production).
 Реестр follow-up мастер-плана 4.4-4.8 (строка 218, пункт #3) фиксирует
 тот же сценарий: «требуется клиентская реконсиляция имени при bootstrap».
-Finding E — конкретный failure-mode не реализованного утверждённого дизайна.
+Finding E - конкретный failure-mode не реализованного утверждённого дизайна.
 
 ### Ограничения и факты платформ (верифицировано)
 
 - Backend не в production (нет main-пакета/деплоя; PR #51 в ревью) →
   миграция production-данных не требуется.
-- Rust Core (ADR-025) — только torrent engine; uuid в коде OMP не
+- Rust Core (ADR-025) - только torrent engine; uuid в коде OMP не
   используется: `uuid 1.29.3` в Cargo.lock транзитивно (librqbit, feature
   `v4`); feature `v7` доступна в этой же версии(crate) но не включена.
 - Клиентский TS: uuid-пакетов нет (pnpm-lock.yaml: 0 matches); используется
-  `crypto.randomUUID()` (v4, secure context) — существующее ограничение
+  `crypto.randomUUID()` (v4, secure context) - существующее ограничение
   modules/userdata (profiles.ts:73-81, throw `INVALID_INPUT`).
 - **UUIDv7 (проверка по ТЗ, 2026-12-16):**
-  - Rust: crate `uuid` 1.29.3 (актуальная на docs.rs) — feature `v7`
+  - Rust: crate `uuid` 1.29.3 (актуальная на docs.rs) - feature `v7`
     («Version 7 UUIDs using a Unix timestamp», RFC 9562); доступна,
-    включение — решение фазы реализации.
-  - TS/браузер: нативного UUIDv7 НЕТ — `crypto.randomUUID()` генерирует
+    включение - решение фазы реализации.
+  - TS/браузер: нативного UUIDv7 НЕТ - `crypto.randomUUID()` генерирует
     только v4 (MDN, Web Cryptography Level 2); нужен own-код поверх
     `crypto.getRandomValues` + timestamp либо библиотека.
   - JSON Schema: `format: uuid` в ajv-formats не ограничивает версию
@@ -289,7 +289,7 @@ Finding E — конкретный failure-mode не реализованног�
 - Один механизм идентичности для всех платформ (TV/desktop/mobile): одна
   интерфейсная модель, платформенные backing-реализации (ADR-016/023),
   протокол не меняется (ADR-017).
-- Сервер — финальный арбитр имён/уникальности (ADR-020 §4), но не генерирует
+- Сервер - финальный арбитр имён/уникальности (ADR-020 §4), но не генерирует
   Entity UUID (цель ТЗ); Account UUID создаёт сервер (цель ТЗ).
 - Не ломать утверждённые решения: ADR-017 (LWW/seq/opId), ADR-020 §16
   (reconciliation), ADR-021 (deviceToken/pairing), ADR-029 (wipe generation)
@@ -306,16 +306,16 @@ Finding E — конкретный failure-mode не реализованног�
   reconciliation-потоком (имя + явное подтверждение).
 - **B. Серверная генерация + «усыновление» клиентского UUID** (сервер
   принимает UUID из отклонённого create-op при совпадении имени и пустого
-  серверного профиля): отклонено — неоднозначное слияние, противоречит
+  серверного профиля): отклонено - неоднозначное слияние, противоречит
   ожиданию Finding E («нельзя объединять произвольные профили по имени»);
   серверная машина состояний; нарушение принципа ТЗ «сервер не генерирует
   Entity UUID» сохраняется по сути.
-- **C. Детерминированный UUIDv5(account_id, "first-profile")**: отклонено —
+- **C. Детерминированный UUIDv5(account_id, "first-profile")**: отклонено -
   account_id неизвестен до привязки аккаунта; производный UUID раскрывает
   account; сложность детерминизма на всех платформах; не решает placeholder-
   сценарий до привязки.
 - **D. Оставить серверную генерацию + реализовать reconciliation как есть
-  (буквальный ADR-020 §16)**: отклонено ТЗ — сервер продолжает генерировать
+  (буквальный ADR-020 §16)**: отклонено ТЗ - сервер продолжает генерировать
   Entity UUID (первопричина E сохраняется); при этом сам reconciliation-
   поток нужен варианту A и сохраняется.
 
@@ -335,39 +335,39 @@ Finding E — конкретный failure-mode не реализованног�
 
 | Уровень | Генератор | Формат | Хранение | Примечания |
 |---|---|---|---|---|
-| **Account UUID** | сервер (домен Account/Auth — реализован 2026-12-21, `backend/internal/auth`) | uuid (колонка уже `uuid`) | сервер | выполнено: серверный `Account` создаётся при первом email-входе (`accounts.go`, `uuid.New()` v4 — серверный прецедент); `account_id` только из проверенной сессии (ADR-005 MVP, ветка `feat/adr005-auth-mvp`) |
-| **Device UUID** | клиент при установке | UUIDv7 | device-store (mobile — secure storage, ADR-023 §4; TV/desktop — store за интерфейсом ADR-016/023) + серверная таблица `devices` | сервер регистрирует (0002:193-200), но НЕ генерирует; не credential (auth = session/deviceToken, ADR-021); не производен от аппаратных идентификаторов |
+| **Account UUID** | сервер (домен Account/Auth - реализован 2026-12-21, `backend/internal/auth`) | uuid (колонка уже `uuid`) | сервер | выполнено: серверный `Account` создаётся при первом email-входе (`accounts.go`, `uuid.New()` v4 - серверный прецедент); `account_id` только из проверенной сессии (ADR-005 MVP, ветка `feat/adr005-auth-mvp`) |
+| **Device UUID** | клиент при установке | UUIDv7 | device-store (mobile - secure storage, ADR-023 §4; TV/desktop - store за интерфейсом ADR-016/023) + серверная таблица `devices` | сервер регистрирует (0002:193-200), но НЕ генерирует; не credential (auth = session/deviceToken, ADR-021); не производен от аппаратных идентификаторов |
 | **Entity UUID** | клиент | UUIDv7 | device-store + таблицы сервера | сервер НЕ генерирует entity UUID (замена service.go:59); состав: profiles, lists, history eventId и др. (см. D2, классификация сущностей) |
-| **Протокольные/flow-идентификаторы** | сервер | uuid/integer | сервер | `seq`, `wipe_generation`, `pairingId`, `deviceToken`, `consentToken`, `applied_seq` — НЕ Entity UUID user-data (отдельная категория; `pairingId` — серверный uuid по spec:726 — интерпретация требует подтверждения владельца, Q8) |
-| **Device-local, не синизируется** | клиент | — | meta/outbox/torrserverSources/torrentSources (schema.ts:155-161; ADR-016) | `syncCursor`, `syncGeneration`, `activeProfileId`, `queueCounter`, device UUID record |
+| **Протокольные/flow-идентификаторы** | сервер | uuid/integer | сервер | `seq`, `wipe_generation`, `pairingId`, `deviceToken`, `consentToken`, `applied_seq` - НЕ Entity UUID user-data (отдельная категория; `pairingId` - серверный uuid по spec:726 - интерпретация требует подтверждения владельца, Q8) |
+| **Device-local, не синизируется** | клиент | - | meta/outbox/torrserverSources/torrentSources (schema.ts:155-161; ADR-016) | `syncCursor`, `syncGeneration`, `activeProfileId`, `queueCounter`, device UUID record |
 
-Классификация сущностей user-data (по факту кода; ТЗ §3 — уточнить формулировку, Q11):
+Классификация сущностей user-data (по факту кода; ТЗ §3 - уточнить формулировку, Q11):
 
 - **Клиентский Entity UUID, account-scoped, синхронизируемые:** `profiles`
   (profileId), `lists` (listId), `history` (eventId), `torrents`
-  (ключ infohash — отдельный UUID не нужен), `torrentMediaLinks`
+  (ключ infohash - отдельный UUID не нужен), `torrentMediaLinks`
   (составной ключ), `progress`/`watchlist`/`favorites`/`ratings`/`prefs`
-  (составные ключи с profileId — отдельного UUID нет), `listItems`
+  (составные ключи с profileId - отдельного UUID нет), `listItems`
   (составной ключ `(listId, mediaType, tmdbId)`).
 - **Серверные, не entity:** seq/generation/sync_ops/consentToken/deviceToken/
   pairingId (D1, строка 4).
 - **Device-local:** D1, строка 5.
 
-### D2. Первый профиль — client-only creation
+### D2. Первый профиль - client-only creation
 
 1. **Сервер не генерирует профили:** `EnsureFirstProfile` теряет
    `uuid.New()` (service.go:59); bootstrap аккаунта с нулём живых профилей
    возвращает пустой snapshot; retry-цикл «while no live profile»
    (sync.go:2038-2051) и publish создания (handler.go:603-617) становятся
-   избыточны — удаляются при утверждении (взаимодействие с батчем A–G PR
-   #51, фикс B — см. «Реализация», п. 5).
+   избыточны - удаляются при утверждении (взаимодействие с батчем A-G PR
+   #51, фикс B - см. «Реализация», п. 5).
 2. **Первый профиль всегда клиентский:** `ensureFirstProfile()`
    (profiles.ts:185-194) создаёт профиль с клиентским UUIDv7 и пушит обычным
    add (`intent: 'add'` = атомарный create-if-absent по entityKey,
-   ADR-017 правило 4 — без изменений).
+   ADR-017 правило 4 - без изменений).
    **Единое правило UUID дефолтного профиля (Amendment 1, F1):** UUID
    дефолтного профиля пустого аккаунта пушится обычным add при первой
-   авторизованной синхронизации — в момент создания он НЕ является
+   авторизованной синхронизации - в момент создания он НЕ является
    placeholder'ом ADR-020 §16; правило §16 («placeholder-UUID никогда не
    пушится», unsent creation-op удаляется локально) применяется ТОЛЬКО к
    исходу reconciliation (D2.3a): после явного подтверждения пользователя
@@ -390,14 +390,14 @@ Finding E — конкретный failure-mode не реализованног�
 4. **«Нельзя объединять произвольные профили по имени»:** reconciliation
    применяется ТОЛЬКО к дефолтному профилю устройства (placeholder-правило
    ADR-020 §16, разграничение rounds 3+5) и ТОЛЬКО с явным подтверждением
-   пользователя; прочие профили — обычный add со стандартными проверками
+   пользователя; прочие профили - обычный add со стандартными проверками
    (лимит 8, case-insensitive уникальность).
 5. **Аккаунт с нулём профилей:** остаётся пустым до создания профиля первым
    устройством; семейный экран (виртуальный `FAMILY_PROFILE_ID`,
    model.go:16-19) не затронут; legacy-данные мигрируют в первый личный
-   профиль клиентски (задача 4.7 — дамп-схема ожидается от владельца).
-6. **Сервер — финальный арбитр имён:** unique-индекс `profiles_name_unique`
-   (0002:26-28) и app-проверка через `lower()` (sync.go:1125-1138) — без
+   профиль клиентски (задача 4.7 - дамп-схема ожидается от владельца).
+6. **Сервер - финальный арбитр имён:** unique-индекс `profiles_name_unique`
+   (0002:26-28) и app-проверка через `lower()` (sync.go:1125-1138) - без
    изменений.
 
 Диаграмма: текущий failure (Finding E) vs целевой поток.
@@ -416,7 +416,7 @@ sequenceDiagram
     A->>S: push creation-op (UUID C, имя «Мой профиль»)
     S-->>A: rejected PROFILE_NAME_TAKEN (unique name-индекс)
     A->>A: plain rejection: creation-op УДАЛЁН (pushQueue.ts:392-403)
-    Note over A: профиль C — сирота; ожидающие op'ы висят вечно (эскалации нет)
+    Note over A: профиль C - сирота; ожидающие op'ы висят вечно (эскалации нет)
 ```
 
 ```mermaid
@@ -428,7 +428,7 @@ sequenceDiagram
     A->>A: ensureFirstProfile(): UUID C (v7)
     B->>S: bootstrap (ноль профилей → пустой snapshot)
     A->>S: push creation-op (UUID C)
-    S-->>A: applied (seq N) — create-if-absent по entityKey
+    S-->>A: applied (seq N) - create-if-absent по entityKey
     B->>S: pull/bootstrap → профиль C
     Note over B: B оффлайн создаёт второй «Мой профиль» (UUID D)?
     B->>S: push creation-op (UUID D, то же имя)
@@ -440,12 +440,12 @@ sequenceDiagram
 ### D3. Жизненный цикл Device UUID
 
 1. **Генерация:** при первой установке клиент генерирует UUIDv7 и
-   персистит в платформенный store (mobile — secure storage, ADR-023 §4;
-   TV/desktop — store за интерфейсом ADR-016/023). НЕ производен от
+   персистит в платформенный store (mobile - secure storage, ADR-023 §4;
+   TV/desktop - store за интерфейсом ADR-016/023). НЕ производен от
    аппаратных идентификаторов.
-2. **Регистрация:** phone/desktop — при первой авторизованной синхронизации,
-   привязано к сессии (endpoint регистрации устройств — новый, будущий
-   домен); TV — через пейринг ADR-021 (deviceToken, sync-скоуп, revocable).
+2. **Регистрация:** phone/desktop - при первой авторизованной синхронизации,
+   привязано к сессии (endpoint регистрации устройств - новый, будущий
+   домен); TV - через пейринг ADR-021 (deviceToken, sync-скоуп, revocable).
 3. **Переустановка / очистка данных / сброс:** новый Device UUID; старая
    запись `devices` остаётся (устаревший `last_seen_at`), пользователь отзывает
    через `GET/DELETE /v1/devices` (spec:718-719). Серверные данные не
@@ -454,27 +454,27 @@ sequenceDiagram
 4. **Резервная копия / клонирование (тот же UUID на второй установке):**
    повторная регистрация идемпотентна (тот же аккаунт → обновление записи
    `devices`: `last_seen_at`, name/platform); `device_token` ротируется при
-   повторной регистрации — старый токен отзывается (защита от клона: клон со
+   повторной регистрации - старый токен отзывается (защита от клона: клон со
    старым токеном не может синхронизироваться после повторной регистрации
    оригинала); тот же UUID = то же логическое устройство.
 5. **Перенос в другой аккаунт (Amendment 1, F2):** повторный пейринг под
    новым аккаунтом; запись `devices` переприсваивается новому аккаунту
-   (та же строка: `UPDATE devices SET account_id = <новый>` — `devices.id`
+   (та же строка: `UPDATE devices SET account_id = <новый>` - `devices.id`
    глобальный PK (0002:193-194), поэтому запись старого аккаунта не
    остаётся «stale», а исчезает: двух строк с одним `devices.id` для
    старого и нового аккаунтов не бывает); `device_token` старого аккаунта
    отзывается немедленно (Q10). Миграция схемы не требуется (см.
    «Миграции БД»).
 6. **Device UUID не секрет:** идентификатор, не credential; правила
-   логирования — как для таблицы `devices`; `history.device_id` per-event
-   (0002:61) — без изменений.
+   логирования - как для таблицы `devices`; `history.device_id` per-event
+   (0002:61) - без изменений.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Unregistered: установка (UUIDv7 сгенерирован, device-store)
     Unregistered --> Registered: первая синхронизация / пейринг (deviceToken)
     Registered --> Active: push/pull (deviceId верифицируется сервером)
-    Active --> Stale: переустановка/очистка/сброс (новый UUID; запись — stale)
+    Active --> Stale: переустановка/очистка/сброс (новый UUID; запись - stale)
     Stale --> Revoked: пользователь DELETE /v1/devices/{deviceId}
     Active --> ReRegistered: клон/восстановление из копии (тот же UUID)
     ReRegistered --> Active: device_token ротирован (старый отозван)
@@ -484,21 +484,21 @@ stateDiagram-v2
 
 ### D4. Политика версий UUID
 
-1. **Новые идентификаторы (Device UUID, Entity UUID) — UUIDv7 (RFC 9562):**
+1. **Новые идентификаторы (Device UUID, Entity UUID) - UUIDv7 (RFC 9562):**
    - Rust: feature `v7` crate `uuid` 1.29.3 (уже в Cargo.lock транзитивно;
-     включение — в фазе реализации, с обоснованием по правилам репозитория).
-   - TS: нативного v7 нет (MDN: `randomUUID()` — только v4): own-реализация
+     включение - в фазе реализации, с обоснованием по правилам репозитория).
+   - TS: нативного v7 нет (MDN: `randomUUID()` - только v4): own-реализация
      поверх инжектируемого randomness-провайдера + Unix timestamp (без новой
      зависимости; ~20 строк; тесты: формат, монотонность внутри
      миллисекунды, случайность) либо небольшая библиотека (dependency
-     control — обоснование в PR, правило репозитория; открытый вопрос Q5).
-     **Источник случайности (Amendment 1, F3):** провайдер — платформенный
+     control - обоснование в PR, правило репозитория; открытый вопрос Q5).
+     **Источник случайности (Amendment 1, F3):** провайдер - платформенный
      CSPRNG, инжектируемый в генератор из composition root (существующий
      паттерн `EventBridgeDeps.uuidProvider`, uuid.ts:4-10): WebCrypto
      `crypto.getRandomValues` там, где рантайм его предоставляет (TV/desktop
-     WebView — secure context, D4.4); Hermes (RN) — нативный CSPRNG через
+     WebView - secure context, D4.4); Hermes (RN) - нативный CSPRNG через
      TurboModule (`getRandomValues` и WebCrypto-polyfill ОТСУТСТВУЮТ в
-     react-native 0.89 — проверено, uuid.ts:4-8). Провайдер отсутствует →
+     react-native 0.89 - проверено, uuid.ts:4-8). Провайдер отсутствует →
      FAIL-CLOSED (ошибка создания identity, без тихого fallback).
      `Math.random`-fallback допустим ТОЛЬКО для корреляционных id
      (event-envelope ids, uuid.ts:14-18) и НЕ допустим для Device/Entity
@@ -509,22 +509,22 @@ stateDiagram-v2
    навязывает версию UUID; миграция не требуется (backend не в production).
 3. **opId:** v4 → v7 опционально (открытый вопрос Q4: идемпотентности
    сортируемость не нужна; избегание churn в уже реализованном коде).
-4. **Ограничение TV/desktop WebView:** `crypto.getRandomValues` — secure
+4. **Ограничение TV/desktop WebView:** `crypto.getRandomValues` - secure
    context (то же ограничение, что у существующей зависимости от
-   `crypto.randomUUID` — регрессии нет; test-app использует synthetic https
+   `crypto.randomUUID` - регрессии нет; test-app использует synthetic https
    origin).
 
 ### D5. Верификация deviceId на сервере
 
 1. **Сейчас:** `PushRequest.DeviceID` не потребляется (sync.go:30); сессия
    хранит `deviceID` (handler.go:44-48).
-2. **Цель (рекомендуется — fail-closed):** сервер сверяет `deviceId` push с
+2. **Цель (рекомендуется - fail-closed):** сервер сверяет `deviceId` push с
    зарегистрированными устройствами аккаунта (таблица `devices`);
    неизвестный deviceId → per-op `rejected DEVICE_UNKNOWN` (новый код;
    Q2 закрыт: per-op, не 4xx на батч); порядок: регистрация до push.
-   **Semantics (Amendment 1, F4):** `DEVICE_UNKNOWN` — HOLD-код (как
+   **Semantics (Amendment 1, F4):** `DEVICE_UNKNOWN` - HOLD-код (как
    `consent`/`staleEpoch`): op'ы НЕ удаляются из outbox и не
-   acknowledge'ятся — plain-rejection путь (pushQueue.ts:392-403) их
+   acknowledge'ятся - plain-rejection путь (pushQueue.ts:392-403) их
    отбрасывает, поэтому для `DEVICE_UNKNOWN` он неприменим; op остаётся в
    очереди до успешной регистрации устройства, после чего клиент
    повторяет push.
@@ -532,49 +532,49 @@ stateDiagram-v2
    после деплоя клиентов с поддержкой регистрации устройств (version-gated
    rollout по версии клиента); старые аутентифицированные клиенты с
    незарегистрированным deviceId получают `DEVICE_UNKNOWN`-hold, проходят
-   регистрацию и повторяют op'ы — тихой потери op'ов нет.
+   регистрацию и повторяют op'ы - тихой потери op'ов нет.
    Attribution: history-события, per-device статус согласия (правило 15),
    аудит.
 3. **Альтернатива (informational):** deviceId не верифицируется, используется
-   только для атрибуции — слабее security (правила репозитория
+   только для атрибуции - слабее security (правила репозитория
    security-first: «не доверять данным клиента» → в пользу верификации).
 
-### D6. Идемпотентность и конфликты — без изменений + новые гарантии
+### D6. Идемпотентность и конфликты - без изменений + новые гарантии
 
 1. ADR-017 в силе полностью: LWW по `seq`, opId-идемпотентность (`sync_ops`,
    0002:185-191), tombstones, revival с `baseSeq`, wipe generation
    (ADR-029), outbox+cursor, replay-порядок.
 2. **Новые гарантии:**
-   (a) creation-op дефолтного профиля никогда не удаляется молча — только
+   (a) creation-op дефолтного профиля никогда не удаляется молча - только
    через явное решение пользователя (reconciliation/переименование);
    (b) op'ы, ждущие epoch профиля (pushQueue.ts:157-162), получают
    пользовательский статус и эскалацию (тихого бесконечного ожидания нет);
-   (c) bootstrap с пустым snapshot (ноль профилей) — легален;
+   (c) bootstrap с пустым snapshot (ноль профилей) - легален;
    (d) op'ы, отклонённые с `DEVICE_UNKNOWN`, хранятся в outbox (hold) до
-   успешной регистрации устройства и повторного push — silent drop
-   недопустим (Amendment 1, F4; реализация hold в pushQueue.ts — часть
+   успешной регистрации устройства и повторного push - silent drop
+   недопустим (Amendment 1, F4; реализация hold в pushQueue.ts - часть
    задачи реализации ADR-030).
-3. **Конфликт имён:** сервер — арбитр; клиентская reconciliation по
+3. **Конфликт имён:** сервер - арбитр; клиентская reconciliation по
    ADR-020 §16 (D2.3); «нельзя объединять произвольные профили по имени»
    соблюдается (D2.4).
 
 ### D7. Безопасность
 
 1. `account_id` только из проверенной сессии (ADR-005; handler.go:367-369,
-   417-428) — без изменений.
+   417-428) - без изменений.
 2. Device UUID не credential; аутентификация = session/deviceToken (sync-
    скоуп, revocable, ADR-021 §3).
-3. Ротация `device_token` при повторной регистрации (D3.4) — защита от
+3. Ротация `device_token` при повторной регистрации (D3.4) - защита от
    клонирования.
 4. Сервер валидирует формат UUID и принадлежность account'у entity-ключей
-   (`ownerProfileID`, sync.go:978-994 — без изменений).
-5. Секреты не в логах; правила `pairingId`/`userCode` (spec:747-748) — без
-   изменений; Device UUID — идентификатор, логирование как для таблицы
+   (`ownerProfileID`, sync.go:978-994 - без изменений).
+5. Секреты не в логах; правила `pairingId`/`userCode` (spec:747-748) - без
+   изменений; Device UUID - идентификатор, логирование как для таблицы
    `devices`.
 6. Клиентская генерация UUID не снижает валидацию: сервер независимо
    проверяет name/kind/лимит (`validateProfileCommit`, sync.go:1084-1140).
 
-## Противоречия с утверждёнными документами — закрыты решением владельца (2026-12-16)
+## Противоречия с утверждёнными документами - закрыты решением владельца (2026-12-16)
 
 1. **ТЗ «сервер не генерирует Device/Entity UUID» vs утверждённое:**
    спека `06-Backend/User Data and Sync.md`:141-145 («аккаунт с нулём живых
@@ -583,23 +583,23 @@ stateDiagram-v2
    сервер создаёт его при bootstrap (ADR-017)»), реализация (service.go:59
    `uuid.New()`). Данный ADR (при утверждении) amend'ит эти нормы: серверная
    генерация удаляется, reconciliation-поток ADR-020 §16 сохраняется и
-   становится первоклассным. Finding E — и есть проявление этого
+   становится первоклассным. Finding E - и есть проявление этого
    противоречия; реестр follow-up (пункт #3, строка 218) уже фиксирует
    направление («требуется клиентская реконсиляция имени при bootstrap»).
    **Закрыто (Q1a): ADR-030 утверждён как есть; amend спеки и удаление
-   серверной генерации — в задаче реализации. До её выполнения действует
+   серверной генерации - в задаче реализации. До её выполнения действует
    текущее поведение.**
 2. **Размещение механизма идентичности:** ADR-025 ограничивает Rust Core
-   torrent engine'ом; modules/userdata — TS; клиент TV/desktop — TS+Preact
-   (Dashboard). Если ТЗ подразумевает общий Rust Core для identity — это
+   torrent engine'ом; modules/userdata - TS; клиент TV/desktop - TS+Preact
+   (Dashboard). Если ТЗ подразумевает общий Rust Core для identity - это
    изменение scope ADR-025 (открытый вопрос Q3). Факты: uuid в Rust-коде OMP
    нет; crate доступен транзитивно (feature `v7` не включена).
-   **Закрыто (Q3a): механизм идентичности — в TS-модуле (modules/userdata);
+   **Закрыто (Q3a): механизм идентичности - в TS-модуле (modules/userdata);
    ADR-025 не изменяется.**
-3. **`pairingId` — серверный uuid (spec:726) vs «сервер не генерирует Entity
-   UUID»:** интерпретация — `pairingId` является протокольным/flow-
+3. **`pairingId` - серверный uuid (spec:726) vs «сервер не генерирует Entity
+   UUID»:** интерпретация - `pairingId` является протокольным/flow-
    идентификатором, а не Entity UUID user-data (открытый вопрос Q8,
-   подтверждение владельца). **Закрыто (Q8a): `pairingId` — flow-идентификатор,
+   подтверждение владельца). **Закрыто (Q8a): `pairingId` - flow-идентификатор,
    не Entity UUID.**
 
 ## Consequences
@@ -608,50 +608,50 @@ stateDiagram-v2
 
 - Тихая потеря оффлайн-данных устранена (Finding E закрыт на уровне
   архитектуры; тред CodeRabbit получит ответ со ссылкой на ADR + план).
-- Единое правило генерации сущностей (клиент) — простая модель, нет
+- Единое правило генерации сущностей (клиент) - простая модель, нет
   асимметрии сервер/клиент.
 - ADR-020 §16 становится реализуемым как один клиентский поток
   (reconciliation) вместо серверного механизма создания.
-- Device-жизненный цикл определён (переустановка/копия/клон/перенос — D3).
+- Device-жизненный цикл определён (переустановка/копия/клон/перенос - D3).
 
 **Отрицательно / риски:**
 
 - Гарантия «у аккаунта всегда есть первый профиль» меняется с серверной на
-  клиентскую (до первой синхронизации устройства аккаунт пуст — D2.5;
+  клиентскую (до первой синхронизации устройства аккаунт пуст - D2.5;
   Q6 закрыт: гарантия не требуется, ответственность клиента).
-- Reconciliation-флоу — новый клиентский код (не реализован — основной объём
-  работ; оценка — отдельная задача).
-- Регистрация устройств + верификация deviceId — новая backend-поверхность
-  (будущий домен; сейчас таблицы — scaffold).
-- UUIDv7 в TS — own-код без новой зависимости (Q5 закрыт).
-- Взаимодействие с батчем A–G PR #51: фикс B (publish создания при err)
-  затрагивает путь, который при утверждении ADR-030 удаляется — батч
-  реализует текущую архитектуру, ADR-030 — отдельный этап (порядок в
+- Reconciliation-флоу - новый клиентский код (не реализован - основной объём
+  работ; оценка - отдельная задача).
+- Регистрация устройств + верификация deviceId - новая backend-поверхность
+  (будущий домен; сейчас таблицы - scaffold).
+- UUIDv7 в TS - own-код без новой зависимости (Q5 закрыт).
+- Взаимодействие с батчем A-G PR #51: фикс B (publish создания при err)
+  затрагивает путь, который при утверждении ADR-030 удаляется - батч
+  реализует текущую архитектуру, ADR-030 - отдельный этап (порядок в
   «Реализация», п. 5).
 
 ## Security and Platform Impact
 
 - **Платформы:** генерация/персист Device UUID на TV (Tizen 4+/webOS 4+
-  WebView), desktop (Tauri — scaffold), mobile (RN — ADR-022/023: secure
+  WebView), desktop (Tauri - scaffold), mobile (RN - ADR-022/023: secure
   storage). Источник случайности UUIDv7 (Amendment 1, F3): TV/desktop
-  WebView — `crypto.getRandomValues` (secure context; то же ограничение,
-  что у существующей зависимости от `crypto.randomUUID` — регрессии нет);
-  Hermes (RN) — `getRandomValues`/WebCrypto-polyfill недоступны
+  WebView - `crypto.getRandomValues` (secure context; то же ограничение,
+  что у существующей зависимости от `crypto.randomUUID` - регрессии нет);
+  Hermes (RN) - `getRandomValues`/WebCrypto-polyfill недоступны
   (react-native 0.89, uuid.ts:4-8) → нативный CSPRNG-провайдер через
-  composition root (D4.1); без провайдера — fail-closed. Проверка
-  совместимости на реальных рантаймах — в фазе реализации (Platform
+  composition root (D4.1); без провайдера - fail-closed. Проверка
+  совместимости на реальных рантаймах - в фазе реализации (Platform
   Compatibility правило).
-- **Security:** fail-closed верификация deviceId (D5; Q2 закрыт — per-op
+- **Security:** fail-closed верификация deviceId (D5; Q2 закрыт - per-op
   `DEVICE_UNKNOWN`);
   ротация device_token при повторной регистрации (D3.4); новых секретов в
   логах нет; правила ADR-021 (CWE-287/CWE-319 гейты) не затрагиваются.
 - **Privacy:** Device UUID не аппаратный идентификатор (минимизация данных,
-  ADR-017); wipe не трогает device-сущности (без изменений); kids-данные —
+  ADR-017); wipe не трогает device-сущности (без изменений); kids-данные -
   правила ADR-020/017 без изменений.
 
 ## Implementation / Migration
 
-**Порядок (после утверждения ADR-030; реализация — отдельные задачи с
+**Порядок (после утверждения ADR-030; реализация - отдельные задачи с
 разрешением владельца; в рамках настоящей работы реализация запрещена):**
 
 1. **Клиент (backward-compatible, сервер не меняется):** UUIDv7-генератор
@@ -665,14 +665,14 @@ stateDiagram-v2
    (гонка двух устройств, пустой snapshot); обновление спеки (141-145).
 3. **Backend:** endpoint регистрации устройств + верификация deviceId (D5) +
    ротация device_token при повторной регистрации; version-gated rollout
-   верификации (clients-first, D5.2); contracts identity-полей — отдельная
+   верификации (clients-first, D5.2); contracts identity-полей - отдельная
    задача (генерация контрактов в настоящей работе запрещена).
 4. **Legacy-миграция (задача 4.7):** клиентское создание первого профиля;
    дамп-схема ожидается от владельца.
-5. **Порядок относительно батча A–G PR #51:** батч A–G (одобрен владельцем)
-   реализует ТЕКУЩУЮ архитектуру и пушится первым; изменения ADR-030 — после
+5. **Порядок относительно батча A-G PR #51:** батч A-G (одобрен владельцем)
+   реализует ТЕКУЩУЮ архитектуру и пушится первым; изменения ADR-030 - после
    его утверждения и отдельным PR/коммитом (фикс B батча затрагивает путь
-   publish создания — при утверждении ADR-030 он будет удалён целиком, что
+   publish создания - при утверждении ADR-030 он будет удалён целиком, что
    не противоречит батчу: батч закрывает ревью текущей архитектуры).
 
 **Миграции БД:** не требуются (таблицы `devices`/`profiles` пригодны;
@@ -688,45 +688,45 @@ stateDiagram-v2
   handler_test.go:1079).
 - **Клиент:** reconciliation (map/rename/fallback); creation-op не удалён;
   эскалация зависших op'ов; UUIDv7 (формат, монотонность внутри ms,
-  случайность, fail-closed при отсутствии CSPRNG-провайдера — Amendment 1).
+  случайность, fail-closed при отсутствии CSPRNG-провайдера - Amendment 1).
 - **Contracts (будущая задача):** fixtures identity-полей, `format: uuid`
-  (v7-совместимость проверена — ajv-formats не ограничивает версию).
+  (v7-совместимость проверена - ajv-formats не ограничивает версию).
 - **E2E:** симуляция двух устройств (паттерн Плана 3.3,
   2026-12-08-torrserver-userdata-sync.md).
 
-## Открытые вопросы — закрыты 2026-12-16 (владелец: вариант А по всем)
+## Открытые вопросы - закрыты 2026-12-16 (владелец: вариант А по всем)
 
 Решения владельца (чат 2026-12-16, «во всех вариант А»):
 
-- **Q1.** ✅ Утверждено: ADR-030 утверждён как есть — client-only создание
-  первого профиля; amend спеки (141-145) и удаление серверной генерации — в
+- **Q1.** ✅ Утверждено: ADR-030 утверждён как есть - client-only создание
+  первого профиля; amend спеки (141-145) и удаление серверной генерации - в
   задаче реализации (противоречие 1 закрыто).
 - **Q2.** ✅ fail-closed: неизвестный deviceId → per-op `rejected
   DEVICE_UNKNOWN` (новый код reject; per-op, не 4xx на батч); регистрация
-  устройства до push. Amendment 1 (F4): `DEVICE_UNKNOWN` — hold-код (op'ы
+  устройства до push. Amendment 1 (F4): `DEVICE_UNKNOWN` - hold-код (op'ы
   сохраняются в outbox до регистрации устройства); rollout clients-first.
-  Реализация — задача D5.
+  Реализация - задача D5.
 - **Q3.** ✅ TS-модуль (`modules/userdata`); ADR-025 не изменяется
   (противоречие 2 закрыто).
 - **Q4.** ✅ opId остаётся v4 (идемпотентности сортируемость не нужна).
-- **Q5.** ✅ UUIDv7 в TS — own-реализация (~20 строк, без новой
-  зависимости; рантайм-проверка Tizen 4+/webOS 4+ — в фазе реализации).
-  Amendment 1 (F3): источник случайности — инжектируемый CSPRNG-провайдер,
-  а не «`crypto.getRandomValues` на всех рантаймах» (Hermes его не имеет —
+- **Q5.** ✅ UUIDv7 в TS - own-реализация (~20 строк, без новой
+  зависимости; рантайм-проверка Tizen 4+/webOS 4+ - в фазе реализации).
+  Amendment 1 (F3): источник случайности - инжектируемый CSPRNG-провайдер,
+  а не «`crypto.getRandomValues` на всех рантаймах» (Hermes его не имеет -
   D4.1).
 - **Q6.** ✅ Гарантия не требуется: аккаунт с нулём профилей остаётся пустым
   до создания первым устройством; bootstrap с пустым snapshot легален
   (D6.2c).
 - **Q7.** ✅ (2026-12-18, владелец) Задача 4.7 отложена: реального
   legacy-источника нет (backend не в production; 0002+ `profile_id NOT NULL`).
-  При появлении источника — миграция клиентски (принцип 5 + Implementation
+  При появлении источника - миграция клиентски (принцип 5 + Implementation
   п.4): клиент создаёт первый профиль обычным флоу и пушит legacy-строки;
-  серверный SQL-backfill не используется. Дамп-схема — по контракту из
+  серверный SQL-backfill не используется. Дамп-схема - по контракту из
   7 пунктов: «Контракт дампа», Task 4.7 в
   `docs/superpowers/plans/2026-12-15-userdata-phase4-tasks-4.4-4.8-plan.md`.
-- **Q8.** ✅ Подтверждено: `pairingId` — flow-идентификатор, не Entity UUID
+- **Q8.** ✅ Подтверждено: `pairingId` - flow-идентификатор, не Entity UUID
   (противоречие 3 закрыто).
-- **Q9.** ✅ Документация — в текущей ветке `feat/phase4-task-4.5`
+- **Q9.** ✅ Документация - в текущей ветке `feat/phase4-task-4.5`
   (PR #51); коммит `38a098d`.
 - **Q10.** ✅ Мгновенный отзыв device_token при повторной регистрации
   (без grace-периода).

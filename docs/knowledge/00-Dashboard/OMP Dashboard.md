@@ -5,7 +5,7 @@ status: active
 tags: [omp, dashboard]
 ---
 
-# OMP v.2 — Dashboard
+# OMP v.2 - Dashboard
 
 ## Навигация
 - [[01-Project/Project Overview|Проект]]
@@ -29,22 +29,22 @@ tags: [omp, dashboard]
 ## Технологические ориентиры
 - Клиент (TV/desktop): TypeScript + Preact + Vite.
 - Desktop: Tauri 2.
-- Mobile (Android Phone, iOS): React Native, Hermes (ADR-022); плеер — research открыт (`15-Research/Media Player Candidates.md`).
+- Mobile (Android Phone, iOS): React Native, Hermes (ADR-022); плеер - research открыт (`15-Research/Media Player Candidates.md`).
 - TV: Samsung Tizen 4+ и LG webOS 4+.
 - Backend: Go; REST + WebSocket; PostgreSQL; Redis; Docker; GitHub Actions.
-- Torrent-движок: Rust (librqbit 9.1.0) за контрактом `TorrentEngine`; Engine Manager — TS-слой (ADR-025/026/027).
+- Torrent-движок: Rust (librqbit 9.1.0) за контрактом `TorrentEngine`; Engine Manager - TS-слой (ADR-025/026/027).
 
 ## Утверждённые принципы
 - Vault находится в `docs/knowledge/`.
-- OMP — расширяемая модульная платформа.
+- OMP - расширяемая модульная платформа.
 - TorrServer Local и Cloud разделены.
 - Cloud TorrServer полностью требует активную подписку, включая metadata и listing.
 - Email и Telegram планируются как связанные способы входа в одну учётную запись.
-- Русский и английский — основные языки; English fallback.
+- Русский и английский - основные языки; English fallback.
 
 ## Статус фаз
-- Phase 0 — Foundation: выполнено (структура репозитория, утверждённые ADR, CI architecture checks).
-- Phase 1 — Core: выполнено (PR #5, merge 2026-12-08): contracts, diagnostics, module-manager, event-bus, integration tests; ревью CodeRabbit пройдено.
+- Phase 0 - Foundation: выполнено (структура репозитория, утверждённые ADR, CI architecture checks).
+- Phase 1 - Core: выполнено (PR #5, merge 2026-12-08): contracts, diagnostics, module-manager, event-bus, integration tests; ревью CodeRabbit пройдено.
 - Phase 2 и далее: не начаты. Подробности: [[14-Roadmap/Roadmap]].
 
 ## Открытые вопросы

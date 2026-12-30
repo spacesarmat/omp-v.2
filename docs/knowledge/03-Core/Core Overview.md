@@ -7,7 +7,7 @@ tags: [core]
 # Core Overview
 
 Кандидаты на фундаментальную инфраструктуру:
-- Rust Core (`core/rust/`, ADR-025) — serde-контракт `TorrentEngine` и
+- Rust Core (`core/rust/`, ADR-025) - serde-контракт `TorrentEngine` и
   FFI-приложение для мобильных клиентов; см. `Rust Core.md`;
 - module contracts и registry;
 - Module Manager и lifecycle;

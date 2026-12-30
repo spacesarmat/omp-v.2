@@ -6,7 +6,7 @@ tags: [api]
 
 # API Strategy
 
-REST — request/response; WebSocket — события и обновления состояния, где оправдано. OpenAPI для REST.
+REST - request/response; WebSocket - события и обновления состояния, где оправдано. OpenAPI для REST.
 
 Контракты должны определять версию, auth, authorization, DTO, ошибки, timeout, pagination, rate limits и idempotency.
 

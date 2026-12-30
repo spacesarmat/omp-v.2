@@ -6,7 +6,7 @@ tags: [tooling, ai-agents, superpowers, skills]
 
 # Superpowers
 
-[obra/superpowers](https://github.com/obra/superpowers) — набор skills и методология разработки для AI-агентов (brainstorming → writing-plans → worktrees → subagent-driven-development / executing-plans → TDD → code review → finishing-a-development-branch). Устанавливается отдельно для каждого клиента.
+[obra/superpowers](https://github.com/obra/superpowers) - набор skills и методология разработки для AI-агентов (brainstorming → writing-plans → worktrees → subagent-driven-development / executing-plans → TDD → code review → finishing-a-development-branch). Устанавливается отдельно для каждого клиента.
 
 ## Состояние установки в этом окружении (2026-12-25)
 
@@ -19,7 +19,7 @@ tags: [tooling, ai-agents, superpowers, skills]
 
 Penpot MCP уже описан в [[12-Development/Penpot MCP|Penpot MCP]] и работает в OpenCode (проектный `opencode.jsonc`) и Qwen Code (`~/.qwen/settings.json`, `PENPOT_MCP_URL`). 2026-12-25 дополнительно подключён:
 
-- **Claude Code**: user-scope сервер `penpot` в `~/.claude.json` с URL из `opencode.jsonc` (`https://design.penpot.app/mcp/stream?userToken=<MCP key>`). Вход через OAuth в Claude Code не сработал (`SDK auth failed: JSON Parse error`), поэтому используется URL с ключом — официально поддерживаемый вариант.
+- **Claude Code**: user-scope сервер `penpot` в `~/.claude.json` с URL из `opencode.jsonc` (`https://design.penpot.app/mcp/stream?userToken=<MCP key>`). Вход через OAuth в Claude Code не сработал (`SDK auth failed: JSON Parse error`), поэтому используется URL с ключом - официально поддерживаемый вариант.
 - **Codex CLI**: глобальный `[mcp_servers.penpot]` в `~/.codex/config.toml` с тем же URL. `codex mcp list` показывает `Not logged in` (OAuth-статус), но сервер принимает запросы: проверочный `initialize` к URL с ключом вернул HTTP 200 и `serverInfo: penpot 1.0.0`.
 
 Ключ MCP хранится только в локальных конфигах (`opencode.jsonc` в `.gitignore`, `~/.claude.json`, `~/.codex/config.toml`), в репозиторий не коммитится.

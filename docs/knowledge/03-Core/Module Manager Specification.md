@@ -4,7 +4,7 @@ status: proposed
 tags: [core, modules]
 ---
 
-# Module Manager — Specification Outline
+# Module Manager - Specification Outline
 
 Обязанности: discovery, registration, manifest validation, dependency resolution, lifecycle, compatibility checks, enable/disable, permission checks, diagnostics и fault isolation.
 

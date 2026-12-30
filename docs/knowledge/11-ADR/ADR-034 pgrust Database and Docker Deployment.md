@@ -15,10 +15,10 @@ Approved (решение владельца 2026-12-25). Обновляет ор
 развёртывания.
 
 ## Context
-Владелец задокументировал стек: серверная часть — Rust (стратегический
-ориентир), web — React + Vite, mobile — React Native (ADR-022). Фактически
-runnable backend — Go (`backend/cmd/omp-server`, email-MVP ADR-005, userdata
-ADR-030), БД — PostgreSQL через pgx. Владелец выбрал: БД — pgrust
+Владелец задокументировал стек: серверная часть - Rust (стратегический
+ориентир), web - React + Vite, mobile - React Native (ADR-022). Фактически
+runnable backend - Go (`backend/cmd/omp-server`, email-MVP ADR-005, userdata
+ADR-030), БД - PostgreSQL через pgx. Владелец выбрал: БД - pgrust
 (https://github.com/malisper/pgrust, drop-in Postgres-18-совместимая БД на
 Rust) в приложении и в серверной части; серверную часть вести в Docker с
 возможностью переноса на реальный сервер; разработку сервера вести параллельно
@@ -29,38 +29,38 @@ Rust) в приложении и в серверной части; сервер�
 - pgrust wire/SQL-совместим с Postgres 18 → pgx работает без изменений кода
   (Repository-First: не переписывать рабочий бэкенд). Совместимость миграций
   имеет проверенные ограничения: pgrust v0.4-beta отклоняет формы
-  `DELETE ... USING` и `UPDATE ... FROM` (CTE) — их нужно переписывать в
+  `DELETE ... USING` и `UPDATE ... FROM` (CTE) - их нужно переписывать в
   эквивалентные EXISTS / row-IN подзапросы (миграция 0006 переписана и
   сверена на PostgreSQL 18 и pgrust v0.4-beta).
-- Docker-образ pgrust `malisper/pgrust:v0.4-beta` — drop-in замена образа
+- Docker-образ pgrust `malisper/pgrust:v0.4-beta` - drop-in замена образа
   `postgres` (те же env/volume), multi-arch.
 - Переносимость на реальный сервер: 12-factor (env-конфиг, state в volume),
   как требует ADR-010.
 - Параллельная разработка сервера и клиента без остановки клиентской линии.
 
 ## Considered Options
-- **1 — Существующий Go-бэкенд + pgrust в Docker** (выбран владельцем).
-- **2 — Новый Rust-сервер с нуля + Docker** (соответствовал бы ориентиру
+- **1 - Существующий Go-бэкенд + pgrust в Docker** (выбран владельцем).
+- **2 - Новый Rust-сервер с нуля + Docker** (соответствовал бы ориентиру
   «Rust», но выбрасывал бы рабочий MVP).
-- **3 — Оба** (Go-образ сейчас + Rust-скелет).
+- **3 - Оба** (Go-образ сейчас + Rust-скелет).
 
 ## Decision
 Вариант **1**: контейнеризуется существующий Go-бэкенд (`backend/Dockerfile`,
 статический бинарь, миграции встроены) + pgrust (`malisper/pgrust:v0.4-beta`)
 в `infrastructure/docker/docker-compose.yml`. Rust остаётся стратегическим
-ориентиром серверной части; переписка Go→Rust — отдельное решение, не
+ориентиром серверной части; переписка Go→Rust - отдельное решение, не
 предполагается здесь.
 
 ## Consequences
 - Рабочий MVP сразу в образе; код Go-бэкенда не меняется (только добавлены
   Dockerfile/compose/.env.example).
-- Секреты — только в `.env` (gitignored); compose содержит секретов нет.
-- pgrust: **AGPL-3.0**, версия **v0.4-beta** (production-readiness цель —
+- Секреты - только в `.env` (gitignored); compose содержит секретов нет.
+- pgrust: **AGPL-3.0**, версия **v0.4-beta** (production-readiness цель -
   Q1 2027). Для распространяемого продукта нужна лицензионная оценка
   (follow-up, владелец: «делаем»); заложен путь миграции на
   Postgres-совместимую БД при смене решения (владелец: «да заложить»).
 - Healthcheck compose использует `psql` (он есть в образе pgrust); наличие
-  `pg_isready` в образе не подтверждено — healthcheck намеренно на psql.
+  `pg_isready` в образе не подтверждено - healthcheck намеренно на psql.
 - «БД в приложении» (mobile): только wasm-сборка pgrust, и только если
   синхронизация с серверной частью работает без проблем (владелец: условное
   «да»); отдельная проверка/ADR до реализации.
@@ -70,18 +70,18 @@ Rust) в приложении и в серверной части; сервер�
   ADR-032 для LAN).
 - БД не публикуется наружу (нет port mapping у `db`).
 - AGPL-3.0: серверная изоляция по сети снижает copyleft-риски распространения;
-  итоговая оценка — follow-up.
+  итоговая оценка - follow-up.
 
 ## Implementation / Migration
-1. `backend/Dockerfile` — multi-stage Go build → distroless/static:nonroot.
-2. `infrastructure/docker/docker-compose.yml` — `db` (pgrust) + `omp-server`.
-3. `infrastructure/docker/.env.example` — шаблон секретов (`.env` gitignored).
-4. Проверка: docker build образа; локальный прогон compose — follow-up после
+1. `backend/Dockerfile` - multi-stage Go build → distroless/static:nonroot.
+2. `infrastructure/docker/docker-compose.yml` - `db` (pgrust) + `omp-server`.
+3. `infrastructure/docker/.env.example` - шаблон секретов (`.env` gitignored).
+4. Проверка: docker build образа; локальный прогон compose - follow-up после
    подтверждения Healthcheck psql на устройстве/сервере.
 5. Перенос на реальный сервер: тот же compose + `.env` НЕ переносят volume
-   `pgrust-data` — состояние БД переносится отдельно. Проверенная процедура
+   `pgrust-data` - состояние БД переносится отдельно. Проверенная процедура
    (pgrust v0.4-beta; pg_dump/pg_restore/psql 18.6 в образе; проверено на
-   живом стеке 2026-12-25 — дамп, восстановление в scratch-БД, сверка
+   живом стеке 2026-12-25 - дамп, восстановление в scratch-БД, сверка
    `schema_migrations`):
    a) остановить запись: `docker compose stop omp-server`;
    b) бэкап: `docker compose exec db pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /tmp/omp-backup.sql`

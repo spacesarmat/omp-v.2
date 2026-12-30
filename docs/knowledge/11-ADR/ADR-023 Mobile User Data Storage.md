@@ -28,7 +28,7 @@ Hermes не имеет IndexedDB, а WebView для основного UI зап
 
 ## Decision Drivers
 
-- Сохранить дисциплину интерфейса `UserDataStore` (ADR-016/017) —
+- Сохранить дисциплину интерфейса `UserDataStore` (ADR-016/017) -
   потребители sync/userdata не должны знать о backing-хранилище.
 - Синхронизируемые данные и device-local состояние (outbox, syncState,
   источники TorrServer) остаются разделёнными по store'ам.
@@ -44,8 +44,8 @@ Hermes не имеет IndexedDB, а WebView для основного UI зап
 - **B. Гибрид RN-shell + WebView ради IndexedDB**: нарушает запрет ТЗ на
   WebView для основного UI; отклонено.
 - **C. RN-storage + SQLite за тем же `UserDataStore` (выбрано)**: настройки
-  и кэш — через `StorageLike`-порт (AsyncStorage или MMKV, выбор в Фазе 2);
- userdata-сторы, outbox и syncState — SQLite (op-sqlite или нативный
+  и кэш - через `StorageLike`-порт (AsyncStorage или MMKV, выбор в Фазе 2);
+ userdata-сторы, outbox и syncState - SQLite (op-sqlite или нативный
   TurboModule) за интерфейсом `UserDataStore`; IndexedDB остаётся для
   TV/desktop WebView-рантаймов.
 - **D. Только сервер + минимальный кэш**: противоречит ADR-016 («БД на
@@ -54,25 +54,25 @@ Hermes не имеет IndexedDB, а WebView для основного UI зап
 ## Decision
 
 1. **Mobile v1: два backing-хранилища за существующими интерфейсами.**
-   Настройки и мелкие кэши — `StorageLike`-порт (уже существует в
+   Настройки и мелкие кэши - `StorageLike`-порт (уже существует в
    `apps/client/src/settings`) поверх AsyncStorage или MMKV (синхронный;
    выбор в Фазе 2 с обоснованием). Userdata-сторы v1 (список ADR-016 §3),
-   `outbox`, `syncState` — SQLite за интерфейсом `UserDataStore`.
+   `outbox`, `syncState` - SQLite за интерфейсом `UserDataStore`.
 2. **Интерфейсная модель ADR-016 сохраняется**: тот же список сторков, то
    же разделение sync/device-local, то же версионирование миграций
    (additive-only), то же правило logout (очистка после push outbox).
 3. **IndexedDB остаётся** для TV и desktop WebView-рантаймов без изменений
    (ADR-016 в этой части не затрагивается).
-4. **Секреты**: Basic-креды TorrServer и токены — только Keychain/Keystore;
+4. **Секреты**: Basic-креды TorrServer и токены - только Keychain/Keystore;
    в `torrserverSources` хранится только `secretRef` (ADR-016 §4 в силе,
    для mobile усиливается нативным secure storage).
 5. **Decision driver ADR-016 «одна реализация на всех платформах в v1»
    заменяется на «одна интерфейсная модель, платформенные backing-
-   реализации»**; ADR-016 не переписывается — эта поправка фиксируется
+   реализации»**; ADR-016 не переписывается - эта поправка фиксируется
    здесь и добавляется в ADR-016 ссылкой «amended by ADR-023 (mobile)»
    в момент одобрения.
-6. **Тесты**: IDB-backing — как сейчас (`fake-indexeddb`, vitest);
-   mobile-backing — юнит-тесты интерфейса на fake-драйвере + integration
+6. **Тесты**: IDB-backing - как сейчас (`fake-indexeddb`, vitest);
+   mobile-backing - юнит-тесты интерфейса на fake-драйвере + integration
    на устройстве (S21); контракты sync (ADR-017) не меняются.
 
 ## Consequences
@@ -82,26 +82,26 @@ Hermes не имеет IndexedDB, а WebView для основного UI зап
   интерфейсом + двумя backing-реализациями; потребители (sync engine,
   profiles, torrent library) не изменяются.
 - ADR-017 clause «outbox и курсор в IndexedDB (ADR-016)» читается как
-  «outbox и курсор в backing-хранилище платформы» — протокол sync не
+  «outbox и курсор в backing-хранилище платформы» - протокол sync не
   меняется.
 - Mobile получает первую SQLite-зависимость в рантайме (обоснование по
   security-правилам §17; pin версии в Фазе 2).
 - Квоты/вытеснение WebView-риск для mobile снимается (SQLite без browser-
   квот); компенсация ADR-016 «сброс WebView wiping'ит данные» для mobile
-  неприменима — данные переживают переустановку только через backup-
+  неприменима - данные переживают переустановку только через backup-
   экспорт/sync (как и заложено).
 
 ## Security and Platform Impact
 
-- Персональные данные на mobile живут в SQLite без at-rest encryption —
+- Персональные данные на mobile живут в SQLite без at-rest encryption -
   политика минимизации и retention ADR-017/ADR-016 в силе; при
   appearance OS-level encryption (Android FBE / iOS Data Protection)
   используется платформенная защита по умолчанию.
-- Запрет логов с историей/infohash/профилями детей — без изменений.
+- Запрет логов с историей/infohash/профилями детей - без изменений.
 
 ## Implementation / Migration
 
-- Реализация mobile-backing — Фаза 3 миграции RN (после одобрения ADR-022
+- Реализация mobile-backing - Фаза 3 миграции RN (после одобрения ADR-022
   и этого ADR); до одобрения хранилище userdata/sync в RN не реализовывать.
 - Миграция данных тестового WebView-приложения (настройки, кэш TMDB) не
   требуется: продуктивных данных нет, ключ TMDB владелец вводит заново
@@ -109,7 +109,7 @@ Hermes не имеет IndexedDB, а WebView для основного UI зап
 
 ## Related Documents
 
-- ADR-016 (Device User Data Store — amended в части mobile),
+- ADR-016 (Device User Data Store - amended в части mobile),
   ADR-017 (User Data Sync Protocol), ADR-020 (User Profiles),
   ADR-022 (Mobile Stack React Native).
 - `docs/architecture/react-native-migration-audit.md` §9.1.
