@@ -5,13 +5,19 @@ import {
   USER_DATA_STORES,
   type StoreSpec,
 } from '../schema.js';
+import type { StorageTransaction } from './types.js';
 import { FakeSqliteDriver } from './fakeSqliteDriver.testutil.js';
-import { SqliteStorageBackend } from './sqliteBackend.js';
+import {
+  SqliteStorageBackend,
+  type SqliteConnection,
+  type SqliteDriver,
+} from './sqliteBackend.js';
 import { LATEST_SQLITE_SCHEMA_VERSION } from './sqliteMigrations.js';
 import {
   SQLITE_TABLES,
   quoteSqliteIdentifier,
   sqliteCreateIndexSql,
+  type SqliteValue,
 } from './sqliteSchema.js';
 
 const PROGRESS = {
@@ -321,5 +327,221 @@ describe('SqliteStorageBackend specifics', () => {
       .catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(UserDataError);
     expect((error as UserDataError).code).toBe('INVALID_INPUT');
+  });
+
+  it('treats a zero limit as unlimited for getAll and getAllByIndex', async () => {
+    const backend = new SqliteStorageBackend({ driver: new FakeSqliteDriver() });
+    const db = await backend.open('zero-limit');
+    try {
+      await db.transaction('progress', 'readwrite', async (tx) => {
+        await tx.put('progress', PROGRESS);
+        await tx.put('progress', { ...PROGRESS, tmdbId: 551 });
+      });
+      const all = await db.transaction('progress', 'readonly', (tx) =>
+        tx.getAll<typeof PROGRESS>('progress', 0),
+      );
+      expect(all).toHaveLength(2);
+      const byProfile = await db.transaction('progress', 'readonly', (tx) =>
+        tx.getAllByIndex<typeof PROGRESS>(
+          'progress',
+          'byProfile',
+          'p1',
+          0,
+        ),
+      );
+      expect(byProfile).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('re-reads user_version under the migration lock', async () => {
+    const base = new FakeSqliteDriver();
+    let versionReads = 0;
+    const driver: SqliteDriver = {
+      async open(name: string): Promise<SqliteConnection> {
+        const raw = await base.open(name);
+        return {
+          execute: (sql, params) => raw.execute(sql, params),
+          async query<T extends Record<string, unknown>>(
+            sql: string,
+            params?: readonly SqliteValue[],
+          ): Promise<T[]> {
+            if (sql === 'PRAGMA user_version') {
+              versionReads += 1;
+              if (versionReads === 2) return [{ user_version: 3 }] as T[];
+            }
+            return raw.query<T>(sql, params);
+          },
+          close: () => raw.close(),
+        };
+      },
+      deleteDatabase: (name) => base.deleteDatabase(name),
+    };
+    const backend = new SqliteStorageBackend({ driver });
+    const error = await backend
+      .open('version-race', { version: 2 })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(UserDataError);
+    expect((error as UserDataError).code).toBe('SCHEMA_DOWNGRADE');
+    expect(versionReads).toBe(2);
+  });
+
+  it('reserves an opening connection against deleteDatabase and releases it on failure', async () => {
+    const driver = new FakeSqliteDriver();
+    const backend = new SqliteStorageBackend({ driver });
+    const opening = backend.open('opening-delete');
+    const deletion = backend.deleteDatabase('opening-delete');
+    const blocked = await deletion.catch((caught: unknown) => caught);
+    expect(blocked).toBeInstanceOf(UserDataError);
+    expect((blocked as UserDataError).code).toBe('OPEN_FAILED');
+    const db = await opening;
+    db.close();
+    await expect(backend.deleteDatabase('opening-delete')).resolves.toBeUndefined();
+
+    const failingDriver = new FakeSqliteDriver({
+      failExecute: (sql) =>
+        sql.includes('"mediaMeta"')
+          ? new Error('SQLITE_ERROR: migration failed')
+          : undefined,
+    });
+    const failingBackend = new SqliteStorageBackend({ driver: failingDriver });
+    const failed = await failingBackend
+      .open('opening-failure')
+      .catch((caught: unknown) => caught);
+    expect(failed).toBeInstanceOf(Error);
+    await expect(
+      failingBackend.deleteDatabase('opening-failure'),
+    ).resolves.toBeUndefined();
+  });
+
+  it('drains accepted transactions on close before closing the connection', async () => {
+    const driver = new FakeSqliteDriver();
+    const backend = new SqliteStorageBackend({ driver });
+    const db = await backend.open('close-drain');
+    let releaseWork: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseWork = resolve;
+    });
+    const pending = db.transaction('meta', 'readwrite', async (tx) => {
+      await tx.put('meta', { key: 'accepted', value: 1 });
+      await gate;
+    });
+    db.close();
+    const afterClose = await db
+      .transaction('meta', 'readonly', (tx) => tx.getAll('meta'))
+      .catch((caught: unknown) => caught);
+    expect(afterClose).toBeInstanceOf(UserDataError);
+    expect((afterClose as UserDataError).code).toBe('INVALID_INPUT');
+    releaseWork();
+    await pending;
+
+    const reopened = await backend.open('close-drain');
+    try {
+      expect(
+        await reopened.transaction('meta', 'readonly', (tx) =>
+          tx.get('meta', 'accepted'),
+        ),
+      ).toEqual({ key: 'accepted', value: 1 });
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('makes deleteDatabase wait for a closing handle to drain', async () => {
+    const driver = new FakeSqliteDriver();
+    const backend = new SqliteStorageBackend({ driver });
+    const db = await backend.open('delete-drain');
+    let releaseWork: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseWork = resolve;
+    });
+    const pending = db.transaction('meta', 'readwrite', async (tx) => {
+      await tx.put('meta', { key: 'before-delete', value: 1 });
+      await gate;
+    });
+    db.close();
+    let deleted = false;
+    const deletion = backend.deleteDatabase('delete-drain').then(() => {
+      deleted = true;
+    });
+    await Promise.resolve();
+    expect(deleted).toBe(false);
+    releaseWork();
+    await pending;
+    await deletion;
+    expect(deleted).toBe(true);
+  });
+
+  it('scopes transactions to declared stores and invalidates the port after settlement', async () => {
+    const backend = new SqliteStorageBackend({ driver: new FakeSqliteDriver() });
+    const db = await backend.open('transaction-port');
+    try {
+      await db.transaction('outbox', 'readwrite', (tx) =>
+        tx.put('outbox', { opId: 'keep' }),
+      );
+      const forbidden = await db
+        .transaction('meta', 'readwrite', (tx) => tx.clear('outbox'))
+        .catch((caught: unknown) => caught);
+      expect(forbidden).toBeInstanceOf(UserDataError);
+      expect((forbidden as UserDataError).code).toBe('INVALID_INPUT');
+      expect(
+        await db.transaction('outbox', 'readonly', (tx) => tx.get('outbox', 'keep')),
+      ).toEqual({ opId: 'keep' });
+
+      let saved!: StorageTransaction;
+      await db.transaction('meta', 'readwrite', (tx) => {
+        saved = tx;
+        return tx.put('meta', { key: 'first', value: 1 });
+      });
+      const late = await saved
+        .put('meta', { key: 'late', value: 2 })
+        .catch((caught: unknown) => caught);
+      expect(late).toBeInstanceOf(UserDataError);
+      expect((late as UserDataError).code).toBe('INVALID_INPUT');
+      expect(
+        await db.transaction('meta', 'readonly', (tx) => tx.get('meta', 'late')),
+      ).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('closes the connection when rollback fails and keeps the original error', async () => {
+    let failRollback = false;
+    const driver = new FakeSqliteDriver({
+      failExecute: (sql) => {
+        if (failRollback && sql === 'ROLLBACK') {
+          return new Error('disk I/O error');
+        }
+        return undefined;
+      },
+    });
+    const backend = new SqliteStorageBackend({ driver });
+    const db = await backend.open('rollback-failure');
+    try {
+      failRollback = true;
+      const error = await db
+        .transaction('meta', 'readwrite', async (tx) => {
+          await tx.put('meta', { key: 'rolled-back', value: 1 });
+          throw new DOMException('quota exceeded', 'QuotaExceededError');
+        })
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(UserDataError);
+      expect((error as UserDataError).code).toBe('QUOTA_EXCEEDED');
+      expect(
+        (error as UserDataError & { rollbackError?: unknown }).rollbackError,
+      ).toBeInstanceOf(Error);
+      const closed = await db
+        .transaction('meta', 'readonly', (tx) => tx.getAll('meta'))
+        .catch((caught: unknown) => caught);
+      expect(closed).toBeInstanceOf(UserDataError);
+      expect((closed as UserDataError).code).toBe('INVALID_INPUT');
+      await expect(
+        backend.deleteDatabase('rollback-failure'),
+      ).resolves.toBeUndefined();
+    } finally {
+      db.close();
+    }
   });
 });

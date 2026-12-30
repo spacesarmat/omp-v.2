@@ -66,6 +66,8 @@ export interface SqliteStorageBackendOptions {
 export class SqliteStorageBackend implements StorageBackend {
   private readonly driver: SqliteDriver;
   private readonly openCounts = new Map<string, number>();
+  private readonly closingDrains = new Map<string, Set<Promise<void>>>();
+  private readonly lifecycles = new Map<string, SerialQueue>();
 
   constructor(options: SqliteStorageBackendOptions) {
     this.driver = options.driver;
@@ -84,63 +86,81 @@ export class SqliteStorageBackend implements StorageBackend {
       );
     }
 
-    let connection: SqliteConnection;
-    try {
-      connection = await this.driver.open(name);
-    } catch (error) {
-      if (error instanceof UserDataError) throw error;
-      throw new UserDataError('OPEN_FAILED', `opening database "${name}" failed`, {
-        cause: error,
-      });
-    }
-
-    try {
-      await connection.execute('PRAGMA busy_timeout = 5000');
-      const versionRows = await connection.query('PRAGMA user_version');
-      const current = readUserVersion(versionRows);
-      if (current > requested) {
-        throw new UserDataError(
-          'SCHEMA_DOWNGRADE',
-          `database "${name}" is at schema version ${String(current)}, client requested ${String(requested)}; update the app first`,
-        );
-      }
-      if (current < requested) {
-        await runSqliteMigrations(connection, current, requested);
-      }
-      this.openCounts.set(name, (this.openCounts.get(name) ?? 0) + 1);
-      const database = new SqliteStorageDatabase(
-        accountId,
-        requested,
-        connection,
-        () => this.release(name),
-      );
-      return database;
-    } catch (error) {
+    this.reserve(name);
+    return this.lifecycleQueue(name).run(async () => {
+      let connection: SqliteConnection | undefined;
       try {
-        connection.close();
-      } catch {
-        // best effort close after failed open/migration
+        await this.waitForClosingDrains(name);
+        try {
+          connection = await this.driver.open(name);
+        } catch (error) {
+          if (error instanceof UserDataError) throw error;
+          throw new UserDataError('OPEN_FAILED', `opening database "${name}" failed`, {
+            cause: error,
+          });
+        }
+        await connection.execute('PRAGMA busy_timeout = 5000');
+        const versionRows = await connection.query('PRAGMA user_version');
+        const current = readUserVersion(versionRows);
+        if (current > requested) {
+          throw downgradeError(name, current, requested);
+        }
+        if (current < requested) {
+          await runSqliteMigrations(connection, requested, name);
+        }
+        return new SqliteStorageDatabase(
+          accountId,
+          requested,
+          connection,
+          (drain) => this.trackClosingDrain(name, drain),
+          () => this.release(name),
+        );
+      } catch (error) {
+        if (connection !== undefined) {
+          try {
+            connection.close();
+          } catch {
+            // best effort close after failed open/migration
+          }
+        }
+        this.release(name);
+        throw mapSqliteError(error);
       }
-      throw mapSqliteError(error);
-    }
+    });
   }
 
   async deleteDatabase(accountId: string): Promise<void> {
     const name = userDataDatabaseName(accountId);
-    if ((this.openCounts.get(name) ?? 0) > 0) {
-      throw new UserDataError(
-        'OPEN_FAILED',
-        `deleting database "${name}" is blocked by another open connection`,
-      );
+    return this.lifecycleQueue(name).run(async () => {
+      await this.waitForClosingDrains(name);
+      if ((this.openCounts.get(name) ?? 0) > 0) {
+        throw new UserDataError(
+          'OPEN_FAILED',
+          `deleting database "${name}" is blocked by another open connection`,
+        );
+      }
+      try {
+        await this.driver.deleteDatabase(name);
+      } catch (error) {
+        if (error instanceof UserDataError) throw error;
+        throw new UserDataError('OPEN_FAILED', `deleting database "${name}" failed`, {
+          cause: error,
+        });
+      }
+    });
+  }
+
+  private lifecycleQueue(name: string): SerialQueue {
+    let queue = this.lifecycles.get(name);
+    if (queue === undefined) {
+      queue = new SerialQueue();
+      this.lifecycles.set(name, queue);
     }
-    try {
-      await this.driver.deleteDatabase(name);
-    } catch (error) {
-      if (error instanceof UserDataError) throw error;
-      throw new UserDataError('OPEN_FAILED', `deleting database "${name}" failed`, {
-        cause: error,
-      });
-    }
+    return queue;
+  }
+
+  private reserve(name: string): void {
+    this.openCounts.set(name, (this.openCounts.get(name) ?? 0) + 1);
   }
 
   private release(name: string): void {
@@ -151,6 +171,40 @@ export class SqliteStorageBackend implements StorageBackend {
       this.openCounts.set(name, count - 1);
     }
   }
+
+  private trackClosingDrain(name: string, drain: Promise<void>): void {
+    let drains = this.closingDrains.get(name);
+    if (drains === undefined) {
+      drains = new Set();
+      this.closingDrains.set(name, drains);
+    }
+    drains.add(drain);
+    void drain.then(
+      () => {
+        drains.delete(drain);
+        if (drains.size === 0) this.closingDrains.delete(name);
+      },
+      () => {
+        drains.delete(drain);
+        if (drains.size === 0) this.closingDrains.delete(name);
+      },
+    );
+  }
+
+  private async waitForClosingDrains(name: string): Promise<void> {
+    for (;;) {
+      const drains = this.closingDrains.get(name);
+      if (drains === undefined || drains.size === 0) return;
+      await Promise.all([...drains]);
+    }
+  }
+}
+
+function downgradeError(name: string, current: number, requested: number): UserDataError {
+  return new UserDataError(
+    'SCHEMA_DOWNGRADE',
+    `database "${name}" is at schema version ${String(current)}, client requested ${String(requested)}; update the app first`,
+  );
 }
 
 function readUserVersion(rows: readonly Record<string, unknown>[]): number {
@@ -161,11 +215,17 @@ function readUserVersion(rows: readonly Record<string, unknown>[]): number {
 
 async function runSqliteMigrations(
   connection: SqliteConnection,
-  current: number,
   requested: number,
+  databaseName: string,
 ): Promise<void> {
   await connection.execute('BEGIN IMMEDIATE');
   try {
+    const current = readUserVersion(
+      await connection.query('PRAGMA user_version'),
+    );
+    if (current > requested) {
+      throw downgradeError(databaseName, current, requested);
+    }
     for (const step of SQLITE_MIGRATIONS) {
       if (step.version <= current || step.version > requested) continue;
       for (const statement of step.statements) {
@@ -175,12 +235,17 @@ async function runSqliteMigrations(
     }
     await connection.execute('COMMIT');
   } catch (error) {
-    try {
-      await connection.execute('ROLLBACK');
-    } catch {
-      // best effort rollback after failed migration
+    const mapped = mapSqliteError(error);
+    const rollbackError = await rollbackTransaction(connection);
+    if (rollbackError !== undefined) {
+      recordCleanupFailure(mapped, rollbackError);
+      try {
+        connection.close();
+      } catch {
+        // the connection is already unusable after the failed rollback
+      }
     }
-    throw error;
+    throw mapped;
   }
 }
 
@@ -189,19 +254,23 @@ class SqliteStorageDatabase implements StorageDatabase {
   readonly version: number;
   private readonly connection: SqliteConnection;
   private readonly tables: ReadonlyMap<string, SqliteTableSpec>;
+  private readonly onClosing: (drain: Promise<void>) => void;
   private readonly onClose: () => void;
   private readonly queue = new SerialQueue();
-  private closed = false;
+  private closing = false;
+  private disposed = false;
 
   constructor(
     accountId: string,
     version: number,
     connection: SqliteConnection,
+    onClosing: (drain: Promise<void>) => void,
     onClose: () => void,
   ) {
     this.accountId = accountId;
     this.version = version;
     this.connection = connection;
+    this.onClosing = onClosing;
     this.onClose = onClose;
     this.tables = new Map(
       sqliteTablesForVersion(version).map((table) => [table.store, table]),
@@ -209,8 +278,15 @@ class SqliteStorageDatabase implements StorageDatabase {
   }
 
   close(): void {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.closing || this.disposed) return;
+    this.closing = true;
+    const drain = this.queue.drain().then(() => this.disposeConnection());
+    this.onClosing(drain);
+  }
+
+  private disposeConnection(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     try {
       this.connection.close();
     } finally {
@@ -223,7 +299,7 @@ class SqliteStorageDatabase implements StorageDatabase {
     mode: StorageTransactionMode,
     work: (tx: StorageTransaction) => Promise<T> | T,
   ): Promise<T> {
-    if (this.closed) {
+    if (this.closing || this.disposed) {
       return Promise.reject(
         new UserDataError('INVALID_INPUT', 'database is closed'),
       );
@@ -246,33 +322,37 @@ class SqliteStorageDatabase implements StorageDatabase {
         );
       }
     }
+    const scopedTables = new Map<string, SqliteTableSpec>();
+    for (const store of storeNames) {
+      scopedTables.set(store, this.tables.get(store)!);
+    }
 
     return this.queue.run(async () => {
-      if (this.closed) {
-        throw new UserDataError('INVALID_INPUT', 'database is closed');
-      }
       const begin = mode === 'readwrite' ? 'BEGIN IMMEDIATE' : 'BEGIN';
       try {
         await this.connection.execute(begin);
       } catch (error) {
         throw mapSqliteError(error);
       }
+      const port = new SqliteTransactionPort(
+        scopedTables,
+        mode,
+        this.connection,
+      );
       try {
-        const port = new SqliteTransactionPort(
-          this.tables,
-          mode,
-          this.connection,
-        );
         const result = await work(port);
         await this.connection.execute('COMMIT');
         return result;
       } catch (error) {
-        try {
-          await this.connection.execute('ROLLBACK');
-        } catch {
-          // best effort rollback: the transaction may already be aborted
+        const mapped = mapSqliteError(error);
+        const rollbackError = await rollbackTransaction(this.connection);
+        if (rollbackError !== undefined) {
+          recordCleanupFailure(mapped, rollbackError);
+          this.disposeConnection();
         }
-        throw mapSqliteError(error);
+        throw mapped;
+      } finally {
+        port.finish();
       }
     });
   }
@@ -291,16 +371,33 @@ class SerialQueue {
     );
     return result;
   }
+
+  drain(): Promise<void> {
+    return this.tail;
+  }
 }
 
 class SqliteTransactionPort implements StorageTransaction {
+  private active = true;
+
   constructor(
     private readonly tables: ReadonlyMap<string, SqliteTableSpec>,
     private readonly mode: StorageTransactionMode,
     private readonly connection: SqliteConnection,
   ) {}
 
+  finish(): void {
+    this.active = false;
+  }
+
+  private requireActive(): void {
+    if (!this.active) {
+      throw new UserDataError('INVALID_INPUT', 'transaction is no longer active');
+    }
+  }
+
   private requireTable(store: string): SqliteTableSpec {
+    this.requireActive();
     const table = this.tables.get(store);
     if (table === undefined) {
       throw new UserDataError('INVALID_INPUT', `unknown store ${store}`);
@@ -484,11 +581,38 @@ class SqliteTransactionPort implements StorageTransaction {
 }
 
 function validateLimit(limit: number | undefined): number | undefined {
-  if (limit === undefined) return undefined;
+  if (limit === undefined || limit === 0) return undefined;
   if (!Number.isInteger(limit) || limit < 0) {
     throw new UserDataError('INVALID_INPUT', 'limit must be a non-negative integer');
   }
   return limit;
+}
+
+async function rollbackTransaction(
+  connection: SqliteConnection,
+): Promise<unknown | undefined> {
+  try {
+    await connection.execute('ROLLBACK');
+    return undefined;
+  } catch (error) {
+    const text = [
+      readErrorText(error, 'message'),
+      readErrorText(error, 'code'),
+    ].join(' ');
+    return text.includes('no transaction is active') ? undefined : error;
+  }
+}
+
+function recordCleanupFailure(error: unknown, cleanupError: unknown): void {
+  if (typeof error !== 'object' || error === null) return;
+  try {
+    Object.defineProperty(error, 'rollbackError', {
+      value: cleanupError,
+      configurable: true,
+    });
+  } catch {
+    // the original error stays observable even if it cannot be extended
+  }
 }
 
 function uniqueColumns(columns: readonly string[]): string[] {

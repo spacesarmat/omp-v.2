@@ -201,13 +201,14 @@ for (const specs of Object.values(VERSION_STORES)) {
   }
 }
 
+const tables: Record<string, SqliteTableSpec> = {};
+for (const spec of ALL_STORE_SPECS.values()) {
+  tables[spec.name] = buildTable(spec);
+}
+
 /** SQLite table specs for every logical store of the current schema. */
 export const SQLITE_TABLES: Readonly<Record<string, SqliteTableSpec>> =
-  Object.freeze(
-    Object.fromEntries(
-      [...ALL_STORE_SPECS.values()].map((spec) => [spec.name, buildTable(spec)]),
-    ),
-  );
+  Object.freeze(tables);
 
 /** SQLite tables introduced up to (and including) a schema version. */
 export function sqliteTablesForVersion(version: number): readonly SqliteTableSpec[] {
