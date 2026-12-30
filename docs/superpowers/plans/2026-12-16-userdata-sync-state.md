@@ -5,14 +5,14 @@ date: 2026-12-16
 tags: [plan, backend, userdata, phase-4, sync, follow-up]
 ---
 
-# `/v1/sync/state` — Implementation Plan (follow-up после PR #48)
+# `/v1/sync/state` - Implementation Plan (follow-up после PR #48)
 
 ## Статус выполнения (live-трекер, обновляется агентом на каждом шаге)
 
 | Задача | Статус | Детали |
 |---|---|---|
 | Task 1: Hub.LiveConnections | ✅ сделано | коммит `5393c11`; TDD RED→GREEN; новый файл `hub_test.go` + метод в `handler.go`; прогон без -race (gcc нет локально; CI без -race) |
-| Task 2: Service.CurrentSeq | ✅ сделано | коммит `8c4f10f`; TDD RED→GREEN; `Service.CurrentSeq` (один QueryRow из пула, ErrNoRows→0) + `TestServiceCurrentSeq`; gofmt чист на LF-нормализованной копии (CRLF-флаг — артефакт Windows worktree) |
+| Task 2: Service.CurrentSeq | ✅ сделано | коммит `8c4f10f`; TDD RED→GREEN; `Service.CurrentSeq` (один QueryRow из пула, ErrNoRows→0) + `TestServiceCurrentSeq`; gofmt чист на LF-нормализованной копии (CRLF-флаг - артефакт Windows worktree) |
 | Task 3: GET /v1/sync/state | ✅ сделано | коммит `f86a6b2`; TDD RED→GREEN; `SyncStateResponse` + `handleSyncState` + маршрут; 401-таблица расширена, хелпер `ts.get`, тесты shape+devices; полный прогон пакета PASS, gofmt/vet чистые |
 | Task 4: Спека | ✅ сделано | коммит `399a97c`; контракт `/v1/sync/state` описан в секции «Контракт /v1/sync/*» (единственное совпадение, байты 18302+; CRLF/bareLF=0, UTF-8 без BOM проверены побайтово) |
 | Task 5: Финальные проверки | ✅ сделано | `go test ./...` (backend, единственный пакет) ok, exit 0; gofmt чист на коммитнутых blob'ах (байтово-безопасное извлечение из HEAD = вид CI); `go vet ./...` exit 0; `git diff --check origin/main...HEAD` чист; EOL: все blob'ы i/lf, спека CRLF/bareLF=0/UTF-8 без BOM; -race локально не запускался (нет gcc/cgo; CI гоняет без -race) |
@@ -20,18 +20,18 @@ tags: [plan, backend, userdata, phase-4, sync, follow-up]
 
 ## Goal (Цель)
 
-Реализовать `GET /v1/sync/state` — последний необслуженный endpoint спеки
+Реализовать `GET /v1/sync/state` - последний необслуженный endpoint спеки
 `docs/knowledge/06-Backend/User Data and Sync.md` (строка 216) и ADR-017:
 клиент может запросить текущий sync-cursor аккаунта, число живых устройств и
 время сервера. Endpoint информационный: по спеке клиент НЕ использует его
-cursor для sync-решений (источник истины — pull/push/bootstrap), поэтому
+cursor для sync-решений (источник истины - pull/push/bootstrap), поэтому
 клиентская часть не требуется и вне scope.
 
 ## Architecture (Контекст)
 
 - Backend-пакет `backend/internal/userdata` уже содержит всю sync-поверхность:
   `POST /v1/sync/push`, `GET /v1/sync/pull`, `POST /v1/sync/bootstrap`,
-  `DELETE /v1/userdata`, `GET /v1/events` (WS). Роутер — `Handler.mux`
+  `DELETE /v1/userdata`, `GET /v1/events` (WS). Роутер - `Handler.mux`
   (`handler.go`, `NewHandler`).
 - Auth: bearer-токен → account через `SessionStore` (ADR-005), хелпер
   `h.auth(r)`. Все sync-endpoint'ы требуют сессию; без неё 401.
@@ -41,7 +41,7 @@ cursor для sync-решений (источник истины — pull/push/b
 - «Устройства» = живые WS-соединения аккаунта. Их учитывает `Hub`
   (`handler.go`): `subs map[uuid.UUID]map[*hubSubscriber]struct{}` под
   `sync.Mutex`; подписка появляется в `Subscribe` и исчезает в returned-cancel
-  (вызывается при закрытии сокета и при отзыве сессии). Метода подсчёта нет —
+  (вызывается при закрытии сокета и при отзыве сессии). Метода подсчёта нет -
   добавляем `LiveConnections(accountID) int`.
 - Время: в пакете есть шов `nowFn` (`model.go`, var) для тестов; в ответах
   время не используется, но `serverTime` отдаём как RFC3339 UTC (`time.Now().UTC()`).
@@ -53,22 +53,22 @@ cursor для sync-решений (источник истины — pull/push/b
   перед коммитом `gofmt -l` по изменённым файлам пустой и `go vet ./...`.
 - Без новых зависимостей; без изменения существующих контрактов (только
   аддитивный endpoint); без rate limit на новом endpoint (дешёвое чтение, как
-  pull; лимиты есть только у push/bootstrap/wipe — решение зафиксировано в
+  pull; лимиты есть только у push/bootstrap/wipe - решение зафиксировано в
   дизайне, одобренном владельцем 2026-12-16).
 - Текстовые файлы: UTF-8, без BOM; правки существующих файлов с сохранением
   окончаний строк (Go-файлы backend: index=LF, working-tree=CRLF через
-  autocrlf — не ломать; спека — CRLF).
+  autocrlf - не ломать; спека - CRLF).
 - Изменение контракта сопровождается обновлением
   `docs/knowledge/06-Backend/User Data and Sync.md` в том же PR.
-- Ответы GitHub и commit messages — на английском, conventional style, без
-  Co-Authored-By. Общение с владельцем — по-русски, кратко.
+- Ответы GitHub и commit messages - на английском, conventional style, без
+  Co-Authored-By. Общение с владельцем - по-русски, кратко.
 
 ## Task 1: Hub.LiveConnections
 
 **Files:**
 - Modify: `backend/internal/userdata/handler.go` (секция Hub, после `Publish`)
 - Test: `backend/internal/userdata/handler_test.go` (или новый
-  `hub_test.go` в том же пакете — по месту, где уже есть WS-тесты; выбрать
+  `hub_test.go` в том же пакете - по месту, где уже есть WS-тесты; выбрать
   один файл и следовать ему)
 
 - [ ] **Step 1: Написать падающий тест**
@@ -143,14 +143,14 @@ func TestHubLiveConnections(t *testing.T) {
 Примечания к тесту: `Subscribe` возвращает `(<-chan Event, func(), error)`;
 канал не читаем (Publish drop-on-full, буфер `hubQueueDepth`), поэтому
 результат присваивается `_` или канал просто не используется после
-подписки — скомпилируется в любом случае, если подписчик удерживается через
+подписки - скомпилируется в любом случае, если подписчик удерживается через
 returned-cancel. Поля `Event` смотреть в `handler.go` (структура `Event`);
 если поле называется не `Type`, подставить фактическое имя.
 
 - [ ] **Step 2: Запустить тест, убедиться что падает**
 
 Run: `go test -run TestHubLiveConnections ./internal/userdata/...` из `backend`
-Expected: FAIL — `h.LiveConnections undefined`.
+Expected: FAIL - `h.LiveConnections undefined`.
 
 - [ ] **Step 3: Реализовать метод**
 
@@ -171,7 +171,7 @@ func (h *Hub) LiveConnections(accountID uuid.UUID) int {
 - [ ] **Step 4: Запустить тест, убедиться что проходит**
 
 Run: `go test -race -run TestHubLiveConnections ./internal/userdata/...`
-Expected: PASS (race-детектор обязателен для этого теста — метод под мьютексом,
+Expected: PASS (race-детектор обязателен для этого теста - метод под мьютексом,
 но тест дёргает его конкурентно с Publish).
 
 - [ ] **Step 5: Commit**
@@ -219,12 +219,12 @@ func TestServiceCurrentSeq(t *testing.T) {
 ```
 
 Реализацию push-секции взять из ближайшего существующего теста Push (не
-выдумывать форму PushRequest — следовать коду файла).
+выдумывать форму PushRequest - следовать коду файла).
 
 - [ ] **Step 2: Запустить тест, убедиться что падает**
 
 Run: `go test -run TestServiceCurrentSeq ./internal/userdata/...`
-Expected: FAIL — `svc.CurrentSeq undefined`.
+Expected: FAIL - `svc.CurrentSeq undefined`.
 
 - [ ] **Step 3: Реализовать метод**
 
@@ -253,9 +253,9 @@ func (s *Service) CurrentSeq(ctx context.Context, accountID uuid.UUID) (int64, e
 }
 ```
 
-Примечание: `lastSeqFor` принимает `pgx.Tx` — использовать ту же readonly-
+Примечание: `lastSeqFor` принимает `pgx.Tx` - использовать ту же readonly-
 транзакцию, что и `Pull` (консистентный снимок). Если в пакете уже есть более
-лёгкий паттерн одного QueryRow без транзакции — следовать ему (Repository-
+лёгкий паттерн одного QueryRow без транзакции - следовать ему (Repository-
 First); решение за фиксом gofmt/стиля файла.
 
 - [ ] **Step 4: Запустить тест, убедиться что проходит**
@@ -315,20 +315,20 @@ func TestSyncStateResponseShape(t *testing.T) {
 }
 ```
 
-Хелперы `ts.issueToken`/`ts.get` — если в файле есть аналоги (см. как другие
+Хелперы `ts.issueToken`/`ts.get` - если в файле есть аналоги (см. как другие
 тесты делают авторизованные запросы), использовать их; иначе добавить
 минимальные. НЕ выдумывать поля сессии: смотреть фактический API
 `SessionStore`/хелперов теста.
 
-3. Тест devices: после `hub.Subscribe(acc)` (напрямую, как в WS-тестах) —
-   devices == 1; после cancel — 0. (Использовать тот же account, что и в
-   сессии теста: account выдаётся при создании сессии — смотреть, как
+3. Тест devices: после `hub.Subscribe(acc)` (напрямую, как в WS-тестах) -
+   devices == 1; после cancel - 0. (Использовать тот же account, что и в
+   сессии теста: account выдаётся при создании сессии - смотреть, как
    `SessionStore.Create`/аналог связан с accountID в существующих тестах.)
 
 - [ ] **Step 2: Запустить тесты, убедиться что падают**
 
 Run: `go test -run 'TestSyncSurfacesRequireSession|TestSyncState' ./internal/userdata/...`
-Expected: FAIL — 404 на `/v1/sync/state` (маршрута нет).
+Expected: FAIL - 404 на `/v1/sync/state` (маршрута нет).
 
 - [ ] **Step 3: Реализовать**
 
@@ -375,8 +375,8 @@ func (h *Handler) handleSyncState(w http.ResponseWriter, r *http.Request) {
 mux.HandleFunc("GET /v1/sync/state", h.handleSyncState)
 ```
 
-Использовать фактические имена хелперов (`writeError`/`writeJSON` — проверить
-сигнатуры в файле; `nowFn` — из `model.go`).
+Использовать фактические имена хелперов (`writeError`/`writeJSON` - проверить
+сигнатуры в файле; `nowFn` - из `model.go`).
 
 - [ ] **Step 4: Запустить тесты, убедиться что проходят**
 
@@ -394,12 +394,12 @@ feat(userdata): add GET /v1/sync/state endpoint
 
 **Files:**
 - Modify: `docs/knowledge/06-Backend/User Data and Sync.md` (секция
-  «Контракт /v1/sync/*», строка ~216 — место, где endpoint упомянут как
+  «Контракт /v1/sync/*», строка ~216 - место, где endpoint упомянут как
   запланированный)
 
 - [ ] **Step 1: Найти точное место**
 
-Прочитать строки 205–230 спеки; найти формулировку про `/v1/sync/state`
+Прочитать строки 205-230 спеки; найти формулировку про `/v1/sync/state`
 (информационный endpoint) и место donde его контракт должен быть описан.
 
 - [ ] **Step 2: Описать контракт**
@@ -430,33 +430,32 @@ docs(userdata): specify GET /v1/sync/state contract
 
 ## Task 5: Финальные проверки
 
-- [ ] **Step 1:** `gofmt -l backend/internal/userdata` (по изменённым файлам)
-  — пустой вывод; `go vet ./...` из `backend` — чисто.
-- [ ] **Step 2:** Полный прогон: `go test ./...` из `backend` — PASS (все
+- [ ] **Step 1:** `gofmt -l backend/internal/userdata` (по изменённым файлам) - пустой вывод; `go vet ./...` из `backend` - чисто.
+- [ ] **Step 2:** Полный прогон: `go test ./...` из `backend` - PASS (все
   пакеты, не только userdata).
-- [ ] **Step 3:** `git diff --check` — чисто (нет whitespace-ошибок).
+- [ ] **Step 3:** `git diff --check` - чисто (нет whitespace-ошибок).
 - [ ] **Step 4:** Проверка окончаний строк изменённых файлов
-  (`git ls-files --eol`): Go-файлы index=LF; спека — как была (CRLF), не
-  сломана; новый файл плана — LF.
+  (`git ls-files --eol`): Go-файлы index=LF; спека - как была (CRLF), не
+  сломана; новый файл плана - LF.
 - [ ] **Step 5:** Отчёт владельцу по-русски: результат, файлы, проверки,
   риски; затем запросить разрешение на push/PR.
 
 ## Out of Scope
 
 - Клиентская часть (TS-модуль): endpoint информационный, спека запрещает
-  использовать его cursor для sync-решений; клиентский вызов — отдельная
+  использовать его cursor для sync-решений; клиентский вызов - отдельная
   задача по решению владельца.
 - Rate limit на `/v1/sync/state` (решение владельца 2026-12-16: не добавляем).
 - Список устройств (deviceId, platform и т.п.): Hub deviceId не хранит;
-  решение владельца — devices = число живых WS-соединений.
-- Multi-process счётчик устройств (нужен Redis/шара — не вводим; per-process
+  решение владельца - devices = число живых WS-соединений.
+- Multi-process счётчик устройств (нужен Redis/шара - не вводим; per-process
   конистентно с лимитами хаба, отмечено в спеке).
 - Task 4.7 legacy-схемы: остаётся заблокированной (решение владельца).
 
 ## Verification Gates (итого)
 
-1. `go test ./...` из `backend` — PASS.
-2. `gofmt -l` и `go vet ./...` — чисто.
+1. `go test ./...` из `backend` - PASS.
+2. `gofmt -l` и `go vet ./...` - чисто.
 3. Спека обновлена в том же PR (контракт + ограничение per-process).
 4. Все endpoint'ы в `TestSyncSurfacesRequireSession` (401-гейт) включая новый.
 
@@ -464,6 +463,6 @@ docs(userdata): specify GET /v1/sync/state contract
 
 - Низкий: аддитивный endpoint, без изменения существующих контрактов и
   зависимостей.
-- Единственный поведенческий нюанс: `devices` — per-process. При будущем
+- Единственный поведенческий нюанс: `devices` - per-process. При будущем
   масштабировании за пределы одного процесса счётчик потребует пересмотра
   (отмечено в спеке как ограничение).

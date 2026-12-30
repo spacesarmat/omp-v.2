@@ -4,7 +4,7 @@
 
 **Goal:** Поиск раздач через Ulov/Jackett (реестр из omp-billing) в mobile-приложении, сортировка по сидам/пирам/дате/размеру, handoff magnet в выбранный HTTP-инстанс TorrServer.
 
-**Architecture:** Stateless search-сервис (`parsersSearch.ts`) поверх существующего billing-клиента: реестр → параллельные GET к enabled-парсерам (Jackett-совместимый `/api/v2.0/indexers/all/results`) → нормализация в `TorrentResult` → клиентская сортировка. Handoff — новый тонкий сервис поверх конструкции `pingSource` (credentials + fingerprint trust + мобильный транспорт), `addTorrent({link})`. UI — секция поиска в TorrServerScreen (state-driven, паттерн inline-формы).
+**Architecture:** Stateless search-сервис (`parsersSearch.ts`) поверх существующего billing-клиента: реестр → параллельные GET к enabled-парсерам (Jackett-совместимый `/api/v2.0/indexers/all/results`) → нормализация в `TorrentResult` → клиентская сортировка. Handoff - новый тонкий сервис поверх конструкции `pingSource` (credentials + fingerprint trust + мобильный транспорт), `addTorrent({link})`. UI - секция поиска в TorrServerScreen (state-driven, паттерн inline-формы).
 
 **Tech Stack:** React Native + TypeScript (apps/mobile), vitest (node env), существующий `@omp/torrserver` клиент.
 
@@ -12,10 +12,10 @@
 
 ## Global Constraints
 
-- Один адаптер: Jackett-Results формат для обоих парсеров (Ulov отдаёт его же; endpoint уже в nginx-allowlist — infra НЕ трогаем).
-- URL запроса = `parser.publicBaseUrl + '/api/v2.0/indexers/all/results?query=' + encodeURIComponent(q)` — generated-ссылки парсеров НЕ доверяем.
+- Один адаптер: Jackett-Results формат для обоих парсеров (Ulov отдаёт его же; endpoint уже в nginx-allowlist - infra НЕ трогаем).
+- URL запроса = `parser.publicBaseUrl + '/api/v2.0/indexers/all/results?query=' + encodeURIComponent(q)` - generated-ссылки парсеров НЕ доверяем.
 - Только `enabled === true` парсеры; параллельные запросы; per-parser таймаут 20s (AbortController); partial success допустим.
-- Fail-safe конвенция billing.ts: никогда не бросать из UI-слоя; логи — только фиксированные теги, никогда bodies.
+- Fail-safe конвенция billing.ts: никогда не бросать из UI-слоя; логи - только фиксированные теги, никогда bodies.
 - Handoff: только HTTP-инстансы (решение владельца Q1=A); транспорт = конструкция pingSource + 401 → `auth_failed` (Q2=A).
 - i18n: каждый новый ключ в ru И en (parity-тест в i18n.test.ts автоматический).
 - Не добавлять зависимости; не ослаблять проверки; UTF-8.
@@ -27,7 +27,7 @@
 - Missing fields в Results (нет Seeders/Peers/PublicationDate) → опциональные поля null; сортировка null-helpers всегда в конец (тест Task 1: sort with nulls).
 - Результат без magnet → кнопка «Скачать» для строки disabled (поле `canDownload` в TorrentResult; тест Task 1).
 - Пустой/пробельный запрос → запрос не отправляется (UI guard; тест Task 3 через exported pure-guard).
-- 401 при handoff → `auth_failed` outcome (UI открывает AuthModal — существующий паттерн; тест Task 2).
+- 401 при handoff → `auth_failed` outcome (UI открывает AuthModal - существующий паттерн; тест Task 2).
 
 ---
 
@@ -55,10 +55,10 @@
   - timeout: fetch вешится → AbortController срабатывает → parser в failedParsers (использовать фейковый fetch, уважающий signal).
   - sort: seeds desc; date desc с null-в-конец; size asc; dir flip.
   - `isBlankQuery('')/('  ') → true`, `('x') → false`.
-- [ ] **Step 2: Run tests — FAIL** (`npx vitest run src/services/parsersSearch.test.ts` из apps/mobile).
-- [ ] **Step 3: Implement** `parsersSearch.ts`: `searchParsers` — filter enabled → `Promise.allSettled` per parser: GET `${publicBaseUrl}/api/v2.0/indexers/all/results?query=${encodeURIComponent(query)}` (+ `Accept: application/json`), AbortController 20s default; парсинг `body.Results` array; normalizeRecord(r): title = `r.Title` string non-empty else skip entry; magnet = `r.Link` startsWith `magnet:`; sizeBytes = finite number | null; seeds/peers = finite number | null; date = `r.PublicationDate` string | null; indexer = `r.Indexer`; id = `${parserId}:${indexer ?? ''}:${hash-ish suffix of magnet or title}`; canDownload = magnet !== null. Любая ошибка парсера → failedParsers.push(id) + console.warn фикс-тег `[omp] parser search failed: <id> <errorTag>` (без body). Возврат `{results, failedParsers}`. `sortResults` — чистая функция, comparator по ключу, nulls всегда в конец (независимо от dir).
-- [ ] **Step 4: Run tests — PASS**; `npx tsc --noEmit`; eslint на файл.
-- [ ] **Step 5: Commit** — `feat(mobile): parsers search service (registry → Jackett results → sort)`.
+- [ ] **Step 2: Run tests - FAIL** (`npx vitest run src/services/parsersSearch.test.ts` из apps/mobile).
+- [ ] **Step 3: Implement** `parsersSearch.ts`: `searchParsers` - filter enabled → `Promise.allSettled` per parser: GET `${publicBaseUrl}/api/v2.0/indexers/all/results?query=${encodeURIComponent(query)}` (+ `Accept: application/json`), AbortController 20s default; парсинг `body.Results` array; normalizeRecord(r): title = `r.Title` string non-empty else skip entry; magnet = `r.Link` startsWith `magnet:`; sizeBytes = finite number | null; seeds/peers = finite number | null; date = `r.PublicationDate` string | null; indexer = `r.Indexer`; id = `${parserId}:${indexer ?? ''}:${hash-ish suffix of magnet or title}`; canDownload = magnet !== null. Любая ошибка парсера → failedParsers.push(id) + console.warn фикс-тег `[omp] parser search failed: <id> <errorTag>` (без body). Возврат `{results, failedParsers}`. `sortResults` - чистая функция, comparator по ключу, nulls всегда в конец (независимо от dir).
+- [ ] **Step 4: Run tests - PASS**; `npx tsc --noEmit`; eslint на файл.
+- [ ] **Step 5: Commit** - `feat(mobile): parsers search service (registry → Jackett results → sort)`.
 
 ### Task 2: torrentHandoff service (addTorrent через trust-flow конструкцию)
 
@@ -78,26 +78,26 @@
   - factory.addTorrent бросает `TorrServerAuthError` → `auth_failed`.
   - бросает обычную Error → `failed` с message.
   - пустой magnet → `failed` (не Network-вызов).
-- [ ] **Step 2: Run tests — FAIL.**
-- [ ] **Step 3: Implement** — повторить конструкцию pingSource (findSource → getBasicCredentials → MemoryFingerprintTrustStore + getTlsFingerprint seed → `platform.createTransport(trust)`); `client.addTorrent({ link: magnet })` через factory (default factory: `new TorrServerApiClient(opts)` → вызов `addTorrent({link})`); TorrServerAuthError → auth_failed. Логи — только теги.
-- [ ] **Step 4: Run tests — PASS**; tsc/eslint.
-- [ ] **Step 5: Commit** — `feat(mobile): torrent handoff service (trust-flow addTorrent)`.
+- [ ] **Step 2: Run tests - FAIL.**
+- [ ] **Step 3: Implement** - повторить конструкцию pingSource (findSource → getBasicCredentials → MemoryFingerprintTrustStore + getTlsFingerprint seed → `platform.createTransport(trust)`); `client.addTorrent({ link: magnet })` через factory (default factory: `new TorrServerApiClient(opts)` → вызов `addTorrent({link})`); TorrServerAuthError → auth_failed. Логи - только теги.
+- [ ] **Step 4: Run tests - PASS**; tsc/eslint.
+- [ ] **Step 5: Commit** - `feat(mobile): torrent handoff service (trust-flow addTorrent)`.
 
-### Task 3: UI — секция поиска в TorrServerScreen + i18n
+### Task 3: UI - секция поиска в TorrServerScreen + i18n
 
 **Files:**
 - Modify: `apps/mobile/src/ui/TorrServerScreen.tsx` (секция по паттерну inline-формы; props через существующий wiring-поток)
 - Modify: `apps/mobile/src/i18n/catalog.ts` (+ключи ru/en)
-- Test: `apps/mobile/src/i18n/i18n.test.ts` (parity автоматический — новых ключей достаточно)
+- Test: `apps/mobile/src/i18n/i18n.test.ts` (parity автоматический - новых ключей достаточно)
 
 **Interfaces:**
-- Consumes: `searchParsers`, `sortResults`, `SortKey`, `TorrentResult`, `isBlankQuery` (Task 1); `addMagnetToSource`, `HandoffOutcome` (Task 2); `wiring.billing.getParsers()`; discovery store — текущий selected sourceId (существующий state экрана).
-- Produces: — (конечный UI).
+- Consumes: `searchParsers`, `sortResults`, `SortKey`, `TorrentResult`, `isBlankQuery` (Task 1); `addMagnetToSource`, `HandoffOutcome` (Task 2); `wiring.billing.getParsers()`; discovery store - текущий selected sourceId (существующий state экрана).
+- Produces: - (конечный UI).
 
 - [ ] **Step 1: i18n keys** (ru/en): `torrserver.search.title` («Поиск раздач»/«Torrent search»), `torrserver.search.placeholder` («Название раздачи»/«Torrent name»), `torrserver.search.submit` («Искать»/«Search»), `torrserver.search.empty` («Ничего не найдено»/«Nothing found»), `torrserver.search.partial` («Часть парсеров недоступна»/«Some parsers unavailable»), `torrserver.search.download` («Скачать»/«Download»), `torrserver.search.noSource` («Выберите сервер TorrServer»/«Select a TorrServer server»), `torrserver.search.sort.seeds|peers|date|size` (4 ключа).
-- [ ] **Step 2: Run i18n.test.ts — FAIL** (parity/keys) → **Step 3: UI**: state-driven секция (паттерн edit-формы): кнопка «Поиск раздач» открывает; OmpInput запрос + кнопка «Искать» (guard `isBlankQuery` — disabled/без запроса); results: заголовок sort-chips (4 кнопки, toggle dir); строки: title, parserName/indexer badge, sizeLabel, `seeds/peers`, дата; «Скачать» disabled при `!canDownload`; press → `addMagnetToSource(trustInput, selectedSourceId, magnet)`: `no_source` → текст noSource; `auth_failed` → существующий AuthModal-паттерн экрана; `added` → inline success-текст; `failed` → inline error. Поиск: `getParsers()` → filter enabled → `searchParsers`; `failedParsers.length>0` → partial-текст. Busy-состояния через существующий паттерн (manualError/editError аналогии).
-- [ ] **Step 4: Run** `npx vitest run` (весь apps/mobile), `npx tsc --noEmit`, eslint на изменённые — PASS.
-- [ ] **Step 5: Commit** — `feat(mobile): parsers search UI in TorrServer screen`.
+- [ ] **Step 2: Run i18n.test.ts - FAIL** (parity/keys) → **Step 3: UI**: state-driven секция (паттерн edit-формы): кнопка «Поиск раздач» открывает; OmpInput запрос + кнопка «Искать» (guard `isBlankQuery` - disabled/без запроса); results: заголовок sort-chips (4 кнопки, toggle dir); строки: title, parserName/indexer badge, sizeLabel, `seeds/peers`, дата; «Скачать» disabled при `!canDownload`; press → `addMagnetToSource(trustInput, selectedSourceId, magnet)`: `no_source` → текст noSource; `auth_failed` → существующий AuthModal-паттерн экрана; `added` → inline success-текст; `failed` → inline error. Поиск: `getParsers()` → filter enabled → `searchParsers`; `failedParsers.length>0` → partial-текст. Busy-состояния через существующий паттерн (manualError/editError аналогии).
+- [ ] **Step 4: Run** `npx vitest run` (весь apps/mobile), `npx tsc --noEmit`, eslint на изменённые - PASS.
+- [ ] **Step 5: Commit** - `feat(mobile): parsers search UI in TorrServer screen`.
 
 ### Task 4: Docs + device smoke
 
@@ -105,9 +105,9 @@
 - Modify: `docs/knowledge/12-Development/Code Map.md` (+parsersSearch/torrentHandoff/секция UI)
 - Modify: `docs/knowledge/07-Integrations/Parsers Ulov and Jackett.md` (+mobile search consumer, endpoint usage)
 
-- [ ] **Step 1: docs** — секция «Mobile search consumer» в 07-Integrations (endpoint, allowlist уже покрывает) + Code Map строки.
-- [ ] **Step 2: Commit docs** — `docs(knowledge): mobile parsers search`.
-- [ ] **Step 3: Device smoke S21** (Wi-Fi adb 192.168.1.218:5555, Metro :8081, evidence dumps в .superpowers/sdd/): открыть секцию → реальный запрос (Ulov; Jackett пуст — ожидаемо, indexers не настроены) → сортировка → «Скачать» в выбранный инстанс TorrServer (:5665 ZimaOS) → addTorrent статус. Записать факт честно (пустые Results — known-state, не блокировка).
+- [ ] **Step 1: docs** - секция «Mobile search consumer» в 07-Integrations (endpoint, allowlist уже покрывает) + Code Map строки.
+- [ ] **Step 2: Commit docs** - `docs(knowledge): mobile parsers search`.
+- [ ] **Step 3: Device smoke S21** (Wi-Fi adb 192.168.1.218:5555, Metro :8081, evidence dumps в .superpowers/sdd/): открыть секцию → реальный запрос (Ulov; Jackett пуст - ожидаемо, indexers не настроены) → сортировка → «Скачать» в выбранный инстанс TorrServer (:5665 ZimaOS) → addTorrent статус. Записать факт честно (пустые Results - known-state, не блокировка).
 
 ---
 

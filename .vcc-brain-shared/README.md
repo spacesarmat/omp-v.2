@@ -2,7 +2,7 @@
 
 > VCC Brain: Durable context for agent-driven development.
 
-This directory holds project knowledge and instructions used by VCC Brain. VCC Brain turns agent work into lasting project knowledge—instructions, specifications, codebase indexes, and related documents agents own and maintain.
+This directory holds project knowledge and instructions used by VCC Brain. VCC Brain turns agent work into lasting project knowledge-instructions, specifications, codebase indexes, and related documents agents own and maintain.
 
 ##### Learn more: https://github.com/jwitmann/vcc-brain
 
@@ -10,7 +10,7 @@ This directory holds project knowledge and instructions used by VCC Brain. VCC B
 
 Install now:
 
-Install the VCC Brain Helper — pick one package manager:
+Install the VCC Brain Helper - pick one package manager:
 
 ```
 # With NPM
@@ -24,7 +24,7 @@ Or with Bun (keeps the release-age supply-chain gate at 24 hours):
 bun add --global --minimum-release-age 1440 @jwitmann/vcc-brain-helper@latest
 ```
 
-Then install the adapter for your harness — pick exactly one:
+Then install the adapter for your harness - pick exactly one:
 
 ```
 # Install Claude Code plugin

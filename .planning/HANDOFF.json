@@ -2,7 +2,7 @@
   "version": "1.0",
   "timestamp": "2026-12-23T19:10:00+03:00",
   "phase": "none",
-  "phase_name": "ADR-030 app-wiring slice 2 — MERGED; post-merge slices (domutils override, TV classic bundle, backend UAT) complete",
+  "phase_name": "ADR-030 app-wiring slice 2 - MERGED; post-merge slices (domutils override, TV classic bundle, backend UAT) complete",
   "phase_dir": "docs/superpowers/specs",
   "plan": "docs/superpowers/plans/2026-12-23-tv-classic-bundle.md",
   "task": null,
@@ -13,7 +13,7 @@
     { "id": 2, "name": "PR #69 (slice 2) merged", "status": "done", "commit": "0c04a06" },
     { "id": 3, "name": "Nightly torrserver-contract fix (deps build via filter '...')", "status": "done", "commit": "d6dee5e", "progress": "PR #70 merged 78c5b18; failed every nightly since 2026-12-16 (TS2307 @omp/diagnostics); local repro + fix verified; validate on next scheduled run" },
     { "id": 4, "name": "domutils security override (node-html-parser 9 → css-select 7 → domutils 4.1.2)", "status": "done", "commit": "af66e45", "progress": "PR #71 merged; Dependabot security_update_not_possible resolved; upstream declined (vite-prerender-plugin#48)" },
-    { "id": 5, "name": "TV-client-phase: classic IIFE bundle + Chromium 53 API polyfills", "status": "done", "commit": "2253aa2", "progress": "PR #72 merged 9c32b0c; iife+defer tag (classic script in head runs before #root — found live), polyfills.ts (entries/values/padStart/padEnd) imported first; Greptile round-2 3×P2 fixed; docs/knowledge + README updated" },
+    { "id": 5, "name": "TV-client-phase: classic IIFE bundle + Chromium 53 API polyfills", "status": "done", "commit": "2253aa2", "progress": "PR #72 merged 9c32b0c; iife+defer tag (classic script in head runs before #root - found live), polyfills.ts (entries/values/padStart/padEnd) imported first; Greptile round-2 3×P2 fixed; docs/knowledge + README updated" },
     { "id": 6, "name": "Backend-backed UAT: all 15 paths verified live", "status": "done", "progress": "uat-report.md: login/register(UUIDv7)/pull/push(server rows via psql)/batch push/logout cleared/unpushed ×2/held epoch-less op/overlay JSON/SUMMARY >200KB/desktop download 268985B/409 conflict/sign-out-without-export/fail-safe logout/429 rate limit" }
   ],
   "remaining_tasks": [],
@@ -21,7 +21,7 @@
   "async_jobs": [],
   "human_actions_pending": [
     {
-      "action": "Next queue (owner picks order): (1) real-device testing on LG webOS 4 (TV 192.168.1.156, rooted SSH :9922 — network wake possible) / Tizen; (2) follow-up batch: releaseDeviceHold wiring, syncError UI key, login-screen field styles (pre-existing gap), export/backup UI; (3) pairing/re-pairing ТЗ; (4) mobile wiring (ADR-023); (5) reconciliation UI + WS triggers; HttpPort abort; native backup delivery; production email provider",
+      "action": "Next queue (owner picks order): (1) real-device testing on LG webOS 4 (TV 192.168.1.156, rooted SSH :9922 - network wake possible) / Tizen; (2) follow-up batch: releaseDeviceHold wiring, syncError UI key, login-screen field styles (pre-existing gap), export/backup UI; (3) pairing/re-pairing ТЗ; (4) mobile wiring (ADR-023); (5) reconciliation UI + WS triggers; HttpPort abort; native backup delivery; production email provider",
       "context": "All merged to main @ 9c32b0c. Known deferred design decision: cross-tab writers/deletion coordination for blocked delete; retained-store-on-account-switch (lifecycle identity) observed live in UAT",
       "blocking": false
     }
@@ -36,6 +36,6 @@
     "graphify-out/",
     ".superpowers/ (git-excluded via .git/info/exclude)"
   ],
-  "next_action": "LG webOS device test (network wake → SSH :9922 → chromium CDP → classic bundle E2E with local backend) — owner requested; then follow-up batch.",
+  "next_action": "LG webOS device test (network wake → SSH :9922 → chromium CDP → classic bundle E2E with local backend) - owner requested; then follow-up batch.",
   "context_notes": "main @ 9c32b0c (0c04a06 slice-2 merge + 78c5b18 #70 + 9c32b0c #72). Workspace green: client 219/219 (20 files), full pnpm test/typecheck/lint/build EXIT=0, dist BigInt 0. Chromium 53 syntax+API closed (classic IIFE + defer + polyfills); real-device check pending. UAT report: .superpowers/sdd/2026-12-23-adr030-app-wiring-slice2/uat-report.md (15 paths; observations: retained-store-on-account-switch live, login fields unstyled pre-existing, engine online-trigger on injected eventTarget). SDD ledger: .superpowers/sdd/2026-12-23-adr030-app-wiring-slice2/progress.md."
 }
