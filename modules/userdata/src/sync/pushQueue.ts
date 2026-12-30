@@ -443,6 +443,17 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
     .map((op) => op.opId);
   const pushableBatch = all
     .filter((op) => isPushable(op, nowMs) && !isGatedDependent(op))
+    .filter(
+      (op) =>
+        op.entity !== 'watchlist' ||
+        !all.some(
+          (other) =>
+            other.opId !== op.opId &&
+            other.entity === 'watchlist' &&
+            other.entityKey === op.entityKey &&
+            byQueueOrder(other, op) < 0,
+        ),
+    )
     .sort(byQueueOrder)
     .slice(0, batchSize);
   // Liveness re-check (CodeRabbit Major, PR #55): between the snapshot read
@@ -468,6 +479,8 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   // applying to a wiped account.
   const { cursor, generation } = snapshot;
   const ops = batch.map(toWireOp);
+  const batchOpIds = batch.map((op) => op.opId);
+  await store.setOpsInFlight(batchOpIds, true);
 
   let response: PushResponse;
   try {
@@ -477,6 +490,7 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
     );
   } catch (err) {
     if (isFullResyncRequired(err)) {
+      await store.setOpsInFlight(batchOpIds, false);
       // 409 FULL_RESYNC_REQUIRED (rule 6 cursor gate / ADR-029 generation
       // gate): a RESYNC SIGNAL, not a network failure. The sent ops stay
       // EXACTLY as they were - no attempts/backoff inflation: the pull phase
@@ -501,6 +515,7 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
         nextAttemptAt: nowMs + delay,
       });
     }
+    await store.setOpsInFlight(batchOpIds, false);
     const outcome = emptyOutcome();
     outcome.pushed = ops.length;
     outcome.networkError = true;
@@ -547,6 +562,9 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       continue;
     }
     if (result.status === 'applied') {
+      if (op.entity === 'watchlist' && result.seq !== undefined) {
+        await store.rebasePendingWatchlist(op.entityKey, op.baseSeq, result.seq);
+      }
       ackIds.push(op.opId);
       outcome.applied.push(op.opId);
       continue;
@@ -715,5 +733,6 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
   if (ackIds.length > 0) {
     await store.ackOps(ackIds);
   }
+  await store.setOpsInFlight(batchOpIds, false);
   return outcome;
 }

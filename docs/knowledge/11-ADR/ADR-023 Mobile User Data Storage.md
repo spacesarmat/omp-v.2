@@ -111,5 +111,6 @@ Hermes не имеет IndexedDB, а WebView для основного UI зап
 
 - ADR-016 (Device User Data Store - amended в части mobile),
   ADR-017 (User Data Sync Protocol), ADR-020 (User Profiles),
-  ADR-022 (Mobile Stack React Native).
+  ADR-022 (Mobile Stack React Native), ADR-039 (Watchlist and History Contract
+  Extensions, approved 2026-12-30 - поля и tombstone для mobile SQLite).
 - `docs/architecture/react-native-migration-audit.md` §9.1.

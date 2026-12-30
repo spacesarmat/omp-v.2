@@ -248,8 +248,8 @@ func TestMigrateConcurrentRunners(t *testing.T) {
 			t.Errorf("concurrent runner %d: %v", i, err)
 		}
 	}
-	if n := migrationCount(t, pool); n != 9 {
-		t.Errorf("schema_migrations rows = %d, want 9 (0002-0010, each applied exactly once)", n)
+	if n := migrationCount(t, pool); n != 10 {
+		t.Errorf("schema_migrations rows = %d, want 10 (0002-0011, each applied exactly once)", n)
 	}
 }
 
@@ -318,13 +318,13 @@ func TestMigrateSingleConnectionPool(t *testing.T) {
 		cancel() // unblock the goroutine before cleanup closes the pool
 		t.Fatal("Migrate did not finish within 10s on a single-connection pool (lock connection held, second borrow blocked)")
 	}
-	if n := migrationCount(t, pool); n != 9 {
-		t.Errorf("schema_migrations rows = %d, want 9 (0002-0010)", n)
+	if n := migrationCount(t, pool); n != 10 {
+		t.Errorf("schema_migrations rows = %d, want 10 (0002-0011)", n)
 	}
 }
 
-// TestMigrateRealMigrations: the embedded production set (0002-0010) applies
-// cleanly to an empty DB, records all 9 files, and reruns without error.
+// TestMigrateRealMigrations: the embedded production set (0002-0011) applies
+// cleanly to an empty DB, records all 10 files, and reruns without error.
 func TestMigrateRealMigrations(t *testing.T) {
 	pool := newTestDB(t)
 	if err := Migrate(context.Background(), pool, migrations.FS); err != nil {
@@ -342,8 +342,8 @@ func TestMigrateRealMigrations(t *testing.T) {
 			t.Errorf("table %s missing after real migrations", tbl)
 		}
 	}
-	if n := migrationCount(t, pool); n != 9 {
-		t.Errorf("schema_migrations rows = %d, want 9 (0002-0010)", n)
+	if n := migrationCount(t, pool); n != 10 {
+		t.Errorf("schema_migrations rows = %d, want 10 (0002-0011)", n)
 	}
 	if err := Migrate(context.Background(), pool, migrations.FS); err != nil {
 		t.Fatalf("Migrate rerun: %v", err)

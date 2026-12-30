@@ -9,7 +9,9 @@ tags: [backend, userdata, sync, pairing]
 
 Спецификация домена пользовательских данных и синхронизации. Решения:
 ADR-016 (device store), ADR-017 (sync protocol), ADR-019 (torrent dedup),
-ADR-020 (profiles), ADR-021 (QR pairing), ADR-030 (offline-first identity).
+ADR-020 (profiles), ADR-021 (QR pairing), ADR-030 (offline-first identity),
+ADR-039 (watchlist/history/progress fields, deletion and retention, approved
+2026-12-30; amend к ADR-017).
 Интеграция TorrServer: `07-Integrations/TorrServer Integration.md`.
 
 ## Назначение
@@ -22,6 +24,10 @@ watchlist, избранное, оценки, списки, prefs, библиот
 QR (ADR-021).
 
 ## Сущности (логическая модель)
+
+Контракт полей и удаления `watchlist`/`history`/`progress` утверждён ADR-039
+(approved 2026-12-30); миграция 0011, поля/delete-op и retention purge job
+реализованы в backend (разделы Retention и Backend schema ниже).
 
 Синхронизируемые (ключ -> поля):
 
@@ -68,12 +74,16 @@ QR (ADR-021).
   `FAMILY_PROFILE_ID = 00000000-0000-0000-0000-000000000001` - виртуальный
   семейный экран, не хранит данных.
 - `progress`: `(profileId, mediaType, tmdbId, season, episode)` ->
-  positionMs, durationMs, completed, updatedAt, dataEpoch(write-epoch).
+  positionMs, durationMs, completed, updatedAt, dataEpoch(write-epoch),
+  deleted (tombstone «Очистить историю»; LWW, новая запись снимает tombstone,
+  ADR-039).
 - `history`: `eventId` -> profileId, mediaType, tmdbId, season, episode,
   positionMs, durationMs, completed, startedAt, endedAt, deviceId,
-  dataEpoch(write-epoch).
+  deviceName? (снимок имени устройства, NULL для пустого, ADR-039), deleted
+  (tombstone удаления/очистки, ADR-039), dataEpoch(write-epoch).
 - `watchlist` / `favorites` / `ratings`: `(profileId, mediaType, tmdbId)`
-  -> addedAt / value(1..10), deleted.
+  -> addedAt (watchlist также status `added|watching|watched`, updatedAt -
+  epoch ms, задаёт клиент, ADR-039) / value(1..10), deleted.
 - `lists`: `listId` -> profileId, name, createdAt, deleted; `listItems`:
   `(listId, mediaType, tmdbId)` -> addedAt, deleted.
 - `prefs`: `(profileId, key)` -> valueJson, deleted.
@@ -126,12 +136,16 @@ QR (ADR-021).
   соль на аккаунт); офлайн-проверка по локальному хешу; смена - через
   backend; PIN никогда не логируется.
 - Активный профиль per-device (`meta.activeProfileId`), не синхронизируется.
-- Удаление личного профиля: tombstone профиля и всех его данных, retention
-  30 дней, затем purge. Каскад (правило 16): в той же транзакции все живые
+- Удаление личного профиля: tombstone профиля (retention 30 дней, затем
+  purge). Каскад (правило 16): в той же транзакции все живые
   записи профиля в watchlist/favorites/ratings/prefs/lists/listItems
   tombstone-ятся с новыми seq и маркером `cascade_deleted_by=<profileId>`
   (миграция 0005); уже tombstone-нутые строки не трогаются;
-  progress/history чистятся физически (существующее поведение).
+  progress/history физически удаляются сразу, без tombstones и без
+  восстановления при revival (0 дней, ADR-039; существующее поведение).
+  Каскадные tombstones watchlist хранятся 30 дней, обычные - 90 дней;
+  watchlist при revival восстанавливается с прежними `status`/`updatedAt`
+  (ADR-039).
   Revival-каскад реализован (правило 16, PR #51): в той же транзакции
   воскрешаются ровно те tombstone-записи, что помечены
   `cascade_deleted_by=<profileId>`, с новыми seq и снятым маркером; более
@@ -549,8 +563,17 @@ identity и reconciliation); фаза 2 реализована в backend (се�
    (правило 16, CodeRabbit PR #8 round 24).
 3. LWW по seq; устаревшая правка с `baseSeq` -> `conflict`, клиент
    принимает серверное значение.
-4. `history` append-only, дедупликация по `eventId`.
+4. `history` append-only, дедупликация по `eventId`; единственное
+   исключение (ADR-039) - явный delete-op на живую строку: меняет только
+   `deleted=true` и `seq`, остальные поля сохраняет; отсутствующая строка -
+   `rejected ENTITY_NOT_FOUND`, уже tombstone - `rejected TOMBSTONED`.
+   Delete-op несёт `profileDataEpoch`, совпадение `profileId` и `deleted=true`
+   на верхнем уровне и в `fields`; `intent: add` и `revive: true` запрещены.
 5. Удаление = tombstone `deleted=true` с новым seq; pull доставляет.
+   `progress` остаётся LWW (ADR-039): delete-op меняет только `deleted=true`
+   и `seq`; обычная запись в tombstone применяется по LWW (без `baseSeq` или
+   с `baseSeq == seq` tombstone) и снимает `deleted=false` с новым `seq`;
+   устаревший `baseSeq` даёт `conflict` с tombstone-строкой.
 6. `cursor < retained_seq` -> `full_resync_required` -> bootstrap;
     гейт действует и для pull, и для push: push с устаревшим `cursor` не
     применяется целиком (CodeRabbit PR #8 round 3). Верхняя граница (сигнал
@@ -817,10 +840,11 @@ identity и reconciliation); фаза 2 реализована в backend (се�
     (без маркера данного профиля) остаются удалёнными - отдельное удаление
     пользователя не отменяется (CodeRabbit PR #8 round 12); записи,
     вычищенные до восстановления, не восстанавливаются. Исключение:
-    `progress` и `history` не имеют tombstone (history append-only, правило
-    4): при удалении профиля их записи физически удаляются сервером
-    (privacy-зачистка), при восстановлении профиля не восстанавливаются -
-    каскад применим только к сущностям с tombstone. Сигнал удаления
+    при удалении профиля `progress` и `history` физически удаляются сервером
+    без tombstone (privacy-зачистка, 0 дней, ADR-039), при восстановлении
+    профиля не восстанавливаются - каскад применим только к сущностям с
+    tombstone. Отдельные удаление записи истории и «Очистить историю»
+    используют tombstone `deleted` (правила 4-5, ADR-039). Сигнал удаления
     доставляется устройствам через tombstone самого профиля (pull):
     устройство, применившее tombstone профиля, физически удаляет
     локальные `progress` и `history` этого профиля. Если профиль
@@ -1250,6 +1274,12 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
   tombstone-записи в той же транзакции, что и push (закрытие residual gap
   PR #43: сбой sink откатывает push, а не оставляет неполный аудит;
   `PostCommitAuditError` остаётся только для post-commit sink'ов).
+  По ADR-039 (approved 2026-12-30) `deletion_audit` - источник срока
+  retention purge, без колонки `deleted_at`; audit-запись обязательна для
+  каждого tombstone с retention, включая push delete-op `history`/`progress`
+  и каскадные tombstones профиля (`cascadeProfileDelete` пишет audit в той же
+  транзакции). Purge job реализован: `Service.PurgeRetention` и hourly loop в
+  `cmd/omp-server/retention.go`.
 - Production: wipe необратим - требование отдельного подтверждения
   (feature flag / dry-run) на уровне deploy вынесено за scope 4.4 и
   фиксируется здесь как обязательство развёртывания.
@@ -1281,8 +1311,19 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
 
 - Tombstones: профили - 30 дней, прочие сущности - 90 дней; tombstones,
   созданные каскадом при удалении профиля, - 30 дней (правило профиля
-  приоритетно над правилом сущности, CodeRabbit PR #8); затем purge
-  job; `retained_seq` поднимается purge'ом (см. правило 10 выше).
+  приоритетно над правилом сущности, CodeRabbit PR #8); по ADR-039:
+  `history`/`progress` от удаления/очистки - 90 дней, каскадные `watchlist`
+  - 30 дней, обычные `watchlist` - 90 дней; при удалении профиля
+  `history`/`progress` удаляются физически сразу (0 дней).
+- Механизм retention (ADR-039, approved 2026-12-30): `deletion_audit`
+  (`account_id, entity, seq, at`), без `deleted_at`; purge удаляет только
+  строки, где `deleted=true` и текущий `seq` совпадает с audit-строкой;
+  возрождённый `progress` и живые строки не трогаются. Purge и `retained_seq`
+  (до максимального удалённого seq) меняются в одной транзакции под
+  `lockAccount`; `retained_seq` поднимается только purge'ом (см. правило 10
+  выше). Purge job реализован (`Service.PurgeRetention`, hourly loop в
+  `cmd/omp-server/retention.go`); сроки retention применяются автоматически,
+  тесты покрывают 90/30 дней, возрождённый `progress`, откат и `retained_seq`.
 - Удаление аккаунта каскадно удаляет все сущности, устройства и привязки.
 - Privacy wipe `DELETE /v1/userdata` (task 4.4): транзакционное удаление
   всех данных аккаунта с записью в `deletion_audit`; устройства не
@@ -1318,6 +1359,12 @@ unique-индекс имён профилей case-insensitive среди неу
 У `user_progress` и `user_history` есть колонка write-epoch `data_epoch`
 (сохраняется при коммите op'а из `profileDataEpoch`, правило 2); pull и
 bootstrap доставляют её в `fields` каждой строки (включая paginated pull).
+По ADR-039 (approved 2026-12-30; миграция 0011 реализована):
+`user_watchlist` получает `status` (`added|watching|watched`, default
+`added`) и `updated_at` (NOT NULL, при миграции `added_at`),
+`user_history` - `deleted` (default false) и `device_name` (NULL или 1-100
+рун), `user_progress` - `deleted` (default false); `deleted_at` не
+добавляется.
 
 ## Приёмка
 
@@ -1335,6 +1382,8 @@ bootstrap доставляют её в `fields` каждой строки (вк�
 ## Related Documents
 
 - ADR-016, ADR-017, ADR-019, ADR-020, ADR-021, ADR-029, ADR-030
+- ADR-039 (Watchlist and History Contract Extensions, approved 2026-12-30 -
+  поля `watchlist`/`history`/`progress`, удаление и retention; amend к ADR-017)
 - `07-Integrations/TorrServer Integration.md`
 - `15-Research/TorrServer Integration.md`
 - `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`

@@ -10,6 +10,8 @@ export type UserDataErrorCode =
   | 'SCHEMA_DOWNGRADE'
   | 'OPEN_FAILED'
   | 'INVALID_INPUT'
+  /** ADR-039 4: deviceName fails validation (type, control chars, >100 runes). */
+  | 'DEVICE_NAME_INVALID'
   | 'QUOTA_EXCEEDED'
   | 'PROFILE_NAME_TAKEN'
   | 'PROFILE_LIMIT_REACHED'

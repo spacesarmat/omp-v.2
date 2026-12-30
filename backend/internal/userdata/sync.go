@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/text/unicode/norm"
 )
 
 // ---- /v1/sync/* wire contract (spec «Контракт /v1/sync/*», client
@@ -176,6 +177,11 @@ const (
 	CodeEntityNotFound = "ENTITY_NOT_FOUND"
 	// Rule 16 (rule 2 exception): a progress/history op with a stale epoch.
 	CodeStaleEpoch = "PROFILE_DATA_STALE_EPOCH"
+	// ADR-039: malformed delete-op or invalid watchlist status/updatedAt.
+	CodeDeleteOpInvalid           = "DELETE_OP_INVALID"
+	CodeWatchlistStatusInvalid    = "WATCHLIST_STATUS_INVALID"
+	CodeWatchlistUpdatedAtInvalid = "WATCHLIST_UPDATED_AT_INVALID"
+	CodeDeviceNameInvalid         = "DEVICE_NAME_INVALID"
 	// Spec «Профили» (plan task 4.5): server-side profile field format
 	// validation - one code per invalid field.
 	CodeProfileNameInvalid     = "PROFILE_NAME_INVALID"
@@ -365,7 +371,8 @@ var entitySpecs = map[string]entitySpec{
 			{wire: "season", col: "season"},
 			{wire: "episode", col: "episode"},
 		},
-		keyJSON: true,
+		keyJSON:   true,
+		hasDelete: true,
 		fields: []wireField{
 			{"positionMs", "position_ms", kindInt},
 			{"durationMs", "duration_ms", kindInt},
@@ -378,7 +385,8 @@ var entitySpecs = map[string]entitySpec{
 		entity: "history", store: "history", table: "user_history",
 		// The client history store keys rows by `eventId` (schema.ts keyPath);
 		// reconstructFields must emit it or the client apply aborts.
-		keys: []keyPart{{wire: "eventId", col: "id", str: true}},
+		keys:      []keyPart{{wire: "eventId", col: "id", str: true}},
+		hasDelete: true,
 		fields: []wireField{
 			{"profileId", "profile_id", kindStr},
 			{"mediaType", "media_type", kindStr},
@@ -391,6 +399,7 @@ var entitySpecs = map[string]entitySpec{
 			{"startedAt", "started_at", kindTS},
 			{"endedAt", "ended_at", kindTS},
 			{"deviceId", "device_id", kindStr},
+			{"deviceName", "device_name", kindStr},
 			{"dataEpoch", "data_epoch", kindEpoch},
 		},
 		appendOK: true,
@@ -405,7 +414,11 @@ var entitySpecs = map[string]entitySpec{
 		keyJSON:   true,
 		hasDelete: true,
 		cascade:   true,
-		fields:    []wireField{{"addedAt", "added_at", kindTS}},
+		fields: []wireField{
+			{"addedAt", "added_at", kindTS},
+			{"status", "status", kindStr},
+			{"updatedAt", "updated_at", kindTS},
+		},
 	},
 	"favorites": {
 		entity: "favorites", store: "favorites", table: "user_favorites",
@@ -1037,7 +1050,7 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 		if err != nil {
 			return PushResponse{}, err
 		}
-		if wasDeletion && s.auditor != nil {
+		if wasDeletion {
 			entry := DeletionAuditEntry{
 				AccountID: accountID,
 				Entity:    op.Entity,
@@ -1049,7 +1062,15 @@ func (s *Service) Push(ctx context.Context, accountID uuid.UUID, req PushRequest
 					return PushResponse{}, fmt.Errorf("userdata: deletion audit: %w", err)
 				}
 			} else {
-				auditEntries = append(auditEntries, entry)
+				// ADR-039: every tombstone with retention must have a
+				// deletion_audit row in this transaction. Non-tx sinks
+				// (memory/test hooks) still get their post-commit copy.
+				if err := insertDeletionAudit(ctx, tx, entry); err != nil {
+					return PushResponse{}, fmt.Errorf("userdata: deletion audit: %w", err)
+				}
+				if s.auditor != nil {
+					auditEntries = append(auditEntries, entry)
+				}
 			}
 		}
 		results = append(results, result)
@@ -1287,6 +1308,124 @@ var profileMaturityRatings = map[string]bool{"0+": true, "6+": true, "12+": true
 // Argon2id PHC string, format check only (no Argon2 library - the server
 // never computes hashes; Dependency Control). v=19 is the current standard.
 var profilePinHashPHC = regexp.MustCompile(`^\$argon2id\$v=19\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]+=*\$[A-Za-z0-9+/]+=*$`)
+
+func storedTimeMillis(v any) (float64, bool) {
+	switch v := v.(type) {
+	case time.Time:
+		return float64(v.UnixMilli()), true
+	case *time.Time:
+		if v != nil {
+			return float64(v.UnixMilli()), true
+		}
+	}
+	return 0, false
+}
+
+func storedString(v any) (string, bool) {
+	switch v := v.(type) {
+	case string:
+		return v, true
+	case *string:
+		if v != nil {
+			return *v, true
+		}
+	}
+	return "", false
+}
+
+// prepareWatchlistFields applies ADR-039 1.4/1.5 defaults and validation for
+// the watchlist status/updatedAt pair. Absent fields preserve the stored
+// values on update/delete and default to added/addedAt on create or revive.
+func prepareWatchlistFields(op *PushOp, st rowState, wasRevive bool) string {
+	if v, ok := op.Fields["status"]; ok {
+		s, isStr := v.(string)
+		if !isStr || (s != "added" && s != "watching" && s != "watched") {
+			return CodeWatchlistStatusInvalid
+		}
+	}
+	if v, ok := op.Fields["updatedAt"]; ok {
+		if !validEpochMillis(v) {
+			return CodeWatchlistUpdatedAtInvalid
+		}
+	}
+	if _, ok := op.Fields["addedAt"]; !ok && st.hasRow && !wasRevive {
+		if ms, ok := storedTimeMillis(st.payload[0]); ok {
+			op.Fields["addedAt"] = ms
+		}
+	}
+	if _, ok := op.Fields["status"]; !ok || wasRevive {
+		status := "added"
+		if !wasRevive && st.hasRow {
+			if s, ok := storedString(st.payload[1]); ok {
+				status = s
+			}
+		}
+		op.Fields["status"] = status
+	}
+	if _, ok := op.Fields["updatedAt"]; !ok {
+		if st.hasRow && !wasRevive {
+			if ms, ok := storedTimeMillis(st.payload[2]); ok {
+				op.Fields["updatedAt"] = ms
+				return ""
+			}
+		}
+		if validEpochMillis(op.Fields["addedAt"]) {
+			op.Fields["updatedAt"] = op.Fields["addedAt"]
+		} else {
+			now := float64(time.Now().UTC().UnixMilli())
+			op.Fields["addedAt"] = now
+			op.Fields["updatedAt"] = now
+		}
+	}
+	return ""
+}
+
+// prepareHistoryDeviceName validates and canonicalizes ADR-039 section 4:
+// trim Unicode spaces, NFC, 1..100 runes, no control characters; empty or
+// whitespace-only becomes NULL; explicit null is NULL. Rejects per op.
+func prepareHistoryDeviceName(fields map[string]any) string {
+	v, present := fields["deviceName"]
+	if !present {
+		return ""
+	}
+	if v == nil {
+		delete(fields, "deviceName")
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return CodeDeviceNameInvalid
+	}
+	s = norm.NFC.String(strings.TrimSpace(s))
+	if s == "" {
+		delete(fields, "deviceName")
+		return ""
+	}
+	for _, r := range s {
+		if r <= 0x1f || (r >= 0x7f && r <= 0x9f) {
+			return CodeDeviceNameInvalid
+		}
+	}
+	if utf8.RuneCountInString(s) > 100 {
+		return CodeDeviceNameInvalid
+	}
+	fields["deviceName"] = s
+	return ""
+}
+
+func validEpochMillis(v any) bool {
+	const maxSafe = int64(9007199254740991)
+	switch x := v.(type) {
+	case float64:
+		return x == math.Trunc(x) && x > 0 && x <= float64(maxSafe)
+	case int64:
+		return x > 0 && x <= maxSafe
+	case int:
+		return x > 0 && int64(x) <= maxSafe
+	default:
+		return false
+	}
+}
 
 // validateProfileFields enforces the spec «Профили» field formats on a
 // non-delete profile op (plan task 4.5). It returns the rejection code, or
@@ -1599,7 +1738,32 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 		return PushResultItem{}, false, err
 	}
 
-	isDelete := (op.Deleted != nil && *op.Deleted) || asString(op.Fields["deleted"]) == "true"
+	strictDelete := op.Entity == "history" || op.Entity == "progress"
+	topDelete := op.Deleted != nil && *op.Deleted
+	fieldsDelete := false
+	if v, present := op.Fields["deleted"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return rejected(op.OpID, CodeDeleteOpInvalid), false, nil
+		}
+		fieldsDelete = b
+	}
+	if strictDelete {
+		// ADR-039 section 3/7.3: top-level deleted and fields.deleted must
+		// agree, a delete needs both true, and delete-op never revives/adds.
+		if topDelete != fieldsDelete {
+			return rejected(op.OpID, CodeDeleteOpInvalid), false, nil
+		}
+		if topDelete && ((op.Revive != nil && *op.Revive) || op.Intent == "add") {
+			return rejected(op.OpID, CodeDeleteOpInvalid), false, nil
+		}
+	}
+	isDelete := topDelete || fieldsDelete
+	if op.Entity == "history" && !isDelete {
+		if code := prepareHistoryDeviceName(op.Fields); code != "" {
+			return rejected(op.OpID, code), false, nil
+		}
+	}
 	// Task 4.6: a revival is exempt from the torrent metadata-conflict check
 	// (it overwrites the fields and resets the flag); the revive branch below
 	// forces isDelete = false, so wasRevive is what distinguishes it there.
@@ -1609,6 +1773,57 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 	// checked INDEPENDENTLY of hasRow: a revive without a current matching
 	// tombstone (absent, live, purged, or a newer deletion) -> STALE_REVIVAL.
 	// Any other write into a tombstone -> TOMBSTONED; add does not bypass it.
+	if strictDelete && isDelete {
+		// ADR-039 delete-op for history/progress: only deleted and seq
+		// change; history stays append-only for every other write, while
+		// progress ordinary writes revive a tombstone by LWW below.
+		if !st.hasRow {
+			return rejected(op.OpID, CodeEntityNotFound), false, nil
+		}
+		if st.deleted {
+			return rejected(op.OpID, CodeTombstoned), false, nil
+		}
+		if op.Entity == "progress" {
+			pid, _ := op.Fields["profileId"].(string)
+			p, err := uuid.Parse(pid)
+			if err != nil || p != owner {
+				return rejected(op.OpID, CodeEntityUnknown), false, nil
+			}
+		} else if stored, ok := st.payload[0].(uuid.UUID); !ok || stored != owner {
+			return rejected(op.OpID, CodeEntityUnknown), false, nil
+		}
+		if op.BaseSeq != nil && *op.BaseSeq != st.seq {
+			return stampWinnerSeq(conflictResult(op.OpID, spec, st.keys, st.payload, st.deleted), spec, st.seq), false, nil
+		}
+		seq, err := nextSeqInTx(ctx, tx, accountID)
+		if err != nil {
+			return PushResultItem{}, false, err
+		}
+		where := []string{"account_id = $1"}
+		args := []any{accountID}
+		for i, kp := range spec.keys {
+			args = append(args, keyArg(kp, keyValues[i]))
+			where = append(where, fmt.Sprintf("%s = $%d", kp.col, len(args)))
+		}
+		args = append(args, seq)
+		query := fmt.Sprintf(
+			"UPDATE %s SET deleted = true, seq = $%d WHERE %s AND deleted = false",
+			spec.table, len(args), strings.Join(where, " AND "))
+		tag, err := tx.Exec(ctx, query, args...)
+		if err != nil {
+			return PushResultItem{}, false, err
+		}
+		if tag.RowsAffected() != 1 {
+			return PushResultItem{}, false, fmt.Errorf("userdata: delete-op %s affected %d rows", op.OpID, tag.RowsAffected())
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO sync_ops (account_id, op_id, applied_seq) VALUES ($1, $2, $3)`,
+			accountID, op.OpID, seq); err != nil {
+			return PushResultItem{}, false, err
+		}
+		return PushResultItem{OpID: op.OpID, Status: "applied", Seq: seq}, true, nil
+	}
+
 	if op.Revive != nil && *op.Revive {
 		if !st.hasRow || !spec.hasDelete || !st.deleted ||
 			op.BaseSeq == nil || *op.BaseSeq != st.seq {
@@ -1625,7 +1840,11 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 		// Revival falls through to the upsert below (deleted=false).
 		isDelete = false
 	} else if st.hasRow && spec.hasDelete && st.deleted {
-		return rejected(op.OpID, CodeTombstoned), false, nil
+		// ADR-039 7.4: a normal progress write revives its tombstone by
+		// LWW; history and all other entities stay TOMBSTONED.
+		if !(op.Entity == "progress" && !isDelete) {
+			return rejected(op.OpID, CodeTombstoned), false, nil
+		}
 	}
 
 	// Rule 7: intent gates against the state at commit time. An add is an
@@ -1637,7 +1856,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 		switch op.Intent {
 		case "add":
 			if st.hasRow && !st.deleted {
-				return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
+				return conflictResult(op.OpID, spec, st.keys, st.payload, st.deleted), false, nil
 			}
 		case "update":
 			if !st.hasRow {
@@ -1674,14 +1893,14 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 
 	// Append-only (history): an existing event row is never overwritten.
 	if st.hasRow && spec.appendOK {
-		return conflictResult(op.OpID, spec, st.keys, st.payload), false, nil
+		return conflictResult(op.OpID, spec, st.keys, st.payload, st.deleted), false, nil
 	}
 
 	// Rule 3: stale baseSeq -> conflict with the server winner (LWW). Torrent
 	// conflict responses also carry the winner's seq (ADR-019 amendment) so a
 	// revision-bound ack op can rebind immediately after a stale conflict.
 	if op.BaseSeq != nil && st.hasRow && *op.BaseSeq != st.seq {
-		return stampWinnerSeq(conflictResult(op.OpID, spec, st.keys, st.payload), spec, st.seq), false, nil
+		return stampWinnerSeq(conflictResult(op.OpID, spec, st.keys, st.payload, st.deleted), spec, st.seq), false, nil
 	}
 
 	// Plan task 4.5: profile commit validation - field formats (task 1) plus
@@ -1798,10 +2017,16 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 		if err != nil {
 			return PushResultItem{}, false, err
 		}
-		res := stampWinnerSeq(conflictResult(op.OpID, spec, winner.keys, winner.payload), spec, winner.seq)
+		res := stampWinnerSeq(conflictResult(op.OpID, spec, winner.keys, winner.payload, winner.deleted), spec, winner.seq)
 		res.Code = CodeTorrentMetadataMismatch
 		res.dataChanged = dataChanged
 		return res, false, nil
+	}
+
+	if op.Entity == "watchlist" {
+		if code := prepareWatchlistFields(&op, st, wasRevive); code != "" {
+			return rejected(op.OpID, code), false, nil
+		}
 	}
 
 	seq, err := nextSeqInTx(ctx, tx, accountID)
@@ -1923,7 +2148,7 @@ func commitOp(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, op PushOp, sc
 				return PushResultItem{}, false, fmt.Errorf(
 					"userdata: history insert %s lost to a conflicting row that is gone", op.OpID)
 			}
-			return conflictResult(op.OpID, spec, winner.keys, winner.payload), false, nil
+			return conflictResult(op.OpID, spec, winner.keys, winner.payload, winner.deleted), false, nil
 		}
 	} else {
 		upsert := fmt.Sprintf(
@@ -2078,20 +2303,24 @@ func cascadeProfileDelete(ctx context.Context, tx pgx.Tx, accountID, profileID u
 	// Profile-scoped tables: the UPDATE scope keeps profile_id (in whereSQL)
 	// plus the row's full key, so it can never tombstone another profile's
 	// row with the same media key.
+	// ADR-039 6.1: every cascade tombstone writes its deletion_audit row in
+	// the same transaction with the same seq, so retention can purge it.
+	at := time.Now().UTC()
 	scoped := []struct {
-		table string
-		keys  []string
+		entity string
+		table  string
+		keys   []string
 	}{
-		{"user_watchlist", []string{"media_type", "tmdb_id"}},
-		{"user_favorites", []string{"media_type", "tmdb_id"}},
-		{"user_ratings", []string{"media_type", "tmdb_id"}},
-		{"user_prefs", []string{"pref_key"}},
-		{"user_lists", []string{"list_id"}},
+		{"watchlist", "user_watchlist", []string{"media_type", "tmdb_id"}},
+		{"favorites", "user_favorites", []string{"media_type", "tmdb_id"}},
+		{"ratings", "user_ratings", []string{"media_type", "tmdb_id"}},
+		{"prefs", "user_prefs", []string{"pref_key"}},
+		{"lists", "user_lists", []string{"list_id"}},
 	}
 	for _, t := range scoped {
-		if err := cascadeTombstoneLiveRows(ctx, tx, accountID, profileID, t.table,
+		if err := cascadeTombstoneLiveRows(ctx, tx, accountID, profileID, t.entity, t.table,
 			"account_id = $1 AND profile_id = $2",
-			[]any{accountID, profileID}, t.keys); err != nil {
+			[]any{accountID, profileID}, t.keys, at); err != nil {
 			return err
 		}
 	}
@@ -2100,9 +2329,9 @@ func cascadeProfileDelete(ctx context.Context, tx pgx.Tx, accountID, profileID u
 	// above (the lists themselves are already tombstoned; ownership was
 	// resolved through user_lists).
 	for _, listID := range liveLists {
-		if err := cascadeTombstoneLiveRows(ctx, tx, accountID, profileID, "user_list_items",
+		if err := cascadeTombstoneLiveRows(ctx, tx, accountID, profileID, "listItems", "user_list_items",
 			"account_id = $1 AND list_id = $2",
-			[]any{accountID, listID}, []string{"media_type", "tmdb_id"}); err != nil {
+			[]any{accountID, listID}, []string{"media_type", "tmdb_id"}, at); err != nil {
 			return err
 		}
 	}
@@ -2118,7 +2347,7 @@ func cascadeProfileDelete(ctx context.Context, tx pgx.Tx, accountID, profileID u
 // account advisory lock Push holds serializes writers, so the selected set
 // is stable within the transaction.
 func cascadeTombstoneLiveRows(ctx context.Context, tx pgx.Tx, accountID, profileID uuid.UUID,
-	table, whereSQL string, whereArgs []any, keyCols []string) error {
+	entity, table, whereSQL string, whereArgs []any, keyCols []string, at time.Time) error {
 	rows, err := tx.Query(ctx,
 		fmt.Sprintf("SELECT %s FROM %s WHERE %s AND deleted = false",
 			strings.Join(keyCols, ", "), table, whereSQL),
@@ -2170,8 +2399,19 @@ func cascadeTombstoneLiveRows(ctx context.Context, tx pgx.Tx, accountID, profile
 		query := fmt.Sprintf(
 			"UPDATE %s SET deleted = true, seq = $%d, cascade_deleted_by = $%d WHERE %s AND %s AND deleted = false",
 			table, len(args)-1, len(args), whereSQL, strings.Join(keyConds, " AND "))
-		if _, err := tx.Exec(ctx, query, args...); err != nil {
+		tag, err := tx.Exec(ctx, query, args...)
+		if err != nil {
 			return err
+		}
+		if tag.RowsAffected() > 0 {
+			if err := insertDeletionAudit(ctx, tx, DeletionAuditEntry{
+				AccountID: accountID,
+				Entity:    entity,
+				Seq:       seq,
+				At:        at,
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -2538,11 +2778,15 @@ func rejected(opID, code string) PushResultItem {
 	return PushResultItem{OpID: opID, Status: "rejected", Code: code}
 }
 
-func conflictResult(opID string, spec entitySpec, keyVals, payload []any) PushResultItem {
+func conflictResult(opID string, spec entitySpec, keyVals, payload []any, deleted bool) PushResultItem {
+	cols := payload
+	if spec.hasDelete {
+		cols = append(append([]any(nil), payload...), deleted)
+	}
 	return PushResultItem{
 		OpID:   opID,
 		Status: "conflict",
-		Server: reconstructFields(spec, keyVals, payload),
+		Server: reconstructFields(spec, keyVals, cols),
 	}
 }
 
@@ -2870,11 +3114,12 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 				return BootstrapResponse{}, err
 			}
 			row := change.Fields
-			if spec.entity == "torrent" || spec.entity == "torrentMediaLinks" {
-				// The client applies bootstrap rows as-is; torrent rows carry
-				// the server seq so a revival can bind to the tombstone seq
-				// it saw (rule 11) - exactly what the incremental pull does
-				// by stamping change.seq onto fields (pull.ts).
+			if spec.entity == "torrent" || spec.entity == "torrentMediaLinks" || spec.entity == "watchlist" {
+				// The client applies bootstrap rows as-is; torrent, torrent-link
+				// and watchlist rows carry the server seq so a revival can bind to
+				// the tombstone seq it saw (rule 11) - exactly what the
+				// incremental pull does by stamping change.seq onto fields
+				// (pull.ts).
 				row = make(map[string]any, len(change.Fields)+1)
 				for k, v := range change.Fields {
 					row[k] = v

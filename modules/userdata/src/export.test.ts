@@ -76,7 +76,13 @@ describe('UserDataStore (task 2.4: export/import and quotas)', () => {
       deviceId: 'dev-1',
     });
     await putRaw(source, 'watchlist', {
-      profileId: 'p1', mediaType: 'movie', tmdbId: 550, addedAt: 1, deleted: false,
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 550,
+      addedAt: 1,
+      status: 'added',
+      updatedAt: 1,
+      deleted: false,
     });
     await putRaw(source, 'profiles', {
       profileId: 'pr-1', kind: 'adult', name: 'My profile', familyVisible: true, createdAt: 1,

@@ -13,7 +13,9 @@ tags: [adr, userdata, sync, privacy]
 
 Approved. Decisions приняты в рамках Phase 0 плана
 `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`; допущения
-владельца приняты как есть 2026-12-08.
+владельца приняты как есть 2026-12-08. Amendment 2026-12-30 (ADR-039):
+удаление `history`/`progress`, LWW-возрождение `progress`, retention purge
+через `deletion_audit` (см. раздел Amendment ниже).
 
 ## Context
 
@@ -64,7 +66,10 @@ Approved. Decisions приняты в рамках Phase 0 плана
    устаревшим `profileDataEpoch` отклоняется `PROFILE_DATA_STALE_EPOCH`
    и остаётся в удержании, правило 16 spec); LWW по `seq`; устаревшая правка с
    `baseSeq` → `conflict`, клиент принимает серверное значение; `history`
-   append-only с дедупликацией по `eventId`; удаление = tombstone `deleted=true`
+   append-only с дедупликацией по `eventId`, кроме явного delete-op на живую
+   строку (ADR-039); `progress` - LWW по `seq`, delete-op ставит
+   `deleted=true`, новая запись с актуальным `baseSeq` снимает tombstone
+   (ADR-039); удаление = tombstone `deleted=true`
    с новым `seq`; `cursor < retained_seq` → `full_resync_required` → bootstrap;
    неизвестная сущность или неканонический ключ → `rejected` с кодом;
    tombstone-защита: update-op к tombstone-сущности → `rejected TOMBSTONED`,
@@ -122,9 +127,11 @@ Approved. Decisions приняты в рамках Phase 0 плана
 - История просмотров и библиотека торрентов - персональные данные:
   - retention tombstones: профили 30 дней, прочие сущности 90 дней;
     tombstones, созданные каскадом при удалении профиля, - 30 дней (правило
-    профиля приоритетно, CodeRabbit PR #8); затем purge job;
-    `retained_seq` поднимается purge'ом (см. findings CodeRabbit PR #5 -
-    фикс в исходном плане до Phase 3);
+    профиля приоритетно, CodeRabbit PR #8); `history`/`progress` при удалении
+    профиля - 0 дней (физическое удаление, ADR-039); срок и purge - через
+    `deletion_audit` (ADR-039), purge job реализован (`Service.PurgeRetention`);
+    `retained_seq` поднимается purge'ом в той же транзакции (см. findings
+    CodeRabbit PR #5 - фикс в исходном плане до Phase 3);
   - удаление аккаунта каскадно удаляет все сущности и device-привязки;
   - запрет логов с историей/infohash/данными kids-профилей; `userCode`/
     `pairingId` не логируются в связке с accountId;
@@ -152,10 +159,42 @@ Approved. Decisions приняты в рамках Phase 0 плана
 - Legacy-данные мигрируются в первый личный профиль (ADR-020) и пушатся при
   первом sync.
 
+## Amendment 2026-12-30 (ADR-039, approved)
+
+ADR-039 (Watchlist and History Contract Extensions, редакция 3, approved
+2026-12-30) меняет правила удаления для `history`, `progress` и `watchlist`:
+
+- **`history`**: остаётся append-only для обычных событий (повторный `eventId`
+  и update живой строки - как раньше). Единственное исключение - явный
+  delete-op на живую строку: меняет только `deleted=true` и `seq`, остальные
+  поля сохраняет; отсутствующая строка - `rejected ENTITY_NOT_FOUND`, уже
+  tombstone - `rejected TOMBSTONED`; revive не вводится.
+- **`progress`**: остаётся LWW по `seq`; delete-op меняет только
+  `deleted=true` и `seq`; обычная запись в tombstone применяется по LWW
+  (без `baseSeq` или с `baseSeq == seq` tombstone) и снимает `deleted=false`
+  с новым `seq`; устаревший `baseSeq` даёт `conflict` с tombstone-строкой.
+- **`watchlist`**: поля `status` (`added|watching|watched`) и `updatedAt`
+  (epoch ms, задаёт клиент, LWW только по `seq`); при update отсутствующие
+  поля сохраняют значения строки, add/revive получают defaults; каскадный
+  revival восстанавливает прежние `status`/`updatedAt`.
+- **Удаление профиля**: `history` и `progress` физически удаляются без
+  tombstones и не восстанавливаются при revival (правило 16); `watchlist`
+  остаётся в каскаде с `cascade_deleted_by`.
+- **Retention**: tombstones `history`/`progress` от очистки - 90 дней,
+  обычные `watchlist` - 90 дней, каскадные `watchlist` - 30 дней; при удалении
+  профиля `history`/`progress` - 0 дней. Механизм - `deletion_audit`
+  (`account_id, entity, seq, at`), без колонки `deleted_at`; purge job
+  реализован 2026-12-30, `retained_seq` поднимается им в одной транзакции
+  под `lockAccount`. Audit-запись обязательна для каждого tombstone с
+  retention, включая push delete-op `history`/`progress` и каскадные
+  tombstones профиля.
+
 ## Related Documents
 
 - ADR-016 (Device User Data Store), ADR-019 (Torrent Library Sync),
-  ADR-020 (User Profiles and Family Screen), ADR-021 (QR Pairing)
+  ADR-020 (User Profiles and Family Screen), ADR-021 (QR Pairing),
+  ADR-039 (Watchlist and History Contract Extensions, approved 2026-12-30;
+  уточняет правила append-only `history`, tombstone `progress` и retention)
 - `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (Sync
   Protocol, Data Model, План 3-4)
 - `06-Backend/User Data and Sync.md` (спецификация, Task 0.8)

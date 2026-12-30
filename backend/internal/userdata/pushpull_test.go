@@ -379,6 +379,9 @@ func TestBootstrapSnapshotLatestPerKey(t *testing.T) {
 	if rows[0]["deleted"] != true {
 		t.Fatalf("bootstrap latest deleted = %v, want true (tombstone is latest)", rows[0]["deleted"])
 	}
+	if rows[0]["seq"] != int64(2) {
+		t.Fatalf("bootstrap watchlist seq = %v, want 2 (revival binding)", rows[0]["seq"])
+	}
 	// Cursor 2: the two watchlist ops only - the server-side first-profile
 	// guarantee was removed (ADR-030 phase 2), so nothing else commits.
 	if bs.Cursor != 2 {

@@ -191,7 +191,14 @@ describe('profiles (task 2.5: profiles and family screen)', () => {
       store.enqueue({
         entity: 'watchlist',
         entityKey: 'w1',
-        fields: { profileId: FAMILY_PROFILE_ID, mediaType: 'movie', tmdbId: 550 },
+        fields: {
+          profileId: FAMILY_PROFILE_ID,
+          mediaType: 'movie',
+          tmdbId: 550,
+          addedAt: 1,
+          status: 'added',
+          updatedAt: 1,
+        },
       }),
     ).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
   });
@@ -213,7 +220,12 @@ describe('profiles (task 2.5: profiles and family screen)', () => {
       deviceId: 'dev-1',
     });
     await putRaw(store, 'watchlist', {
-      profileId: p.profileId, mediaType: 'movie', tmdbId: 550, addedAt: 1,
+      profileId: p.profileId,
+      mediaType: 'movie',
+      tmdbId: 550,
+      addedAt: 1,
+      status: 'added',
+      updatedAt: 1,
     });
     await putRaw(store, 'lists', { listId: 'l-1', profileId: p.profileId, name: 'L', createdAt: 1 });
     await putRaw(store, 'listItems', { listId: 'l-1', mediaType: 'movie', tmdbId: 550, addedAt: 1 });
@@ -269,8 +281,12 @@ describe('profiles (task 2.5: profiles and family screen)', () => {
       season: 0, episode: 0, positionMs: 0, durationMs: 0, completed: false,
       startedAt: 2000, deviceId: 'dev-1',
     });
-    await putRaw(store, 'watchlist', { profileId: p1.profileId, mediaType: 'movie', tmdbId: 550, addedAt: 1 });
-    await putRaw(store, 'watchlist', { profileId: p2.profileId, mediaType: 'movie', tmdbId: 100, addedAt: 2 });
+    await putRaw(store, 'watchlist', {
+      profileId: p1.profileId, mediaType: 'movie', tmdbId: 550, addedAt: 1, status: 'added', updatedAt: 1,
+    });
+    await putRaw(store, 'watchlist', {
+      profileId: p2.profileId, mediaType: 'movie', tmdbId: 100, addedAt: 2, status: 'added', updatedAt: 2,
+    });
     await putRaw(store, 'torrents', {
       infohash: 'a'.repeat(40), title: 'Shared', sizeBytes: 1,
       addedAt: 1, lastUsedAt: 1, metadataConflict: false, deleted: false, seq: 1,

@@ -96,7 +96,15 @@ async function putRow(store: UserDataStore, name: string, record: unknown): Prom
 }
 
 function watchlistRow(tmdbId: number, addedAt: number): WatchlistItem {
-  return { profileId: 'p1', mediaType: 'movie', tmdbId, addedAt, deleted: false };
+  return {
+    profileId: 'p1',
+    mediaType: 'movie',
+    tmdbId,
+    addedAt,
+    status: 'added',
+    updatedAt: addedAt,
+    deleted: false,
+  };
 }
 
 function watchlistChange(tmdbId: number, addedAt: number, seq: number): PullChange {
@@ -171,6 +179,70 @@ describe('pull application (task 3.2: pull + apply + bootstrap)', () => {
     expect(rows.map((r) => r.tmdbId)).toEqual([1, 2]);
     expect(await store.getCursor()).toBe(2);
     expect(api.pullCalls).toEqual([{ cursor: 0, limit: 200, generation: 0 }]);
+  });
+
+  it('ADR-039: pull stores watchlist seq and revive binds it as baseSeq', async () => {
+    api.pullResponses = [
+      {
+        changes: [
+          {
+            ...watchlistChange(9, 10, 5),
+            deleted: true,
+            fields: { ...watchlistRow(9, 10), deleted: true },
+          },
+        ],
+        nextCursor: 5,
+        hasMore: false,
+      },
+    ];
+    await pullPending(api, store);
+    const raw = await readAll<WatchlistItem & { seq?: number }>(store, 'watchlist');
+    expect(raw[0]?.seq).toBe(5);
+
+    await store.putWatchlist(
+      { profileId: 'p1', mediaType: 'movie', tmdbId: 9, addedAt: 20 },
+      { revive: true, opId: 'wl-revive' },
+    );
+    const reviveOp = (await readAll<OutboxOp>(store, 'outbox')).find(
+      (op) => op.opId === 'wl-revive',
+    );
+    expect(reviveOp?.baseSeq).toBe(5);
+    expect(reviveOp?.intent).toBe('add');
+    expect(reviveOp?.fields).toEqual({
+      profileId: 'p1', mediaType: 'movie', tmdbId: 9,
+      addedAt: 20, status: 'added', updatedAt: 20,
+    });
+    const listed = await store.listWatchlist('p1');
+    expect(listed).toEqual([
+      {
+        profileId: 'p1', mediaType: 'movie', tmdbId: 9,
+        addedAt: 20, status: 'added', updatedAt: 20,
+      },
+    ]);
+    expect('seq' in listed[0]!).toBe(false);
+  });
+
+  it('ADR-039: bootstrap keeps watchlist seq and a live update preserves it locally', async () => {
+    api.pullError = new UserDataError('FULL_RESYNC_REQUIRED', 'cursor below retained_seq');
+    api.bootstrapResponse = {
+      snapshot: { watchlist: [{ ...watchlistRow(42, 5), seq: 9 }] },
+      cursor: 9,
+    };
+    await pullPending(api, store);
+    const before = await readAll<WatchlistItem & { seq?: number }>(store, 'watchlist');
+    expect(before[0]?.seq).toBe(9);
+
+    await store.putWatchlist(
+      { profileId: 'p1', mediaType: 'movie', tmdbId: 42, status: 'watching' },
+      { opId: 'wl-update' },
+    );
+    const after = await readAll<WatchlistItem & { seq?: number }>(store, 'watchlist');
+    expect(after[0]?.seq).toBe(9);
+    const op = (await readAll<OutboxOp>(store, 'outbox')).find(
+      (o) => o.opId === 'wl-update',
+    );
+    expect('seq' in op!.fields).toBe(false);
+    expect('seq' in (await store.listWatchlist('p1'))[0]!).toBe(false);
   });
 
   // Wipe generation (ADR-029): every pull carries the stored generation and
@@ -1014,7 +1086,9 @@ describe('pull stale-bootstrap rejection and tombstone cleanup', () => {
 
     expect(outcome.resynced).toBe(false);
     expect(await store.getCursor()).toBe(10); // cursor untouched
-    expect(await readAll<WatchlistItem>(store, 'watchlist')).toEqual([watchlistRow(550, 10)]);
+    expect(await readAll<WatchlistItem>(store, 'watchlist')).toEqual([
+      { ...watchlistRow(550, 10), seq: 7 },
+    ]);
   });
 
   it('confirmed tombstone: pre-pull progress/history ops are removed from the outbox', async () => {
