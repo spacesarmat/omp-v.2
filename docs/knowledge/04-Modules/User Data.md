@@ -182,6 +182,11 @@ IndexedDB на устройстве (storage). Сети нет (транспор
 
 - Версионирование `onupgradeneeded`, шаги additive (ADR-016 п.5); downgrade
   отклоняется (`SCHEMA_DOWNGRADE`); неизвестная версия - `SCHEMA_VERSION_UNKNOWN`.
+- Схема v3: добавлен device-local store `mediaMeta` (ключ
+  `[mediaType, tmdbId]`, поля показа `title`, `poster`, `year`, `rating`
+  по ADR-030/mobile-ТЗ); не синхронизируется и не входит в export/import
+  (`DEVICE_LOCAL_STORES`, `EXPORT_STORES`). Существующие ключи и индексы
+  stores не менялись (ADR-039); миграция v2 -> v3 только создаёт `mediaMeta`.
 - Per-account изоляция: `omp-userdata-<accountId>`; logout удаляет БД при
   пустом outbox (ADR-016 п.6, срез 2).
 - Контракт ADR-039 (approved 2026-12-30; backend реализован): типы

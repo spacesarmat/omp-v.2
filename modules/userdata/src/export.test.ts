@@ -118,6 +118,7 @@ describe('UserDataStore (task 2.4: export/import and quotas)', () => {
     await source.init('accSrc');
     await putRaw(source, 'torrserverSources', { sourceId: 'src-1', host: '192.168.1.5', port: 8090 });
     await putRaw(source, 'torrentSources', { sourceId: 'src-1', infohash: HASH_A, fileIndex: 0 });
+    await putRaw(source, 'mediaMeta', { mediaType: 'movie', tmdbId: 550, title: 'Film' });
     await putRaw(source, 'progress', PROGRESS);
     const bundle = await source.exportAll();
     // Device-local stores must not even appear in the bundle.
@@ -125,6 +126,7 @@ describe('UserDataStore (task 2.4: export/import and quotas)', () => {
     expect(Object.keys(bundle.stores)).not.toContain('torrentSources');
     expect(Object.keys(bundle.stores)).not.toContain('meta');
     expect(Object.keys(bundle.stores)).not.toContain('outbox');
+    expect(Object.keys(bundle.stores)).not.toContain('mediaMeta');
 
     const target = new UserDataStore({ factory: new IDBFactory() });
     await target.init('accDst');
@@ -132,6 +134,7 @@ describe('UserDataStore (task 2.4: export/import and quotas)', () => {
     await putRaw(target, 'torrentSources', { sourceId: 'dst-1', infohash: 'b'.repeat(40), fileIndex: 1 });
     await putRaw(target, 'meta', { key: 'syncCursor', value: 99 });
     await putRaw(target, 'meta', { key: 'activeProfileId', value: 'pr-dst' });
+    await putRaw(target, 'mediaMeta', { mediaType: 'movie', tmdbId: 550, title: 'Local' });
 
     await target.importAll(bundle);
 
@@ -147,6 +150,9 @@ describe('UserDataStore (task 2.4: export/import and quotas)', () => {
         { key: 'activeProfileId', value: 'pr-dst' },
       ]),
     );
+    expect(await readAll(target, 'mediaMeta')).toEqual([
+      { mediaType: 'movie', tmdbId: 550, title: 'Local' },
+    ]);
     // Imported data arrived.
     expect(await readAll(target, 'progress')).toEqual([PROGRESS]);
   });
