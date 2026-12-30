@@ -3,8 +3,16 @@
 // cache miss). Successful pages are kept, the first missing page is reported
 // as nextPage so the next load retries from it, and the batch rejects only
 // when NO page could be loaded.
+export interface PageBatchPage<T> {
+  page: number;
+  items: T[];
+}
+
 export interface PageBatchResult<T> {
   items: T[];
+  /** Loaded pages in ascending order, so callers can rebuild the list in
+   * page order when a missing page is retried (Greptile PR #95). */
+  pages: Array<PageBatchPage<T>>;
   stale: boolean;
   hasMore: boolean;
   nextPage: number | null;
@@ -20,6 +28,7 @@ export async function fetchPageBatch<T>(
     Array.from({ length: count }, (_, i) => fetchOne(startPage + i)),
   );
   const items: T[] = [];
+  const pages: Array<PageBatchPage<T>> = [];
   let stale = false;
   let lastHasMore = false;
   let firstMissing: number | null = null;
@@ -28,6 +37,7 @@ export async function fetchPageBatch<T>(
   settled.forEach((outcome, index) => {
     if (outcome.status === 'fulfilled') {
       anyFulfilled = true;
+      pages.push({ page: startPage + index, items: outcome.value.items });
       for (const item of outcome.value.items) {
         items.push(item);
       }
@@ -45,6 +55,7 @@ export async function fetchPageBatch<T>(
   }
   return {
     items,
+    pages,
     stale,
     hasMore: firstMissing !== null ? true : lastHasMore,
     nextPage: firstMissing,

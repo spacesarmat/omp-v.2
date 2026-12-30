@@ -396,6 +396,10 @@ export function CatalogScreen({
   const clientRef = useRef<TmdbClient | null>(null);
   const seenRef = useRef<Set<string>>(new Set());
   const seenPeopleRef = useRef<Set<string>>(new Set());
+  // Results kept by page so a retried missing page lands at its proper place
+  // in the feed order instead of at the end (Greptile PR #95).
+  const feedPagesRef = useRef<Map<number, Chip[]>>(new Map());
+  const peoplePagesRef = useRef<Map<number, PersonCard[]>>(new Map());
   // Feed generation counter (Greptile PR #79): every feed change
   // (mode/sort/genre/decade/retry/boot) bumps it; async loads capture it
   // at start and discard late results, errors and pagination responses
@@ -494,30 +498,36 @@ export function CatalogScreen({
   const posterHeight = cardWidth === 0 ? 0 : Math.round(cardWidth * 1.5);
   const showImages = gridMode === 'cols2' || gridMode === 'cols3' || gridMode === 'detailed';
 
-  function appendChips(incoming: Chip[]) {
-    // Dedupe while merging: one batch can hold the same key on two pages
-    // (CodeRabbit PR #95).
-    const fresh: Chip[] = [];
-    for (const chip of incoming) {
-      if (seenRef.current.has(chip.key)) continue;
-      seenRef.current.add(chip.key);
-      fresh.push(chip);
+  // Rebuild the media feed from its page map in ascending page order,
+  // deduping keys while merging (CodeRabbit + Greptile PR #95).
+  function rebuildChipsFromPages() {
+    const seen = new Set<string>();
+    const list: Chip[] = [];
+    const pages = Array.from(feedPagesRef.current.entries()).sort((a, b) => a[0] - b[0]);
+    for (const [, items] of pages) {
+      for (const chip of items) {
+        if (seen.has(chip.key)) continue;
+        seen.add(chip.key);
+        list.push(chip);
+      }
     }
-    if (fresh.length > 0) {
-      setChips((prev) => prev.concat(fresh));
-    }
+    seenRef.current = seen;
+    setChips(list);
   }
 
-  function appendPeople(incoming: PersonCard[]) {
-    const fresh: PersonCard[] = [];
-    for (const p of incoming) {
-      if (seenPeopleRef.current.has(p.key)) continue;
-      seenPeopleRef.current.add(p.key);
-      fresh.push(p);
+  function rebuildPeopleFromPages() {
+    const seen = new Set<string>();
+    const list: PersonCard[] = [];
+    const pages = Array.from(peoplePagesRef.current.entries()).sort((a, b) => a[0] - b[0]);
+    for (const [, items] of pages) {
+      for (const p of items) {
+        if (seen.has(p.key)) continue;
+        seen.add(p.key);
+        list.push(p);
+      }
     }
-    if (fresh.length > 0) {
-      setPeople((prev) => prev.concat(fresh));
-    }
+    seenPeopleRef.current = seen;
+    setPeople(list);
   }
 
   /** Plan 2026-12-29 (Task 5; owner cleanup 2026-12-29 single ordered stack):
@@ -577,6 +587,7 @@ export function CatalogScreen({
     fetchOne: (pageNo: number) => Promise<{ chips: Chip[]; hasMore: boolean; stale: boolean }>,
   ): Promise<{
     chips: Chip[];
+    pages: Array<{ page: number; items: Chip[] }>;
     hasMore: boolean;
     stale: boolean;
     nextPage: number | null;
@@ -588,6 +599,7 @@ export function CatalogScreen({
     });
     return {
       chips: batch.items,
+      pages: batch.pages,
       hasMore: batch.hasMore,
       stale: batch.stale,
       nextPage: batch.nextPage,
@@ -610,6 +622,7 @@ export function CatalogScreen({
     const gen = (genRef.current += 1);
     setPhase({ name: 'loading' });
     seenRef.current = new Set();
+    feedPagesRef.current = new Map();
     setChips([]);
     setHomeRails([]);
     setPage(0);
@@ -620,6 +633,7 @@ export function CatalogScreen({
     try {
       let first: {
         chips: Chip[];
+        pages: Array<{ page: number; items: Chip[] }>;
         hasMore: boolean;
         stale: boolean;
         nextPage: number | null;
@@ -641,7 +655,13 @@ export function CatalogScreen({
           setPhase(top.length === 0 ? { name: 'empty' } : { name: 'ready' });
           return;
         }
-        first = { ...(await fetchSearchMultiPage(client, query, 1)), nextPage: null, error: null };
+        const single = await fetchSearchMultiPage(client, query, 1);
+        first = {
+          ...single,
+          pages: [{ page: 1, items: single.chips }],
+          nextPage: null,
+          error: null,
+        };
       } else {
         // «Элементов за загрузку ленты»: pagesPerLoad TMDB pages per load.
         const pages = pagesPerLoad(catalogSettingsRef.current.pageSize);
@@ -655,7 +675,10 @@ export function CatalogScreen({
       if (gen !== genRef.current) {
         return;
       }
-      appendChips(first.chips);
+      for (const page of first.pages) {
+        feedPagesRef.current.set(page.page, page.items);
+      }
+      rebuildChipsFromPages();
       setPage(loadedPages);
       setHasMore(first.hasMore);
       setStaleOffline(first.stale);
@@ -753,7 +776,10 @@ export function CatalogScreen({
       if (gen !== genRef.current) {
         return false;
       }
-      appendPeople(batch.items);
+      for (const page of batch.pages) {
+        peoplePagesRef.current.set(page.page, page.items);
+      }
+      rebuildPeopleFromPages();
       setPeopleStale((prev) => (pageToLoad === 1 ? batch.stale : prev || batch.stale));
       if (batch.nextPage !== null) {
         // Keep the pages that loaded; the next load retries from the first
@@ -859,7 +885,10 @@ export function CatalogScreen({
       if (gen !== genRef.current) {
         return;
       }
-      appendChips(res.chips);
+      for (const page of res.pages) {
+        feedPagesRef.current.set(page.page, page.items);
+      }
+      rebuildChipsFromPages();
       if (res.nextPage !== null) {
         // A page in this batch failed: keep the pages that loaded and retry
         // from the first missing page on the next load (Greptile PR #95).
@@ -940,6 +969,9 @@ export function CatalogScreen({
         // Initial people load: dedicated loading state (no rows -> no
         // FlatList footer yet), with a visible error+retry on failure.
         setPeopleLoading(true);
+        peoplePagesRef.current = new Map();
+        seenPeopleRef.current = new Set();
+        setPeople([]);
         void loadPeople(1)
           .then(() => {
             if (gen === genRef.current) {
@@ -1336,6 +1368,8 @@ export function CatalogScreen({
     setPeopleError(false);
     setPeopleOffline(false);
     setPeopleLoading(true);
+    peoplePagesRef.current = new Map();
+    seenPeopleRef.current = new Set();
     void loadPeople(1).finally(() => setPeopleLoading(false));
   }
 
