@@ -27,6 +27,20 @@ describe('createFetchTransport', () => {
     );
   });
 
+  it('keeps a known HTTP error when its body cannot be read', async () => {
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve({
+        status: 401,
+        text: () => Promise.reject(new TypeError('Network request failed')),
+      }),
+    );
+    const transport = createFetchTransport();
+    await expect(transport.get('https://api.themoviedb.org/3/movie/popular', {})).resolves.toEqual({
+      status: 401,
+      body: '',
+    });
+  });
+
   it('returns status and body on success', async () => {
     vi.stubGlobal('fetch', () =>
       Promise.resolve({ status: 200, text: () => Promise.resolve('{"results":[]}') }),

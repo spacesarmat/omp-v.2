@@ -973,7 +973,8 @@ export function CatalogDetailScreen(props: {
               <View style={styles.seasonsWrap}>
                 <View style={styles.seasonsHeader}>
                   <Text style={styles.sectionLabel}>Сезоны</Text>
-                  {episodesPhase.name === 'ready' && episodesPhase.episodes.length > 0 ? (
+                  {episodesCollapsed ||
+                  (episodesPhase.name === 'ready' && episodesPhase.episodes.length > 0) ? (
                     <Pressable
                       onPress={() => setEpisodesCollapsed((v) => !v)}
                       hitSlop={8}

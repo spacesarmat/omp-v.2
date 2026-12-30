@@ -30,6 +30,17 @@ describe('fetchPageBatch', () => {
     expect(batch.hasMore).toBe(true);
   });
 
+  it('ignores failures after a page that reports the end', async () => {
+    const batch = await fetchPageBatch<number>(2, 1, async (pageNo) => {
+      if (pageNo === 2) throw new Error('tmdb:network');
+      return { items: [pageNo], hasMore: false, stale: false };
+    });
+    expect(batch.items).toEqual([1]);
+    expect(batch.nextPage).toBeNull();
+    expect(batch.error).toBeNull();
+    expect(batch.hasMore).toBe(false);
+  });
+
   it('rejects only when no page loads', async () => {
     await expect(
       fetchPageBatch<number>(2, 1, async () => {

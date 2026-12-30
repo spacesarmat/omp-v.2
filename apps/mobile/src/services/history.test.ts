@@ -252,28 +252,67 @@ describe('history store', () => {
     expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:old']);
   });
 
-  it('failed preload: pending removals and clear apply over the saved list on recovery', async () => {
+  it('failed preload: pending removal applies over the saved list on recovery', async () => {
     const saved = JSON.stringify([
-      { ...record({ key: 'movie:1', id: 1 }), watchedAt: 2000 },
-      { ...record({ key: 'movie:2', id: 2 }), watchedAt: 1000 },
+      { ...record({ key: 'movie:2', id: 2 }), watchedAt: 2000 },
+      { ...record({ key: 'movie:1', id: 1 }), watchedAt: 1000 },
     ]);
     let raw: string | null = saved;
+    let failed = true;
     const storage = {
       getItem: () => null,
       setItem: (_key: string, value: string) => {
         raw = value;
       },
-      preFailures: (key: string) => key === 'omp.history.v1',
-      retryRead: async () => raw,
+      preFailures: (key: string) => key === 'omp.history.v1' && failed,
+      retryRead: async () => {
+        failed = false;
+        return raw;
+      },
     };
     const mod = await freshHistory();
     await mod.initHistory(storage);
 
     mod.removeHistory('movie:1');
     expect(raw).toBe(saved);
+    // The lazy retry hydrates the saved list with the pending removal applied.
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:2']);
+    expect(raw).not.toBe(saved);
+    expect(JSON.parse(raw ?? '[]')).toHaveLength(1);
+    expect(JSON.parse(raw ?? '[]')[0].key).toBe('movie:2');
+  });
+
+  it('failed preload: pending clear empties the saved list on recovery', async () => {
+    const saved = JSON.stringify([
+      { ...record({ key: 'movie:1', id: 1 }), watchedAt: 2000 },
+      { ...record({ key: 'movie:2', id: 2 }), watchedAt: 1000 },
+    ]);
+    let raw: string | null = saved;
+    let failed = true;
+    const storage = {
+      getItem: () => null,
+      setItem: (_key: string, value: string) => {
+        raw = value;
+      },
+      preFailures: (key: string) => key === 'omp.history.v1' && failed,
+      retryRead: async () => {
+        failed = false;
+        return raw;
+      },
+    };
+    const mod = await freshHistory();
+    await mod.initHistory(storage);
+
     mod.clearHistory();
-    expect(mod.getHistory()).toEqual([]);
     expect(raw).toBe(saved);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mod.getHistory()).toEqual([]);
+    expect(raw).toBe('[]');
   });
 
   it('clearHistory empties the list, persists and notifies once', async () => {

@@ -31,15 +31,28 @@ export async function fetchPageBatch<T>(
   const items: T[] = [];
   const pages: Array<PageBatchPage<T>> = [];
   let stale = false;
-  let lastHasMore = false;
   let firstMissing: number | null = null;
   let firstError: unknown = null;
   let anyFulfilled = false;
-  settled.forEach((outcome, index) => {
+  // Earliest successful page that reports the end of the collection
+  // (CodeRabbit PR #95): failures after it are not real misses.
+  let terminalPage: number | null = null;
+  for (let index = 0; index < settled.length; index += 1) {
+    const outcome = settled[index];
+    if (outcome === undefined) continue;
+    if (outcome.status === 'fulfilled' && !outcome.value.hasMore) {
+      const pageNo = startPage + index;
+      if (terminalPage === null || pageNo < terminalPage) terminalPage = pageNo;
+    }
+  }
+  for (let index = 0; index < settled.length; index += 1) {
+    const outcome = settled[index];
+    if (outcome === undefined) continue;
+    const pageNo = startPage + index;
     if (outcome.status === 'fulfilled') {
       anyFulfilled = true;
       pages.push({
-        page: startPage + index,
+        page: pageNo,
         items: outcome.value.items,
         stale: outcome.value.stale,
       });
@@ -49,12 +62,13 @@ export async function fetchPageBatch<T>(
       if (outcome.value.stale) {
         stale = true;
       }
-      lastHasMore = outcome.value.hasMore;
-    } else if (firstMissing === null) {
-      firstMissing = startPage + index;
-      firstError = outcome.reason;
+    } else if (terminalPage === null || pageNo < terminalPage) {
+      if (firstMissing === null) {
+        firstMissing = pageNo;
+        firstError = outcome.reason;
+      }
     }
-  });
+  }
   if (!anyFulfilled && firstError !== null) {
     throw firstError;
   }
@@ -62,7 +76,9 @@ export async function fetchPageBatch<T>(
     items,
     pages,
     stale,
-    hasMore: firstMissing !== null ? true : lastHasMore,
+    // A known final page means no more results; otherwise the next load may
+    // still succeed.
+    hasMore: terminalPage === null,
     nextPage: firstMissing,
     error: firstError,
   };

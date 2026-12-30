@@ -1748,7 +1748,11 @@ export function CatalogScreen({
         />
       ) : visibleItems.length === 0 ? (
         <View style={styles.centerBlock}>
-          <Text style={styles.noKeyHint}>Пока нет данных</Text>
+          {footer !== undefined ? (
+            footer
+          ) : (
+            <Text style={styles.noKeyHint}>Пока нет данных</Text>
+          )}
         </View>
       ) : (
         <Animated.View

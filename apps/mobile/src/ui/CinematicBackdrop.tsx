@@ -97,11 +97,11 @@ export function CinematicBackdrop(props: CinematicBackdropProps) {
     if (posterUri === lastPosterRef.current) return;
     lastPosterRef.current = posterUri;
     const prev = layersRef.current;
-    for (const layer of prev) {
-      layer.opacity.stopAnimation();
-    }
     if (posterUri === null) {
       if (prev.length === 0) return;
+      for (const layer of prev) {
+        layer.opacity.stopAnimation();
+      }
       let pending = prev.length;
       for (const layer of prev) {
         Animated.timing(layer.opacity, {

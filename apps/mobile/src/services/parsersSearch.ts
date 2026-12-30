@@ -305,7 +305,7 @@ export function filterResultsBySeason(
   const rangePatterns = [
     /(?:^|[^a-z0-9])s0*(\d+)\s*[-\u2013\u2014]\s*s0*(\d+)(?![0-9a-z])/i,
     /(?:^|[^0-9])0*(\d+)\s*[-\u2013\u2014]\s*0*(\d+)\s*(?:сезон|season)(?![a-z])/i,
-    /(?:сезон|season)\s*0*(\d+)\s*[-\u2013\u2014]\s*0*(\d+)(?![0-9])/i,
+    /(?:сезон|season)\s*0*(\d+)\s*[-\u2013\u2014]\s*0*(\d+)(?![0-9a-z])/i,
   ];
   return results.filter((result) => {
     if (patterns.some((re) => re.test(result.title))) return true;
