@@ -1052,9 +1052,12 @@ export function CatalogScreen({
         if (genreReqRef.current !== req) {
           return;
         }
-        // Reset the marker so the next open retries the fetch.
-        genresKindRef.current = null;
-        setGenresStale(false);
+        // A stale list stays marked stale so its warning remains visible and
+        // the next open or reload retries; otherwise reset the marker.
+        if (!genresStaleRef.current) {
+          genresKindRef.current = null;
+          setGenresStale(false);
+        }
       });
   }
 
