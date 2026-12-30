@@ -336,24 +336,24 @@ export class TorrServerSourceStore {
    * base-URL change also protects/neutralizes the record (explicit user
    * configuration, Greptile/CodeRabbit PR #86):
    * - an address change (normalized host:port differs) promotes the record to
-   *   `discovery: 'manual'` — discovery TTL pruning never deletes an
+   *   `discovery: 'manual'` - discovery TTL pruning never deletes an
    *   explicitly configured source, even if the new address is reachable but
    *   not announced (probes report reachability without refreshing
-   *   `lastSeenAt`) — and recomputes the derived `kind` (loopback -> 'local',
+   *   `lastSeenAt`) - and recomputes the derived `kind` (loopback -> 'local',
    *   otherwise 'lan', same derivation as `addManual`; an explicit 'cloud'
    *   kind is preserved);
    * - an ORIGIN change (scheme/host/port) clears stored credentials and the
-   *   TLS fingerprint from the record — credentials are scoped to the source
+   *   TLS fingerprint from the record - credentials are scoped to the source
    *   origin, so they must never follow a source to a new host (re-enter them
    *   via addManual if needed). The old SecretStore entry is deliberately NOT
-   *   deleted here (Greptile PR #86): the record write cannot be confirmed —
+   *   deleted here (Greptile PR #86): the record write cannot be confirmed -
    *   mobile persistence is a synchronous StorageLike contract over
    *   fire-and-forget disk writes (apps/mobile/src/data/app-storage.ts), so
    *   `put` can resolve while the write silently fails, leaving the OLD
    *   record saved with its secretRef; deleting the secret then erases the
    *   credential of a source that is still stored (broken auth after
    *   relaunch). Trade-off: the orphaned entry stays in the OS secret store
-   *   until a secret-GC follow-up removes it (it is unreferenced —
+   *   until a secret-GC follow-up removes it (it is unreferenced -
    *   getCredentials never reaches it). Name-only and same-origin edits
    *   preserve credentials untouched.
    * `baseUrl` goes through the same validation/normalization as an add
@@ -412,7 +412,7 @@ export class TorrServerSourceStore {
           record.kind = isLoopbackHost(edit.url.hostname) ? 'local' : 'lan';
         }
       }
-      // Origin change: credentials/fingerprint belong to the OLD origin —
+      // Origin change: credentials/fingerprint belong to the OLD origin -
       // drop them so requests can never carry old-origin secrets to the new
       // host (PR #86 security finding). Name-only and same-origin edits
       // keep them.

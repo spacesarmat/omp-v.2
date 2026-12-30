@@ -13,7 +13,7 @@ import { isPlausibleEchoVersion, type DiscoveredInstance } from './candidates.js
  *
  * Security rules:
  * - probes NEVER carry credentials (no Authorization header is sent until the
- *   user explicitly selects an instance — TorrServer Integration spec);
+ *   user explicitly selects an instance - TorrServer Integration spec);
  * - requests go through SecureTransport (URL validation + TLS policy);
  * - every probe is bounded by `timeoutMs`, even if the platform transport
  *   hangs ("не дольше N секунд");

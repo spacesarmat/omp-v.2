@@ -50,7 +50,7 @@ describe('deleteUserDataDatabase (task 8: ADR-016 logout clearing)', () => {
     factory = new IDBFactory();
     // deleteUserDataDatabase deletes through the global IDBFactory
     // (globalThis.indexedDB), so tests route the global to the fresh fake
-    // factory — the same instance the store/open calls use.
+    // factory - the same instance the store/open calls use.
     globalThis.indexedDB = factory;
   });
 

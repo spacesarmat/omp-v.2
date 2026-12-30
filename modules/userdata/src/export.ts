@@ -6,7 +6,7 @@
  * cursor never leave the device). Import is additive with last-writer-wins
  * merge on duplicate keys and refuses unknown stores/versions. When storage
  * is full (QuotaExceededError), the syncable user data is kept and only
- * caches may be dropped — the cache store itself lives in the apps layer, so
+ * caches may be dropped - the cache store itself lives in the apps layer, so
  * here the contract is: the error surfaces as QUOTA_EXCEEDED and nothing
  * half-written remains (each import runs in one transaction).
  */

@@ -9,7 +9,7 @@
  * Version policy:
  * - requested version must have a migration step (SCHEMA_VERSION_UNKNOWN);
  * - opening a database stored at a higher version is refused
- *   (SCHEMA_DOWNGRADE) — the client must update first;
+ *   (SCHEMA_DOWNGRADE) - the client must update first;
  * - upgrades run the migration chain for every version in between.
  */
 
@@ -145,7 +145,7 @@ export async function openUserDataDatabase(
 
 /**
  * Deletes the entire user-data database (all stores, including the
- * device-local ones) — the logout clearing step of ADR-016.
+ * device-local ones) - the logout clearing step of ADR-016.
  *
  * The caller passes the per-account database name (the service layer
  * computes it via `userDataDatabaseName(accountId)`). The deletion runs

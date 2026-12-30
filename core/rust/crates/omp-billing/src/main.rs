@@ -1,10 +1,10 @@
-//! omp-billing — parser registry (Ulov/Jackett) + billing schema skeleton
+//! omp-billing - parser registry (Ulov/Jackett) + billing schema skeleton
 //! service (design docs/superpowers/specs/2026-12-26-parsers-billing-design.md
 //! §5.2; ADR-037).
 //!
-//! Env-only config (design §5.2; secrets are NEVER logged — errors name the
+//! Env-only config (design §5.2; secrets are NEVER logged - errors name the
 //! variable, not its value, backend/cmd/README.md precedent):
-//! - `DATABASE_URL` (required) — pgrust connection string (internal network,
+//! - `DATABASE_URL` (required) - pgrust connection string (internal network,
 //!   plaintext per ADR-032/034);
 //! - `ADDR` (default `:8091`, matches compose design §5.1);
 //! - `BILLING_ADMIN_KEY` (optional; admin endpoints reject while unset);

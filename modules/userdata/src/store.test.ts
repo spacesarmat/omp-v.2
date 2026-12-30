@@ -158,7 +158,7 @@ describe('UserDataStore (task 2.2: atomic writes and outbox)', () => {
   });
 
   // releaseDeviceHolds (ADR-030 D5.2/F4): after a successful device
-  // registration the caller clears EVERY DEVICE_UNKNOWN hold — the sweep
+  // registration the caller clears EVERY DEVICE_UNKNOWN hold - the sweep
   // walks the whole outbox with an IDB cursor, so holds beyond any page
   // size are still released. Only deviceUnknown holds are touched (consent
   // holds belong to the consent flow); missing ops are no-ops.

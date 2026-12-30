@@ -23,13 +23,13 @@
 #
 # Rotation procedure: edit JACKETT_API_KEY in .env, then
 #   docker compose exec nginx nginx -s reload
-# (reload re-reads nothing from env — to pick up a NEW key, recreate the
+# (reload re-reads nothing from env - to pick up a NEW key, recreate the
 #  nginx container: docker compose up -d nginx; envsubst runs on start).
 #
 # PUBLIC EXPOSURE POLICY (Greptile PR #86): parser routes are an explicit
 # ALLOWLIST of search/health paths only. Everything else under the parser
 # prefixes (Ulov /settings, /admin/*, /dev/*, /cron/*, /jsondb/*; Jackett
-# /UI, server config, ...) returns 403 — nginx reaches the parsers from a
+# /UI, server config, ...) returns 403 - nginx reaches the parsers from a
 # private address, so their own "private network" guards would let public
 # callers through. Regex locations are checked BEFORE the prefix catch-alls
 # below, so allowed paths proxy and every other path is denied.
@@ -40,7 +40,7 @@ server {
 
     # Common proxy headers. NOTE: the Go backend (omp-server) does NOT trust
     # X-Forwarded-For (it reads the socket peer), and the parsers don't need
-    # client IP at all — these are forwarded for completeness/log fidelity
+    # client IP at all - these are forwarded for completeness/log fidelity
     # only, never for auth decisions.
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
@@ -58,21 +58,21 @@ server {
         return 403;
     }
 
-    # Billing: prefix PRESERVED — omp-billing routes under /v1/billing/*
+    # Billing: prefix PRESERVED - omp-billing routes under /v1/billing/*
     # itself, so proxy_pass carries no URI (the original request URI is
     # passed through unchanged).
     location /v1/billing/ {
         proxy_pass http://omp-billing:8091;
     }
 
-    # Ulov: ALLOWLIST ONLY — search + health (owner decision was open access
+    # Ulov: ALLOWLIST ONLY - search + health (owner decision was open access
     # to parser SEARCH, not to the admin surface). Allowed paths:
-    #   /health — anonymous health endpoint (compose/e2e).
-    #   /api/v1.0/torrents — JSON search (design §5.1 example).
-    #   /torznab/api — Torznab API (Radarr/Sonarr/Prowlarr clients).
-    #   /api/v2.0/indexers/<tracker>/results — per-tracker Jackett-compatible
+    #   /health - anonymous health endpoint (compose/e2e).
+    #   /api/v1.0/torrents - JSON search (design §5.1 example).
+    #   /torznab/api - Torznab API (Radarr/Sonarr/Prowlarr clients).
+    #   /api/v2.0/indexers/<tracker>/results - per-tracker Jackett-compatible
     #     JSON search (separate route, always on in Ulov).
-    #   /api/v2.0/indexers/<tracker>/results/torznab/api — per-tracker Torznab.
+    #   /api/v2.0/indexers/<tracker>/results/torznab/api - per-tracker Torznab.
     # Rewrite strips the /v1/parsers/ulov/ prefix; `break` + proxy_pass
     # without URI forwards the rewritten path, and nginx appends the original
     # query string once (no manual folding needed).
@@ -81,20 +81,20 @@ server {
         proxy_pass http://ulov:9117;
     }
     # Everything else under the Ulov prefix (incl. /settings, /admin/*,
-    # /dev/*, /cron/*, /jsondb/*) — denied before forwarding.
+    # /dev/*, /cron/*, /jsondb/*) - denied before forwarding.
     location /v1/parsers/ulov/ {
         return 403;
     }
 
     # Jackett: ALLOWLIST ONLY + apikey INJECTION on the allowed paths.
     # Allowed paths:
-    #   /health — anonymous health endpoint (ignores the extra param).
-    #   /api/v2.0/indexers/<id>/results[/torznab/api] — v2.0 search API.
-    #   /all, /torznab — legacy Jackett search endpoints.
+    #   /health - anonymous health endpoint (ignores the extra param).
+    #   /api/v2.0/indexers/<id>/results[/torznab/api] - v2.0 search API.
+    #   /all, /torznab - legacy Jackett search endpoints.
     # Mechanism (design §5.2):
     #   1. env var JACKETT_API_KEY is substituted into the braced reference
     #      in the rewrite line below at container start (envsubst, see
-    #      header) — the literal key value is baked into the rendered conf,
+    #      header) - the literal key value is baked into the rendered conf,
     #      never stored in the registry/responses.
     #   2. `rewrite ... break` strips the /v1/parsers/jackett/ prefix and
     #      attaches "?apikey=<key>". Because the replacement does not end in
@@ -107,7 +107,7 @@ server {
         proxy_pass http://jackett:9117;
     }
     # Everything else under the Jackett prefix (incl. /UI, server config,
-    # management APIs) — denied before forwarding or key injection.
+    # management APIs) - denied before forwarding or key injection.
     location /v1/parsers/jackett/ {
         return 403;
     }

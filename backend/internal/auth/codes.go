@@ -1,4 +1,4 @@
-// codes.go — passwordless email login codes (ADR-005 MVP).
+// codes.go - passwordless email login codes (ADR-005 MVP).
 //
 // A code request mints a 6-digit plaintext (crypto/rand, rejection sampling,
 // NO modulo bias), stores ONLY its SHA-256 hex digest (device_tokens pattern,

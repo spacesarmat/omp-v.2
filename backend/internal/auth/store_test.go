@@ -42,7 +42,7 @@ func lastSeenAt(t *testing.T, tokenHash string) time.Time {
 	return ts
 }
 
-// dbNow reads the DB clock — the expiry authority (the app clock never
+// dbNow reads the DB clock - the expiry authority (the app clock never
 // decides lifetime).
 func dbNow(t *testing.T) time.Time {
 	t.Helper()

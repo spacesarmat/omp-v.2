@@ -239,7 +239,7 @@ export interface TorrServerApiClientOptions {
  *
  * - every request goes through `SecureTransport` (URL validation, TLS/credential
  *   policy, redirect policy from task 1.1);
- * - responses are mapped into OMP types by pure functions above — no upstream
+ * - responses are mapped into OMP types by pure functions above - no upstream
  *   field leaks into the UI;
  * - 5xx/NETWORK/TIMEOUT are retried up to `maxRetries`; 401/404/4xx are not;
  * - error messages never echo upstream bodies (they may embed request data).

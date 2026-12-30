@@ -179,7 +179,7 @@ jobs:
 
   # Plan 2026-12-12 task 13: feature-on coverage for the librqbit adapter.
   # The `rust` job above stays feature-off and byte-identical (librqbit is
-  # never pulled there — mitigation R-4). Mirrors the `rust` job
+  # never pulled there - mitigation R-4). Mirrors the `rust` job
   # infrastructure: same SHA-pinned GitHub-owned actions only (repo action
   # policy), same cargo target cache.
   rust-librqbit:
@@ -255,12 +255,12 @@ jobs:
       # Built-in Gradle caching (setup-java `cache: gradle`): caches the
       # Gradle wrapper distribution (~/.gradle/wrapper) and the dependency
       # cache (~/.gradle/caches), which a fresh runner otherwise fetches from
-      # scratch on every run — the baseline log of run 49216046713 shows the
+      # scratch on every run - the baseline log of run 49216046713 shows the
       # gradle-9.4.1-bin.zip download inside the 203 s "Build debug APK"
       # step (96% of the job's 211 s). NOTE: this entry's key hashes only the
       # gradle config files and its post step skips saving on an exact hit,
       # so it does NOT reliably persist the Gradle build cache written during
-      # a run — that is cached separately by the dedicated step below.
+      # a run - that is cached separately by the dedicated step below.
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:

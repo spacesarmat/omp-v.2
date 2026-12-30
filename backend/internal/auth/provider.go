@@ -1,4 +1,4 @@
-// provider.go — email-delivery port (ADR-005 MVP).
+// provider.go - email-delivery port (ADR-005 MVP).
 //
 // The domain layer (codes.go) mints the PLAINTEXT login code and hands it
 // to the delivery layer; EmailProvider is that port, so production
@@ -9,7 +9,7 @@
 // Privacy (Security Principles): the plaintext code is never logged unless
 // the explicit exposeCodes opt-in is set (local debugging only), and the
 // email itself is logged only as its SHA-256 locator (hashEmail,
-// accounts.go — never the plaintext address).
+// accounts.go - never the plaintext address).
 
 package auth
 
@@ -20,7 +20,7 @@ import (
 
 // EmailMessage is one login-code delivery. To is the already-normalized
 // email (trim + lowercase, caller's job); Code is the PLAINTEXT code, for
-// delivery ONLY — it must never be persisted or logged (DevEmailProvider
+// delivery ONLY - it must never be persisted or logged (DevEmailProvider
 // obeys this unless exposeCodes is explicitly enabled).
 type EmailMessage struct {
 	To   string

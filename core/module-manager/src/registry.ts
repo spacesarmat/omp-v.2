@@ -129,7 +129,7 @@ export class ModuleManager {
     }
 
     // SPEC-CORE-P1: `failed` is terminal within a session, and re-registration
-    // starts a NEW cycle — so a failed id may be re-registered. Any other
+    // starts a NEW cycle - so a failed id may be re-registered. Any other
     // existing state rejects with DUPLICATE_ID.
     const existing = this.#entries.get(manifest.id);
     if (existing !== undefined && existing.state !== 'failed') {

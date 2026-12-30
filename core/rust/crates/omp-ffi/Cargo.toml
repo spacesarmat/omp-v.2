@@ -9,7 +9,7 @@ description = "FFI contour (UniFFI proc-macros, sync-first): plan Phase 4 per AD
 # no copyleft obligations for OMP code. No further dependencies without a
 # documented justification (repository rule).
 #
-# UniFFI 0.33.0 (MPL-2.0) — ADR-026 decision 4: the FFI contour lands in plan
+# UniFFI 0.33.0 (MPL-2.0) - ADR-026 decision 4: the FFI contour lands in plan
 # Phase 4; this is the justification the ADR requires in the PR. MPL-2.0 is
 # file-level copyleft: covered files must remain source-available when the
 # compiled code is distributed (ADR-025 decision 5, source offer). Pinned to

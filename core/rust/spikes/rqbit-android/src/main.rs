@@ -1,4 +1,4 @@
-//! rqbit-android-spike — OMP plan "внутренний Rust-движок"
+//! rqbit-android-spike - OMP plan "внутренний Rust-движок"
 //! (docs/superpowers/plans/2026-12-11-rust-engine-plan.md), Фаза 3:
 //! spike librqbit 9.1.0 на Android (S21). ГЕЙТ ВЕТКИ.
 //!
@@ -7,7 +7,7 @@
 //!
 //! Модель работы: бинарник запускается на устройстве через adb
 //! (`serve`), все проверки чек-листа Фазы 3 драйвятся с ПК по встроенному
-//! HTTP API librqbit через `adb forward` + curl — каноническая процедура
+//! HTTP API librqbit через `adb forward` + curl - каноническая процедура
 //! (build/deploy/start/forward/checks/shutdown):
 //! docs/knowledge/12-Development/Rqbit Android Spike Device Checks.md.
 //! Бинарник намеренно тонкий: session + HTTP API,
@@ -30,7 +30,7 @@ use rand::{TryRngCore, rngs::OsRng};
 // Loopback-only by default: `adb forward tcp:18080 tcp:18080` targets the
 // device loopback, so the documented workflow is unaffected. Loopback does
 // NOT isolate apps on Android (any app with INTERNET can reach this port),
-// hence basic auth with a random per-session token by default — see
+// hence basic auth with a random per-session token by default - see
 // `--api-auth` and CodeRabbit PR #24 (CWE-306). Non-loopback `--listen`
 // values are rejected outright: the API is plain HTTP, so an external bind
 // would expose credentials in cleartext (CWE-319, CodeRabbit PR #24 r5).
@@ -222,7 +222,7 @@ async fn serve(args: &mut impl Iterator<Item = String>) -> Result<()> {
     };
 
     let sopts = SessionOptions {
-        // DHT enabled with built-in bootstrap nodes + persistence —
+        // DHT enabled with built-in bootstrap nodes + persistence -
         // checklist item "DHT bootstrap работает (не только trackers)".
         //
         // ANDROID FINDING (Phase 3): DhtSessionConfig::default() resolves the
@@ -259,7 +259,7 @@ async fn serve(args: &mut impl Iterator<Item = String>) -> Result<()> {
         args.dir.display()
     );
 
-    // CodeRabbit PR #24 (CWE-306): loopback does NOT isolate apps on Android —
+    // CodeRabbit PR #24 (CWE-306): loopback does NOT isolate apps on Android -
     // any app with INTERNET permission can reach 127.0.0.1:18080, and the
     // built-in HTTP API exposes mutating routes (/torrents, /delete, /limits).
     // librqbit 9.1.0 supports HTTP basic auth (HttpApiOptions.basic_auth), so

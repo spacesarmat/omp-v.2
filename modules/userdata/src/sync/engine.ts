@@ -146,7 +146,7 @@ export class SyncEngine {
     const run = this.#run(reason);
     this.#inFlight = run;
     // Chromium 53 baseline: Promise.prototype.finally is Chrome 63+ and the
-    // client ships no polyfill for it — a bare finally call would THROW on
+    // client ships no polyfill for it - a bare finally call would THROW on
     // every sync round on a real TV (found by Greptile, PR #73; enforced by
     // the chromium53 api guard). The two-branch .then form clears the
     // in-flight marker on settle AND on rejection (the contract says run

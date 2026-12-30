@@ -1,7 +1,7 @@
 /**
- * createUserDataTransport — client for the backend /v1/* user-data API
+ * createUserDataTransport - client for the backend /v1/* user-data API
  * (design §4-§6): SyncApi + DeviceApi surface. Chromium 53 baseline:
- * .then/.catch chains only — no async/await, no fetch. Errors are typed
+ * .then/.catch chains only - no async/await, no fetch. Errors are typed
  * fields (cause is debug-only: a no-op on Chromium 53).
  */
 import type {
@@ -27,14 +27,14 @@ export interface UserDataTransportOptions {
   /**
    * Current auth token (session OR device-token). null/undefined/'' means
    * "no token" -> NO_TOKEN fail-fast (owner decision 2026-12-20): the port
-   * is not touched. Sync or Promise — both supported.
+   * is not touched. Sync or Promise - both supported.
    */
   getToken: () => string | null | undefined | Promise<string | null | undefined>;
   /** Default X-Client-Version for push (spec 06-Backend, ADR-030 phase 3). */
   clientVersion?: string;
   /**
    * Base path prefix for every request path (design §3: «путь = baseUrl +
-   * path»). Default '' — paths stay same-origin relative (e.g.
+   * path»). Default '' - paths stay same-origin relative (e.g.
    * '/v1/sync/pull?cursor=0&...').
    */
   baseUrl?: string;
@@ -44,7 +44,7 @@ export interface UserDataTransport extends SyncApi, DeviceApi {}
 
 /**
  * Resolve the X-Client-Version value: explicit (push opts, `!== undefined`
- * semantics — an empty string wins and then drops the header) over the
+ * semantics - an empty string wins and then drops the header) over the
  * factory default; strip one leading v/V; require bare major.minor.patch
  * (backend parseVersion). Invalid -> undefined (fail-safe: the server
  * verification gate deactivates, push does NOT fail).
@@ -62,7 +62,7 @@ function clientVersionHeader(
 }
 
 function requireToken(getToken: UserDataTransportOptions['getToken']): Promise<string> {
-  // Promise.resolve().then(...) — a SYNCHRONOUS throw from getToken must
+  // Promise.resolve().then(...) - a SYNCHRONOUS throw from getToken must
   // surface as a rejection of the returned promise, never as a sync throw
   // that bypasses .catch() (Greptile P2 on PR #64).
   return Promise.resolve()

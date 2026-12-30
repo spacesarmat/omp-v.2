@@ -7,7 +7,7 @@
 //!
 //! `StubEngine` exists so the FFI contour is testable and the generated
 //! bindings exercisable before librqbit integration. It keeps torrents in
-//! memory only — nothing is persisted, no network happens. Its rules are
+//! memory only - nothing is persisted, no network happens. Its rules are
 //! pinned by `tests/stub_engine.rs` (plan Task 2):
 //! - `initialize`: empty dirs -> `InvalidInput`; success -> `Initializing`;
 //!   re-initialize resets the state;

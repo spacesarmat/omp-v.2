@@ -1,4 +1,4 @@
-// codes_test.go — behavior tests for the email-code service (ADR-005 MVP).
+// codes_test.go - behavior tests for the email-code service (ADR-005 MVP).
 //
 // Every test owns a unique email bucket and deletes its rows via t.Cleanup,
 // so tests are independent and re-runnable. No test sleeps: expiry is seeded

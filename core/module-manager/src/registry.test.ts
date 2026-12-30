@@ -89,7 +89,7 @@ describe('ModuleManager.register', () => {
 
   it('allows re-registering a failed module as a new cycle', async () => {
     // SPEC-CORE-P1: `failed` is terminal within a session, and re-registration
-    // starts a NEW cycle — so a failed id must be replaceable.
+    // starts a NEW cycle - so a failed id must be replaceable.
     const manager = makeManager();
     expect(manager.register({ manifest: validManifest() }).ok).toBe(true);
     const failed = await manager.initialize('org.omp.test.module');
@@ -157,7 +157,7 @@ describe('ModuleManager.register', () => {
   });
 
   it('snapshots the manifest at registration (caller mutations do not affect the entry)', () => {
-    // CodeRabbit review (Major): the entry must be a snapshot — a caller
+    // CodeRabbit review (Major): the entry must be a snapshot - a caller
     // that mutates or reuses its manifest object after register() must not
     // change an already-registered entry.
     const manager = makeManager();

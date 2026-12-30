@@ -1,4 +1,4 @@
-//! In-memory `ParserStore` fake — tests only (design §5.5: contract tests of
+//! In-memory `ParserStore` fake - tests only (design §5.5: contract tests of
 //! registry handlers run against this fake; NO real DB in tests). Thread-safe
 //! via a Mutex; rows are ordered by id like the Postgres store.
 

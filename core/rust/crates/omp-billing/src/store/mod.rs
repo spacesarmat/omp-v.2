@@ -9,7 +9,7 @@ pub mod postgres;
 use crate::domain::parsers::{NewParser, ParserPatch, ParserRecord};
 
 /// Storage-level failure, domain-agnostic. `Backend` carries the driver
-/// message — never secrets (design §5.2: secrets are not logged).
+/// message - never secrets (design §5.2: secrets are not logged).
 #[derive(Debug)]
 pub enum StoreError {
     /// No row with the given id.

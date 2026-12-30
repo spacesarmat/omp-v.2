@@ -438,7 +438,7 @@ export interface HistoryPage {
 export const EXPORT_FORMAT = 'omp-userdata-export';
 
 /**
- * Syncable stores carried by export bundles (device-local stores excluded —
+ * Syncable stores carried by export bundles (device-local stores excluded -
  * spec lines 89-91: torrserverSources/torrentSources, meta (activeProfileId,
  * cursor), outbox never leave the device).
  */

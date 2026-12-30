@@ -5,7 +5,7 @@ import { InsecureTransportError, TorrServerError, TorrServerUrlError } from '../
  *
  * Spec (TorrServer Integration, licensing/updates):
  * - TorrServer is GPL-3.0; distributing a binary (sidecar, bundled) requires
- *   the license notice and the source link to be available to the user —
+ *   the license notice and the source link to be available to the user -
  *   `gplNotice()` provides the text for the UI;
  * - updates install a PINNED version from the OFFICIAL source only, verified
  *   with SHA-256; a mismatch refuses the install and deletes the download;
@@ -17,8 +17,8 @@ import { InsecureTransportError, TorrServerError, TorrServerUrlError } from '../
 
 /**
  * Hosts official TorrServer downloads may come from:
- * - github.com / api.github.com — releases and release metadata;
- * - objects.githubusercontent.com — GitHub release asset redirects.
+ * - github.com / api.github.com - releases and release metadata;
+ * - objects.githubusercontent.com - GitHub release asset redirects.
  */
 export const OFFICIAL_DOWNLOAD_HOSTS: readonly string[] = Object.freeze([
   'github.com',

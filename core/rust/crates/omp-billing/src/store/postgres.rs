@@ -7,7 +7,7 @@
 //! Migration runner mirrors `backend/internal/db/migrate.go`: runner-owned
 //! bookkeeping table, session advisory lock serializing concurrent runners,
 //! ONE transaction per file (bookkeeping row + file commit together).
-//! Bookkeeping table is `billing_schema_migrations` — prefixed `billing_` so
+//! Bookkeeping table is `billing_schema_migrations` - prefixed `billing_` so
 //! it does NOT collide with the Go backend's `schema_migrations` in the
 //! shared pgrust instance (ADR-037 decision 1: billing migrations are
 //! separate for the service).
@@ -23,11 +23,11 @@ const BOOKKEEPING_DDL: &str = "CREATE TABLE IF NOT EXISTS billing_schema_migrati
      applied_at timestamptz NOT NULL DEFAULT now())";
 
 /// Advisory-lock key serializing migration runners. Any fixed int64 works;
-/// it must be unique among this project's lock users — the Go backend uses
+/// it must be unique among this project's lock users - the Go backend uses
 /// 72657833 (backend/internal/db/migrate.go), billing uses a different one.
 const MIGRATE_LOCK_KEY: i64 = 83417265;
 
-/// Embedded migrations (include_str! — zero extra dependencies; same
+/// Embedded migrations (include_str! - zero extra dependencies; same
 /// "embedded in the binary" pattern as backend/migrations/embed.go).
 /// Order = application order. pgrust v0.4-beta shapes: plain DDL only, no
 /// DELETE ... USING / UPDATE ... FROM (ADR-034).
@@ -44,7 +44,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
 
 /// Column list shared by read queries; timestamps are read as Unix epoch
 /// milliseconds (bigint) so no time-crate type mapping is needed.
-/// `EXTRACT(EPOCH FROM ...)` returns SECONDS — multiply by 1000 before the
+/// `EXTRACT(EPOCH FROM ...)` returns SECONDS - multiply by 1000 before the
 /// cast so created_ms/updated_ms honor the millisecond contract of the domain
 /// (Greptile/CodeRabbit PR #86; memory store and mobile fixtures are ms).
 const PARSER_COLUMNS: &str = "id, kind, name, internal_base_url, public_base_url, enabled, \
@@ -93,7 +93,7 @@ impl PostgresStore {
     /// Spawns the connection driver task (tokio-postgres requirement).
     ///
     /// FAILOVER POLICY (Greptile/CodeRabbit PR #86): when the driver task
-    /// ends — the connection is closed, for any reason — the process exits
+    /// ends - the connection is closed, for any reason - the process exits
     /// with code 1 instead of keeping a dead `Client` (tokio-postgres fails
     /// every subsequent query on a closed client, and /healthz would keep
     /// reporting 200 while all registry IO fails). Compose's
@@ -263,7 +263,7 @@ impl ParserStore for PostgresStore {
         patch: &ParserPatch,
     ) -> Result<ParserRecord, StoreError> {
         // Dynamic SET over provided fields only; plain UPDATE ... SET col = $n
-        // WHERE id = $n (no USING/FROM shapes — pgrust v0.4-beta, ADR-034).
+        // WHERE id = $n (no USING/FROM shapes - pgrust v0.4-beta, ADR-034).
         let mut sets: Vec<String> = Vec::new();
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
         if let Some(name) = &patch.name {
@@ -323,7 +323,7 @@ impl ParserStore for PostgresStore {
 mod tests {
     use super::*;
 
-    /// Live pgrust/Postgres-wire verification — gated by
+    /// Live pgrust/Postgres-wire verification - gated by
     /// `OMP_BILLING_TEST_DATABASE_URL`; when unset the test passes trivially,
     /// so CI (`cargo test`) never needs a DB (design §5.5). Local run:
     ///   docker run -d --name pgrust-billing-test -e POSTGRES_PASSWORD=<test-pass> \
@@ -367,7 +367,7 @@ mod tests {
             .expect("insert via pgrust");
         assert_eq!(created.id, ids[0]);
         // Millisecond contract (Greptile/CodeRabbit PR #86): compare against
-        // the current wall clock, not just "positive" — a seconds-based read
+        // the current wall clock, not just "positive" - a seconds-based read
         // would land near 1970 and fail this window (60 s slack covers
         // clock skew between app host and DB).
         assert!(

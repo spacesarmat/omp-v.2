@@ -5,14 +5,14 @@
 # Run: cp .env.example .env (fill secrets) && docker compose up --build
 #
 # Topology (design 2026-12-26 §5.1):
-#   frontend  — nginx <-> omp-server / omp-billing / ulov / jackett
-#   internal  — omp-billing <-> db (and omp-server <-> db, unchanged)
+#   frontend  - nginx <-> omp-server / omp-billing / ulov / jackett
+#   internal  - omp-billing <-> db (and omp-server <-> db, unchanged)
 #   Published: ONLY omp-server (${OMP_SERVER_PORT:-8080}) and nginx
 #   (${OMP_PROXY_PORT:-8088}:80). db / billing / parsers: internal only.
 #
 # Interim (design §5.1, owner-approved): nginx fronts /v1/billing/* and
 # /v1/parsers/* only; omp-server keeps its own host port (two entrypoints
-# until omp-server moves behind the proxy — follow-up).
+# until omp-server moves behind the proxy - follow-up).
 services:
   db:
     image: malisper/pgrust:v0.4-beta
@@ -75,11 +75,11 @@ services:
       # operator-supplied URL-encoded DATABASE_URL override (Greptile PR #79).
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-omp}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-omp}?sslmode=disable}
       ADDR: ":8091"
-      # Guards the admin endpoints (X-Billing-Admin-Key). Required — without
+      # Guards the admin endpoints (X-Billing-Admin-Key). Required - without
       # it the service fails closed (503) on admin writes.
       BILLING_ADMIN_KEY: ${BILLING_ADMIN_KEY:?set BILLING_ADMIN_KEY (64 hex) in .env}
       # Registry seed (first start, empty registry only): public base URLs as
-      # seen through nginx — they depend on the proxy topology (OMP_PROXY_PORT
+      # seen through nginx - they depend on the proxy topology (OMP_PROXY_PORT
       # / host), so they come from .env, not from hardcoded defaults.
       ULOV_PUBLIC_BASE_URL: ${ULOV_PUBLIC_BASE_URL:-}
       JACKETT_PUBLIC_BASE_URL: ${JACKETT_PUBLIC_BASE_URL:-}
@@ -87,10 +87,10 @@ services:
       db:
         condition: service_healthy
     healthcheck:
-      # Runtime image is debian:bookworm-slim — it ships NO wget/curl, and
+      # Runtime image is debian:bookworm-slim - it ships NO wget/curl, and
       # CMD-SHELL runs under dash (no /dev/tcp), so the check uses bash's
       # /dev/tcp: minimal HTTP/1.0 GET, require a 2xx status line.
-      # NOTE: `$$line` is escaped on purpose — Compose interpolates `$var`
+      # NOTE: `$$line` is escaped on purpose - Compose interpolates `$var`
       # before the container starts; `$$` passes a literal `$` to bash
       # (Greptile/CodeRabbit PR #86).
       # Follow-up (outside infra scope): install curl in the billing
@@ -115,7 +115,7 @@ services:
 
   ulov:
     # Pinned release (multi-arch; flaresolverr-rust + Xvfb + Chromium libs are
-    # inside the image — no separate flaresolverr container, design §5.3).
+    # inside the image - no separate flaresolverr container, design §5.3).
     image: ghcr.io/trinity-aml/ulov:1.0.1
     environment:
       TZ: ${TZ:-Europe/Moscow}
@@ -138,7 +138,7 @@ services:
 
   jackett:
     # Pinned linuxserver tag (checked 2026-12-26: current 0.25.x is
-    # v0.25.282 / -ls78). /config persists ServerConfig.json — the API key is
+    # v0.25.282 / -ls78). /config persists ServerConfig.json - the API key is
     # generated on first start and MUST survive restarts (bootstrap: copy the
     # key into .env JACKETT_API_KEY, see README).
     image: lscr.io/linuxserver/jackett:v0.25.282-ls78
@@ -164,7 +164,7 @@ services:
     # keeps its own host port). Only this service and omp-server publish
     # ports. The conf.d server block is rendered from templates/
     # omp.conf.template by the image entrypoint (envsubst injects
-    # JACKETT_API_KEY — the key lives only in .env + rendered conf, never in
+    # JACKETT_API_KEY - the key lives only in .env + rendered conf, never in
     # the registry or responses; design §5.2). conf.d is NOT mounted read-
     # only: the entrypoint writes the rendered conf into it.
     image: nginx:1.28-alpine
@@ -196,6 +196,6 @@ networks:
     driver: bridge
   internal:
     driver: bridge
-    # internal: true — no gateway/outbound from this network alone; db is
+    # internal: true - no gateway/outbound from this network alone; db is
     # reachable only from omp-server/omp-billing (both dual-homed).
     internal: true

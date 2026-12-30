@@ -15,7 +15,7 @@ import {
  * - binds 127.0.0.1 ONLY, port 8090 with fallback 8091..8100 (port.ts);
  * - health is `GET /echo` + version; restart with backoff on crash;
  * - a second instance is NEVER launched while one already answers on
- *   loopback — the existing instance is adopted (managed = false);
+ *   loopback - the existing instance is adopted (managed = false);
  * - stop() is graceful (SIGTERM) and escalates to SIGKILL after a timeout;
  * - the actual platform process (Tauri sidecar, Android/iOS launcher per the
  *   chosen form) is injected via EngineLauncher; this module stays

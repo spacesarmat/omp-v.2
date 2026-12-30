@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn uppercase_query_finds_lowercase_key() {
-        // R4a: get also lowercases its input — an uppercase query finds the
+        // R4a: get also lowercases its input - an uppercase query finds the
         // lowercase key (case-insensitive comparison against request.infoHash).
         let torrents = vec![details_for(Some(5), HASH_A)];
         let registry = HashRegistry::from_list(&torrents);
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn entries_without_id_are_skipped() {
-        // R9: from_list skips entries with id: None — nothing to register
+        // R9: from_list skips entries with id: None - nothing to register
         // (HashMap<String, usize> cannot express "no id"). Other entries are
         // unaffected.
         let torrents = vec![details_for(None, HASH_A), details_for(Some(4), HASH_B)];

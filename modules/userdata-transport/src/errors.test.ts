@@ -1,7 +1,7 @@
 /**
  * Transport error contract (design §5): wire-body parsing, Retry-After
  * parsing, 409 FULL_RESYNC_REQUIRED -> UserDataError, register 8 codes ->
- * DeviceRegistrationTransportError (typed status/retryAfterSeconds — NOT
+ * DeviceRegistrationTransportError (typed status/retryAfterSeconds - NOT
  * cause: cause is a no-op on Chromium 53).
  */
 import { describe, expect, it } from 'vitest';

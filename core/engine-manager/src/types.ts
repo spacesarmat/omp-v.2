@@ -64,8 +64,8 @@ export function isValidEngineId(id: string): boolean {
  *
  * Mapping (R21): ready -> healthy; initializing -> degraded; stopped/error
  * -> unavailable. `message` is a pass-through of `status.message` in all
- * four states — EngineHealth.message is required-but-nullable per the
- * contract schema — so contract data is never lost.
+ * four states - EngineHealth.message is required-but-nullable per the
+ * contract schema - so contract data is never lost.
  */
 export function deriveHealth(
   status: EngineStatus,

@@ -1,4 +1,4 @@
-# uniffi.toml — Kotlin bindings generation config for omp-ffi (uniffi 0.33.0).
+# uniffi.toml - Kotlin bindings generation config for omp-ffi (uniffi 0.33.0).
 #
 # [bindings.kotlin] java_8_compatible = true:
 # - the generated clone path toggles a @Volatile field instead of calling

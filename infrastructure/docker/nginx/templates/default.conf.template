@@ -3,7 +3,7 @@
 # WHY THIS FILE EXISTS (ZimaOS deploy 2026-12-27): the official nginx image
 # ships conf.d/default.conf (a "server { listen 80; server_name localhost; }"
 # block). conf.d files load alphabetically, so default.conf is parsed BEFORE
-# the rendered omp.conf and — having no default_server flag anywhere — it
+# the rendered omp.conf and - having no default_server flag anywhere - it
 # becomes nginx's default server for port 80. Every request then hit
 # default.conf's root location and got 404; omp.conf routes were shadowed.
 #

@@ -35,7 +35,7 @@ pub enum ParserStatus {
     Unknown,
 }
 
-/// Persisted registry row (no secrets — design §5.2 senior decision Q2:
+/// Persisted registry row (no secrets - design §5.2 senior decision Q2:
 /// there is NO api_key anywhere in the registry).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,7 +55,7 @@ pub struct ParserRecord {
 /// API view: the PUBLIC fields of a record + cached health status (design
 /// §5.2: open endpoint returns "registry + cached health status"). Field
 /// names are camelCase to mirror the mobile `ParserEntry` contract
-/// (design §5.4). Explicit field list — NOT a flatten of ParserRecord:
+/// (design §5.4). Explicit field list - NOT a flatten of ParserRecord:
 /// `internal_base_url` (compose service DNS names/ports) must never leak
 /// through the open, unauthenticated endpoint (Greptile PR #86); the mobile
 /// contract only consumes `publicBaseUrl`.
@@ -146,7 +146,7 @@ pub struct SeedConfig {
 
 /// Seed rows for the two parsers the design knows about, for every parser
 /// whose PUBLIC base URL is present in env. Returns entries in fixed order
-/// (ulov, jackett). Pure function — testable without env mutation.
+/// (ulov, jackett). Pure function - testable without env mutation.
 pub fn seed_records(seed: &SeedConfig) -> Vec<NewParser> {
     let mut out = Vec::new();
     if let Some(public) = seed
@@ -184,10 +184,10 @@ pub fn seed_records(seed: &SeedConfig) -> Vec<NewParser> {
 
 /// First-boot seed (design §5.2 senior decision Q3): when the registry is
 /// EMPTY and seed env is present, insert the ulov + jackett entries. Runtime
-/// logic, not static SQL (builder's call — documented). Runs AFTER migrations.
+/// logic, not static SQL (builder's call - documented). Runs AFTER migrations.
 ///
 /// `count` is the current registry size; `insert` persists one entry. Any
-/// insert failure is logged (with the parser id only — no secrets) and the
+/// insert failure is logged (with the parser id only - no secrets) and the
 /// service keeps booting: the admin endpoints can register parsers manually.
 pub async fn seed_if_empty<S: crate::store::ParserStore>(
     store: &S,
@@ -200,7 +200,7 @@ pub async fn seed_if_empty<S: crate::store::ParserStore>(
     let records = seed_records(seed);
     if records.is_empty() {
         warn!(
-            "registry empty; no seed env (ULOV_PUBLIC_BASE_URL / JACKETT_PUBLIC_BASE_URL) — registry stays empty"
+            "registry empty; no seed env (ULOV_PUBLIC_BASE_URL / JACKETT_PUBLIC_BASE_URL) - registry stays empty"
         );
         return Ok(());
     }

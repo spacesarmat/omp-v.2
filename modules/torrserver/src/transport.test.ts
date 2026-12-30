@@ -34,7 +34,7 @@ function redirect(location: string): TransportResponse {
   return response(302, { location });
 }
 
-describe('SecureTransport — credentials policy before dispatch', () => {
+describe('SecureTransport - credentials policy before dispatch', () => {
   it('sends the Basic header on the initial request (loopback)', async () => {
     const transport = new FakeTransport();
     const secure = new SecureTransport({ transport, credentials });
@@ -86,7 +86,7 @@ describe('SecureTransport — credentials policy before dispatch', () => {
   });
 });
 
-describe('SecureTransport — redirect policy', () => {
+describe('SecureTransport - redirect policy', () => {
   it('follows up to 3 redirects and strips Authorization on every hop', async () => {
     const transport = new FakeTransport([
       redirect('/b'),

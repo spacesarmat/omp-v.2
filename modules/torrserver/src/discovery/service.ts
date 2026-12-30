@@ -19,7 +19,7 @@ import { cloneSource, type TorrServerSource, type TorrServerSourceStore } from '
  * Flow: platform providers (mDNS / native DNSSD bridges) stream
  * `DiscoveredInstance` announcements into a buffer; `refresh()` drains the
  * buffer, prepends the loopback candidates (127.0.0.1 across the
- * 8090..8100 range is probed FIRST — TorrServer's port is user-configurable,
+ * 8090..8100 range is probed FIRST - TorrServer's port is user-configurable,
  * so the local instance may run on any of them), deduplicates by
  * (host, port), probes every candidate unauthenticated, stores successful
  * probes, prunes stale non-manual sources (TTL) and returns the sorted
@@ -34,7 +34,7 @@ import { cloneSource, type TorrServerSource, type TorrServerSourceStore } from '
  *
  * Platform note: providers are platform implementations (`apps/*`). When
  * discovery is unavailable on a platform (e.g. Tizen/webOS without an mDNS
- * bridge), pass `[null]` — refresh() keeps working and reports
+ * bridge), pass `[null]` - refresh() keeps working and reports
  * `mdnsUnavailable = true` so the UI can offer QR/cloud/manual entry.
  */
 
@@ -124,7 +124,7 @@ export class DiscoveryService {
   #cache: TorrServerSource[] = [];
   #started = false;
   #stopped = false;
-  /** Active refresh() count — stop() only runs when the last refresh ends. */
+  /** Active refresh() count - stop() only runs when the last refresh ends. */
   #refreshCount = 0;
 
   constructor(
@@ -254,7 +254,7 @@ export class DiscoveryService {
       }
       // CodeRabbit PR #85 Doyx/DmEb: one final drain catches announcements
       // that arrived while the last probe was in flight so the current search
-      // does not miss nearby servers. Providers stay running — the finally
+      // does not miss nearby servers. Providers stay running - the finally
       // block stops them only when no refresh is in progress (concurrent
       // searches must not stop each other's providers).
       sources = await this.#refreshOnce();

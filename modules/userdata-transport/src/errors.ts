@@ -107,7 +107,7 @@ export function parseRetryAfterSeconds(headers: Record<string, string>): number 
  * Non-2xx of the sync endpoints (push/pull/bootstrap). 409
  * FULL_RESYNC_REQUIRED is the engine's resync signal (isFullResyncRequired
  * in pull.ts accepts UserDataError); any OTHER 409 code stays an HTTP
- * error — only FULL_RESYNC_REQUIRED may swallow a batch as a resync.
+ * error - only FULL_RESYNC_REQUIRED may swallow a batch as a resync.
  */
 export function mapSyncResponseError(res: HttpPortResponse): Error {
   const wireCode = parseWireErrorCode(res.bodyText);
@@ -127,7 +127,7 @@ export function mapSyncResponseError(res: HttpPortResponse): Error {
 
 /**
  * Non-2xx of POST /v1/devices/register: the eight wire codes map to
- * DeviceRegistrationTransportError (typed status/retryAfterSeconds — the
+ * DeviceRegistrationTransportError (typed status/retryAfterSeconds - the
  * caller reads them programmatically; cause would be lost on Chromium 53).
  * Unknown codes and unparsable bodies stay HTTP errors.
  */

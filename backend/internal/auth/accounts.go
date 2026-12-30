@@ -1,4 +1,4 @@
-// accounts.go — accounts repository (ADR-005 MVP).
+// accounts.go - accounts repository (ADR-005 MVP).
 //
 // Email normalization (trim + lowercase) is the caller's job (handler
 // layer): this repository takes the email as-is, keeping single
@@ -64,7 +64,7 @@ func getAccountByEmail(ctx context.Context, pool *pgxpool.Pool, email string) (u
 }
 
 // hashEmail returns the SHA-256 digest of the email as 64 lowercase hex
-// chars — the audit/log locator form (privacy rule: never store or log the
+// chars - the audit/log locator form (privacy rule: never store or log the
 // plaintext email; 0003 deletion_audit / 0010 auth_audit precedent). Used
 // by the code/audit tasks (Task 7).
 func hashEmail(email string) string {

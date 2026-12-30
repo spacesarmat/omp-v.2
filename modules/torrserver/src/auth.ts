@@ -8,7 +8,7 @@ export interface BasicCredentials {
 }
 
 /**
- * Policy: a request that failed with 401 is NEVER retried anonymously —
+ * Policy: a request that failed with 401 is NEVER retried anonymously -
  * silently dropping credentials would hide auth misconfiguration and probe
  * for unauthenticated endpoints.
  */

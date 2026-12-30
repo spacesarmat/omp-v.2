@@ -479,7 +479,7 @@ describe('renameSource', () => {
   });
 
   // Greptile/CodeRabbit PR #86: an explicitly edited DISCOVERED source must
-  // survive discovery TTL pruning — probes report reachability without
+  // survive discovery TTL pruning - probes report reachability without
   // refreshing lastSeenAt, so a stale `discovery: 'mdns'` would let the next
   // refresh delete the edited record (and its credentials).
   it('an address edit promotes a discovered source to manual (survives TTL pruning)', async () => {
@@ -504,7 +504,7 @@ describe('renameSource', () => {
   });
 
   // CodeRabbit PR #86: an address edit crossing the loopback boundary must
-  // recompute the derived kind — a source repointed from loopback to LAN (or
+  // recompute the derived kind - a source repointed from loopback to LAN (or
   // back) must not carry the stale local/LAN classification.
   it('an address edit across the loopback boundary recomputes the derived kind', async () => {
     const { store } = makeStore();
@@ -548,7 +548,7 @@ describe('renameSource', () => {
   });
 
   // Greptile PR #86: the old secret is deliberately NOT deleted on an origin
-  // change — a silently failed record write (mobile persistence resolves even
+  // change - a silently failed record write (mobile persistence resolves even
   // when the storage write fails: sync StorageLike over fire-and-forget disk
   // writes, apps/mobile/src/data/app-storage.ts) must never erase the
   // credential of the still-saved old record. The orphaned entry is inert:
@@ -574,7 +574,7 @@ describe('renameSource', () => {
   });
 
   // Regression (Greptile PR #86): a persistence that DOES reject the edit
-  // write leaves everything untouched — no secret deleted, the old record
+  // write leaves everything untouched - no secret deleted, the old record
   // keeps its origin, credentials and secretRef (credential intact).
   it('a failing persistence write rejects and deletes no secret', async () => {
     const { store, secrets } = makeStore();
@@ -601,7 +601,7 @@ describe('renameSource', () => {
     expect(await secrets.get(oldRef)).toBe(PASSWORD);
     // Assert against the store the operation ran on: strictStore's persistence
     // returns [source], so a regression that mutated the record before put
-    // rejected would show up here (reading `store` would not — CodeRabbit PR #86).
+    // rejected would show up here (reading `store` would not - CodeRabbit PR #86).
     const stored = await strictStore.get(source.sourceId);
     expect(stored?.baseUrl).toBe('https://tv.example:8091');
     expect(stored?.basicUser).toBe('andy');
