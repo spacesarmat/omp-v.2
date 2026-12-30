@@ -17,6 +17,8 @@ Device-хранилище пользовательских данных (ADR-016
 движок синхронизации push/pull/reconcile (ADR-017) и генерация device
 UUIDv7. Пакет: `modules/userdata` (`@omp/userdata`). Клиентский wiring -
 ADR-030 app-wiring срез 2 (`apps/client/src/services/userDataSync.ts`).
+Контракт полей и удаления `watchlist`/`history`/`progress` - ADR-039
+(approved 2026-12-30; amend к ADR-017).
 
 ## Scope
 
@@ -147,6 +149,30 @@ IndexedDB на устройстве (storage). Сети нет (транспор
   отклоняется (`SCHEMA_DOWNGRADE`); неизвестная версия - `SCHEMA_VERSION_UNKNOWN`.
 - Per-account изоляция: `omp-userdata-<accountId>`; logout удаляет БД при
   пустом outbox (ADR-016 п.6, срез 2).
+- Контракт ADR-039 (approved 2026-12-30; в коде модуля новые поля и
+  delete-op ещё не реализованы): `WatchlistItem` получает `status`
+  (`added|watching|watched`) и `updatedAt` (epoch ms; задаёт клиент, LWW по
+  `seq`); `HistoryEvent` - `deleted` (tombstone удаления/очистки) и
+  `deviceName` (снимок имени, канонический NULL/1-100 рун); `Progress` -
+  `deleted` (tombstone «Очистить историю»; LWW, новая запись снимает
+  tombstone). В текущем коде `Progress.deleted?: boolean` и
+  `HistoryEvent.deleted?: boolean` уже есть, `listContinueWatching`
+  (`src/store.ts`) фильтрует `deleted !== true`, `listHistory`/`family.ts`
+  тоже пропускают `deleted`; `deleted` у `history` пока не входит в
+  серверный контракт (append-only), `deviceName` и `watchlist.status`/
+  `updatedAt` отсутствуют.
+- Удаление профиля (правило 16, ADR-039): `history` и `progress` физически
+  удаляются и не восстанавливаются; `watchlist` остаётся в каскаде с
+  `cascade_deleted_by` и восстанавливается с прежними `status`/`updatedAt`.
+- `pull.ts` пишет доставленные tombstone-строки в store как есть; фильтр
+  `deleted` обязан применяться на чтении («Продолжить», история,
+  watchlist). `listContinueWatching` уже фильтрует `progress.deleted`.
+  TV/desktop и mobile сейчас не читают `progress` в «Продолжить» (см.
+  ADR-039 раздел 7.5); при подключении использовать `listContinueWatching`
+  или явный фильтр `deleted !== true`.
+- Retention/purge tombstones - серверная зона (ADR-039: `deletion_audit`,
+  purge job пока отсутствует); клиент хранит `deleted`-строки до pull/clear
+  и не удаляет их по серверному retention.
 
 ## Security
 
@@ -180,6 +206,9 @@ IndexedDB на устройстве (storage). Сети нет (транспор
 - ADR-030 - offline-first identity (app-wiring срез 2: SyncEngine+IndexedDB
   на клиенте, UUIDv7 device id, 409 device_account_conflict).
 - ADR-017 - sync protocol; ADR-020 - профили; ADR-023 - mobile.
+- ADR-039 (approved 2026-12-30; amend к ADR-017) - поля
+  `watchlist`/`history`/`progress`, tombstone истории и прогресса, удаление
+  профиля, фильтрация `deleted` на чтении и retention.
 
 ## Open Questions
 
