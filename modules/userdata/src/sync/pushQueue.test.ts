@@ -2209,3 +2209,53 @@ describe('X-Client-Version transport contract (ADR-030 phase 3)', () => {
     expect(api.pushOptsCalls.at(-1)?.clientVersion).toMatch(/^\d+\.\d+\.\d+$/);
   });
 });
+
+describe('watchlist edit while push is in flight', () => {
+  it('keeps the sent op unchanged and pushes the later edit after rebasing', async () => {
+    const factory = new IDBFactory();
+    let idCounter = 0;
+    const store = new UserDataStore({
+      factory,
+      now: () => 10_000,
+      randomId: () => `op-${(idCounter += 1)}`,
+    });
+    await store.init('acc1');
+    await putRow(store, 'watchlist', {
+      profileId: 'p1', mediaType: 'movie', tmdbId: 50,
+      addedAt: 1000, status: 'added', updatedAt: 1000, seq: 40,
+    });
+    const api = createFakeApi();
+    api.respondWith = (req) => allApplied(req, 41);
+    api.onPushCall = async () => {
+      await store.putWatchlist(
+        { profileId: 'p1', mediaType: 'movie', tmdbId: 50, status: 'watched', updatedAt: 3000 },
+        { opId: 'op-edit-2' },
+      );
+    };
+
+    await store.putWatchlist(
+      { profileId: 'p1', mediaType: 'movie', tmdbId: 50, status: 'watching', updatedAt: 2000 },
+      { opId: 'op-edit-1' },
+    );
+    const first = await pushPending({ store, api, deviceId: 'dev-1' });
+
+    expect(first.applied).toEqual(['op-edit-1']);
+    expect(api.pushCalls[0]!.ops[0]!.fields['status']).toBe('watching');
+    let ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.opId).toBe('op-edit-2');
+    expect(ops[0]!.baseSeq).toBe(41);
+    expect(ops[0]!.fields['status']).toBe('watched');
+
+    api.onPushCall = null;
+    api.respondWith = (req) => allApplied(req, 42);
+    const second = await pushPending({ store, api, deviceId: 'dev-1' });
+
+    expect(second.applied).toEqual(['op-edit-2']);
+    expect(api.pushCalls[1]!.ops).toHaveLength(1);
+    expect(api.pushCalls[1]!.ops[0]!.baseSeq).toBe(41);
+    expect(api.pushCalls[1]!.ops[0]!.fields['status']).toBe('watched');
+    ops = await readAll<OutboxOp>(store, 'outbox');
+    expect(ops).toEqual([]);
+  });
+});

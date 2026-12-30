@@ -967,6 +967,55 @@ export class UserDataStore {
     return normalizeSyncState(record);
   }
 
+  /** Marks sent ops in-flight so local writes never mutate a snapshot on the wire. */
+  async setOpsInFlight(opIds: readonly string[], inFlight: boolean): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readwrite');
+    const store = tx.objectStore('outbox');
+    for (const opId of opIds) {
+      const request = store.get(opId);
+      request.onsuccess = () => {
+        const op = request.result as OutboxOp | undefined;
+        if (op === undefined) {
+          return;
+        }
+        if (inFlight) {
+          op.inFlight = true;
+        } else {
+          delete op.inFlight;
+        }
+        store.put(op);
+      };
+    }
+    await done(tx);
+  }
+
+  /** Rebinds pending watchlist edits of one item to the seq an earlier op got. */
+  async rebasePendingWatchlist(
+    entityKey: string,
+    fromBaseSeq: number | undefined,
+    nextSeq: number,
+  ): Promise<void> {
+    const db = this.database;
+    const tx = db.db.transaction('outbox', 'readwrite');
+    const store = tx.objectStore('outbox');
+    const request = store.getAll();
+    request.onsuccess = () => {
+      for (const op of request.result as OutboxOp[]) {
+        if (
+          op.entity === 'watchlist' &&
+          op.entityKey === entityKey &&
+          op.inFlight !== true &&
+          op.baseSeq === fromBaseSeq
+        ) {
+          op.baseSeq = nextSeq;
+          store.put(op);
+        }
+      }
+    };
+    await done(tx);
+  }
+
   /**
    * Records a recovery boundary at the recovery pull/bootstrap (spec rule
    * 16): the boundary is the NEXT queue position, so ops with queueOrder
@@ -2134,6 +2183,7 @@ export class UserDataStore {
           .pop();
         if (
           pending !== undefined &&
+          pending.inFlight !== true &&
           pending.revive !== true &&
           !revived &&
           (typeof existing?.seq === 'number' || pending.baseSeq !== undefined)

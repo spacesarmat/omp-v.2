@@ -79,6 +79,8 @@ export interface OutboxOp {
   userSavedEpoch?: string;
   /** Last rejection code (logged reason; never user data). */
   lastError?: string;
+  /** Device-local marker: op is currently in a push request (never sent). */
+  inFlight?: boolean;
   /**
    * Fresh user consent token for a PROFILE_VISIBLE_REQUIRES_CONSENT hold
    * (issued by POST /v1/sync/consent after an explicit user confirmation).
