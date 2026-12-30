@@ -404,6 +404,8 @@ export function CatalogScreen({
   // Genre list is per-kind (TMDB movie and TV genre ids differ); the ref
   // tracks which kind `genres` was fetched for so a kind switch refetches.
   const genresKindRef = useRef<MediaKind | null>(null);
+  const genresStaleRef = useRef(false);
+  genresStaleRef.current = genresStale;
   const clientRef = useRef<TmdbClient | null>(null);
   const seenRef = useRef<Set<string>>(new Set());
   const seenPeopleRef = useRef<Set<string>>(new Set());
@@ -636,6 +638,11 @@ export function CatalogScreen({
     const client = clientRef.current;
     if (client === null) {
       return;
+    }
+    // CodeRabbit PR #100: a stale genre list is revalidated on the next feed
+    // reload; the current list stays visible while the request runs.
+    if (kind !== 'trending' && genresKindRef.current === kind && genresStaleRef.current) {
+      requestGenres(client, kind);
     }
     // This call opens a new feed generation: everything older is stale.
     const gen = (genRef.current += 1);
@@ -1030,7 +1037,6 @@ export function CatalogScreen({
 
   function requestGenres(client: TmdbClient, kind: MediaKind) {
     const req = (genreReqRef.current += 1);
-    setGenresStale(false);
     void fetchGenres(client, kind)
       .then((result) => {
         // CodeRabbit PR #79: apply only while this request still owns the
@@ -1062,7 +1068,13 @@ export function CatalogScreen({
     // Greptile PR #79: fetch per kind - after a films<->series switch the
     // cached list belongs to the other kind (genresKindRef was reset in
     // onModePress), so it must be refetched for the current kind.
-    if (next && kind !== null && genresKindRef.current !== kind && clientRef.current !== null) {
+    // CodeRabbit PR #100: a stale list is revalidated on the next sheet open.
+    if (
+      next &&
+      kind !== null &&
+      (genresKindRef.current !== kind || genresStaleRef.current) &&
+      clientRef.current !== null
+    ) {
       genresKindRef.current = kind;
       requestGenres(clientRef.current, kind);
     }
@@ -1074,7 +1086,11 @@ export function CatalogScreen({
   useEffect(() => {
     if (!clientReady || gridMode !== 'detailed') return;
     const kind = kindForMode(mode);
-    if (kind === null || genresKindRef.current === kind || clientRef.current === null) {
+    if (
+      kind === null ||
+      (genresKindRef.current === kind && !genresStaleRef.current) ||
+      clientRef.current === null
+    ) {
       return;
     }
     genresKindRef.current = kind;
@@ -1401,7 +1417,10 @@ export function CatalogScreen({
     }
     setHomeRetrying(true);
     try {
-      const result = await fetchHomeSections(client, rails);
+      // allowEmpty: when every retried rail fails, use the aggregate offline
+      // classification instead of the first thrown rail's error (CodeRabbit
+      // PR #100); the current rails stay on screen.
+      const result = await fetchHomeSections(client, rails, { allowEmpty: true });
       if (gen !== genRef.current) {
         return;
       }

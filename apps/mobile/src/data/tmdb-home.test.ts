@@ -140,4 +140,30 @@ describe('fetchHomeSections', () => {
     } as unknown as TmdbClient;
     await expect(fetchHomeSections(client)).rejects.toThrow('offline');
   });
+
+  it('allowEmpty preserves the aggregate offline classification when every retried rail fails', async () => {
+    const client = {
+      get: async (path: string) => {
+        if (path === '/tv/on_the_air') throw new Error('tmdb:network');
+        throw new Error('http:500');
+      },
+    } as unknown as TmdbClient;
+    const rails = HOME_RAILS.filter((r) => r.id === 'onTv' || r.id === 'airingToday');
+    const result = await fetchHomeSections(client, rails, { allowEmpty: true });
+    expect(result.sections).toEqual([]);
+    expect(result.missing).toEqual(['onTv', 'airingToday']);
+    expect(result.offline).toBe(false);
+  });
+
+  it('allowEmpty reports offline when every failed rail is a network error', async () => {
+    const client = {
+      get: async () => {
+        throw new Error('tmdb:network');
+      },
+    } as unknown as TmdbClient;
+    const rails = HOME_RAILS.filter((r) => r.id === 'onTv' || r.id === 'airingToday');
+    const result = await fetchHomeSections(client, rails, { allowEmpty: true });
+    expect(result.missing).toEqual(['onTv', 'airingToday']);
+    expect(result.offline).toBe(true);
+  });
 });

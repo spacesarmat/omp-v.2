@@ -83,6 +83,11 @@ export interface HomeSectionsResult {
   offline: boolean;
 }
 
+export interface FetchHomeSectionsOptions {
+  /** Return an empty result instead of throwing when every rail fails. */
+  allowEmpty?: boolean;
+}
+
 /** All home rails of the «В тренде» tab, first page each, in display order.
  * One failed rail (offline cache miss) must not hide the saved ones
  * (Greptile PR #95): keep every rail that loaded, and reject only when NO
@@ -90,6 +95,7 @@ export interface HomeSectionsResult {
 export async function fetchHomeSections(
   client: TmdbClient,
   rails: HomeRailSpec[] = HOME_RAILS,
+  options: FetchHomeSectionsOptions = {},
 ): Promise<HomeSectionsResult> {
   const settled = await Promise.allSettled(
     rails.map((rail) => fetchHomeRail(client, rail, 1)),
@@ -115,7 +121,7 @@ export async function fetchHomeSections(
       }
     }
   });
-  if (sections.length === 0 && firstError !== null) {
+  if (sections.length === 0 && firstError !== null && options.allowEmpty !== true) {
     throw firstError;
   }
   return {
