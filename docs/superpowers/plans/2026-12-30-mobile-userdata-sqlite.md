@@ -296,9 +296,9 @@ store и sync-логике; TV/desktop и mobile используют один �
   - `progress`: ключ `(profileId, mediaType, tmdbId, 0, 0)`, `positionMs=0`,
     `durationMs=0`, `completed=false`, `updatedAt=watchedAt`,
     `deleted=false`; это маркер, не реальный прогресс;
-  - `watchlist`: только если нет живой строки по ключу - создать
-    `status='watching'`, `addedAt=watchedAt`, `updatedAt=watchedAt`,
-    `deleted=false`; живую строку не менять;
+  - `watchlist`: только если по ключу нет ни живой строки, ни tombstone -
+    создать `status='watching'`, `addedAt=watchedAt`, `updatedAt=watchedAt`,
+    `deleted=false`; живую строку и tombstone не менять;
   - `mediaMeta`: `title`, `poster`, `year`, `rating` для офлайн-показа;
   - `meta.localHistoryMigrationV1`: `{version: 1, migratedAt, count}`.
 - [ ] Импорт не создаёт outbox и не отправляет данные в сеть. Локальный
@@ -316,9 +316,9 @@ store и sync-логике; TV/desktop и mobile используют один �
       tombstone на `history` и живой `progress` профиля; локально строки
       остаются tombstone до pull/clear.
 - [ ] Удалить старый ключ `omp.history.v1` только после успешного коммита
-      локального импорта и переключения чтения на новый store; read-only backup
-      на релиз не оставлять. При прямом переносе в аккаунт - после коммита и
-      подтверждения пользователем. До успешного коммита ключ не удалять.
+      локального импорта и переключения чтения на новый store; без read-only
+      backup. При прямом переносе в аккаунт - после коммита и подтверждения
+      пользователем. До успешного коммита ключ не удалять.
 - [ ] Тесты: 0/1/N записей, лимит 30, дубли, повреждённые записи, trusted
       preload failure и повтор, откат транзакции, повтор без дублей, поля
       `history`/`progress`/`watchlist`, `mediaMeta` без сети, фильтр tombstone,
@@ -345,9 +345,10 @@ store и sync-логике; TV/desktop и mobile используют один �
     разные события одного материала разрешены;
   - `progress`: если ключ уже есть (живая или tombstone строка) - сохранить
     существующую, нулевой маркер её не перезаписывает; иначе создать маркер;
-  - `watchlist`: если живая строка уже есть - не менять; если строки нет или
-    только tombstone - создать `watching`; конфликт `baseSeq`/`TOMBSTONED`
-    решают обычные правила ADR-017/ADR-039, сервер побеждает;
+  - `watchlist`: если живая строка уже есть - не менять; если есть tombstone -
+    новую строку не создавать; если по ключу нет ни живой строки, ни tombstone -
+    создать `watching`; конфликт `baseSeq`/`TOMBSTONED` решают обычные правила
+    ADR-017/ADR-039, сервер побеждает;
   - `mediaMeta` копировать в device-local кеш целевого контейнера;
   - создать outbox-ops `history`/`progress`/`watchlist` с `intent: add`,
     `opId` и `profileDataEpoch` целевого профиля (до подтверждения профиля
@@ -360,8 +361,8 @@ store и sync-логике; TV/desktop и mobile используют один �
 - [ ] Запретить перенос во второй аккаунт после пометки; logout аккаунта
       удаляет только `omp-userdata-<accountId>`; `omp-userdata-local` не
       затрагивается.
-- [ ] После успешного коммита и подтверждения пользователем удалить (или
-      оставить backup по решению WP0) `omp.history.v1`.
+- [ ] После успешного коммита и подтверждения пользователем удалить
+      `omp.history.v1` без read-only backup.
 - [ ] Обработать отказ пользователя, отсутствие сети, незавершённый
       bootstrap/pull: перенос отложен, локальные данные целы, повторное
       предложение при следующем входе. В логах только счётчики и тег ошибки.
