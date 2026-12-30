@@ -17,8 +17,10 @@ tags: [specification, mobile, watchlist, releases, sync, userdata]
 ## Статус решений
 
 Решения по ранее открытым вопросам зафиксированы (версия 0.2, 2026-12-30):
-- SQLite-драйвер: кандидат `@op-engineering/op-sqlite@19.1.1` (MIT), финальный
-  выбор и exact pin - после build spike в проекте (см. «Исследование `op-sqlite`»).
+- SQLite-драйвер: `@op-engineering/op-sqlite@19.1.1` (MIT), Android build spike
+  пройден; финальный выбор - после iOS build spike на macOS (см.
+  «Исследование `op-sqlite`»). Библиотека тяжёлая, другие зависимости не
+  обновлять; добавлять только exact-версию отдельной задачей.
 - Удаление истории и очистка - через tombstone `deleted`, синхронизация на все
   устройства; срок хранения чистит записи везде через tombstone.
 - `deviceName` пишется снимком в `history`.
@@ -155,7 +157,9 @@ tags: [specification, mobile, watchlist, releases, sync, userdata]
     устройство (`deviceId` и имя устройства).
 15. «Очистить историю», удаление записи и удаление старых записей по сроку
     хранения синхронизируются между устройствами: `history` получает
-    tombstone (`deleted`). Это additive-миграция и ADR.
+    tombstone (`deleted`), а «Очистить историю» дополнительно ставит
+    tombstone (`deleted`) на живой `progress` профиля. Это additive-миграция
+    и ADR (ADR-039).
 16. В `history` пишется снимок `deviceName` (имя устройства на момент
     события); переименование устройства не меняет старые записи.
 17. Настройки «Моё», истории и «Новинок» живут отдельным блоком во вкладке
@@ -346,8 +350,10 @@ ADR-016/ADR-017.
 `mediaMeta`, как у «Моё».
 
 `progress` - ключ `(profileId, mediaType, tmdbId, season, episode)`, поля:
-`positionMs`, `durationMs`, `completed`, `updatedAt`. По этому store строится
-`«Продолжить»` и строка «где остановились».
+`positionMs`, `durationMs`, `completed`, `updatedAt`, `deleted` (tombstone
+для «Очистить историю»; новая запись прогресса после очистки снимает его по
+LWW, ADR-039). По этому store строится `«Продолжить»` и строка «где
+остановились».
 
 Правила:
 - Серия и время остановки - из последнего `progress` или `history` записи.
@@ -358,6 +364,9 @@ ADR-016/ADR-017.
   фильма при `completed=true` статус записи становится `watched`.
 - Срок хранения из настроек: старые записи удаляются локально, tombstone-op
   уходит при синхронизации и применяется на всех устройствах.
+- «Очистить историю» ставит tombstone (`deleted`) на живые записи `history` и
+  `progress` профиля; «×» в одной строке и удаление по сроку хранения
+  ставят tombstone только на `history`.
 - История может расти: постраничная выдача (первые 30-50 записей, затем
   «Показать ещё»), индекс по `startedAt`.
 
@@ -384,8 +393,9 @@ Device-local, не синхронизируется в MVP:
 
 Mobile (ADR-023): per-account SQLite `omp-userdata-<accountId>` за
 `UserDataStore`; кандидат драйвера из ADR-023 - `@op-engineering/op-sqlite@19.1.1`
-(MIT, см. «Исследование `op-sqlite`»), финальный выбор - после build spike.
-Таблицы повторяют stores
+(MIT, см. «Исследование `op-sqlite`»). Android build spike пройден, iOS -
+на macOS; финальный выбор и добавление exact-версии - отдельной задачей,
+без обновления других зависимостей. Таблицы повторяют stores
 (например, `user_watchlist` с колонками `account_id`, `profile_id`,
 `media_type`, `tmdb_id`, `status`, `added_at`, `updated_at`, `deleted`,
 `seq`). Точная схема - в дизайне реализации mobile userdata.
@@ -409,8 +419,17 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   `hermesEnabled=true`. `peerDependencies`: `react: *`, `react-native: *`,
   `@sqlite.org/sqlite-wasm: *` (optional); обязательных runtime-зависимостей
   нет.
-- Размер пакета: tarball 111 МБ, распаковано ~352 МБ (169 файлов) -
-  тяжёлая зависимость; может влиять на install, CI-кеш и размер сборки.
+- Размер пакета: tarball 111 МБ, распаковано ~352 МБ (169 файлов).
+  Библиотека тяжёлая: это dev-след в `node_modules`, на install, CI-кейше и
+  времени сборки, а не размер приложения. На устройстве растёт только
+  встроенная часть: APK +5.9 МиБ в spike, `libop-sqlite.so` 1.1-1.7 МБ на ABI.
+- Политика зависимостей: обновление зависимостей в рамках этой задачи
+  нежелательно и не делается. Проект жёстко фиксирует `react@19.3.0` и
+  `react-native@0.89.0`; `peerDependencies: *` у op-sqlite не гарантируют
+  совместимость с будущими версиями. Добавлять только exact-версию `19.1.1`
+  (без `^`), не запускать `npm update`/`pnpm update` и не обновлять другие
+  пакеты или lockfile-записи. Обновление самого op-sqlite - отдельная задача
+  с повторным Android/iOS build spike.
 - Build spike Android (2026-12-30): изолированный RN 0.89.0 template
   (`newArchEnabled=true`, `hermesEnabled=true`), release-сборка на Windows.
   `assembleRelease` прошёл: 2m40s против 2m26s у baseline без `op-sqlite`
@@ -433,8 +452,14 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   доступ, reactive queries, шифрование, большие объёмы данных, прирост
   размера реального приложения.
 - Вывод: Android build spike пройден, кандидат подтверждён для Android;
-  финальный выбор - после iOS build spike на macOS и проверки в реальном
-  приложении; зафиксировать exact-версию `19.1.1` (без `^`).
+  плата - тяжёлый dev-пакет (~352 МБ) и +5.9 МиБ к APK. Финальный выбор -
+  после iOS build spike на macOS и проверки в реальном приложении;
+  зафиксировать exact-версию `19.1.1` (без `^`) и не обновлять другие
+  зависимости.
+- Самый простой следующий шаг: не менять зависимости OMP сейчас. Утвердить
+  контракт по ADR-039 и отложить добавление op-sqlite до задачи mobile
+  SQLite storage; там добавить только `@op-engineering/op-sqlite@19.1.1`
+  отдельным изменением вместе с iOS-проверкой на macOS.
 
 Без входа в аккаунт (локальный режим):
 - Профиль создаётся локально (ADR-030), запись «Моё» доступна офлайн.
@@ -501,7 +526,9 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   tombstone в `history` (сейчас `history` append-only без `deleted`).
 - Mobile SQLite backing для `UserDataStore` (ADR-023) - ещё не реализован.
   Кандидат драйвера `@op-engineering/op-sqlite@19.1.1` (MIT, ~352 МБ
-  распакованного пакета); добавлять зависимость только после build spike.
+  распакованного пакета, APK +5.9 МиБ в spike); добавлять только
+  exact-версию отдельной задачей после iOS build spike, остальные
+  зависимости не обновлять.
 - События прогресса от плеера (старт, пауза, позиция, конец) - через Player
   API по [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft):
   Player API должен отдавать состояние, позицию, длительность и события
@@ -651,7 +678,9 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
 1. Завершить build spike `@op-engineering/op-sqlite@19.1.1` (см. «Исследование
    `op-sqlite`»): Android release-сборка, транзакции, индексы, миграции,
    Hermes и устройство проверены (17/17); осталось: iOS-сборка на macOS,
-   debug/Metro, другие ABI и проверка в реальном приложении.
+   debug/Metro, другие ABI и проверка в реальном приложении. Зависимости
+   OMP до этого не менять; op-sqlite добавлять только exact `19.1.1`
+   отдельной задачей, без обновления других пакетов.
 2. Проверить Player API по
    [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft): есть ли
    события состояния, позиции, длительности, паузы и конца для записи
