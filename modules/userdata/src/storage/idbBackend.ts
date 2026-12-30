@@ -70,6 +70,11 @@ export class IdbStorageBackend implements StorageBackend {
   }
 }
 
+/** Wraps an already opened IDB database for callers that own the connection. */
+export function wrapIdbDatabase(raw: UserDataDatabase): StorageDatabase {
+  return new IdbStorageDatabase(raw);
+}
+
 class IdbStorageDatabase implements StorageDatabase {
   readonly accountId: string;
   readonly version: number;

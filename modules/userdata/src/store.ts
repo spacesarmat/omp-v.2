@@ -14,6 +14,41 @@
 import { openUserDataDatabase, type UserDataDatabase } from './database.js';
 import { compareDecimalStrings } from './decimal.js';
 import { UserDataError } from './errors.js';
+import { wrapIdbDatabase } from './storage/idbBackend.js';
+import {
+  CURSOR_META_KEY,
+  GENERATION_META_KEY,
+  normalizeSyncState,
+  parseCandidates,
+  PENDING_TOMBSTONE_CLEANUP_META_KEY,
+  RECOVERY_OBSERVED_META_KEY,
+  SYNC_STATE_META_KEY,
+  type PendingTombstoneCleanup,
+  type TombstoneCandidateIdentity,
+} from './storage/syncMeta.js';
+import type {
+  StorageDatabase,
+  StorageKey,
+  StorageTransaction,
+} from './storage/types.js';
+
+export {
+  markProfilesRecoveryObservedInTx,
+  mergePendingTombstoneCleanupInTx,
+  putOpWithQueueOrder,
+  readCursorInTx,
+  readGenerationInTx,
+  readSyncStateInTx,
+  recordAppliedWipeEpochsInTx,
+  recordRecoveryBoundaryInTx,
+  setCursorInTx,
+  setGenerationInTx,
+  stampQueueOrders,
+} from './storage/idbCompat.js';
+export type {
+  PendingTombstoneCleanup,
+  TombstoneCandidateIdentity,
+} from './storage/syncMeta.js';
 import { createUuid4, defaultUuid7, resolveCsprngSource } from './uuid.js';
 import {
   exportAll as exportAllFn,
@@ -55,15 +90,6 @@ import {
   type WatchlistWriteInput,
 } from './types.js';
 
-const CURSOR_META_KEY = 'syncCursor';
-/**
- * Last wipe_generation observed by this device (ADR-029): server state stored
- * device-local next to the cursor; the client sends it with every push/pull
- * and the server rejects a mismatch with FULL_RESYNC_REQUIRED. Missing == 0
- * (backward-compat convention: pre-generation accounts carry generation 0).
- */
-const GENERATION_META_KEY = 'syncGeneration';
-const SYNC_STATE_META_KEY = 'syncState';
 export const REJECTED_LOG_META_KEY = 'rejectedLog';
 /**
  * Device UUID (v7) record key in `meta` (ADR-030 D3.1): device-local, never
@@ -84,60 +110,6 @@ export const DEFAULT_PROFILE_META_KEY = 'defaultProfileId';
  */
 export const PENDING_RECONCILIATION_META_KEY = 'pendingReconciliation';
 /**
- * Profile ids whose deletion (tombstone) or wipe marker (progressHistoryWiped)
- * this device OBSERVED via pull/bootstrap (spec rule 16: «если удаление
- * обнаружено ... op'и, созданные до удаления, автоматически не штампуются»).
- * Persistent: the knowledge outlives the tombstone row once a recovery
- * replaces it. Epoch-less progress/history ops of these profiles stay held
- * for the explicit keep/discard choice instead of being auto-stamped with a
- * restored epoch (CodeRabbit Major, PR #41).
- */
-const RECOVERY_OBSERVED_META_KEY = 'recoveryObservedProfiles';
-
-/**
- * Rule-16 pending tombstone cleanup candidates (CodeRabbit Minor+Major, PR #41
- * rounds 7-9): per-profile identities {boundary, tombstoneSeq} (the boundary is
- * the queue counter at the start of the pull run that FIRST delivered each
- * profile's tombstone). Persisted atomically with each page cursor, so a
- * transport failure between pages cannot lose the candidates; a retry resumes
- * with the persisted boundaries and assigns newly observed profiles its own
- * start counter. A completing run acknowledges ONLY the candidate identities
- * it processed (boundary + tombstone seq must BOTH match, verified in the
- * transaction before any op deletion) - candidates committed by another
- * overlapping run survive, keeping their cleanup retryable.
- */
-const PENDING_TOMBSTONE_CLEANUP_META_KEY = 'pendingTombstoneCleanup';
-
-/**
- * Identity of ONE rule-16 cleanup candidate (CodeRabbit follow-up, PR #41
- * round 9): the boundary alone is NOT unique - two tombstones for the same
- * profile can share a boundary when no op was enqueued between them (a
- * revival + re-tombstone during an overlapping pull). `tombstoneSeq` (the
- * tombstone revision's server seq) distinguishes them: a run acknowledges only
- * the candidate whose identity it PROCESSED, verified in the transaction
- * BEFORE any op deletion.
- */
-export interface TombstoneCandidateIdentity {
-  /** Per-profile recovery boundary (plan: `recoveryBoundaries[profileId]`):
-   * the queue counter at the START of the pull run that FIRST delivered this
-   * profile's tombstone - the op cleanup cutoff (round 8 Major/Minor). */
-  boundary: number;
-  /** Server seq of the tombstone revision this candidate tracks. */
-  tombstoneSeq: number;
-}
-
-/** A persisted rule-16 cleanup candidate (see PENDING_TOMBSTONE_CLEANUP_META_KEY). */
-export interface PendingTombstoneCleanup {
-  /**
-   * Per-profile candidates (plan: `recoveryBoundaries[profileId]`):
-   * profileId -> identity {boundary, tombstoneSeq}. A profile is a cleanup
-   * candidate exactly while it has an entry here; the confirmed cleanup
-   * removes only its ops queued at or below ITS OWN boundary.
-   */
-  candidates: Record<string, TombstoneCandidateIdentity>;
-}
-
-/**
  * One push round's view of the device state: the pending ops, the cursor and
  * the wipe generation read IN ONE transaction (Greptile P1, PR #48). The
  * three values a push request is built from must describe the SAME moment -
@@ -147,28 +119,6 @@ export interface PushSnapshot {
   ops: OutboxOp[];
   cursor: number;
   generation: number;
-}
-
-function parseCandidates(value: unknown): Record<string, TombstoneCandidateIdentity> {
-  const out: Record<string, TombstoneCandidateIdentity> = {};
-  if (typeof value !== 'object' || value === null) {
-    return out;
-  }
-  for (const [profileId, raw] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof raw !== 'object' || raw === null) {
-      continue;
-    }
-    const c = raw as { boundary?: unknown; tombstoneSeq?: unknown };
-    if (
-      typeof c.boundary === 'number' &&
-      Number.isFinite(c.boundary) &&
-      typeof c.tombstoneSeq === 'number' &&
-      Number.isFinite(c.tombstoneSeq)
-    ) {
-      out[profileId] = { boundary: c.boundary, tombstoneSeq: c.tombstoneSeq };
-    }
-  }
-  return out;
 }
 
 /** Rejection log cap: newest entries push the oldest ones out. */
@@ -184,76 +134,6 @@ function knownProfileEpoch(profile: Profile | undefined): string | undefined {
     return undefined;
   }
   return typeof profile.dataEpoch === 'string' ? profile.dataEpoch : undefined;
-}
-
-/**
- * Records observed deletions/wipes inside the caller's transaction (the
- * transaction MUST include the 'meta' store). Pull/bootstrap call this in
- * the same atomic apply that writes the tombstone/wipe-marker row.
- */
-export function markProfilesRecoveryObservedInTx(
-  tx: IDBTransaction,
-  profileIds: readonly string[],
-): void {
-  if (profileIds.length === 0) {
-    return;
-  }
-  const meta = tx.objectStore('meta');
-  const request = meta.get(RECOVERY_OBSERVED_META_KEY);
-  request.onsuccess = () => {
-    const row = request.result as { key: string; value?: unknown } | undefined;
-    const existing = Array.isArray(row?.value)
-      ? (row.value as unknown[]).filter((p): p is string => typeof p === 'string')
-      : [];
-    const merged = [...new Set([...existing, ...profileIds])];
-    meta.put({ key: RECOVERY_OBSERVED_META_KEY, value: merged });
-  };
-}
-
-/**
- * Merges the rule-16 pending tombstone cleanup candidates inside the caller's
- * transaction (the transaction MUST include the 'meta' store): adds `add`
- * (profileId + tombstone seq) with `boundary` as their recovery boundary,
- * removes `remove` (revivals cancel a candidate). For an EXISTING candidate:
- * the SAME tombstone seq keeps the stored boundary (first wins - the boundary
- * is fixed by the pull that FIRST delivered the tombstone, and an overlapping
- * run must not widen it - CodeRabbit Major, PR #41 round 8); a DIFFERENT seq
- * is a NEW tombstone (revive -> re-tombstone) and replaces the identity.
- * An empty candidate set deletes the persisted row. Used by applyPullPage so
- * the candidates commit atomically with the page cursor (CodeRabbit Minor,
- * PR #41).
- */
-export function mergePendingTombstoneCleanupInTx(
-  tx: IDBTransaction,
-  add: ReadonlyArray<{ profileId: string; tombstoneSeq: number }>,
-  remove: readonly string[],
-  boundary: number | undefined,
-): void {
-  const meta = tx.objectStore('meta');
-  const request = meta.get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
-  request.onsuccess = () => {
-    const row = request.result as { key: string; value?: unknown } | undefined;
-    const existing = parseCandidates(
-      (row?.value as PendingTombstoneCleanup | undefined)?.candidates,
-    );
-    for (const profileId of remove) {
-      delete existing[profileId];
-    }
-    for (const { profileId, tombstoneSeq } of add) {
-      const current = existing[profileId];
-      if (current !== undefined && current.tombstoneSeq === tombstoneSeq) {
-        continue; // same tombstone re-delivered: keep the first boundary
-      }
-      existing[profileId] = { boundary: boundary ?? 0, tombstoneSeq };
-    }
-    if (Object.keys(existing).length === 0) {
-      if (row !== undefined) {
-        meta.delete(PENDING_TOMBSTONE_CLEANUP_META_KEY);
-      }
-      return;
-    }
-    meta.put({ key: PENDING_TOMBSTONE_CLEANUP_META_KEY, value: { candidates: existing } });
-  };
 }
 
 /** Device-local outbox metadata patches (wire fields are not patchable here). */
@@ -272,251 +152,86 @@ export type OutboxOpPatch = Partial<
   >
 >;
 
-function normalizeSyncState(
-  record: { key: string; value: unknown } | undefined,
-): SyncState {
-  const value = record?.value;
-  if (typeof value === 'object' && value !== null) {
-    const v = value as {
-      queueCounter?: unknown;
-      recoveryBoundaries?: unknown;
-      appliedWipeEpochs?: unknown;
-    };
-    const appliedWipeEpochs: Record<string, string> = {};
-    if (typeof v.appliedWipeEpochs === 'object' && v.appliedWipeEpochs !== null) {
-      for (const [profileId, epoch] of Object.entries(
-        v.appliedWipeEpochs as Record<string, unknown>,
-      )) {
-        if (typeof epoch === 'string' && epoch !== '') {
-          appliedWipeEpochs[profileId] = epoch;
-        }
-      }
-    }
-    return {
-      queueCounter: typeof v.queueCounter === 'number' ? v.queueCounter : 0,
-      recoveryBoundaries: Array.isArray(v.recoveryBoundaries)
-        ? v.recoveryBoundaries.filter((n): n is number => typeof n === 'number')
-        : [],
-      appliedWipeEpochs,
-    };
-  }
-  return { queueCounter: 0, recoveryBoundaries: [], appliedWipeEpochs: {} };
-}
-
-/**
- * Reads the device sync state INSIDE the caller's transaction and hands it to
- * `onValue` from the request callback (chain further requests from that
- * callback to keep the transaction alive). Used by the pull page apply to
- * gate the wipe-marker epochs without leaving the transaction
- * (CodeRabbit Major, PR #41 round 8).
- */
-export function readSyncStateInTx(tx: IDBTransaction, onValue: (state: SyncState) => void): void {
-  const request = tx.objectStore('meta').get(SYNC_STATE_META_KEY);
-  request.onsuccess = () => {
-    onValue(normalizeSyncState(request.result as { key: string; value: unknown } | undefined));
-  };
-}
-
-/**
- * Records the applied wipe-marker epochs for ALL profiles of one page in a
- * SINGLE read-modify-write inside the caller's transaction (the transaction
- * MUST include the 'meta' store): each wipe epoch applies exactly once even if
- * the server re-delivers the marker (CodeRabbit Major, PR #41 round 8; plan:
- * `appliedWipeEpochs`). Per-profile calls would race (CodeRabbit Minor, PR #41
- * round 9): every call's read is queued before any callback writes, so with
- * two markers both reads see the pre-write state and the LAST put drops the
- * earlier profile's epoch - a re-delivered marker would then re-apply its
- * wipe. One read -> apply every entry -> one write. `queueCounter` and
- * `recoveryBoundaries` are preserved (normalizeSyncState).
- */
-export function recordAppliedWipeEpochsInTx(
-  tx: IDBTransaction,
-  entries: ReadonlyArray<{ profileId: string; epoch: string }>,
-): void {
-  if (entries.length === 0) {
-    return;
-  }
-  const meta = tx.objectStore('meta');
-  const request = meta.get(SYNC_STATE_META_KEY);
-  request.onsuccess = () => {
-    const state = normalizeSyncState(request.result as { key: string; value: unknown } | undefined);
-    for (const { profileId, epoch } of entries) {
-      state.appliedWipeEpochs[profileId] = epoch;
-    }
-    meta.put({ key: SYNC_STATE_META_KEY, value: state });
-  };
-}
-
-/**
- * Identity-verified acknowledgement of ONE persisted rule-16 cleanup candidate
- * (CodeRabbit Minor + follow-up, PR #41 round 9): removes the candidate ONLY
- * when its stored identity (boundary AND tombstone seq) still equals the one
- * this run processed - a NEWER candidate for the same profile (committed by
- * another overlapping run after this run read it) survives, so an interrupted
- * cleanup stays retryable. The row is deleted when no candidate remains.
- * Chain-safe inside any transaction that includes the 'meta' store.
- */
-function acknowledgeCandidateInTx(
-  tx: IDBTransaction,
-  profileId: string,
-  identity: TombstoneCandidateIdentity,
-): void {
-  const meta = tx.objectStore('meta');
-  const request = meta.get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
-  request.onsuccess = () => {
-    const row = request.result as { key: string; value?: unknown } | undefined;
-    if (row === undefined) {
-      return;
-    }
-    const candidates = parseCandidates(
-      (row.value as PendingTombstoneCleanup | undefined)?.candidates,
-    );
-    const current = candidates[profileId];
-    if (
-      current === undefined ||
-      current.boundary !== identity.boundary ||
-      current.tombstoneSeq !== identity.tombstoneSeq
-    ) {
-      return; // a newer candidate owns this profile now: leave it untouched
-    }
-    delete candidates[profileId];
-    if (Object.keys(candidates).length === 0) {
-      meta.delete(PENDING_TOMBSTONE_CLEANUP_META_KEY);
-      return;
-    }
-    meta.put({ key: PENDING_TOMBSTONE_CLEANUP_META_KEY, value: { candidates } });
-  };
-}
-
-/**
- * Stamps op.queueOrder from the persistent monotonic counter and puts the op
- * into the outbox. The meta read/write happens inside the caller's
- * transaction, so counter values are never skipped or reused, and the order
- * survives app restarts (spec: counter, not clocks). Every op-writing path
- * (store + profile/torrent/mediaLink modules) MUST use this so the replay
- * order is total and monotonic (task 3.1).
- */
-export function putOpWithQueueOrder(tx: IDBTransaction, op: OutboxOp): void {
-  stampQueueOrders(tx, [op]);
-}
-
-/**
- * Batch variant for transactions that queue several ops at once (e.g.
- * torrent upsert queues a torrent op plus an optional media-link op): the
- * counter is read once and every op receives the next value in array order.
- */
-export function stampQueueOrders(
-  tx: IDBTransaction,
-  ops: readonly OutboxOp[],
-): void {
-  if (ops.length === 0) {
-    return;
-  }
-  const meta = tx.objectStore('meta');
-  const outbox = tx.objectStore('outbox');
-  const request = meta.get(SYNC_STATE_META_KEY);
-  request.onsuccess = () => {
-    const state = normalizeSyncState(
-      request.result as { key: string; value: unknown } | undefined,
-    );
-    for (const op of ops) {
-      state.queueCounter += 1;
-      op.queueOrder = state.queueCounter;
-      outbox.put(op);
-    }
-    meta.put({ key: SYNC_STATE_META_KEY, value: state });
-  };
-}
-
-/**
- * Writes the sync cursor inside the caller's transaction (the transaction
- * MUST include the 'meta' store). Used by the pull/bootstrap application,
- * which advances the cursor atomically together with the data it applies
- * (spec: pull/bootstrap responses move the cursor; push cursors do not).
- */
-export function setCursorInTx(tx: IDBTransaction, seq: number): void {
-  tx.objectStore('meta').put({ key: CURSOR_META_KEY, value: seq });
-}
-
-/**
- * Reads the sync cursor INSIDE the caller's transaction and hands it to
- * `onValue` from the request callback (chain further requests from that
- * callback to keep the transaction alive; an errored read propagates to the
- * transaction and aborts it loudly). Used to compare a bootstrap snapshot's
- * cursor against the committed cursor atomically with the replacement, so a
- * stale snapshot can be rejected instead of pairing old rows with a newer
- * cursor (CodeRabbit Major, PR #41).
- */
-export function readCursorInTx(
-  tx: IDBTransaction,
-  onValue: (cursor: number) => void,
-): void {
-  const request = tx.objectStore('meta').get(CURSOR_META_KEY);
-  request.onsuccess = () => {
-    const row = request.result as { key: string; value?: unknown } | undefined;
-    onValue(typeof row?.value === 'number' ? row.value : 0);
-  };
-}
-
-/**
- * Writes the wipe generation inside the caller's transaction (the transaction
- * MUST include the 'meta' store). Used by the bootstrap application, which
- * commits the generation atomically with the snapshot and cursor it applies
- * (ADR-029): an interrupted apply must never leave the generation of an
- * unapplied snapshot behind.
- */
-export function setGenerationInTx(tx: IDBTransaction, generation: number): void {
-  tx.objectStore('meta').put({ key: GENERATION_META_KEY, value: generation });
-}
-
-/**
- * Reads the wipe generation INSIDE the caller's transaction and hands it to
- * `onValue` from the request callback (chain further requests from that
- * callback to keep the transaction alive). Used to compare a bootstrap
- * response's generation against the stored one atomically with the
- * replacement, so a wipe snapshot (a DIFFERENT generation, possibly a lower
- * cursor) is applied instead of being rejected by the stale-cursor guard
- * (ADR-029; CodeRabbit Major, PR #47).
- */
-export function readGenerationInTx(
-  tx: IDBTransaction,
-  onValue: (generation: number) => void,
-): void {
-  const request = tx.objectStore('meta').get(GENERATION_META_KEY);
-  request.onsuccess = () => {
-    const row = request.result as { key: string; value?: unknown } | undefined;
-    onValue(typeof row?.value === 'number' ? row.value : 0);
-  };
-}
-
-/**
- * Records a recovery boundary inside the caller's transaction (the
- * transaction MUST include the 'meta' store). Bootstrap uses this so the
- * boundary, the replaced snapshot and the cursor commit together.
- */
-export function recordRecoveryBoundaryInTx(tx: IDBTransaction): void {
-  const meta = tx.objectStore('meta');
-  const request = meta.get(SYNC_STATE_META_KEY);
-  request.onsuccess = () => {
-    const state = normalizeSyncState(
-      request.result as { key: string; value: unknown } | undefined,
-    );
-    state.recoveryBoundaries = [...state.recoveryBoundaries, state.queueCounter + 1];
-    meta.put({ key: SYNC_STATE_META_KEY, value: state });
-  };
-}
-
 /** Continue-watching threshold: strictly more than 2% watched (plan 2.3). */
 export const CONTINUE_MIN_POSITION_RATIO = 0.02;
 
 /** History retention cap; oldest events are trimmed first (plan 2.3). */
 export const DEFAULT_HISTORY_MAX_EVENTS = 5000;
 
-function done(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('transaction error'));
+async function stampQueueOrdersInStorageTx(
+  tx: StorageTransaction,
+  ops: readonly OutboxOp[],
+): Promise<void> {
+  if (ops.length === 0) return;
+  const row = await tx.get<{ key: string; value: unknown }>('meta', SYNC_STATE_META_KEY);
+  const state = normalizeSyncState(row);
+  for (const op of ops) {
+    state.queueCounter += 1;
+    op.queueOrder = state.queueCounter;
+    await tx.put('outbox', op);
+  }
+  await tx.put('meta', { key: SYNC_STATE_META_KEY, value: state });
+}
+
+async function markProfilesRecoveryObservedInStorageTx(
+  tx: StorageTransaction,
+  profileIds: readonly string[],
+): Promise<void> {
+  if (profileIds.length === 0) return;
+  const row = await tx.get<{ key: string; value?: unknown }>(
+    'meta',
+    RECOVERY_OBSERVED_META_KEY,
+  );
+  const existing = Array.isArray(row?.value)
+    ? (row.value as unknown[]).filter((p): p is string => typeof p === 'string')
+    : [];
+  await tx.put('meta', {
+    key: RECOVERY_OBSERVED_META_KEY,
+    value: [...new Set([...existing, ...profileIds])],
+  });
+}
+
+async function recordRecoveryBoundaryInStorageTx(
+  tx: StorageTransaction,
+): Promise<void> {
+  const row = await tx.get<{ key: string; value: unknown }>('meta', SYNC_STATE_META_KEY);
+  const state = normalizeSyncState(row);
+  state.recoveryBoundaries = [
+    ...state.recoveryBoundaries,
+    state.queueCounter + 1,
+  ];
+  await tx.put('meta', { key: SYNC_STATE_META_KEY, value: state });
+}
+
+async function acknowledgeCandidateInStorageTx(
+  tx: StorageTransaction,
+  profileId: string,
+  identity: TombstoneCandidateIdentity,
+): Promise<void> {
+  const row = await tx.get<{ key: string; value?: unknown }>(
+    'meta',
+    PENDING_TOMBSTONE_CLEANUP_META_KEY,
+  );
+  if (row === undefined) return;
+  const candidates = parseCandidates(
+    (row.value as PendingTombstoneCleanup | undefined)?.candidates,
+  );
+  const current = candidates[profileId];
+  if (
+    current === undefined ||
+    current.boundary !== identity.boundary ||
+    current.tombstoneSeq !== identity.tombstoneSeq
+  ) {
+    return;
+  }
+  delete candidates[profileId];
+  if (Object.keys(candidates).length === 0) {
+    await tx.delete('meta', PENDING_TOMBSTONE_CLEANUP_META_KEY);
+    return;
+  }
+  await tx.put('meta', {
+    key: PENDING_TOMBSTONE_CLEANUP_META_KEY,
+    value: { candidates },
   });
 }
 
@@ -666,6 +381,7 @@ export class UserDataStore {
   readonly #uuidProvider: () => string;
   readonly #historyMaxEvents: number;
   #database?: UserDataDatabase;
+  #storage?: StorageDatabase;
 
   constructor(opts: UserDataStoreOptions) {
     if (opts?.factory === null || opts?.factory === undefined) {
@@ -673,6 +389,8 @@ export class UserDataStore {
     }
     this.#factory = opts.factory;
     this.#database = opts.database;
+    this.#storage =
+      opts.database !== undefined ? wrapIdbDatabase(opts.database) : undefined;
     this.#now = opts.now ?? (() => Date.now());
     this.#historyMaxEvents =
       opts.historyMaxEvents ?? DEFAULT_HISTORY_MAX_EVENTS;
@@ -705,30 +423,19 @@ export class UserDataStore {
    * written (ADR-030 D4.1/F3).
    */
   async ensureDeviceId(): Promise<string> {
-    const db = this.database;
-    return new Promise((resolve, reject) => {
-      // get + conditional put in ONE transaction: a concurrent ensureDeviceId()
-      // can never mint a second UUID for the same store (IDB serializes).
-      const tx = db.db.transaction('meta', 'readwrite');
-      const meta = tx.objectStore('meta');
-      const req = meta.get(DEVICE_ID_META_KEY);
-      req.onsuccess = () => {
-        try {
-          const existing = (req.result as { value?: unknown } | undefined)?.value;
-          if (typeof existing === 'string') {
-            done(tx).then(() => resolve(existing), reject);
-            return;
-          }
-          const id = this.nextEntityId();
-          meta.put({ key: DEVICE_ID_META_KEY, value: id });
-          done(tx).then(() => resolve(id), reject);
-        } catch (e) {
-          // Fail-closed (ADR-030 D4.1/F3): reject instead of leaving the
-          // promise pending; the transaction commits with no write.
-          reject(e);
-        }
-      };
-      req.onerror = () => reject(req.error);
+    const storage = this.#storageDatabase();
+    return storage.transaction('meta', 'readwrite', async (tx) => {
+      const row = await tx.get<{ key: string; value?: unknown }>(
+        'meta',
+        DEVICE_ID_META_KEY,
+      );
+      const existing = row?.value;
+      if (typeof existing === 'string') {
+        return existing;
+      }
+      const id = this.nextEntityId();
+      await tx.put('meta', { key: DEVICE_ID_META_KEY, value: id });
+      return id;
     });
   }
 
@@ -740,10 +447,22 @@ export class UserDataStore {
       }
       this.close();
     }
-    this.#database = await openUserDataDatabase({
+    const database = await openUserDataDatabase({
       factory: this.#factory,
       accountId,
     });
+    this.#database = database;
+    this.#storage = wrapIdbDatabase(database);
+  }
+
+  #storageDatabase(): StorageDatabase {
+    if (this.#storage === undefined) {
+      throw new UserDataError(
+        'INVALID_INPUT',
+        'store is not initialized; call init(accountId) first',
+      );
+    }
+    return this.#storage;
   }
 
   get database(): UserDataDatabase {
@@ -757,8 +476,10 @@ export class UserDataStore {
   }
 
   close(): void {
+    this.#storage?.close();
     this.#database?.close();
     this.#database = undefined;
+    this.#storage = undefined;
   }
 
   /**
@@ -775,26 +496,25 @@ export class UserDataStore {
    * PR #41).
    */
   async putProgress(value: Progress, opts: { opId?: string } = {}): Promise<void> {
-    const db = this.database;
     if (value.profileId === FAMILY_PROFILE_ID) {
       throw new UserDataError(
         'PROFILE_FAMILY_READONLY',
         'the family screen is virtual and never stores progress',
       );
     }
-    const tx = db.db.transaction(['progress', 'outbox', 'meta', 'profiles'], 'readwrite');
-    try {
-      // The profile read runs inside the write transaction; the row + op are
-      // put from its success callback so no await gap can auto-commit the tx.
-      const profileRequest = tx.objectStore('profiles').get(value.profileId);
-      profileRequest.onsuccess = () => {
-        const epoch =
-          value.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
+    const storage = this.#storageDatabase();
+    await storage.transaction(
+      ['progress', 'outbox', 'meta', 'profiles'],
+      'readwrite',
+      async (tx) => {
+        const profile = await tx.get<Profile>('profiles', value.profileId);
+        const epoch = value.dataEpoch ?? knownProfileEpoch(profile);
         // ADR-039 7.4: an ordinary progress write revives a tombstone by LWW.
         const live: Progress = { ...value };
         delete live.deleted;
-        const stamped: Progress = epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
-        tx.objectStore('progress').put(stamped);
+        const stamped: Progress =
+          epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
+        await tx.put('progress', stamped);
         const op: OutboxOp = {
           opId: opts.opId ?? this.#randomId(),
           entity: 'progress',
@@ -803,25 +523,13 @@ export class UserDataStore {
           ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
           createdAt: this.#now(),
         };
-        putOpWithQueueOrder(tx, op);
-      };
-      profileRequest.onerror = () => {
-        tx.abort();
-      };
-    } catch (err) {
-      // A request failed synchronously (e.g. invalid composite key): the
-      // transaction aborts; drain it so the rejection surfaces cleanly.
-      await done(tx).catch(() => undefined);
-      throw new UserDataError('INVALID_INPUT', 'failed to write progress', {
-        cause: err,
-      });
-    }
-    await done(tx);
+        await stampQueueOrdersInStorageTx(tx, [op]);
+      },
+    );
   }
 
   /** Queues an arbitrary op (opId/createdAt filled in when omitted). */
   async enqueue(input: OutboxOpInput): Promise<void> {
-    const db = this.database;
     if (input.fields?.['profileId'] === FAMILY_PROFILE_ID) {
       throw new UserDataError(
         'PROFILE_FAMILY_READONLY',
@@ -833,9 +541,10 @@ export class UserDataStore {
       opId: input.opId ?? this.#randomId(),
       createdAt: input.createdAt ?? this.#now(),
     };
-    const tx = db.db.transaction(['outbox', 'meta'], 'readwrite');
-    putOpWithQueueOrder(tx, op);
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction(['outbox', 'meta'], 'readwrite', (tx) =>
+      stampQueueOrdersInStorageTx(tx, [op]),
+    );
   }
 
   /**
@@ -850,53 +559,28 @@ export class UserDataStore {
    * FULL_RESYNC_REQUIRED) instead of applying it to the wiped account.
    */
   async readPushSnapshot(limit: number): Promise<PushSnapshot> {
-    const db = this.database;
-    const tx = db.db.transaction(['outbox', 'meta'], 'readonly');
-    const opsRequest = tx.objectStore('outbox').index('createdAt').getAll(null, limit);
-    const cursorRequest = tx.objectStore('meta').get(CURSOR_META_KEY);
-    const generationRequest = tx.objectStore('meta').get(GENERATION_META_KEY);
-    const snapshot = await new Promise<PushSnapshot>((resolve, reject) => {
-      let ops: OutboxOp[] | undefined;
-      let cursor: number | undefined;
-      let generation: number | undefined;
-      const settle = (): void => {
-        if (ops !== undefined && cursor !== undefined && generation !== undefined) {
-          resolve({ ops, cursor, generation });
-        }
+    const storage = this.#storageDatabase();
+    return storage.transaction(['outbox', 'meta'], 'readonly', async (tx) => {
+      const [ops, cursorRow, generationRow] = await Promise.all([
+        tx.getAllByIndex<OutboxOp>('outbox', 'createdAt', undefined, limit),
+        tx.get<{ key: string; value?: unknown }>('meta', CURSOR_META_KEY),
+        tx.get<{ key: string; value?: unknown }>('meta', GENERATION_META_KEY),
+      ]);
+      return {
+        ops,
+        cursor: typeof cursorRow?.value === 'number' ? cursorRow.value : 0,
+        generation:
+          typeof generationRow?.value === 'number' ? generationRow.value : 0,
       };
-      opsRequest.onsuccess = () => {
-        ops = opsRequest.result as OutboxOp[];
-        settle();
-      };
-      cursorRequest.onsuccess = () => {
-        const row = cursorRequest.result as { key: string; value?: unknown } | undefined;
-        cursor = typeof row?.value === 'number' ? row.value : 0;
-        settle();
-      };
-      generationRequest.onsuccess = () => {
-        const row = generationRequest.result as { key: string; value?: unknown } | undefined;
-        generation = typeof row?.value === 'number' ? row.value : 0;
-        settle();
-      };
-      opsRequest.onerror = () => reject(opsRequest.error);
-      cursorRequest.onerror = () => reject(cursorRequest.error);
-      generationRequest.onerror = () => reject(generationRequest.error);
     });
-    await done(tx);
-    return snapshot;
   }
 
   /** Pending ops in creation order, at most `limit`. */
   async pendingOps(limit: number): Promise<OutboxOp[]> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readonly');
-    const request = tx.objectStore('outbox').index('createdAt').getAll(null, limit);
-    const ops = await new Promise<OutboxOp[]>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result as OutboxOp[]);
-      request.onerror = () => reject(request.error);
-    });
-    await done(tx);
-    return ops;
+    const storage = this.#storageDatabase();
+    return storage.transaction('outbox', 'readonly', (tx) =>
+      tx.getAllByIndex<OutboxOp>('outbox', 'createdAt', undefined, limit),
+    );
   }
 
   /**
@@ -907,15 +591,11 @@ export class UserDataStore {
    * out under the old key. One bounded read-only scan.
    */
   async listOpIds(): Promise<Set<string>> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readonly');
-    const request = tx.objectStore('outbox').getAllKeys();
-    const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result as IDBValidKey[]);
-      request.onerror = () => reject(request.error);
+    const storage = this.#storageDatabase();
+    return storage.transaction('outbox', 'readonly', async (tx) => {
+      const keys = await tx.getAllKeys('outbox');
+      return new Set(keys.map((key) => String(key)));
     });
-    await done(tx);
-    return new Set(keys.map((key) => String(key)));
   }
 
   /**
@@ -925,15 +605,10 @@ export class UserDataStore {
    * Same outbox access as listOpIds, allocation-free count.
    */
   async countOutbox(): Promise<number> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readonly');
-    const request = tx.objectStore('outbox').count();
-    const count = await new Promise<number>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
-    await done(tx);
-    return count;
+    const storage = this.#storageDatabase();
+    return storage.transaction('outbox', 'readonly', (tx) =>
+      tx.count('outbox'),
+    );
   }
 
   /**
@@ -941,53 +616,40 @@ export class UserDataStore {
    * after the server accepted them; anything else stays for retry.
    */
   async ackOps(opIds: readonly string[]): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readwrite');
-    const store = tx.objectStore('outbox');
-    for (const opId of opIds) {
-      store.delete(opId);
-    }
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction('outbox', 'readwrite', async (tx) => {
+      for (const opId of opIds) {
+        await tx.delete('outbox', opId);
+      }
+    });
   }
 
   // ---------- task 3.1: sync state and outbox op metadata ----------
 
   /** Device sync state (queue counter + recovery boundaries; persistent). */
   async getSyncState(): Promise<SyncState> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readonly');
-    const request = tx.objectStore('meta').get(SYNC_STATE_META_KEY);
-    const record = await new Promise<{ key: string; value: unknown } | undefined>(
-      (resolve, reject) => {
-        request.onsuccess = () => resolve(request.result as { key: string; value: unknown } | undefined);
-        request.onerror = () => reject(request.error);
-      },
+    const storage = this.#storageDatabase();
+    const record = await storage.transaction('meta', 'readonly', (tx) =>
+      tx.get<{ key: string; value: unknown }>('meta', SYNC_STATE_META_KEY),
     );
-    await done(tx);
     return normalizeSyncState(record);
   }
 
   /** Marks sent ops in-flight so local writes never mutate a snapshot on the wire. */
   async setOpsInFlight(opIds: readonly string[], inFlight: boolean): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readwrite');
-    const store = tx.objectStore('outbox');
-    for (const opId of opIds) {
-      const request = store.get(opId);
-      request.onsuccess = () => {
-        const op = request.result as OutboxOp | undefined;
-        if (op === undefined) {
-          return;
-        }
+    const storage = this.#storageDatabase();
+    await storage.transaction('outbox', 'readwrite', async (tx) => {
+      for (const opId of opIds) {
+        const op = await tx.get<OutboxOp>('outbox', opId);
+        if (op === undefined) continue;
         if (inFlight) {
           op.inFlight = true;
         } else {
           delete op.inFlight;
         }
-        store.put(op);
-      };
-    }
-    await done(tx);
+        await tx.put('outbox', op);
+      }
+    });
   }
 
   /** Rebinds pending watchlist edits of one item to the seq an earlier op got. */
@@ -996,12 +658,10 @@ export class UserDataStore {
     fromBaseSeq: number | undefined,
     nextSeq: number,
   ): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readwrite');
-    const store = tx.objectStore('outbox');
-    const request = store.getAll();
-    request.onsuccess = () => {
-      for (const op of request.result as OutboxOp[]) {
+    const storage = this.#storageDatabase();
+    await storage.transaction('outbox', 'readwrite', async (tx) => {
+      const ops = await tx.getAll<OutboxOp>('outbox');
+      for (const op of ops) {
         if (
           op.entity === 'watchlist' &&
           op.entityKey === entityKey &&
@@ -1009,11 +669,10 @@ export class UserDataStore {
           op.baseSeq === fromBaseSeq
         ) {
           op.baseSeq = nextSeq;
-          store.put(op);
+          await tx.put('outbox', op);
         }
       }
-    };
-    await done(tx);
+    });
   }
 
   /**
@@ -1024,10 +683,10 @@ export class UserDataStore {
    * counter value, not a clock, and survives app restarts.
    */
   async recordRecoveryBoundary(): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readwrite');
-    recordRecoveryBoundaryInTx(tx);
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction('meta', 'readwrite', (tx) =>
+      recordRecoveryBoundaryInStorageTx(tx),
+    );
   }
 
   /**
@@ -1036,15 +695,10 @@ export class UserDataStore {
    * op is a no-op (it may already have been acked).
    */
   async updateOutboxOp(opId: string, patch: OutboxOpPatch): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readwrite');
-    const store = tx.objectStore('outbox');
-    const request = store.get(opId);
-    request.onsuccess = () => {
-      const op = request.result as OutboxOp | undefined;
-      if (op === undefined) {
-        return;
-      }
+    const storage = this.#storageDatabase();
+    await storage.transaction('outbox', 'readwrite', async (tx) => {
+      const op = await tx.get<OutboxOp>('outbox', opId);
+      if (op === undefined) return;
       const target = op as unknown as Record<string, unknown>;
       for (const [key, value] of Object.entries(patch)) {
         if (value === undefined) {
@@ -1053,9 +707,8 @@ export class UserDataStore {
           target[key] = value;
         }
       }
-      store.put(op);
-    };
-    await done(tx);
+      await tx.put('outbox', op);
+    });
   }
 
   /**
@@ -1078,101 +731,57 @@ export class UserDataStore {
   /**
    * Releases EVERY DEVICE_UNKNOWN hold currently queued (ADR-030 D5.2/F4):
    * the caller invokes this once a successful device registration is known,
-   * and the next push round sends the held ops. Sweeps the WHOLE outbox via
-   * a readwrite IDB cursor - no paging window, so no op is left held behind
+   * and the next push round sends the held ops. Sweeps the WHOLE outbox in
+   * one readwrite transaction - no paging window, so no op is left held behind
    * the sweep (Greptile PR #73). Other hold kinds (consent) and missing ops
    * are untouched no-ops. Returns the number of holds cleared. Idempotent.
    */
   async releaseDeviceHolds(): Promise<number> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readwrite');
-    const store = tx.objectStore('outbox');
-    let released = 0;
-    const request = store.openCursor();
-    await new Promise<void>((resolve, reject) => {
-      // The transaction can abort AFTER a successful cursor callback (e.g. a
-      // quota failure on cursor.update): that request already succeeded and
-      // gets no error event, so without abort handling the promise would
-      // never settle and startup would hang (CodeRabbit PR #73).
-      let settled = false;
-      const settle = (err: unknown): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (err === undefined) {
-          resolve();
-        } else {
-          reject(err instanceof Error ? err : new Error('outbox sweep failed'));
-        }
-      };
-      tx.onabort = () => settle(tx.error ?? new Error('outbox sweep aborted'));
-      request.onsuccess = () => {
-        try {
-          const cursor = request.result;
-          if (cursor === null) {
-            settle(undefined);
-            return;
-          }
-          const op = cursor.value as OutboxOp;
-          if (op.hold === 'deviceUnknown') {
-            // Same clear semantics as updateOutboxOp: delete the key.
-            const target = op as unknown as Record<string, unknown>;
-            delete target.hold;
-            cursor.update(op);
-            released += 1;
-          }
-          cursor.continue();
-        } catch (err) {
-          settle(err);
-        }
-      };
-      request.onerror = () => settle(request.error);
+    const storage = this.#storageDatabase();
+    return storage.transaction('outbox', 'readwrite', async (tx) => {
+      const ops = await tx.getAll<OutboxOp>('outbox');
+      let released = 0;
+      for (const op of ops) {
+        if (op.hold !== 'deviceUnknown') continue;
+        // Same clear semantics as updateOutboxOp: delete the key.
+        const target = op as unknown as Record<string, unknown>;
+        delete target.hold;
+        await tx.put('outbox', op);
+        released += 1;
+      }
+      return released;
     });
-    await done(tx);
-    return released;
   }
 
   // ---------- ADR-030 D2.3: default profile + pending reconciliation (meta, device-local) ----------
 
   /** Id of the device default profile (meta `defaultProfileId`; never synced). */
   async getDefaultProfileId(): Promise<string | undefined> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readonly');
-    const request = tx.objectStore('meta').get(DEFAULT_PROFILE_META_KEY);
-    const record = await new Promise<{ key: string; value: unknown } | undefined>(
-      (resolve, reject) => {
-        request.onsuccess = () =>
-          resolve(request.result as { key: string; value: unknown } | undefined);
-        request.onerror = () => reject(request.error);
-      },
+    const storage = this.#storageDatabase();
+    const record = await storage.transaction('meta', 'readonly', (tx) =>
+      tx.get<{ key: string; value?: unknown }>('meta', DEFAULT_PROFILE_META_KEY),
     );
-    await done(tx);
     const value = record?.value;
     return typeof value === 'string' ? value : undefined;
   }
 
   /** Stamps the device default profile id (idempotent; ADR-030 D2.3). */
   async setDefaultProfileId(profileId: string): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readwrite');
-    tx.objectStore('meta').put({ key: DEFAULT_PROFILE_META_KEY, value: profileId });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction('meta', 'readwrite', (tx) =>
+      tx.put('meta', { key: DEFAULT_PROFILE_META_KEY, value: profileId }),
+    );
   }
 
   /** Pending default-profile reconciliation, or undefined when none (meta, device-local). */
   async getPendingReconciliation(): Promise<PendingReconciliation | undefined> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readonly');
-    const request = tx.objectStore('meta').get(PENDING_RECONCILIATION_META_KEY);
-    const record = await new Promise<{ key: string; value: unknown } | undefined>(
-      (resolve, reject) => {
-        request.onsuccess = () =>
-          resolve(request.result as { key: string; value: unknown } | undefined);
-        request.onerror = () => reject(request.error);
-      },
+    const storage = this.#storageDatabase();
+    const record = await storage.transaction('meta', 'readonly', (tx) =>
+      tx.get<{ key: string; value?: unknown }>(
+        'meta',
+        PENDING_RECONCILIATION_META_KEY,
+      ),
     );
-    await done(tx);
     const value = record?.value;
     return typeof value === 'object' && value !== null
       ? (value as PendingReconciliation)
@@ -1181,18 +790,21 @@ export class UserDataStore {
 
   /** Records (or overwrites) the pending reconciliation for one op (D6.2a). */
   async setPendingReconciliation(pending: PendingReconciliation): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readwrite');
-    tx.objectStore('meta').put({ key: PENDING_RECONCILIATION_META_KEY, value: pending });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction('meta', 'readwrite', (tx) =>
+      tx.put('meta', {
+        key: PENDING_RECONCILIATION_META_KEY,
+        value: pending,
+      }),
+    );
   }
 
   /** Clears the pending reconciliation (consumed by resolveReconciliation). */
   async clearPendingReconciliation(): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readwrite');
-    tx.objectStore('meta').delete(PENDING_RECONCILIATION_META_KEY);
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction('meta', 'readwrite', (tx) =>
+      tx.delete('meta', PENDING_RECONCILIATION_META_KEY),
+    );
   }
 
   /**
@@ -1210,23 +822,23 @@ export class UserDataStore {
     pending: PendingReconciliation,
     lastError: string,
   ): Promise<boolean> {
-    const db = this.database;
-    const tx = db.db.transaction(['outbox', 'meta'], 'readwrite');
-    const rows = tx.objectStore('outbox');
-    let written = false;
-    const request = rows.get(opId);
-    request.onsuccess = () => {
-      const op = request.result as OutboxOp | undefined;
-      if (op === undefined) {
-        return; // gone (acked concurrently): neither record is written
-      }
-      rows.put({ ...op, hold: 'reconciliation', lastError });
-      tx.objectStore('meta').put({ key: PENDING_RECONCILIATION_META_KEY, value: pending });
-      written = true;
-    };
-    request.onerror = () => tx.abort();
-    await done(tx);
-    return written;
+    const storage = this.#storageDatabase();
+    return storage.transaction(
+      ['outbox', 'meta'],
+      'readwrite',
+      async (tx) => {
+        const op = await tx.get<OutboxOp>('outbox', opId);
+        if (op === undefined) {
+          return false; // gone (acked concurrently): neither record is written
+        }
+        await tx.put('outbox', { ...op, hold: 'reconciliation', lastError });
+        await tx.put('meta', {
+          key: PENDING_RECONCILIATION_META_KEY,
+          value: pending,
+        });
+        return true;
+      },
+    );
   }
 
   /**
@@ -1283,15 +895,10 @@ export class UserDataStore {
 
   /** The raw outbox op (undefined when already acked). */
   async #getOutboxOp(opId: string): Promise<OutboxOp | undefined> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readonly');
-    const request = tx.objectStore('outbox').get(opId);
-    const op = await new Promise<OutboxOp | undefined>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result as OutboxOp | undefined);
-      request.onerror = () => reject(request.error);
-    });
-    await done(tx);
-    return op;
+    const storage = this.#storageDatabase();
+    return storage.transaction('outbox', 'readonly', (tx) =>
+      tx.get<OutboxOp>('outbox', opId),
+    );
   }
 
   /**
@@ -1305,29 +912,32 @@ export class UserDataStore {
    */
   async #preserveKeptActivity(op: OutboxOp, epoch: string): Promise<void> {
     const storeName = op.entity === 'progress' ? 'progress' : 'history';
-    const key = idbKeyFor(op.entity, op.entityKey);
-    const db = this.database;
-    const tx = db.db.transaction(storeName, 'readwrite');
-    const rows = tx.objectStore(storeName);
-    const request = rows.get(key as IDBValidKey);
-    request.onsuccess = () => {
-      const row = request.result as Record<string, unknown> | undefined;
+    const key = idbKeyFor(op.entity, op.entityKey) as StorageKey;
+    const storage = this.#storageDatabase();
+    await storage.transaction(storeName, 'readwrite', async (tx) => {
+      const row = await tx.get<Record<string, unknown>>(storeName, key);
       if (row === undefined) {
-        rows.put({ ...op.fields, dataEpoch: epoch }); // restore the kept value
+        await tx.put(storeName, { ...op.fields, dataEpoch: epoch });
         return;
       }
       const rowEpoch = row['dataEpoch'];
-      if (typeof rowEpoch === 'string' && /^\d+$/.test(rowEpoch) && /^\d+$/.test(epoch)) {
+      if (
+        typeof rowEpoch === 'string' &&
+        /^\d+$/.test(rowEpoch) &&
+        /^\d+$/.test(epoch)
+      ) {
         if (compareDecimalStrings(rowEpoch, epoch) >= 0) {
           return; // newer/equal generation: preserve the server version
         }
-      } else if (typeof rowEpoch === 'string' && rowEpoch !== '' && rowEpoch !== epoch) {
+      } else if (
+        typeof rowEpoch === 'string' &&
+        rowEpoch !== '' &&
+        rowEpoch !== epoch
+      ) {
         return; // opaque epoch: never overwrite on a guess
       }
-      rows.put({ ...row, dataEpoch: epoch }); // older/epoch-less row: stamp E
-    };
-    request.onerror = () => tx.abort();
-    await done(tx);
+      await tx.put(storeName, { ...row, dataEpoch: epoch });
+    });
   }
 
   /**
@@ -1343,22 +953,19 @@ export class UserDataStore {
     hold: OpHold,
     snapshotApprovalEpoch: string | undefined,
   ): Promise<boolean> {
-    const db = this.database;
-    const tx = db.db.transaction('outbox', 'readwrite');
-    const rows = tx.objectStore('outbox');
-    let written = false;
-    const request = rows.get(opId);
-    request.onsuccess = () => {
-      const op = request.result as OutboxOp | undefined;
-      if (op === undefined || op.userSavedEpoch !== snapshotApprovalEpoch || op.hold === hold) {
-        return; // gone / approval changed / already held: keep the newer decision
+    const storage = this.#storageDatabase();
+    return storage.transaction('outbox', 'readwrite', async (tx) => {
+      const op = await tx.get<OutboxOp>('outbox', opId);
+      if (
+        op === undefined ||
+        op.userSavedEpoch !== snapshotApprovalEpoch ||
+        op.hold === hold
+      ) {
+        return false; // gone / approval changed / already held: keep the newer decision
       }
-      rows.put({ ...op, hold });
-      written = true;
-    };
-    request.onerror = () => tx.abort();
-    await done(tx);
-    return written;
+      await tx.put('outbox', { ...op, hold });
+      return true;
+    });
   }
 
   /**
@@ -1370,14 +977,10 @@ export class UserDataStore {
    * server requires (spec «Прогресс/история»: PROFILE_DATA_EPOCH_REQUIRED).
    */
   async getProfileDataEpoch(profileId: string): Promise<string | undefined> {
-    const db = this.database;
-    const tx = db.db.transaction('profiles', 'readonly');
-    const request = tx.objectStore('profiles').get(profileId);
-    const profile = await new Promise<Profile | undefined>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result as Profile | undefined);
-      request.onerror = () => reject(request.error);
-    });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    const profile = await storage.transaction('profiles', 'readonly', (tx) =>
+      tx.get<Profile>('profiles', profileId),
+    );
     return knownProfileEpoch(profile);
   }
 
@@ -1398,14 +1001,10 @@ export class UserDataStore {
    * their queued deletion ops must reach the server.
    */
   async isProfileAwaitingEpoch(profileId: string): Promise<boolean> {
-    const db = this.database;
-    const tx = db.db.transaction('profiles', 'readonly');
-    const request = tx.objectStore('profiles').get(profileId);
-    const profile = await new Promise<Profile | undefined>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result as Profile | undefined);
-      request.onerror = () => reject(request.error);
-    });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    const profile = await storage.transaction('profiles', 'readonly', (tx) =>
+      tx.get<Profile>('profiles', profileId),
+    );
     return (
       profile !== undefined &&
       profile.deleted !== true &&
@@ -1415,24 +1014,21 @@ export class UserDataStore {
 
   /** Records a deletion/wipe observation for one profile (persistent meta). */
   async markProfileRecoveryObserved(profileId: string): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readwrite');
-    markProfilesRecoveryObservedInTx(tx, [profileId]);
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction('meta', 'readwrite', (tx) =>
+      markProfilesRecoveryObservedInStorageTx(tx, [profileId]),
+    );
   }
 
   /** Profile ids whose deletion/wipe this device observed (persistent). */
   async listRecoveryObservedProfiles(): Promise<Set<string>> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readonly');
-    const request = tx.objectStore('meta').get(RECOVERY_OBSERVED_META_KEY);
-    const row = await new Promise<{ key: string; value?: unknown } | undefined>(
-      (resolve, reject) => {
-        request.onsuccess = () => resolve(request.result as { key: string; value?: unknown } | undefined);
-        request.onerror = () => reject(request.error);
-      },
+    const storage = this.#storageDatabase();
+    const row = await storage.transaction('meta', 'readonly', (tx) =>
+      tx.get<{ key: string; value?: unknown }>(
+        'meta',
+        RECOVERY_OBSERVED_META_KEY,
+      ),
     );
-    await done(tx);
     return this.#observedSet(row);
   }
 
@@ -1446,25 +1042,24 @@ export class UserDataStore {
    * the resolution flow) is the user's own decision and is exempt.
    */
   async isEpochStampBlocked(profileId: string): Promise<boolean> {
-    const db = this.database;
-    const tx = db.db.transaction(['meta', 'profiles'], 'readonly');
-    const metaRequest = tx.objectStore('meta').get(RECOVERY_OBSERVED_META_KEY);
-    const profileRequest = tx.objectStore('profiles').get(profileId);
-    const [row, profile] = await Promise.all([
-      new Promise<{ key: string; value?: unknown } | undefined>((resolve, reject) => {
-        metaRequest.onsuccess = () => resolve(metaRequest.result as { key: string; value?: unknown } | undefined);
-        metaRequest.onerror = () => reject(metaRequest.error);
-      }),
-      new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
-        profileRequest.onsuccess = () => resolve(profileRequest.result as Record<string, unknown> | undefined);
-        profileRequest.onerror = () => reject(profileRequest.error);
-      }),
-    ]);
-    await done(tx);
-    if (this.#observedSet(row).has(profileId)) {
-      return true;
-    }
-    return profile?.['progressHistoryWiped'] === true;
+    const storage = this.#storageDatabase();
+    return storage.transaction(
+      ['meta', 'profiles'],
+      'readonly',
+      async (tx) => {
+        const [row, profile] = await Promise.all([
+          tx.get<{ key: string; value?: unknown }>(
+            'meta',
+            RECOVERY_OBSERVED_META_KEY,
+          ),
+          tx.get<Record<string, unknown>>('profiles', profileId),
+        ]);
+        if (this.#observedSet(row).has(profileId)) {
+          return true;
+        }
+        return profile?.['progressHistoryWiped'] === true;
+      },
+    );
   }
 
   /**
@@ -1476,14 +1071,10 @@ export class UserDataStore {
    * pending progress/history op'и профиля удерживаются и не удаляются»).
    */
   async isProfileDeleted(profileId: string): Promise<boolean> {
-    const db = this.database;
-    const tx = db.db.transaction('profiles', 'readonly');
-    const request = tx.objectStore('profiles').get(profileId);
-    const profile = await new Promise<Profile | undefined>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result as Profile | undefined);
-      request.onerror = () => reject(request.error);
-    });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    const profile = await storage.transaction('profiles', 'readonly', (tx) =>
+      tx.get<Profile>('profiles', profileId),
+    );
     return profile === undefined || profile.deleted === true;
   }
 
@@ -1516,59 +1107,50 @@ export class UserDataStore {
     maxQueueOrder: number,
     identity?: TombstoneCandidateIdentity,
   ): Promise<number> {
-    const db = this.database;
-    const tx = db.db.transaction(['profiles', 'outbox', 'meta'], 'readwrite');
-    const profileRequest = tx.objectStore('profiles').get(profileId);
-    let removed = 0;
-    profileRequest.onsuccess = () => {
-      const profile = profileRequest.result as Profile | undefined;
-      if (profile !== undefined && profile.deleted !== true) {
-        return; // alive/revived: keep every op (explicit keep/discard choice)
-      }
-      const cleanOps = (): void => {
-        const os = tx.objectStore('outbox');
-        const request = os.getAll();
-        request.onsuccess = () => {
-          for (const op of request.result as OutboxOp[]) {
-            if (
-              (op.entity === 'progress' || op.entity === 'history') &&
-              op.fields['profileId'] === profileId &&
-              (op.queueOrder ?? Number.POSITIVE_INFINITY) <= maxQueueOrder
-            ) {
-              os.delete(op.opId);
-              removed += 1;
-            }
-          }
-          if (identity !== undefined) {
-            acknowledgeCandidateInTx(tx, profileId, identity);
-          }
-        };
-      };
-      if (identity === undefined) {
-        cleanOps();
-        return;
-      }
-      // Identity verification FIRST (CodeRabbit follow-up, PR #41 round 9):
-      // a stale run must not delete ops that a newer candidate still owns.
-      const metaRequest = tx.objectStore('meta').get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
-      metaRequest.onsuccess = () => {
-        const row = metaRequest.result as { key: string; value?: unknown } | undefined;
-        const candidates = parseCandidates(
-          (row?.value as PendingTombstoneCleanup | undefined)?.candidates,
-        );
-        const current = candidates[profileId];
-        if (
-          current === undefined ||
-          current.boundary !== identity.boundary ||
-          current.tombstoneSeq !== identity.tombstoneSeq
-        ) {
-          return; // a newer candidate owns this profile: nothing touched
+    const storage = this.#storageDatabase();
+    return storage.transaction(
+      ['profiles', 'outbox', 'meta'],
+      'readwrite',
+      async (tx) => {
+        const profile = await tx.get<Profile>('profiles', profileId);
+        if (profile !== undefined && profile.deleted !== true) {
+          return 0; // alive/revived: keep every op (explicit keep/discard choice)
         }
-        cleanOps();
-      };
-    };
-    await done(tx);
-    return removed;
+        if (identity !== undefined) {
+          const row = await tx.get<{ key: string; value?: unknown }>(
+            'meta',
+            PENDING_TOMBSTONE_CLEANUP_META_KEY,
+          );
+          const candidates = parseCandidates(
+            (row?.value as PendingTombstoneCleanup | undefined)?.candidates,
+          );
+          const current = candidates[profileId];
+          if (
+            current === undefined ||
+            current.boundary !== identity.boundary ||
+            current.tombstoneSeq !== identity.tombstoneSeq
+          ) {
+            return 0; // a newer candidate owns this profile: nothing touched
+          }
+        }
+        const ops = await tx.getAll<OutboxOp>('outbox');
+        let removed = 0;
+        for (const op of ops) {
+          if (
+            (op.entity === 'progress' || op.entity === 'history') &&
+            op.fields['profileId'] === profileId &&
+            (op.queueOrder ?? Number.POSITIVE_INFINITY) <= maxQueueOrder
+          ) {
+            await tx.delete('outbox', op.opId);
+            removed += 1;
+          }
+        }
+        if (identity !== undefined) {
+          await acknowledgeCandidateInStorageTx(tx, profileId, identity);
+        }
+        return removed;
+      },
+    );
   }
 
   /**
@@ -1578,15 +1160,13 @@ export class UserDataStore {
    * transport failure between pages cannot lose them (CodeRabbit Minor, PR #41).
    */
   async getPendingTombstoneCleanup(): Promise<PendingTombstoneCleanup | undefined> {
-    const tx = this.database.db.transaction('meta', 'readonly');
-    const request = tx.objectStore('meta').get(PENDING_TOMBSTONE_CLEANUP_META_KEY);
-    const row = await new Promise<{ key: string; value?: unknown } | undefined>(
-      (resolve, reject) => {
-        request.onsuccess = () => resolve(request.result as { key: string; value?: unknown } | undefined);
-        request.onerror = () => reject(request.error);
-      },
+    const storage = this.#storageDatabase();
+    const row = await storage.transaction('meta', 'readonly', (tx) =>
+      tx.get<{ key: string; value?: unknown }>(
+        'meta',
+        PENDING_TOMBSTONE_CLEANUP_META_KEY,
+      ),
     );
-    await done(tx);
     const candidates = parseCandidates(
       (row?.value as PendingTombstoneCleanup | undefined)?.candidates,
     );
@@ -1608,9 +1188,10 @@ export class UserDataStore {
     profileId: string,
     identity: TombstoneCandidateIdentity,
   ): Promise<void> {
-    const tx = this.database.db.transaction('meta', 'readwrite');
-    acknowledgeCandidateInTx(tx, profileId, identity);
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction('meta', 'readwrite', (tx) =>
+      acknowledgeCandidateInStorageTx(tx, profileId, identity),
+    );
   }
 
   #observedSet(row: { key: string; value?: unknown } | undefined): Set<string> {
@@ -1623,57 +1204,46 @@ export class UserDataStore {
 
   /** Appends an entry to the bounded persistent rejection log (newest first). */
   async logRejection(entry: RejectedLogEntry): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readwrite');
-    const meta = tx.objectStore('meta');
-    const request = meta.get(REJECTED_LOG_META_KEY);
-    request.onsuccess = () => {
-      const value = (request.result as { key: string; value: unknown } | undefined)?.value;
-      const previous = Array.isArray(value) ? (value as RejectedLogEntry[]) : [];
-      meta.put({
+    const storage = this.#storageDatabase();
+    await storage.transaction('meta', 'readwrite', async (tx) => {
+      const row = await tx.get<{ key: string; value?: unknown }>(
+        'meta',
+        REJECTED_LOG_META_KEY,
+      );
+      const previous = Array.isArray(row?.value)
+        ? (row.value as RejectedLogEntry[])
+        : [];
+      await tx.put('meta', {
         key: REJECTED_LOG_META_KEY,
         value: [entry, ...previous].slice(0, REJECTED_LOG_MAX),
       });
-    };
-    await done(tx);
+    });
   }
 
   /** The persistent rejection log, newest first (capped). */
   async listRejectedLog(): Promise<RejectedLogEntry[]> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readonly');
-    const request = tx.objectStore('meta').get(REJECTED_LOG_META_KEY);
-    const record = await new Promise<{ key: string; value: unknown } | undefined>(
-      (resolve, reject) => {
-        request.onsuccess = () => resolve(request.result as { key: string; value: unknown } | undefined);
-        request.onerror = () => reject(request.error);
-      },
+    const storage = this.#storageDatabase();
+    const record = await storage.transaction('meta', 'readonly', (tx) =>
+      tx.get<{ key: string; value?: unknown }>('meta', REJECTED_LOG_META_KEY),
     );
-    await done(tx);
     const value = record?.value;
     return Array.isArray(value) ? (value as RejectedLogEntry[]) : [];
   }
 
   /** Last applied server seq (device-local). */
   async getCursor(): Promise<Cursor> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readonly');
-    const request = tx.objectStore('meta').get(CURSOR_META_KEY);
-    const record = await new Promise<{ key: string; value: number } | undefined>(
-      (resolve, reject) => {
-        request.onsuccess = () => resolve(request.result as { key: string; value: number } | undefined);
-        request.onerror = () => reject(request.error);
-      },
+    const storage = this.#storageDatabase();
+    const record = await storage.transaction('meta', 'readonly', (tx) =>
+      tx.get<{ key: string; value: number }>('meta', CURSOR_META_KEY),
     );
-    await done(tx);
     return record?.value ?? 0;
   }
 
   async setCursor(seq: number): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readwrite');
-    tx.objectStore('meta').put({ key: CURSOR_META_KEY, value: seq });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction('meta', 'readwrite', (tx) =>
+      tx.put('meta', { key: CURSOR_META_KEY, value: seq }),
+    );
   }
 
   /**
@@ -1684,24 +1254,18 @@ export class UserDataStore {
    * response; persisting it without the applied snapshot would mask a wipe).
    */
   async getGeneration(): Promise<number> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readonly');
-    const request = tx.objectStore('meta').get(GENERATION_META_KEY);
-    const record = await new Promise<{ key: string; value: number } | undefined>(
-      (resolve, reject) => {
-        request.onsuccess = () => resolve(request.result as { key: string; value: number } | undefined);
-        request.onerror = () => reject(request.error);
-      },
+    const storage = this.#storageDatabase();
+    const record = await storage.transaction('meta', 'readonly', (tx) =>
+      tx.get<{ key: string; value: number }>('meta', GENERATION_META_KEY),
     );
-    await done(tx);
     return record?.value ?? 0;
   }
 
   async setGeneration(generation: number): Promise<void> {
-    const db = this.database;
-    const tx = db.db.transaction('meta', 'readwrite');
-    tx.objectStore('meta').put({ key: GENERATION_META_KEY, value: generation });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    await storage.transaction('meta', 'readwrite', (tx) =>
+      tx.put('meta', { key: GENERATION_META_KEY, value: generation }),
+    );
   }
 
   // ---------- task 2.3: continue watching and history ----------
@@ -1717,7 +1281,6 @@ export class UserDataStore {
    * transaction and stamped on the event + op (CodeRabbit Major, PR #41).
    */
   async addHistory(event: HistoryEvent): Promise<void> {
-    const db = this.database;
     if (typeof event?.eventId !== 'string' || event.eventId.trim() === '') {
       throw new UserDataError('INVALID_INPUT', 'history event requires an eventId');
     }
@@ -1740,44 +1303,41 @@ export class UserDataStore {
     } else {
       live.deviceName = deviceName;
     }
-    const tx = db.db.transaction(['history', 'outbox', 'meta', 'profiles'], 'readwrite');
-    const history = tx.objectStore('history');
-    // The profile read runs inside the write transaction; the event + op are
-    // written from its success callback (no await gap can auto-commit the tx).
-    const profileRequest = tx.objectStore('profiles').get(event.profileId);
-    profileRequest.onsuccess = () => {
-      const epoch =
-        event.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
-      const stamped: HistoryEvent = epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
-      history.put(stamped);
-      const op: OutboxOp = {
-        opId: this.#randomId(),
-        entity: 'history',
-        entityKey: event.eventId,
-        fields: { ...stamped },
-        ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
-        createdAt: this.#now(),
-      };
-      putOpWithQueueOrder(tx, op);
-      // Trim inside the transaction: getAll reflects this tx's own writes, and
-      // issuing deletes from the request callback keeps the tx active.
-      const listing = history.index('startedAt').getAll();
-      listing.onsuccess = () => {
-        const excess = listing.result.length - this.#historyMaxEvents;
+    const storage = this.#storageDatabase();
+    await storage.transaction(
+      ['history', 'outbox', 'meta', 'profiles'],
+      'readwrite',
+      async (tx) => {
+        const profile = await tx.get<Profile>('profiles', event.profileId);
+        const epoch = event.dataEpoch ?? knownProfileEpoch(profile);
+        const stamped: HistoryEvent =
+          epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
+        await tx.put('history', stamped);
+        const op: OutboxOp = {
+          opId: this.#randomId(),
+          entity: 'history',
+          entityKey: event.eventId,
+          fields: { ...stamped },
+          ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
+          createdAt: this.#now(),
+        };
+        await stampQueueOrdersInStorageTx(tx, [op]);
+        // Trim inside the transaction: the index read reflects this tx's
+        // own writes, and the deletes share the same atomic commit.
+        const listing = await tx.getAllByIndex<HistoryEvent>(
+          'history',
+          'startedAt',
+        );
+        const excess = listing.length - this.#historyMaxEvents;
         if (excess > 0) {
-          const doomed = (listing.result as HistoryEvent[])
+          for (const eventId of listing
             .slice(0, excess)
-            .map((e) => e.eventId);
-          for (const eventId of doomed) {
-            history.delete(eventId);
+            .map((e) => e.eventId)) {
+            await tx.delete('history', eventId);
           }
         }
-      };
-    };
-    profileRequest.onerror = () => {
-      tx.abort();
-    };
-    await done(tx);
+      },
+    );
   }
 
   /**
@@ -1790,29 +1350,19 @@ export class UserDataStore {
     if (typeof eventId !== 'string' || eventId.trim() === '') {
       throw new UserDataError('INVALID_INPUT', 'history event requires an eventId');
     }
-    const db = this.database;
-    const tx = db.db.transaction(['history', 'outbox', 'meta', 'profiles'], 'readwrite');
-    const history = tx.objectStore('history');
-    const profiles = tx.objectStore('profiles');
-    let missing = false;
-    const request = history.get(eventId);
-    request.onsuccess = () => {
-      const row = request.result as HistoryEvent | undefined;
-      if (row === undefined) {
-        missing = true;
-        return;
-      }
-      if (row.deleted === true) {
-        return;
-      }
-      const profileRequest = profiles.get(row.profileId);
-      profileRequest.onsuccess = () => {
-        const epoch =
-          row.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
+    const storage = this.#storageDatabase();
+    const missing = await storage.transaction(
+      ['history', 'outbox', 'meta', 'profiles'],
+      'readwrite',
+      async (tx) => {
+        const row = await tx.get<HistoryEvent>('history', eventId);
+        if (row === undefined) return true;
+        if (row.deleted === true) return false;
+        const profile = await tx.get<Profile>('profiles', row.profileId);
+        const epoch = row.dataEpoch ?? knownProfileEpoch(profile);
         const tombstone: HistoryEvent = { ...row, deleted: true };
-        history.put(tombstone);
-        putOpWithQueueOrder(
-          tx,
+        await tx.put('history', tombstone);
+        await stampQueueOrdersInStorageTx(tx, [
           deleteTombstoneOp(
             'history',
             row.eventId,
@@ -1821,12 +1371,10 @@ export class UserDataStore {
             opts.opId ?? this.#randomId(),
             this.#now(),
           ),
-        );
-      };
-      profileRequest.onerror = () => tx.abort();
-    };
-    request.onerror = () => tx.abort();
-    await done(tx);
+        ]);
+        return false;
+      },
+    );
     if (missing) {
       throw new UserDataError('INVALID_INPUT', 'history event not found');
     }
@@ -1850,36 +1398,26 @@ export class UserDataStore {
         'the family screen is virtual and never stores progress',
       );
     }
-    const idbKey: IDBValidKey = [
+    const idbKey: StorageKey = [
       key.profileId,
       key.mediaType,
       key.tmdbId,
       key.season,
       key.episode,
     ];
-    const db = this.database;
-    const tx = db.db.transaction(['progress', 'outbox', 'meta', 'profiles'], 'readwrite');
-    const progress = tx.objectStore('progress');
-    const profiles = tx.objectStore('profiles');
-    let missing = false;
-    const request = progress.get(idbKey);
-    request.onsuccess = () => {
-      const row = request.result as Progress | undefined;
-      if (row === undefined) {
-        missing = true;
-        return;
-      }
-      if (row.deleted === true) {
-        return;
-      }
-      const profileRequest = profiles.get(row.profileId);
-      profileRequest.onsuccess = () => {
-        const epoch =
-          row.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
+    const storage = this.#storageDatabase();
+    const missing = await storage.transaction(
+      ['progress', 'outbox', 'meta', 'profiles'],
+      'readwrite',
+      async (tx) => {
+        const row = await tx.get<Progress>('progress', idbKey);
+        if (row === undefined) return true;
+        if (row.deleted === true) return false;
+        const profile = await tx.get<Profile>('profiles', row.profileId);
+        const epoch = row.dataEpoch ?? knownProfileEpoch(profile);
         const tombstone: Progress = { ...row, deleted: true };
-        progress.put(tombstone);
-        putOpWithQueueOrder(
-          tx,
+        await tx.put('progress', tombstone);
+        await stampQueueOrdersInStorageTx(tx, [
           deleteTombstoneOp(
             'progress',
             progressKey(row),
@@ -1888,12 +1426,10 @@ export class UserDataStore {
             opts.opId ?? this.#randomId(),
             this.#now(),
           ),
-        );
-      };
-      profileRequest.onerror = () => tx.abort();
-    };
-    request.onerror = () => tx.abort();
-    await done(tx);
+        ]);
+        return false;
+      },
+    );
     if (missing) {
       throw new UserDataError('INVALID_INPUT', 'progress not found');
     }
@@ -1915,29 +1451,22 @@ export class UserDataStore {
         'the family screen is virtual and never stores history',
       );
     }
-    const db = this.database;
-    const tx = db.db.transaction(
+    const storage = this.#storageDatabase();
+    await storage.transaction(
       ['history', 'progress', 'outbox', 'meta', 'profiles'],
       'readwrite',
-    );
-    const historyOs = tx.objectStore('history');
-    const progressOs = tx.objectStore('progress');
-    const profileRequest = tx.objectStore('profiles').get(profileId);
-    profileRequest.onsuccess = () => {
-      const fallbackEpoch = knownProfileEpoch(profileRequest.result as Profile | undefined);
-      let historyRows: HistoryEvent[] | undefined;
-      let progressRows: Progress[] | undefined;
-      const queueTombstones = (): void => {
-        if (historyRows === undefined || progressRows === undefined) {
-          return;
-        }
+      async (tx) => {
+        const profile = await tx.get<Profile>('profiles', profileId);
+        const fallbackEpoch = knownProfileEpoch(profile);
+        const [historyRows, progressRows] = await Promise.all([
+          tx.getAllByIndex<HistoryEvent>('history', 'byProfile', profileId),
+          tx.getAllByIndex<Progress>('progress', 'byProfile', profileId),
+        ]);
         const ops: OutboxOp[] = [];
         for (const row of historyRows) {
-          if (row.deleted === true) {
-            continue;
-          }
+          if (row.deleted === true) continue;
           const tombstone: HistoryEvent = { ...row, deleted: true };
-          historyOs.put(tombstone);
+          await tx.put('history', tombstone);
           ops.push(
             deleteTombstoneOp(
               'history',
@@ -1950,11 +1479,9 @@ export class UserDataStore {
           );
         }
         for (const row of progressRows) {
-          if (row.deleted === true) {
-            continue;
-          }
+          if (row.deleted === true) continue;
           const tombstone: Progress = { ...row, deleted: true };
-          progressOs.put(tombstone);
+          await tx.put('progress', tombstone);
           ops.push(
             deleteTombstoneOp(
               'progress',
@@ -1966,23 +1493,9 @@ export class UserDataStore {
             ),
           );
         }
-        stampQueueOrders(tx, ops);
-      };
-      const historyRequest = historyOs.index('byProfile').getAll(profileId);
-      historyRequest.onsuccess = () => {
-        historyRows = historyRequest.result as HistoryEvent[];
-        queueTombstones();
-      };
-      const progressRequest = progressOs.index('byProfile').getAll(profileId);
-      progressRequest.onsuccess = () => {
-        progressRows = progressRequest.result as Progress[];
-        queueTombstones();
-      };
-      historyRequest.onerror = () => tx.abort();
-      progressRequest.onerror = () => tx.abort();
-    };
-    profileRequest.onerror = () => tx.abort();
-    await done(tx);
+        await stampQueueOrdersInStorageTx(tx, ops);
+      },
+    );
   }
 
   /**
@@ -1996,14 +1509,10 @@ export class UserDataStore {
     limit: number,
     opts: { profileId?: string } = {},
   ): Promise<ContinueItem[]> {
-    const db = this.database;
-    const tx = db.db.transaction('progress', 'readonly');
-    const request = tx.objectStore('progress').getAll();
-    const rows = await new Promise<Progress[]>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result as Progress[]);
-      request.onerror = () => reject(request.error);
-    });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    const rows = await storage.transaction('progress', 'readonly', (tx) =>
+      tx.getAll<Progress>('progress'),
+    );
 
     const eligible = rows.filter(
       (p) =>
@@ -2039,14 +1548,10 @@ export class UserDataStore {
     limit: number,
     opts: { profileId?: string } = {},
   ): Promise<HistoryPage> {
-    const db = this.database;
-    const tx = db.db.transaction('history', 'readonly');
-    const request = tx.objectStore('history').index('startedAt').getAll();
-    const rows = await new Promise<HistoryEvent[]>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result as HistoryEvent[]);
-      request.onerror = () => reject(request.error);
-    });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    const rows = await storage.transaction('history', 'readonly', (tx) =>
+      tx.getAllByIndex<HistoryEvent>('history', 'startedAt'),
+    );
 
     const visible = rows.filter(
       (e) =>
@@ -2112,66 +1617,75 @@ export class UserDataStore {
     if (input.updatedAt !== undefined && !isValidWatchlistTimestamp(input.updatedAt)) {
       throw new UserDataError('INVALID_INPUT', 'invalid watchlist updatedAt');
     }
-    const db = this.database;
-    const tx = db.db.transaction(['watchlist', 'outbox', 'meta'], 'readwrite');
-    const watchlist = tx.objectStore('watchlist');
-    let tombstoneWithoutRevive = false;
-    const request = watchlist.get([input.profileId, input.mediaType, input.tmdbId]);
-    request.onsuccess = () => {
-      const existing = request.result as StoredWatchlistRow | undefined;
-      if (existing?.deleted === true && opts.revive !== true) {
-        tombstoneWithoutRevive = true;
-        return;
-      }
-      const now = this.#now();
-      const revived = existing?.deleted === true;
-      let row: WatchlistItem;
-      if (existing === undefined || revived) {
-        const addedAt = input.addedAt ?? now;
-        row = {
-          profileId: input.profileId,
-          mediaType: input.mediaType,
-          tmdbId: input.tmdbId,
-          addedAt,
-          // ADR-039 1.4: revive always resets status to 'added'.
-          status: revived ? 'added' : (input.status ?? 'added'),
-          updatedAt: input.updatedAt ?? addedAt,
+    const storage = this.#storageDatabase();
+    const tombstoneWithoutRevive = await storage.transaction(
+      ['watchlist', 'outbox', 'meta'],
+      'readwrite',
+      async (tx) => {
+        const existing = await tx.get<StoredWatchlistRow>('watchlist', [
+          input.profileId,
+          input.mediaType,
+          input.tmdbId,
+        ]);
+        if (existing?.deleted === true && opts.revive !== true) {
+          return true;
+        }
+        const now = this.#now();
+        const revived = existing?.deleted === true;
+        let row: WatchlistItem;
+        if (existing === undefined || revived) {
+          const addedAt = input.addedAt ?? now;
+          row = {
+            profileId: input.profileId,
+            mediaType: input.mediaType,
+            tmdbId: input.tmdbId,
+            addedAt,
+            // ADR-039 1.4: revive always resets status to 'added'.
+            status: revived ? 'added' : (input.status ?? 'added'),
+            updatedAt: input.updatedAt ?? addedAt,
+          };
+        } else {
+          const addedAt = input.addedAt ?? existing.addedAt;
+          row = {
+            profileId: input.profileId,
+            mediaType: input.mediaType,
+            tmdbId: input.tmdbId,
+            addedAt,
+            status:
+              input.status ??
+              (isWatchlistStatus(existing.status) ? existing.status : 'added'),
+            updatedAt:
+              input.updatedAt ??
+              (isValidWatchlistTimestamp(existing.updatedAt)
+                ? existing.updatedAt
+                : existing.addedAt),
+          };
+        }
+        const stored: StoredWatchlistRow = { ...row };
+        if (!revived && typeof existing?.seq === 'number') {
+          stored.seq = existing.seq;
+        }
+        await tx.put('watchlist', stored);
+        const entityKey = JSON.stringify([
+          row.profileId,
+          row.mediaType,
+          row.tmdbId,
+        ]);
+        const op: OutboxOp = {
+          opId: opts.opId ?? this.#randomId(),
+          entity: 'watchlist',
+          entityKey,
+          fields: { ...row },
+          ...(revived ? { revive: true, intent: 'add' } : {}),
+          ...(typeof existing?.seq === 'number'
+            ? { baseSeq: existing.seq }
+            : {}),
+          createdAt: now,
         };
-      } else {
-        const addedAt = input.addedAt ?? existing.addedAt;
-        row = {
-          profileId: input.profileId,
-          mediaType: input.mediaType,
-          tmdbId: input.tmdbId,
-          addedAt,
-          status: input.status ?? (isWatchlistStatus(existing.status) ? existing.status : 'added'),
-          updatedAt:
-            input.updatedAt ??
-            (isValidWatchlistTimestamp(existing.updatedAt) ? existing.updatedAt : existing.addedAt),
-        };
-      }
-      const stored: StoredWatchlistRow = { ...row };
-      if (!revived && typeof existing?.seq === 'number') {
-        stored.seq = existing.seq;
-      }
-      watchlist.put(stored);
-      const entityKey = JSON.stringify([row.profileId, row.mediaType, row.tmdbId]);
-      const op: OutboxOp = {
-        opId: opts.opId ?? this.#randomId(),
-        entity: 'watchlist',
-        entityKey,
-        fields: { ...row },
-        ...(revived ? { revive: true, intent: 'add' } : {}),
-        ...(typeof existing?.seq === 'number' ? { baseSeq: existing.seq } : {}),
-        createdAt: now,
-      };
-      // Coalesce consecutive edits to a confirmed live row before sync: a
-      // second op with the same baseSeq would conflict with this device's
-      // own first write and overwrite the latest value with the first one.
-      const outbox = tx.objectStore('outbox');
-      const pendingReq = outbox.getAll();
-      pendingReq.onsuccess = () => {
-        const pending = (pendingReq.result as OutboxOp[])
+        // Coalesce consecutive edits to a confirmed live row before sync: a
+        // second op with the same baseSeq would conflict with this device's
+        // own first write and overwrite the latest value with the first one.
+        const pending = (await tx.getAll<OutboxOp>('outbox'))
           .filter(
             (o) =>
               o.entity === 'watchlist' &&
@@ -2188,21 +1702,20 @@ export class UserDataStore {
           !revived &&
           (typeof existing?.seq === 'number' || pending.baseSeq !== undefined)
         ) {
-          outbox.put({
+          await tx.put('outbox', {
             ...pending,
             fields: { ...row },
-            ...(pending.baseSeq === undefined && typeof existing?.seq === 'number'
+            ...(pending.baseSeq === undefined &&
+            typeof existing?.seq === 'number'
               ? { baseSeq: existing.seq }
               : {}),
           });
-          return;
+          return false;
         }
-        putOpWithQueueOrder(tx, op);
-      };
-      pendingReq.onerror = () => tx.abort();
-    };
-    request.onerror = () => tx.abort();
-    await done(tx);
+        await stampQueueOrdersInStorageTx(tx, [op]);
+        return false;
+      },
+    );
     if (tombstoneWithoutRevive) {
       throw new UserDataError(
         'INVALID_INPUT',
@@ -2217,14 +1730,10 @@ export class UserDataStore {
    * (familyWatchlist) builds on it in task 2.8.
    */
   async listWatchlist(profileId: string): Promise<WatchlistItem[]> {
-    const db = this.database;
-    const tx = db.db.transaction('watchlist', 'readonly');
-    const request = tx.objectStore('watchlist').index('byProfile').getAll(profileId);
-    const rows = await new Promise<WatchlistItem[]>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result as WatchlistItem[]);
-      request.onerror = () => reject(request.error);
-    });
-    await done(tx);
+    const storage = this.#storageDatabase();
+    const rows = await storage.transaction('watchlist', 'readonly', (tx) =>
+      tx.getAllByIndex<WatchlistItem>('watchlist', 'byProfile', profileId),
+    );
     return rows
       .filter((w) => w.deleted !== true)
       .map((w) => {
