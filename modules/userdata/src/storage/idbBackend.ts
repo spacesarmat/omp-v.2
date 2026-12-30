@@ -169,7 +169,7 @@ function createTransactionPort(tx: IDBTransaction): StorageTransaction {
   return {
     get<T>(store: string, key: StorageKey): Promise<T | undefined> {
       return run<T | undefined>(() =>
-        tx.objectStore(store).get(key) as IDBRequest<T | undefined>,
+        tx.objectStore(store).get(toIdbKey(key)) as IDBRequest<T | undefined>,
       );
     },
     getAll<T>(store: string, limit?: number): Promise<T[]> {
@@ -198,9 +198,10 @@ function createTransactionPort(tx: IDBTransaction): StorageTransaction {
             ? target.getAll()
             : target.getAll(null, limit)) as IDBRequest<T[]>;
         }
+        const idbQuery = toIdbKey(query);
         return (limit === undefined
-          ? target.getAll(query)
-          : target.getAll(query, limit)) as IDBRequest<T[]>;
+          ? target.getAll(idbQuery)
+          : target.getAll(idbQuery, limit)) as IDBRequest<T[]>;
       });
     },
     getAllKeysByIndex(
@@ -212,7 +213,7 @@ function createTransactionPort(tx: IDBTransaction): StorageTransaction {
         const target = tx.objectStore(store).index(index);
         return query === undefined
           ? target.getAllKeys()
-          : target.getAllKeys(query);
+          : target.getAllKeys(toIdbKey(query));
       }).then((keys) => keys.map(toStorageKey));
     },
     openCursorByIndex<T>(
@@ -225,7 +226,7 @@ function createTransactionPort(tx: IDBTransaction): StorageTransaction {
         const request =
           query === undefined
             ? target.openCursor()
-            : target.openCursor(query);
+            : target.openCursor(toIdbKey(query));
         return new Promise<StorageCursor<T> | null>((resolve, reject) => {
           request.onsuccess = () => {
             const cursor = request.result;
@@ -252,9 +253,9 @@ function createTransactionPort(tx: IDBTransaction): StorageTransaction {
       );
     },
     delete(store: string, key: StorageKey): Promise<void> {
-      return run<undefined>(() => tx.objectStore(store).delete(key)).then(
-        () => undefined,
-      );
+      return run<undefined>(() =>
+        tx.objectStore(store).delete(toIdbKey(key)),
+      ).then(() => undefined);
     },
     clear(store: string): Promise<void> {
       return run<undefined>(() => tx.objectStore(store).clear()).then(
@@ -302,6 +303,13 @@ function wrapCursor<T>(
       });
     },
   };
+}
+
+function toIdbKey(key: StorageKey): IDBValidKey {
+  if (Array.isArray(key)) {
+    return [...key] as IDBValidKey;
+  }
+  return key as IDBValidKey;
 }
 
 function toStorageKey(key: IDBValidKey): StorageKey {

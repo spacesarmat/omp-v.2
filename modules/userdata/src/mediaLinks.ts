@@ -9,9 +9,9 @@
  * torrent itself is removeTorrent in torrents.ts).
  */
 
-import type { UserDataDatabase } from './database.js';
 import { normalizeInfohash } from './dedupe.js';
 import { UserDataError } from './errors.js';
+import { storageOf } from './storage/context.js';
 import { putOpWithQueueOrder, type UserDataStore } from './store.js';
 import { compositeKey } from './types.js';
 import type { OutboxOp, TorrentMediaLink } from './types.js';
@@ -30,14 +30,6 @@ export interface LinkTorrentInput {
 export interface LinkOptions {
   /** Epoch-ms clock; injectable for deterministic tests. */
   now?: () => number;
-}
-
-function txDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('transaction error'));
-  });
 }
 
 let cachedOpId: (() => string) | undefined;
@@ -94,27 +86,19 @@ function linkKey(link: TorrentMediaLink): string {
 }
 
 async function getLink(
-  db: UserDataDatabase,
+  store: UserDataStore,
   infohash: string,
   media: TorrentMediaRef,
 ): Promise<TorrentMediaLink | undefined> {
-  const tx = db.db.transaction('torrentMediaLinks', 'readonly');
-  const request = tx.objectStore('torrentMediaLinks').get([
-    infohash,
-    media.mediaType,
-    media.tmdbId,
-    media.season,
-    media.episode,
-  ] as IDBValidKey);
-  const row = await new Promise<TorrentMediaLink | undefined>(
-    (resolve, reject) => {
-      request.onsuccess = () =>
-        resolve(request.result as TorrentMediaLink | undefined);
-      request.onerror = () => reject(request.error);
-    },
+  return storageOf(store).transaction('torrentMediaLinks', 'readonly', (tx) =>
+    tx.get<TorrentMediaLink>('torrentMediaLinks', [
+      infohash,
+      media.mediaType,
+      media.tmdbId,
+      media.season,
+      media.episode,
+    ]),
   );
-  await txDone(tx);
-  return row;
 }
 
 /**
@@ -129,7 +113,6 @@ export async function linkTorrent(
   input: LinkTorrentInput,
   opts: LinkOptions = {},
 ): Promise<TorrentMediaLink> {
-  const db = store.database;
   const now = opts.now ?? (() => Date.now());
   const infohash = normalizeInfohash(input.infohash);
   assertValidMedia(input.media);
@@ -144,7 +127,7 @@ export async function linkTorrent(
   }
   const ts = now();
 
-  const existing = await getLink(db, infohash, input.media);
+  const existing = await getLink(store, infohash, input.media);
   // Re-linking a tombstoned row is a revival (rule 11): the op carries the
   // OBSERVED tombstone seq in baseSeq (never rebased - rule 13 exception).
   const linkRevive = existing !== undefined && existing.deleted === true;
@@ -172,8 +155,6 @@ export async function linkTorrent(
           deleted: false,
         };
 
-  const tx = db.db.transaction(['torrentMediaLinks', 'outbox', 'meta'], 'readwrite');
-  tx.objectStore('torrentMediaLinks').put(link);
   const linkOp = {
     opId: randomId(),
     entity: 'torrentMediaLinks',
@@ -186,8 +167,14 @@ export async function linkTorrent(
       : {}),
     createdAt: ts,
   } satisfies OutboxOp;
-  putOpWithQueueOrder(tx, linkOp);
-  await txDone(tx);
+  await storageOf(store).transaction(
+    ['torrentMediaLinks', 'outbox', 'meta'],
+    'readwrite',
+    async (tx) => {
+      await tx.put('torrentMediaLinks', link);
+      await putOpWithQueueOrder(tx, linkOp);
+    },
+  );
 
   return link;
 }
@@ -202,14 +189,11 @@ export async function findMediaLinks(
   media: TorrentMediaRef,
 ): Promise<TorrentMediaLink[]> {
   assertValidMedia(media);
-  const db = store.database;
-  const tx = db.db.transaction('torrentMediaLinks', 'readonly');
-  const request = tx.objectStore('torrentMediaLinks').getAll();
-  const rows = await new Promise<TorrentMediaLink[]>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result as TorrentMediaLink[]);
-    request.onerror = () => reject(request.error);
-  });
-  await txDone(tx);
+  const rows = await storageOf(store).transaction(
+    'torrentMediaLinks',
+    'readonly',
+    (tx) => tx.getAll<TorrentMediaLink>('torrentMediaLinks'),
+  );
 
   return rows
     .filter(
@@ -239,20 +223,17 @@ export async function unlinkTorrent(
   input: LinkTorrentInput,
   opts: LinkOptions = {},
 ): Promise<void> {
-  const db = store.database;
   const now = opts.now ?? (() => Date.now());
   const infohash = normalizeInfohash(input.infohash);
   assertValidMedia(input.media);
   const ts = now();
 
-  const existing = await getLink(db, infohash, input.media);
+  const existing = await getLink(store, infohash, input.media);
   if (existing === undefined || existing.deleted === true) {
     return; // idempotent
   }
   const tombstoned: TorrentMediaLink = { ...existing, deleted: true };
 
-  const tx = db.db.transaction(['torrentMediaLinks', 'outbox', 'meta'], 'readwrite');
-  tx.objectStore('torrentMediaLinks').put(tombstoned);
   const unlinkOp = {
     opId: randomId(),
     entity: 'torrentMediaLinks',
@@ -261,6 +242,12 @@ export async function unlinkTorrent(
     deleted: true,
     createdAt: ts,
   } satisfies OutboxOp;
-  putOpWithQueueOrder(tx, unlinkOp);
-  await txDone(tx);
+  await storageOf(store).transaction(
+    ['torrentMediaLinks', 'outbox', 'meta'],
+    'readwrite',
+    async (tx) => {
+      await tx.put('torrentMediaLinks', tombstoned);
+      await putOpWithQueueOrder(tx, unlinkOp);
+    },
+  );
 }

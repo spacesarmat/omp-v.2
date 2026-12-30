@@ -11,6 +11,7 @@
 
 import { CONTINUE_MIN_POSITION_RATIO } from './store.js';
 import type { UserDataStore } from './store.js';
+import { storageOf } from './storage/context.js';
 import type {
   Cursor,
   HistoryEvent,
@@ -52,23 +53,10 @@ export interface FamilyQueryOptions {
 
 const DEFAULT_LIMIT = 50;
 
-function txDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('transaction error'));
-  });
-}
-
 async function getAll<T>(store: UserDataStore, name: string): Promise<T[]> {
-  const tx = store.database.db.transaction(name, 'readonly');
-  const request = tx.objectStore(name).getAll();
-  const rows = await new Promise<T[]>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result as T[]);
-    request.onerror = () => reject(request.error);
-  });
-  await txDone(tx);
-  return rows;
+  return storageOf(store).transaction(name, 'readonly', (tx) =>
+    tx.getAll<T>(name),
+  );
 }
 
 /** Live, family-visible profiles (optionally scoped to one profileId). */

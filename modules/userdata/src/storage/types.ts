@@ -7,7 +7,7 @@
  */
 
 /** Key shapes used by the userdata stores (scalar and composite keys). */
-export type StorageKey = string | number | (string | number)[];
+export type StorageKey = string | number | readonly (string | number)[];
 
 export type StorageTransactionMode = 'readonly' | 'readwrite';
 

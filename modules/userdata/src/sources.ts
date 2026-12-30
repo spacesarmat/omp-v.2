@@ -12,6 +12,7 @@
 import { normalizeInfohash } from './dedupe.js';
 import { UserDataError } from './errors.js';
 import type { UserDataStore } from './store.js';
+import { storageOf } from './storage/context.js';
 
 export interface TorrentSourceRow {
   sourceId: string;
@@ -19,14 +20,6 @@ export interface TorrentSourceRow {
   fileIndex: number;
   /** Free-form availability label (e.g. 'present' / 'missing'). */
   availability?: string;
-}
-
-function txDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('transaction error'));
-  });
 }
 
 function assertValidSource(input: {
@@ -56,7 +49,6 @@ export async function upsertSource(
   input: TorrentSourceRow,
 ): Promise<TorrentSourceRow> {
   assertValidSource(input);
-  const db = store.database;
   const row: TorrentSourceRow = {
     sourceId: input.sourceId.trim(),
     infohash: normalizeInfohash(input.infohash),
@@ -65,9 +57,9 @@ export async function upsertSource(
       ? { availability: input.availability }
       : {}),
   };
-  const tx = db.db.transaction('torrentSources', 'readwrite');
-  tx.objectStore('torrentSources').put(row);
-  await txDone(tx);
+  await storageOf(store).transaction('torrentSources', 'readwrite', (tx) =>
+    tx.put('torrentSources', row),
+  );
   return row;
 }
 
@@ -76,14 +68,11 @@ export async function listSources(
   store: UserDataStore,
   sourceId?: string,
 ): Promise<TorrentSourceRow[]> {
-  const db = store.database;
-  const tx = db.db.transaction('torrentSources', 'readonly');
-  const request = tx.objectStore('torrentSources').getAll();
-  const rows = await new Promise<TorrentSourceRow[]>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result as TorrentSourceRow[]);
-    request.onerror = () => reject(request.error);
-  });
-  await txDone(tx);
+  const rows = await storageOf(store).transaction(
+    'torrentSources',
+    'readonly',
+    (tx) => tx.getAll<TorrentSourceRow>('torrentSources'),
+  );
   if (sourceId === undefined) {
     return rows;
   }
@@ -103,14 +92,21 @@ export async function removeSource(
   if (typeof sourceId !== 'string' || sourceId.trim() === '') {
     throw new UserDataError('INVALID_INPUT', 'sourceId is required');
   }
-  const db = store.database;
   const trimmed = sourceId.trim();
-  const rows = await listSources(store, trimmed);
-
-  const tx = db.db.transaction('torrentSources', 'readwrite');
-  const objectStore = tx.objectStore('torrentSources');
-  for (const row of rows) {
-    objectStore.delete([row.sourceId, row.infohash, row.fileIndex]);
-  }
-  await txDone(tx);
+  await storageOf(store).transaction(
+    'torrentSources',
+    'readwrite',
+    async (tx) => {
+      const rows = await tx.getAll<TorrentSourceRow>('torrentSources');
+      for (const row of rows) {
+        if (row.sourceId === trimmed) {
+          await tx.delete('torrentSources', [
+            row.sourceId,
+            row.infohash,
+            row.fileIndex,
+          ]);
+        }
+      }
+    },
+  );
 }

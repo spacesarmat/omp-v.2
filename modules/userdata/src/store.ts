@@ -14,6 +14,10 @@
 import { openUserDataDatabase, type UserDataDatabase } from './database.js';
 import { compareDecimalStrings } from './decimal.js';
 import { UserDataError } from './errors.js';
+import {
+  bindStoreStorage,
+  unbindStoreStorage,
+} from './storage/context.js';
 import { wrapIdbDatabase } from './storage/idbBackend.js';
 import {
   CURSOR_META_KEY,
@@ -31,6 +35,11 @@ import type {
   StorageKey,
   StorageTransaction,
 } from './storage/types.js';
+import {
+  markProfilesRecoveryObservedInTx,
+  recordRecoveryBoundaryInTx,
+  stampQueueOrders,
+} from './storage/txHelpers.js';
 
 export {
   markProfilesRecoveryObservedInTx,
@@ -44,7 +53,7 @@ export {
   setCursorInTx,
   setGenerationInTx,
   stampQueueOrders,
-} from './storage/idbCompat.js';
+} from './storage/txHelpers.js';
 export type {
   PendingTombstoneCleanup,
   TombstoneCandidateIdentity,
@@ -157,51 +166,6 @@ export const CONTINUE_MIN_POSITION_RATIO = 0.02;
 
 /** History retention cap; oldest events are trimmed first (plan 2.3). */
 export const DEFAULT_HISTORY_MAX_EVENTS = 5000;
-
-async function stampQueueOrdersInStorageTx(
-  tx: StorageTransaction,
-  ops: readonly OutboxOp[],
-): Promise<void> {
-  if (ops.length === 0) return;
-  const row = await tx.get<{ key: string; value: unknown }>('meta', SYNC_STATE_META_KEY);
-  const state = normalizeSyncState(row);
-  for (const op of ops) {
-    state.queueCounter += 1;
-    op.queueOrder = state.queueCounter;
-    await tx.put('outbox', op);
-  }
-  await tx.put('meta', { key: SYNC_STATE_META_KEY, value: state });
-}
-
-async function markProfilesRecoveryObservedInStorageTx(
-  tx: StorageTransaction,
-  profileIds: readonly string[],
-): Promise<void> {
-  if (profileIds.length === 0) return;
-  const row = await tx.get<{ key: string; value?: unknown }>(
-    'meta',
-    RECOVERY_OBSERVED_META_KEY,
-  );
-  const existing = Array.isArray(row?.value)
-    ? (row.value as unknown[]).filter((p): p is string => typeof p === 'string')
-    : [];
-  await tx.put('meta', {
-    key: RECOVERY_OBSERVED_META_KEY,
-    value: [...new Set([...existing, ...profileIds])],
-  });
-}
-
-async function recordRecoveryBoundaryInStorageTx(
-  tx: StorageTransaction,
-): Promise<void> {
-  const row = await tx.get<{ key: string; value: unknown }>('meta', SYNC_STATE_META_KEY);
-  const state = normalizeSyncState(row);
-  state.recoveryBoundaries = [
-    ...state.recoveryBoundaries,
-    state.queueCounter + 1,
-  ];
-  await tx.put('meta', { key: SYNC_STATE_META_KEY, value: state });
-}
 
 async function acknowledgeCandidateInStorageTx(
   tx: StorageTransaction,
@@ -391,6 +355,9 @@ export class UserDataStore {
     this.#database = opts.database;
     this.#storage =
       opts.database !== undefined ? wrapIdbDatabase(opts.database) : undefined;
+    if (this.#storage !== undefined) {
+      bindStoreStorage(this, this.#storage);
+    }
     this.#now = opts.now ?? (() => Date.now());
     this.#historyMaxEvents =
       opts.historyMaxEvents ?? DEFAULT_HISTORY_MAX_EVENTS;
@@ -453,6 +420,7 @@ export class UserDataStore {
     });
     this.#database = database;
     this.#storage = wrapIdbDatabase(database);
+    bindStoreStorage(this, this.#storage);
   }
 
   #storageDatabase(): StorageDatabase {
@@ -480,6 +448,7 @@ export class UserDataStore {
     this.#database?.close();
     this.#database = undefined;
     this.#storage = undefined;
+    unbindStoreStorage(this);
   }
 
   /**
@@ -523,7 +492,7 @@ export class UserDataStore {
           ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
           createdAt: this.#now(),
         };
-        await stampQueueOrdersInStorageTx(tx, [op]);
+        await stampQueueOrders(tx, [op]);
       },
     );
   }
@@ -543,7 +512,7 @@ export class UserDataStore {
     };
     const storage = this.#storageDatabase();
     await storage.transaction(['outbox', 'meta'], 'readwrite', (tx) =>
-      stampQueueOrdersInStorageTx(tx, [op]),
+      stampQueueOrders(tx, [op]),
     );
   }
 
@@ -685,7 +654,7 @@ export class UserDataStore {
   async recordRecoveryBoundary(): Promise<void> {
     const storage = this.#storageDatabase();
     await storage.transaction('meta', 'readwrite', (tx) =>
-      recordRecoveryBoundaryInStorageTx(tx),
+      recordRecoveryBoundaryInTx(tx),
     );
   }
 
@@ -1016,7 +985,7 @@ export class UserDataStore {
   async markProfileRecoveryObserved(profileId: string): Promise<void> {
     const storage = this.#storageDatabase();
     await storage.transaction('meta', 'readwrite', (tx) =>
-      markProfilesRecoveryObservedInStorageTx(tx, [profileId]),
+      markProfilesRecoveryObservedInTx(tx, [profileId]),
     );
   }
 
@@ -1321,7 +1290,7 @@ export class UserDataStore {
           ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
           createdAt: this.#now(),
         };
-        await stampQueueOrdersInStorageTx(tx, [op]);
+        await stampQueueOrders(tx, [op]);
         // Trim inside the transaction: the index read reflects this tx's
         // own writes, and the deletes share the same atomic commit.
         const listing = await tx.getAllByIndex<HistoryEvent>(
@@ -1362,7 +1331,7 @@ export class UserDataStore {
         const epoch = row.dataEpoch ?? knownProfileEpoch(profile);
         const tombstone: HistoryEvent = { ...row, deleted: true };
         await tx.put('history', tombstone);
-        await stampQueueOrdersInStorageTx(tx, [
+        await stampQueueOrders(tx, [
           deleteTombstoneOp(
             'history',
             row.eventId,
@@ -1417,7 +1386,7 @@ export class UserDataStore {
         const epoch = row.dataEpoch ?? knownProfileEpoch(profile);
         const tombstone: Progress = { ...row, deleted: true };
         await tx.put('progress', tombstone);
-        await stampQueueOrdersInStorageTx(tx, [
+        await stampQueueOrders(tx, [
           deleteTombstoneOp(
             'progress',
             progressKey(row),
@@ -1493,7 +1462,7 @@ export class UserDataStore {
             ),
           );
         }
-        await stampQueueOrdersInStorageTx(tx, ops);
+        await stampQueueOrders(tx, ops);
       },
     );
   }
@@ -1712,7 +1681,7 @@ export class UserDataStore {
           });
           return false;
         }
-        await stampQueueOrdersInStorageTx(tx, [op]);
+        await stampQueueOrders(tx, [op]);
         return false;
       },
     );

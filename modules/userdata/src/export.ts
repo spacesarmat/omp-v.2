@@ -12,6 +12,7 @@
  */
 
 import { UserDataError } from './errors.js';
+import { storageOf } from './storage/context.js';
 import { EXPORT_FORMAT, EXPORT_STORES, type ExportBundle } from './types.js';
 import type { UserDataStore } from './store.js';
 
@@ -24,24 +25,10 @@ function isExportBundle(value: unknown): value is ExportBundle {
   return b.format === EXPORT_FORMAT && typeof b.schemaVersion === 'number';
 }
 
-/** Reads every record of a store (bounded by the store contents). */
-async function readAll<T>(store: UserDataStore, name: string): Promise<T[]> {
-  const db = store.database.db;
-  const tx = db.transaction(name, 'readonly');
-  const rows = await new Promise<T[]>((resolve, reject) => {
-    const req = tx.objectStore(name).getAll();
-    req.onsuccess = () => resolve(req.result as T[]);
-    req.onerror = () => reject(req.error);
-  });
-  await new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error);
-    tx.onerror = () => reject(tx.error);
-  });
-  return rows;
-}
-
 function isQuotaError(err: unknown): boolean {
+  if (err instanceof UserDataError) {
+    return err.code === 'QUOTA_EXCEEDED';
+  }
   return (
     typeof err === 'object' &&
     err !== null &&
@@ -49,7 +36,7 @@ function isQuotaError(err: unknown): boolean {
   );
 }
 
-/** Maps an IDB error to a UserDataError code. */
+/** Maps a storage error to a UserDataError code. */
 function asUserDataError(err: unknown): UserDataError {
   if (isQuotaError(err)) {
     return new UserDataError(
@@ -62,9 +49,12 @@ function asUserDataError(err: unknown): UserDataError {
 }
 
 export async function exportAll(store: UserDataStore): Promise<ExportBundle> {
+  const storage = storageOf(store);
   const stores: Record<string, readonly unknown[]> = {};
   for (const name of ALLOWED_STORES) {
-    stores[name] = await readAll(store, name);
+    stores[name] = await storage.transaction(name, 'readonly', (tx) =>
+      tx.getAll<unknown>(name),
+    );
   }
   return {
     format: EXPORT_FORMAT,
@@ -93,33 +83,19 @@ export async function importAll(
     }
   }
 
-  const db = store.database.db;
-  let tx: IDBTransaction;
   try {
-    tx = db.transaction([...ALLOWED_STORES], 'readwrite');
+    await storageOf(store).transaction(
+      [...ALLOWED_STORES],
+      'readwrite',
+      async (tx) => {
+        for (const name of Object.keys(bundle.stores)) {
+          for (const record of bundle.stores[name] ?? []) {
+            await tx.put(name, record); // put overwrites duplicate keys (LWW)
+          }
+        }
+      },
+    );
   } catch (err) {
     throw asUserDataError(err);
   }
-  try {
-    for (const name of Object.keys(bundle.stores)) {
-      const os = tx.objectStore(name);
-      for (const record of bundle.stores[name] ?? []) {
-        os.put(record); // put overwrites duplicate keys (last-writer-wins)
-      }
-    }
-  } catch (err) {
-    try {
-      tx.abort();
-    } catch {
-      // best effort
-    }
-    throw asUserDataError(err);
-  }
-  await new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error('aborted'));
-    tx.onerror = () => reject(tx.error ?? new Error('error'));
-  }).catch((err: unknown) => {
-    throw asUserDataError(err);
-  });
 }
