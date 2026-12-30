@@ -159,9 +159,14 @@ IndexedDB на устройстве (storage). Сети нет (транспор
   delete-op (верхний `deleted: true`, полная строка в `fields` с
   `deleted: true`); обычная запись `progress` снимает tombstone по LWW.
   `listContinueWatching`, `listHistory`, `listWatchlist` и `family.ts`
-  фильтруют `deleted === true`. Запись `watchlist` со `status`/`updatedAt`
-  через отдельный store-API и клиентская нормализация `deviceName` остаются
-  следующими шагами.
+  фильтруют `deleted === true`.   `putWatchlist` записывает `watchlist` по ADR-039:
+  значения по умолчанию `status='added'`/`updatedAt=addedAt`, частичный
+  update сохраняет поля строки, revive сбрасывает `status` в `added`.
+  `addHistory` нормализует `deviceName` по ADR-039 (trim Unicode-пробелов,
+  NFC, 1-100 рун, запрет control characters; пустое/`null` не пишется,
+  невалидное - `DEVICE_NAME_INVALID`). Pull и bootstrap сохраняют `seq`
+  watchlist-строк как внутренние sync-метаданные; `putWatchlist` с `revive`
+  берёт его в `baseSeq`, а API чтения (`listWatchlist`) поле `seq` не отдаёт.
 - Удаление профиля (правило 16, ADR-039): `history` и `progress` физически
   удаляются и не восстанавливаются; `watchlist` остаётся в каскаде с
   `cascade_deleted_by` и восстанавливается с прежними `status`/`updatedAt`.

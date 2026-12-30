@@ -407,9 +407,9 @@ interface MarkerWipe {
  * transaction. Returns the per-round counters.
  *
  * Task 3.5 additions:
- * - torrent/torrentMediaLinks rows are stamped with the server `seq` so a
- *   later revive op can bind baseSeq to the OBSERVED tombstone seq (rule 11;
- *   revivals never rebase);
+ * - torrent/torrentMediaLinks/watchlist rows are stamped with the server `seq`
+ *   so a later revive op can bind baseSeq to the OBSERVED tombstone seq
+ *   (rule 11; revivals never rebase);
  * - torrent rows keep a locally pending conflict state (metadataConflict
  *   marker + the client-only conflictingMetadata snapshot) while the
  *   confirmation is still pending (putTorrentRevision / preservedTorrentRow;
@@ -568,11 +568,13 @@ async function applyPullPage(
         // No explicit key: the store derives it from the row's keyPath (IDB
         // forbids explicit keys on keyPath stores). change.fields is the full
         // server revision, so the keyPath components are present; a malformed
-        // row aborts the whole transaction loudly (atomic apply). Torrent and
-        // torrentMediaLinks rows additionally carry the server seq (revival
-        // binding, rule 11).
+        // row aborts the whole transaction loudly (atomic apply). Torrent,
+        // torrentMediaLinks and watchlist rows additionally carry the server
+        // seq (revival binding, rule 11).
         const fields =
-          change.entity === 'torrent' || change.entity === 'torrentMediaLinks'
+          change.entity === 'torrent' ||
+          change.entity === 'torrentMediaLinks' ||
+          change.entity === 'watchlist'
             ? { ...change.fields, seq: change.seq }
             : change.fields;
         if (change.entity === 'torrent') {

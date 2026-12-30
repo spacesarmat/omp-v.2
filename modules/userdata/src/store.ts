@@ -51,6 +51,8 @@ import {
   type RejectedLogEntry,
   type SyncState,
   type WatchlistItem,
+  type WatchlistStatus,
+  type WatchlistWriteInput,
 } from './types.js';
 
 const CURSOR_META_KEY = 'syncCursor';
@@ -536,6 +538,69 @@ function deleteTombstoneOp(
     ...(profileDataEpoch ? { profileDataEpoch } : {}),
     createdAt,
   };
+}
+
+function isWatchlistStatus(value: unknown): value is WatchlistStatus {
+  return value === 'added' || value === 'watching' || value === 'watched';
+}
+
+/** ADR-039 1.5: updatedAt/addedAt are positive safe integers (epoch ms). */
+function isValidWatchlistTimestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+/** Watchlist row as stored locally; `seq` is sync metadata, never public API. */
+type StoredWatchlistRow = WatchlistItem & { seq?: number };
+
+// Unicode White_Space (same set as Go strings.TrimSpace used by the server).
+const DEVICE_NAME_TRIM_START = /^[\u0009\u000A\u000B\u000C\u000D \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/;
+const DEVICE_NAME_TRIM_END = /[\u0009\u000A\u000B\u000C\u000D \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+$/;
+const DEVICE_NAME_CONTROL = /[\u0000-\u001F\u007F-\u009F]/;
+
+/** Counts Unicode code points without relying on string iteration. */
+function countRunes(value: string): number {
+  let count = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      }
+    }
+    count += 1;
+  }
+  return count;
+}
+
+/**
+ * ADR-039 section 4 canonical history deviceName: trim Unicode spaces, NFC,
+ * 1..100 runes, no control characters. Empty, whitespace-only and null mean
+ * "no field" (undefined). Invalid values reject DEVICE_NAME_INVALID.
+ */
+function normalizeHistoryDeviceName(
+  value: string | null | undefined,
+): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new UserDataError('DEVICE_NAME_INVALID', 'deviceName must be a string or null');
+  }
+  const normalized = value
+    .replace(DEVICE_NAME_TRIM_START, '')
+    .replace(DEVICE_NAME_TRIM_END, '')
+    .normalize('NFC');
+  if (normalized === '') {
+    return undefined;
+  }
+  if (DEVICE_NAME_CONTROL.test(normalized) || countRunes(normalized) > 100) {
+    throw new UserDataError(
+      'DEVICE_NAME_INVALID',
+      'deviceName must be 1-100 runes without control characters',
+    );
+  }
+  return normalized;
 }
 
 export interface UserDataStoreOptions {
@@ -1581,6 +1646,16 @@ export class UserDataStore {
         'the family screen is virtual and never stores history',
       );
     }
+    // ADR-039 4: normalize deviceName before storing the row and its op.
+    const deviceName = normalizeHistoryDeviceName(event.deviceName);
+    // New history events are live; tombstones exist only via deleteHistory.
+    const live: HistoryEvent = { ...event };
+    delete live.deleted;
+    if (deviceName === undefined) {
+      delete live.deviceName;
+    } else {
+      live.deviceName = deviceName;
+    }
     const tx = db.db.transaction(['history', 'outbox', 'meta', 'profiles'], 'readwrite');
     const history = tx.objectStore('history');
     // The profile read runs inside the write transaction; the event + op are
@@ -1589,9 +1664,6 @@ export class UserDataStore {
     profileRequest.onsuccess = () => {
       const epoch =
         event.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
-      // New history events are live; tombstones exist only via deleteHistory.
-      const live: HistoryEvent = { ...event };
-      delete live.deleted;
       const stamped: HistoryEvent = epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
       history.put(stamped);
       const op: OutboxOp = {
@@ -1917,6 +1989,110 @@ export class UserDataStore {
   // ---------- task 2.5: profile-scoped watchlist selection ----------
 
   /**
+   * ADR-039 watchlist write: atomically stores the row and queues its op.
+   *
+   * - Add (no row): missing `status`/`updatedAt` default to 'added'/
+   *   `addedAt`; missing `addedAt` defaults to the store clock.
+   * - Update (live row): omitted fields keep the stored values; legacy rows
+   *   without `status`/`updatedAt` are read as 'added'/`addedAt`.
+   * - Revive (tombstone row, `opts.revive === true`): the row becomes live,
+   *   `status` ALWAYS resets to 'added', and `updatedAt` comes from the input
+   *   or falls back to `addedAt` (ADR-039 1.4). Without `revive` an update of
+   *   a tombstone rejects INVALID_INPUT.
+   */
+  async putWatchlist(
+    input: WatchlistWriteInput,
+    opts: { opId?: string; revive?: boolean } = {},
+  ): Promise<void> {
+    if (typeof input?.profileId !== 'string' || input.profileId.trim() === '') {
+      throw new UserDataError('INVALID_INPUT', 'watchlist item requires a profileId');
+    }
+    if (input.profileId === FAMILY_PROFILE_ID) {
+      throw new UserDataError(
+        'PROFILE_FAMILY_READONLY',
+        'the family screen is virtual and never stores watchlist items',
+      );
+    }
+    if (input.mediaType !== 'movie' && input.mediaType !== 'tv') {
+      throw new UserDataError('INVALID_INPUT', "watchlist mediaType must be 'movie' or 'tv'");
+    }
+    if (!Number.isSafeInteger(input.tmdbId) || input.tmdbId <= 0) {
+      throw new UserDataError('INVALID_INPUT', 'watchlist tmdbId must be a positive integer');
+    }
+    if (input.status !== undefined && !isWatchlistStatus(input.status)) {
+      throw new UserDataError('INVALID_INPUT', 'invalid watchlist status');
+    }
+    if (input.addedAt !== undefined && !isValidWatchlistTimestamp(input.addedAt)) {
+      throw new UserDataError('INVALID_INPUT', 'invalid watchlist addedAt');
+    }
+    if (input.updatedAt !== undefined && !isValidWatchlistTimestamp(input.updatedAt)) {
+      throw new UserDataError('INVALID_INPUT', 'invalid watchlist updatedAt');
+    }
+    const db = this.database;
+    const tx = db.db.transaction(['watchlist', 'outbox', 'meta'], 'readwrite');
+    const watchlist = tx.objectStore('watchlist');
+    let tombstoneWithoutRevive = false;
+    const request = watchlist.get([input.profileId, input.mediaType, input.tmdbId]);
+    request.onsuccess = () => {
+      const existing = request.result as StoredWatchlistRow | undefined;
+      if (existing?.deleted === true && opts.revive !== true) {
+        tombstoneWithoutRevive = true;
+        return;
+      }
+      const now = this.#now();
+      const revived = existing?.deleted === true;
+      let row: WatchlistItem;
+      if (existing === undefined || revived) {
+        const addedAt = input.addedAt ?? now;
+        row = {
+          profileId: input.profileId,
+          mediaType: input.mediaType,
+          tmdbId: input.tmdbId,
+          addedAt,
+          // ADR-039 1.4: revive always resets status to 'added'.
+          status: revived ? 'added' : (input.status ?? 'added'),
+          updatedAt: input.updatedAt ?? addedAt,
+        };
+      } else {
+        const addedAt = input.addedAt ?? existing.addedAt;
+        row = {
+          profileId: input.profileId,
+          mediaType: input.mediaType,
+          tmdbId: input.tmdbId,
+          addedAt,
+          status: input.status ?? (isWatchlistStatus(existing.status) ? existing.status : 'added'),
+          updatedAt:
+            input.updatedAt ??
+            (isValidWatchlistTimestamp(existing.updatedAt) ? existing.updatedAt : existing.addedAt),
+        };
+      }
+      const stored: StoredWatchlistRow = { ...row };
+      if (!revived && typeof existing?.seq === 'number') {
+        stored.seq = existing.seq;
+      }
+      watchlist.put(stored);
+      const op: OutboxOp = {
+        opId: opts.opId ?? this.#randomId(),
+        entity: 'watchlist',
+        entityKey: JSON.stringify([row.profileId, row.mediaType, row.tmdbId]),
+        fields: { ...row },
+        ...(revived ? { revive: true, intent: 'add' } : {}),
+        ...(revived && typeof existing?.seq === 'number' ? { baseSeq: existing.seq } : {}),
+        createdAt: now,
+      };
+      putOpWithQueueOrder(tx, op);
+    };
+    request.onerror = () => tx.abort();
+    await done(tx);
+    if (tombstoneWithoutRevive) {
+      throw new UserDataError(
+        'INVALID_INPUT',
+        'watchlist item is deleted; pass revive: true to re-add it',
+      );
+    }
+  }
+
+  /**
    * Watchlist items of one profile, newest first. Tombstoned rows (deleted
    * profile) are excluded. Minimal per-profile query; family aggregation
    * (familyWatchlist) builds on it in task 2.8.
@@ -1932,13 +2108,15 @@ export class UserDataStore {
     await done(tx);
     return rows
       .filter((w) => w.deleted !== true)
-      .map((w) => ({
-        ...w,
+      .map((w) => {
+        const item: StoredWatchlistRow = { ...w };
+        delete item.seq; // sync metadata stays internal
         // ADR-039 1.5: pre-migration local rows default to status='added'
         // and updatedAt=addedAt.
-        status: w.status ?? 'added',
-        updatedAt: w.updatedAt ?? w.addedAt,
-      }))
+        item.status = item.status ?? 'added';
+        item.updatedAt = item.updatedAt ?? item.addedAt;
+        return item;
+      })
       .sort((a, b) => b.addedAt - a.addedAt);
   }
 

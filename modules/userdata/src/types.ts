@@ -334,6 +334,20 @@ export interface WatchlistItem {
   deleted?: boolean;
 }
 
+/** Key of a watchlist row: (profileId, mediaType, tmdbId). */
+export type WatchlistKey = Pick<WatchlistItem, 'profileId' | 'mediaType' | 'tmdbId'>;
+
+/**
+ * ADR-039 watchlist write input. Omitted fields keep the stored values on an
+ * update and take the ADR-039 defaults on add or revive. A revive always
+ * resets `status` to 'added', even when `status` is supplied.
+ */
+export interface WatchlistWriteInput extends WatchlistKey {
+  addedAt?: number;
+  status?: WatchlistStatus;
+  updatedAt?: number;
+}
+
 /**
  * The diverging metadata a user attempted when a TORRENT_METADATA_MISMATCH
  * conflict was raised (ADR-019 amendment). Persisted on the conflicted row so

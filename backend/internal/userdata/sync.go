@@ -3110,11 +3110,12 @@ func (s *Service) Bootstrap(ctx context.Context, accountID uuid.UUID) (Bootstrap
 				return BootstrapResponse{}, err
 			}
 			row := change.Fields
-			if spec.entity == "torrent" || spec.entity == "torrentMediaLinks" {
-				// The client applies bootstrap rows as-is; torrent rows carry
-				// the server seq so a revival can bind to the tombstone seq
-				// it saw (rule 11) - exactly what the incremental pull does
-				// by stamping change.seq onto fields (pull.ts).
+			if spec.entity == "torrent" || spec.entity == "torrentMediaLinks" || spec.entity == "watchlist" {
+				// The client applies bootstrap rows as-is; torrent, torrent-link
+				// and watchlist rows carry the server seq so a revival can bind to
+				// the tombstone seq it saw (rule 11) - exactly what the
+				// incremental pull does by stamping change.seq onto fields
+				// (pull.ts).
 				row = make(map[string]any, len(change.Fields)+1)
 				for k, v := range change.Fields {
 					row[k] = v

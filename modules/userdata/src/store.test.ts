@@ -9,7 +9,7 @@ import {
   UserDataStore,
 } from './store.js';
 import type { UserDataDatabase } from './database.js';
-import type { HistoryEvent, OutboxOp, Progress } from './types.js';
+import type { HistoryEvent, OutboxOp, Progress, WatchlistItem } from './types.js';
 
 const PROGRESS: Progress = {
   profileId: 'p1',
@@ -1131,5 +1131,209 @@ describe('UserDataStore (ADR-039 delete-ops)', () => {
     await expect(
       store.clearHistory('00000000-0000-0000-0000-000000000001'),
     ).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
+  });
+
+  it('putWatchlist adds a row with ADR-039 defaults and queues the op', async () => {
+    await store.putWatchlist(
+      { profileId: 'p1', mediaType: 'movie', tmdbId: 10, addedAt: 1000 },
+      { opId: 'wl-add' },
+    );
+
+    const expected: WatchlistItem = {
+      profileId: 'p1',
+      mediaType: 'movie',
+      tmdbId: 10,
+      addedAt: 1000,
+      status: 'added',
+      updatedAt: 1000,
+    };
+    expect(await readAll<WatchlistItem>(store.database, 'watchlist')).toEqual([expected]);
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    const op = ops.find((o) => o.opId === 'wl-add');
+    expect(op?.entity).toBe('watchlist');
+    expect(op?.entityKey).toBe(JSON.stringify(['p1', 'movie', 10]));
+    expect(op?.fields).toEqual(expected);
+    expect(op?.deleted).toBeUndefined();
+    expect(op?.revive).toBeUndefined();
+    expect(op?.intent).toBeUndefined();
+    expect(op?.queueOrder).toBeGreaterThan(0);
+  });
+
+  it('putWatchlist defaults addedAt/updatedAt from the clock when omitted', async () => {
+    await store.putWatchlist({ profileId: 'p1', mediaType: 'tv', tmdbId: 11 });
+    const rows = await readAll<WatchlistItem>(store.database, 'watchlist');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.addedAt).toBeGreaterThan(0);
+    expect(rows[0]!.updatedAt).toBe(rows[0]!.addedAt);
+    expect(rows[0]!.status).toBe('added');
+  });
+
+  it('putWatchlist partial update keeps omitted addedAt/status/updatedAt', async () => {
+    await store.putWatchlist({
+      profileId: 'p1', mediaType: 'movie', tmdbId: 12, addedAt: 1000,
+      status: 'watching', updatedAt: 2000,
+    });
+    await store.putWatchlist(
+      { profileId: 'p1', mediaType: 'movie', tmdbId: 12, status: 'watched' },
+      { opId: 'wl-status' },
+    );
+    expect(await store.listWatchlist('p1')).toEqual([
+      {
+        profileId: 'p1', mediaType: 'movie', tmdbId: 12,
+        addedAt: 1000, status: 'watched', updatedAt: 2000,
+      },
+    ]);
+    await store.putWatchlist({
+      profileId: 'p1', mediaType: 'movie', tmdbId: 12, updatedAt: 3000,
+    });
+    const rows = await readAll<WatchlistItem>(store.database, 'watchlist');
+    expect(rows).toEqual([
+      {
+        profileId: 'p1', mediaType: 'movie', tmdbId: 12,
+        addedAt: 1000, status: 'watched', updatedAt: 3000,
+      },
+    ]);
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops.find((o) => o.opId === 'wl-status')?.fields).toEqual({
+      profileId: 'p1', mediaType: 'movie', tmdbId: 12,
+      addedAt: 1000, status: 'watched', updatedAt: 2000,
+    });
+  });
+
+  it('putWatchlist normalizes a legacy live row on partial update', async () => {
+    await putRaw(store.database, 'watchlist', {
+      profileId: 'p1', mediaType: 'movie', tmdbId: 13, addedAt: 1500,
+    });
+    await store.putWatchlist({ profileId: 'p1', mediaType: 'movie', tmdbId: 13, status: 'watching' });
+    const rows = await readAll<WatchlistItem>(store.database, 'watchlist');
+    expect(rows).toEqual([
+      {
+        profileId: 'p1', mediaType: 'movie', tmdbId: 13,
+        addedAt: 1500, status: 'watching', updatedAt: 1500,
+      },
+    ]);
+  });
+
+  it('putWatchlist revives a tombstone, always resets status to added and keeps updatedAt from input', async () => {
+    await putRaw(store.database, 'watchlist', {
+      profileId: 'p1', mediaType: 'movie', tmdbId: 14, addedAt: 1000,
+      status: 'watched', updatedAt: 2000, deleted: true, seq: 77,
+    });
+    // A tombstone update without revive is rejected and writes nothing.
+    await expect(
+      store.putWatchlist({ profileId: 'p1', mediaType: 'movie', tmdbId: 14, status: 'watching' }),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    expect(await readAll<OutboxOp>(store.database, 'outbox')).toEqual([]);
+    expect(await store.listWatchlist('p1')).toEqual([]);
+
+    // Revive ignores the supplied status and resets it to 'added'.
+    await store.putWatchlist(
+      {
+        profileId: 'p1', mediaType: 'movie', tmdbId: 14, addedAt: 5000,
+        status: 'watching', updatedAt: 6000,
+      },
+      { opId: 'wl-revive', revive: true },
+    );
+    const expected: WatchlistItem = {
+      profileId: 'p1', mediaType: 'movie', tmdbId: 14,
+      addedAt: 5000, status: 'added', updatedAt: 6000,
+    };
+    const rows = await readAll<WatchlistItem>(store.database, 'watchlist');
+    expect(rows).toEqual([expected]);
+    expect(rows[0]!.deleted).toBeUndefined();
+    const op = (await readAll<OutboxOp>(store.database, 'outbox')).find((o) => o.opId === 'wl-revive');
+    expect(op?.revive).toBe(true);
+    expect(op?.intent).toBe('add');
+    expect(op?.baseSeq).toBe(77);
+    expect(op?.deleted).toBeUndefined();
+    expect(op?.fields).toEqual(expected);
+    expect(await store.listWatchlist('p1')).toEqual([expected]);
+
+    // Revive without updatedAt falls back to the op's addedAt.
+    await putRaw(store.database, 'watchlist', {
+      profileId: 'p1', mediaType: 'movie', tmdbId: 15, addedAt: 1000,
+      status: 'watched', updatedAt: 2000, deleted: true,
+    });
+    await store.putWatchlist(
+      { profileId: 'p1', mediaType: 'movie', tmdbId: 15, addedAt: 7000 },
+      { revive: true },
+    );
+    const revived = (await readAll<WatchlistItem>(store.database, 'watchlist'))
+      .find((w) => w.tmdbId === 15);
+    expect(revived).toEqual({
+      profileId: 'p1', mediaType: 'movie', tmdbId: 15,
+      addedAt: 7000, status: 'added', updatedAt: 7000,
+    });
+  });
+
+  it('addHistory normalizes deviceName: trims Unicode spaces and applies NFC', async () => {
+    await store.addHistory(
+      histEvent(1, { deviceName: '\u00A0\u3000 Cafe\u0301  TV \u{1F3AC} \t' }),
+    );
+    const expected = 'Café  TV 🎬';
+    expect(expected).toBe(expected.normalize('NFC'));
+    const rows = await readAll<HistoryEvent>(store.database, 'history');
+    expect(rows[0]!.deviceName).toBe(expected);
+    const op = (await readAll<OutboxOp>(store.database, 'outbox'))[0]!;
+    expect(op.fields['deviceName']).toBe(expected);
+  });
+
+  it('addHistory drops empty, whitespace-only and null deviceName', async () => {
+    for (const [i, value] of (['', '   \u00A0\u3000', null] as const).entries()) {
+      await store.addHistory(histEvent(i + 1, { deviceName: value }));
+    }
+    const rows = await readAll<HistoryEvent>(store.database, 'history');
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect('deviceName' in row).toBe(false);
+    }
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    for (const op of ops) {
+      expect('deviceName' in op.fields).toBe(false);
+    }
+  });
+
+  it('addHistory counts deviceName in runes and rejects control characters', async () => {
+    const hundred = '🎬'.repeat(100);
+    await store.addHistory(histEvent(1, { deviceName: `  ${hundred}  ` }));
+    const rows = await readAll<HistoryEvent>(store.database, 'history');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.deviceName).toBe(hundred);
+
+    const invalid = [
+      '🎬'.repeat(101),
+      'x'.repeat(101),
+      'TV\u0007One',
+      'TV\nOne',
+      'TV\u007F',
+      'TV\u0085One',
+    ];
+    for (const [i, deviceName] of invalid.entries()) {
+      await expect(
+        store.addHistory(histEvent(i + 2, { deviceName })),
+      ).rejects.toMatchObject({ code: 'DEVICE_NAME_INVALID' });
+    }
+    expect(await readAll<HistoryEvent>(store.database, 'history')).toHaveLength(1);
+    expect(await readAll<OutboxOp>(store.database, 'outbox')).toHaveLength(1);
+  });
+
+  it('putWatchlist rejects invalid input and the family profile', async () => {
+    await expect(
+      store.putWatchlist({ profileId: 'p1', mediaType: 'movie', tmdbId: 1, status: 'bad' as never }),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(
+      store.putWatchlist({ profileId: 'p1', mediaType: 'movie', tmdbId: 1, updatedAt: 0 }),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(
+      store.putWatchlist({ profileId: 'p1', mediaType: 'movie', tmdbId: 1, addedAt: 1.5 }),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(
+      store.putWatchlist({
+        profileId: '00000000-0000-0000-0000-000000000001',
+        mediaType: 'movie', tmdbId: 1, addedAt: 1000,
+      }),
+    ).rejects.toMatchObject({ code: 'PROFILE_FAMILY_READONLY' });
+    expect(await readAll(store.database, 'watchlist')).toEqual([]);
+    expect(await readAll(store.database, 'outbox')).toEqual([]);
   });
 });
