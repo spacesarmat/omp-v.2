@@ -104,7 +104,7 @@ mobile-хранилищу - в разделе «Что осталось до dra
 - Собственный плеер и его доработки - по
   [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft) и
   [[07-Integrations/Player Integration|Player Integration]] (proposed); здесь
-  только приём событий прогресса через Player API.
+  только приём событий плеера для прогресса и истории через Player API.
 - Плеер и загрузка торрентов - без изменений.
 - Парсеры раздач и WatchSheet - без изменений логики поиска.
 - Семейный экран и общий доступ детей к чужим спискам - по существующим
@@ -221,8 +221,10 @@ mobile-хранилищу - в разделе «Что осталось до dra
 - «Очистить историю» в заголовке блока - подтверждение «Очистить историю?»;
   удаляет историю и прогресс профиля на всех устройствах после sync.
 - Записи появляются от двух событий: удачная отправка раздачи в TorrServer
-  (handoff) и события плеера (старт, пауза, изменение позиции, конец).
-  Позицию сохранять не реже раза в 10 секунд и на паузе/выходе.
+  (handoff) и события плеера. `progress` обновляется на старте, позиции,
+  паузе, конце и остановке; `history` создаётся один раз на сеанс на
+  `ended`/`stopped` (append-only, ADR-039). Позицию сохранять не реже раза
+  в 10 секунд и на паузе/выходе.
 - Если материал досмотрен до конца (`completed`), строка показывает
   «Просмотрено до конца».
 - История хранится в БД устройства и переживает перезапуск и работу без сети.
@@ -300,8 +302,9 @@ mobile-хранилищу - в разделе «Что осталось до dra
 - `services/releases.ts` - проверка выходов по TMDB и хранение снимков и
   событий.
 - История и прогресс: stores `history` и `progress` в userdata-слое; приём
-  событий плеера через Player API (ADR-038, draft) и запись прогресса; чтение
-  для блоков «Продолжить» и «История».
+  событий Player API (`ready`, `started`, `paused`, `position`, `ended`,
+  `stopped`; минимальный контракт - ADR-038, draft, и Player Integration) и
+  запись прогресса/истории; чтение для блоков «Продолжить» и «История».
 - UI: `CatalogDetailScreen` (кнопка «Добавить» / «Найти раздачи»),
   `HomeScreen` («Моё» и «Новинки»), вкладка «Настройки» (блок «Моё и
   Новинки»).
@@ -454,7 +457,8 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   tombstone `history` с `deviceName`, 500 вставок в одной транзакции за
   137 мс, `PRAGMA integrity_check` = ok, SQLite 3.55.0, размер БД 90 112
   байт, удаление БД.
-- Ещё не проверено: iOS-сборка (нужен macOS/Xcode), IPA и его размер,
+- Ещё не проверено: iOS-сборка (нужен macOS/Xcode; план шагов и ожидаемых
+  записей - в разделе «План iOS build spike (macOS)»), IPA и его размер,
   другие Android-устройства и ABI, debug-сборка/Metro, конкурентный
   доступ, reactive queries, шифрование, большие объёмы данных, прирост
   размера реального приложения.
@@ -468,6 +472,74 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   SQLite storage; там добавить только `@op-engineering/op-sqlite@19.1.1`
   отдельным изменением вместе с iOS-проверкой на macOS.
 
+### План iOS build spike (macOS)
+
+Статус: не выполнен (нужен macOS/Xcode; на Windows сборка iOS невозможна).
+Цель - проверить `@op-engineering/op-sqlite@19.1.1` с RN 0.89.0, New
+Architecture и Hermes и получить те же данные, что Android spike.
+
+Шаги:
+
+1. Подготовить отдельный изолированный RN 0.89.0 template (как в Android
+   spike); зависимости OMP не менять. Записать версии macOS, Xcode,
+   CocoaPods, Ruby, Node, pnpm, версию iOS симулятора/устройства,
+   `react-native@0.89.0`, `react@19.3.0` и exact
+   `@op-engineering/op-sqlite@19.1.1`. Проверить `newArchEnabled=true`,
+   `hermesEnabled=true` и `RCTNewArchEnabled=true` (в `apps/mobile/ios` уже
+   включён), deployment target из `min_ios_version_supported` (Podfile).
+2. Собрать baseline Release без op-sqlite: simulator (arm64 на Apple Silicon
+   или x86_64 на Intel) и, если есть signing, устройство/`generic iOS
+   device` с `CODE_SIGNING_ALLOWED=NO`. Записать время сборки и размеры
+   `.app` (`.ipa` - только если signing доступен).
+3. Добавить exact `@op-engineering/op-sqlite@19.1.1` (без `^`), выполнить
+   `pod install`, не обновляя другие pod/пакеты. Проверить podspec:
+   платформы и deployment target, Swift/C++ и linkage, наличие
+   `PrivacyInfo.xcprivacy`/required-reason API. Записать версии pod и
+   изменения `Podfile.lock`.
+4. Собрать Release с op-sqlite теми же командами: simulator и device build.
+   Проверить codegen/TurboModule, линковку и запуск на симуляторе. Записать
+   время сборки, размеры `.app`/`.ipa`, размер бинарника/фреймворка op-sqlite
+   по архитектурам (arm64 device, arm64 simulator, x86_64 simulator, если
+   применимо): байты, МиБ и прирост к baseline в байтах и процентах.
+5. На симуляторе и, если доступен, на реальном iPhone выполнить те же
+   17 проверок, что Android spike: открытие БД, миграция через
+   `db.transaction` с `PRAGMA user_version` и сохранением после close/open,
+   4 явных индекса, `EXPLAIN QUERY PLAN`, update статуса `watchlist`, CHECK,
+   rollback при ошибке, commit, `executeBatch`, чтение tombstone `history` с
+   `deviceName`, 500 вставок в одной транзакции (время),
+   `PRAGMA integrity_check = ok`, версия SQLite, размер БД, удаление БД.
+   Дополнительно проверить Unicode NFC `deviceName` и tombstone-поля
+   `history`/`progress`.
+6. Если реального iPhone нет, записать результаты симулятора отдельно и
+   пометить проверку на устройстве как невыполненную; симулятор не считать
+   доказательством производительности на устройстве.
+7. Проверить iOS-специфичные риски: минимальную версию iOS из podspec/RN
+   0.89, статическую/динамическую линковку и размер слайсов, App Store
+   privacy manifest, открытие БД при возврате приложения в активное
+   состояние.
+8. По итогам spike зависимости OMP не менять: записать вывод в ТЗ, а
+   добавление op-sqlite выполнять отдельной задачей mobile SQLite storage.
+
+Ожидаемые записи в ТЗ после spike:
+- В «Статус решений»: `SQLite-драйвер` - результат iOS spike (дата, macOS,
+  Xcode, симулятор/устройство, успех или причина отказа) и подтверждён ли
+  финальный выбор `@op-engineering/op-sqlite@19.1.1`.
+- В «Исследование `op-sqlite`»: новый пункт `Build spike iOS (<дата>)` с
+  версиями тулчейна и iOS, командами сборки, временем, размерами `.app`/`.ipa` и
+  бинарников по архитектурам, приростом к baseline, результатами 17 проверок
+  и версией SQLite; при отсутствии iPhone - отдельная пометка о симуляторе.
+- В том же разделе обновить «Ещё не проверено» (убрать выполненную
+  iOS-сборку и IPA, оставить реальное устройство, если его не было),
+  «Вывод» и «Самый простой следующий шаг».
+- В «Зависимости»: строку про SQLite-драйвер обновить по факту spike
+  (добавление exact `19.1.1` отдельной задачей после iOS, если выбор
+  подтверждён).
+- В «Что осталось до draft ADR по mobile-хранилищу» п.1: отметить
+  iOS-сборку выполненной или невыполненной и оставшиеся пункты (debug/Metro,
+  другие ABI, проверка в реальном приложении).
+- При отказе iOS-сборки или выборе другого драйвера: записать причину и
+  альтернативу в Open Questions и не менять решение ADR-023 молча.
+
 Без входа в аккаунт (локальный режим):
 - Профиль создаётся локально (ADR-030), запись «Моё» доступна офлайн.
 - Данные лежат в локальном контейнере `omp-userdata-local`.
@@ -476,7 +548,10 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   `(profileId, mediaType, tmdbId)`. Конфликт по ключу решает пользователь или
   правило слияния (статус из аккаунта, если запись там новее). Локальный
   контейнер удаляется только после успешного переноса и подтверждения.
-- Требуется ADR или amend ADR-030: сейчас имя базы привязано к `accountId`.
+- Черновик поправки к ADR-030 подготовлен: Draft Amendment 2 (2026-12-30,
+  proposed, не утверждён; контейнер `omp-userdata-local`, перенос локальной
+  истории в `history`/`progress` и слияние с аккаунтом). До утверждения
+  действует текущее правило имени базы по `accountId`.
 
 ### Синхронизация между устройствами
 
@@ -511,9 +586,10 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   по `eventId`, удаление `history` - delete-op с tombstone по ADR-039;
   `progress` - LWW по `seq` (последняя запись побеждает), `deleted` тоже по LWW
   (ADR-039).
-- Просмотр на телефоне: события плеера создают запись `history` и `progress`
-  в outbox -> push -> ТВ pull -> «Продолжить» показывает серию и время
-  остановки, история показывает устройство и время.
+- Просмотр на телефоне: события плеера обновляют `progress`, а по
+  `ended`/`stopped` создают запись `history` в outbox -> push -> ТВ pull ->
+  «Продолжить» показывает серию и время остановки, история показывает
+  устройство и время.
 - Одновременный просмотр на двух устройствах: обе записи `history` остаются,
   в `progress` побеждает более новый `seq` на сервере; второе устройство
   получает серверное значение.
@@ -539,10 +615,13 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   распакованного пакета, APK +5.9 МиБ в spike); добавлять только
   exact-версию отдельной задачей после iOS build spike, остальные
   зависимости не обновлять.
-- События прогресса от плеера (старт, пауза, позиция, конец) - через Player
-  API по [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft):
-  Player API должен отдавать состояние, позицию, длительность и события
-  паузы/конца; если их нет - дополнить ADR-038 или ТЗ плеера.
+- События прогресса и истории от плеера - через Player API по
+  [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft) и
+  [[07-Integrations/Player Integration|Player Integration]] (proposed):
+  минимальный контракт `ready`, `started`, `paused`, `position`, `ended`,
+  `stopped`, `getSnapshot()` добавлен в ADR-038; `history` создаётся на
+  `ended`/`stopped` (append-only), `progress` - на всех событиях. До
+  реализации плеера контракт остаётся draft.
 - TMDB API: детали материала с полями статуса, ближайшей и последней серии,
   датой выхода и `release_dates` по региону; точные поля и типы релиза
   проверить при реализации.
@@ -690,15 +769,18 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
 входные данные:
 
 1. Завершить build spike `@op-engineering/op-sqlite@19.1.1` (см. «Исследование
-   `op-sqlite`»): Android release-сборка, транзакции, индексы, миграции,
-   Hermes и устройство проверены (17/17); осталось: iOS-сборка на macOS,
-   debug/Metro, другие ABI и проверка в реальном приложении. Зависимости
+   `op-sqlite`» и «План iOS build spike (macOS)»): Android release-сборка,
+   транзакции, индексы, миграции, Hermes и устройство проверены (17/17);
+   осталось: iOS-сборка на macOS по плану, debug/Metro, другие ABI и
+   проверка в реальном приложении. Зависимости
    OMP до этого не менять; op-sqlite добавлять только exact `19.1.1`
    отдельной задачей, без обновления других пакетов.
-2. Проверить Player API по
-   [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft): есть ли
-   события состояния, позиции, длительности, паузы и конца для записи
-   `progress` и `history`; при отсутствии - дополнить ADR-038 или ТЗ плеера.
+2. Согласовать и реализовать минимальный контракт событий Player API
+   (`ready`, `started`, `paused`, `position`, `ended`, `stopped`,
+   `getSnapshot()`), добавленный в
+   [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft) по итогам
+   проверки 2026-12-30; он покрывает запись `progress` и `history`
+   ([[07-Integrations/Player Integration|Player Integration]]).
 3. Android: выбрать нативный модуль или готовую библиотеку для WorkManager и
    локальных уведомлений (Dependency Control), описать запрос разрешения
    POST_NOTIFICATIONS (Android 13+) и поведение без разрешения.
@@ -710,8 +792,11 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
    `history.deleted`/`deviceName`, `progress.deleted`, tombstone-семантика
    `history`/`progress`, удаление профиля, retention через `deletion_audit`
    и purge job; после реализации обновить типы `modules/userdata`.
-6. Подготовить план переноса `omp.favorites.v1` / `omp.history.v1` и
-   локального контейнера `omp-userdata-local` в аккаунт (ADR/amend ADR-030).
+6. Утвердить и реализовать план переноса `omp.history.v1` и локального
+   контейнера `omp-userdata-local` в аккаунт: черновик поправки Draft
+   Amendment 2 (2026-12-30, proposed, не утверждён) подготовлен в
+   [[11-ADR/ADR-030 Offline-First Identity Model|ADR-030]]; `omp.favorites.v1`
+   остаётся отдельным пунктом плана переноса.
 
 После этого - draft ADR по mobile-хранилищу (ADR-023/SQLite) и только затем
 реализация. Документация `06-Backend/User Data and Sync.md`, `04-Modules/User
@@ -743,12 +828,13 @@ Data.md` и Wiki `Clients` обновлена под ADR-039 (approved).
 - [[11-ADR/ADR-030 Offline-First Identity Model|ADR-030]] - offline-first,
   первый профиль, app-wiring sync.
 - [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft) - Player API
-  и события плеера для истории и прогресса.
+  и минимальный контракт событий `ready`/`started`/`paused`/`position`/
+  `ended`/`stopped` для истории и прогресса.
 - [[11-ADR/ADR-039 Watchlist and History Contract Extensions|ADR-039]] (approved
   2026-12-30) - поля `watchlist`/`history`/`progress`, tombstone истории и
   прогресса, удаление профиля, retention.
 - [[07-Integrations/Player Integration|Player Integration]] (proposed) -
-  контракт Player API.
+  контракт Player API и ссылка на минимальный контракт событий ADR-038.
 - [[04-Modules/User Data|User Data]] - stores и SyncEngine.
 - [[04-Modules/User Data Transport|User Data Transport]] - HTTP-транспорт.
 - [[06-Backend/User Data and Sync|User Data and Sync]] - контракт `/v1/sync/*`.
