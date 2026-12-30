@@ -129,9 +129,9 @@ Approved. Decisions приняты в рамках Phase 0 плана
     tombstones, созданные каскадом при удалении профиля, - 30 дней (правило
     профиля приоритетно, CodeRabbit PR #8); `history`/`progress` при удалении
     профиля - 0 дней (физическое удаление, ADR-039); срок и purge - через
-    `deletion_audit` (ADR-039), purge job в коде пока отсутствует; затем
-    `retained_seq` поднимается purge'ом (см. findings CodeRabbit PR #5 -
-    фикс в исходном плане до Phase 3);
+    `deletion_audit` (ADR-039), purge job реализован (`Service.PurgeRetention`);
+    `retained_seq` поднимается purge'ом в той же транзакции (см. findings
+    CodeRabbit PR #5 - фикс в исходном плане до Phase 3);
   - удаление аккаунта каскадно удаляет все сущности и device-привязки;
   - запрет логов с историей/infohash/данными kids-профилей; `userCode`/
     `pairingId` не логируются в связке с accountId;
@@ -183,10 +183,11 @@ ADR-039 (Watchlist and History Contract Extensions, редакция 3, approved
 - **Retention**: tombstones `history`/`progress` от очистки - 90 дней,
   обычные `watchlist` - 90 дней, каскадные `watchlist` - 30 дней; при удалении
   профиля `history`/`progress` - 0 дней. Механизм - `deletion_audit`
-  (`account_id, entity, seq, at`), без колонки `deleted_at`; purge job в коде
-  пока отсутствует, `retained_seq` поднимается только будущим purge в одной
-  транзакции. Audit-запись обязательна для каждого tombstone с retention,
-  включая push delete-op `history`/`progress` и каскадные tombstones профиля.
+  (`account_id, entity, seq, at`), без колонки `deleted_at`; purge job
+  реализован 2026-12-30, `retained_seq` поднимается им в одной транзакции
+  под `lockAccount`. Audit-запись обязательна для каждого tombstone с
+  retention, включая push delete-op `history`/`progress` и каскадные
+  tombstones профиля.
 
 ## Related Documents
 

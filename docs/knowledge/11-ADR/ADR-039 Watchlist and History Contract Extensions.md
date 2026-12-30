@@ -15,13 +15,15 @@ tags: [adr, userdata, sync, watchlist, history, progress, mobile, contract]
 Approved (редакция 3 от 2026-12-30, утверждён владельцем 2026-12-30).
 Подготовлен по черновику ТЗ `01-Project/Mobile Watchlist and New Releases
 Specification.md`; решения по открытым вопросам зафиксированы в версии 0.2.
-Код не изменён. Номер 039 - следующий после draft ADR-038. Утверждение
-включает amend к ADR-017 (запись от 2026-12-30 в разделе Amendment).
+Номер 039 - следующий после draft ADR-038. Утверждение включает amend к
+ADR-017 (запись от 2026-12-30 в разделе Amendment).
 
 Блокеры ревью закрыты: удаление и revival профиля - раздел 5, retention -
 раздел 6, синхронизация удаления `progress` - раздел 7, точный контракт
-delete-op - разделы 3 и 7.3. Purge job для retention в коде пока отсутствует
-(раздел 6.3).
+delete-op - разделы 3 и 7.3. Backend-часть реализована 2026-12-30: миграция
+0011, поля watchlist/history/progress и delete-op в `sync.go`, retention purge
+job через `deletion_audit` (раздел 6.3). Клиентские типы/UI и перенос
+mobile-истории остаются отдельными шагами.
 
 Связан с ADR-016 (stores), ADR-017 (протокол sync), ADR-020 (профили),
 ADR-023 (mobile storage), ADR-029 (wipe generation), ADR-030 (offline-first).
@@ -287,14 +289,11 @@ Wire-поля `deviceName` и `deleted` добавляются в `entitySpec` `
   времени во всех tombstone-таблицах, тогда как `deletion_audit` уже даёт
   время и `seq`. Условие корректности: любая ветка, создающая tombstone с
   retention, пишет `deletion_audit` в той же транзакции с тем же `seq`.
-- Сейчас это условие выполнено не для всех веток: push delete-op должен
-  помечать удаление как `wasDeletion=true` для `history`/`progress`; каскад
-  удаления профиля (`cascadeProfileDelete`) создаёт tombstones `watchlist` и
-  других сущностей без записи в `deletion_audit`. При реализации purge в
-  `cascadeProfileDelete` нужно добавить audit-строки на каждый каскадный
-  tombstone (`entity`, `seq`, `at` транзакции). Для `history`/`progress`
-  удаление профиля физически удаляет строки и tombstones не создаёт
-  (раздел 5).
+- Условие выполнено: push delete-op `history`/`progress` помечает удаление
+  как `wasDeletion=true`, а `cascadeProfileDelete` пишет `deletion_audit` на
+  каждый каскадный tombstone (`entity`, `seq`, `at` транзакции) в той же
+  транзакции. Для `history`/`progress` удаление профиля физически удаляет
+  строки и tombstones не создаёт (раздел 5).
 - Tombstones без пары в `deletion_audit` (в том числе старые каскадные
   tombstones до этой доработки) purge не удаляет: без audit-времени срок не
   считается. Нужен ли backfill таких строк - открытый вопрос реализации
@@ -325,13 +324,17 @@ Wire-поля `deviceName` и `deleted` добавляются в `entitySpec` `
   пользовательская настройка: он лишь порождает delete-ops для `history`,
   а 90 дней в этом разделе - срок жизни tombstone на сервере.
 
-6.3. **Статус в коде (2026-12-30): purge job отсутствует.**
-- В `backend/internal/userdata` нет периодической задачи или обработчика,
-  который физически удаляет tombstones по сроку и поднимает `retained_seq`.
-  Тесты сейчас поднимают `retained_seq` вручную (`handler_test.go:398`,
-  `pushpull_test.go:1645`). Сроки и правила выше - целевой контракт после
-  реализации, а не уже работающее поведение. Без purge job retention не
-  удаляет данные.
+6.3. **Статус в коде (2026-12-30): purge job реализован.**
+- `backend/internal/userdata/retention.go` реализует `Service.PurgeRetention`:
+  удаляет только подходящие tombstones `history`/`progress`/`watchlist` по
+  `deletion_audit` и срокам 6.1-6.2, в одной транзакции на аккаунт под
+  `lockAccount` поднимает `retained_seq` до максимального удалённого `seq`.
+- `backend/cmd/omp-server/retention.go` запускает purge раз в час; ошибки
+  пишутся в лог и не завершают сервер. Push delete-op `history`/`progress`
+  и каждый каскадный tombstone `cascadeProfileDelete` пишут `deletion_audit`
+  с тем же `seq` в той же транзакции. Тесты покрывают сроки 89/90/91 и
+  29/30/31 день, возрождённый `progress`, откат и `full_resync_required` при
+  курсоре ниже `retained_seq` (`retention_test.go`).
 
 ### 7. Удаление `progress` и синхронизация «Очистить историю»
 
@@ -459,18 +462,19 @@ append-only. Строки с `deleted=true` не показываются в «�
   «Продолжить» сейчас его не вызывают (TV/desktop не показывает progress;
   mobile читает локальную историю без `deleted`). Риск появится при
   подключении экранов к `progress`; использовать фильтр обязательно.
-- Нужна миграция
-  `backend/migrations/0011_watchlist_history_progress_fields.sql`
+- Миграция
+  `backend/migrations/0011_watchlist_history_progress_fields.sql` добавлена
   (additive, порядок после `0010_auth.sql`); колонка `deleted_at` не
   добавляется (раздел 6.1).
-- Retention требует нового purge job по `deletion_audit`; пока его нет в
-  коде, сроки хранения не применяются (раздел 6.3).
+- Retention purge job по `deletion_audit` реализован (раздел 6.3); сроки
+  90/30 дней, `retained_seq` и откат покрыты `retention_test.go`.
 - Тесты: миграция и defaults, push/pull полей, delete-op истории и progress
   (включая отсутствующую строку, повторный delete, `baseSeq`, старую эпоху),
   LWW-возрождение progress, conflicts, обратная совместимость старых ops,
   удаление и revival профиля (история и прогресс не восстанавливаются),
-  канонический формат `deviceName`; retention 90/30 дней проверить после
-  реализации purge job (раздел 6.2, Implementation п.6).
+  канонический формат `deviceName` - в
+  `backend/internal/userdata/adr039_backend_test.go`; retention 90/30 дней,
+  `retained_seq` и откат - в `backend/internal/userdata/retention_test.go`.
 
 ## Security and Platform Impact
 
@@ -524,23 +528,21 @@ append-only. Строки с `deleted=true` не показываются в «�
 5. Документация (обновлена 2026-12-30): `06-Backend/User Data and Sync.md`
    (сущности, правила удаления истории и прогресса, retention),
    `04-Modules/User Data.md`, черновик ТЗ, Wiki Clients и Backend.
-6. Retention purge job (сейчас отсутствует в коде, обязателен для работы
-   retention):
-   - добавить периодическую backend-задачу/worker (или отдельную команду,
-     запускаемую по расписанию), которая выбирает tombstone-строки
+6. Retention purge job (реализован 2026-12-30):
+   - `Service.PurgeRetention` выбирает tombstone-строки
      `history`/`progress`/`watchlist` по `deletion_audit` и срокам 6.2;
-   - обеспечить запись `deletion_audit` в той же транзакции для push
-     delete-op `history`/`progress` (`wasDeletion=true`) и для каждого
-     каскадного tombstone `cascadeProfileDelete`;
-   - удалять строки и поднимать `retained_seq` в одной транзакции под
-     `lockAccount`; повторный запуск идемпотентен;
-   - тесты: 89/90/91 день для `history`/`progress`/обычного `watchlist`,
-     29/30/31 день для каскадного `watchlist`, возрождённый `progress` и
-     живые строки не удаляются, старый audit не трогает строку с новым
-     `seq`, откат не поднимает `retained_seq`, курсор ниже `retained_seq`
-     получает `full_resync_required`;
-   - без этого пункта ADR-039 не считается реализованным, а retention не
-     работает.
+   - push delete-op `history`/`progress` (`wasDeletion=true`) и каждый
+     каскадный tombstone `cascadeProfileDelete` пишут `deletion_audit` в той
+     же транзакции с тем же `seq`;
+   - строки удаляются, `retained_seq` поднимается до максимального
+     удалённого `seq` в одной транзакции под `lockAccount`; повторный запуск
+     идемпотентен;
+   - `backend/cmd/omp-server/retention.go` запускает purge раз в час;
+   - тесты (`retention_test.go`): 89/90/91 день для `history`/`progress`/
+     обычного `watchlist`, 29/30/31 день для каскадного `watchlist`,
+     возрождённый `progress` и tombstone без audit не удаляются, старый audit
+     не трогает строку с новым `seq`, откат не поднимает `retained_seq`,
+     курсор ниже `retained_seq` получает `full_resync_required`.
 
 ## Open Questions
 
@@ -548,10 +550,7 @@ append-only. Строки с `deleted=true` не показываются в «�
 вопросы реализации (не блокируют утверждение контракта, но блокируют
 обещание работающего retention):
 
-1. Purge job в коде пока отсутствует (раздел 6.3). Нужно выбрать механизм
-   запуска (встроенный periodic worker или отдельная команда по расписанию)
-   и реализовать его по разделу 6 и Implementation п.6.
-2. Старые tombstones без пары в `deletion_audit`: сделать одноразовый
+1. Старые tombstones без пары в `deletion_audit`: сделать одноразовый
    backfill с `at` = момент миграции или оставить без purge. До решения они
    не удаляются по сроку.
 

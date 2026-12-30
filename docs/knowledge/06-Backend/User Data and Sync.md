@@ -26,8 +26,8 @@ QR (ADR-021).
 ## Сущности (логическая модель)
 
 Контракт полей и удаления `watchlist`/`history`/`progress` утверждён ADR-039
-(approved 2026-12-30); миграция 0011 и код этих полей/purge job ещё не
-реализованы (разделы Retention и Backend schema ниже).
+(approved 2026-12-30); миграция 0011, поля/delete-op и retention purge job
+реализованы в backend (разделы Retention и Backend schema ниже).
 
 Синхронизируемые (ключ -> поля):
 
@@ -1277,8 +1277,9 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
   По ADR-039 (approved 2026-12-30) `deletion_audit` - источник срока
   retention purge, без колонки `deleted_at`; audit-запись обязательна для
   каждого tombstone с retention, включая push delete-op `history`/`progress`
-  и каскадные tombstones профиля (сейчас `cascadeProfileDelete` их не пишет).
-  Purge job в коде пока отсутствует.
+  и каскадные tombstones профиля (`cascadeProfileDelete` пишет audit в той же
+  транзакции). Purge job реализован: `Service.PurgeRetention` и hourly loop в
+  `cmd/omp-server/retention.go`.
 - Production: wipe необратим - требование отдельного подтверждения
   (feature flag / dry-run) на уровне deploy вынесено за scope 4.4 и
   фиксируется здесь как обязательство развёртывания.
@@ -1320,8 +1321,9 @@ QR payload: `omp://pair?v=1&id=<pairingId>&code=<userCode>&api=<host>`;
   возрождённый `progress` и живые строки не трогаются. Purge и `retained_seq`
   (до максимального удалённого seq) меняются в одной транзакции под
   `lockAccount`; `retained_seq` поднимается только purge'ом (см. правило 10
-  выше). Purge job в коде пока отсутствует; тесты поднимают `retained_seq`
-  вручную, поэтому сроки retention пока не применяются автоматически.
+  выше). Purge job реализован (`Service.PurgeRetention`, hourly loop в
+  `cmd/omp-server/retention.go`); сроки retention применяются автоматически,
+  тесты покрывают 90/30 дней, возрождённый `progress`, откат и `retained_seq`.
 - Удаление аккаунта каскадно удаляет все сущности, устройства и привязки.
 - Privacy wipe `DELETE /v1/userdata` (task 4.4): транзакционное удаление
   всех данных аккаунта с записью в `deletion_audit`; устройства не
@@ -1357,7 +1359,7 @@ unique-индекс имён профилей case-insensitive среди неу
 У `user_progress` и `user_history` есть колонка write-epoch `data_epoch`
 (сохраняется при коммите op'а из `profileDataEpoch`, правило 2); pull и
 bootstrap доставляют её в `fields` каждой строки (включая paginated pull).
-По ADR-039 (approved 2026-12-30; миграция 0011 ещё не реализована):
+По ADR-039 (approved 2026-12-30; миграция 0011 реализована):
 `user_watchlist` получает `status` (`added|watching|watched`, default
 `added`) и `updated_at` (NOT NULL, при миграции `added_at`),
 `user_history` - `deleted` (default false) и `device_name` (NULL или 1-100
