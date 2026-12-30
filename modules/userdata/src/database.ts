@@ -161,9 +161,13 @@ export async function openUserDataDatabase(
  * or retention (design v2 section 10).
  * Deleting a database that does not exist succeeds (idempotent).
  */
-export function deleteUserDataDatabase(name: string): Promise<void> {
+/** Deletes a named database through the given factory. */
+export function deleteIndexedDbDatabase(
+  factory: IDBFactory,
+  name: string,
+): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const request = indexedDB.deleteDatabase(name);
+    const request = factory.deleteDatabase(name);
     request.onerror = () => {
       reject(
         new UserDataError('OPEN_FAILED', `deleting database "${name}" failed`, {
@@ -181,4 +185,8 @@ export function deleteUserDataDatabase(name: string): Promise<void> {
     };
     request.onsuccess = () => resolve();
   });
+}
+
+export function deleteUserDataDatabase(name: string): Promise<void> {
+  return deleteIndexedDbDatabase(indexedDB, name);
 }

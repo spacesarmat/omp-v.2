@@ -7,6 +7,7 @@
  */
 
 import {
+  deleteIndexedDbDatabase,
   openUserDataDatabase,
   userDataDatabaseName,
   type UserDataDatabase,
@@ -48,25 +49,7 @@ export class IdbStorageBackend implements StorageBackend {
 
   async deleteDatabase(accountId: string): Promise<void> {
     const name = userDataDatabaseName(accountId);
-    return new Promise<void>((resolve, reject) => {
-      const request = this.factory.deleteDatabase(name);
-      request.onerror = () => {
-        reject(
-          new UserDataError('OPEN_FAILED', `deleting database "${name}" failed`, {
-            cause: request.error ?? undefined,
-          }),
-        );
-      };
-      request.onblocked = () => {
-        reject(
-          new UserDataError(
-            'OPEN_FAILED',
-            `deleting database "${name}" is blocked by another open connection`,
-          ),
-        );
-      };
-      request.onsuccess = () => resolve();
-    });
+    return deleteIndexedDbDatabase(this.factory, name);
   }
 }
 
