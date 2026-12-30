@@ -14,6 +14,7 @@ import {
 import { UserDataError, type UserDataErrorCode } from '../errors.js';
 import type {
   StorageBackend,
+  StorageCursor,
   StorageDatabase,
   StorageKey,
   StorageOpenOptions,
@@ -166,20 +167,76 @@ function createTransactionPort(tx: IDBTransaction): StorageTransaction {
         tx.objectStore(store).get(key) as IDBRequest<T | undefined>,
       );
     },
-    getAll<T>(store: string): Promise<T[]> {
-      return run<T[]>(() => tx.objectStore(store).getAll() as IDBRequest<T[]>);
+    getAll<T>(store: string, limit?: number): Promise<T[]> {
+      return run<T[]>(() => {
+        const target = tx.objectStore(store);
+        return (limit === undefined
+          ? target.getAll()
+          : target.getAll(null, limit)) as IDBRequest<T[]>;
+      });
+    },
+    getAllKeys(store: string): Promise<StorageKey[]> {
+      return run<IDBValidKey[]>(() => tx.objectStore(store).getAllKeys()).then(
+        (keys) => keys.map(toStorageKey),
+      );
     },
     getAllByIndex<T>(
       store: string,
       index: string,
       query?: StorageKey,
+      limit?: number,
     ): Promise<T[]> {
       return run<T[]>(() => {
         const target = tx.objectStore(store).index(index);
-        return (query === undefined
-          ? target.getAll()
-          : target.getAll(query)) as IDBRequest<T[]>;
+        if (query === undefined) {
+          return (limit === undefined
+            ? target.getAll()
+            : target.getAll(null, limit)) as IDBRequest<T[]>;
+        }
+        return (limit === undefined
+          ? target.getAll(query)
+          : target.getAll(query, limit)) as IDBRequest<T[]>;
       });
+    },
+    getAllKeysByIndex(
+      store: string,
+      index: string,
+      query?: StorageKey,
+    ): Promise<StorageKey[]> {
+      return run<IDBValidKey[]>(() => {
+        const target = tx.objectStore(store).index(index);
+        return query === undefined
+          ? target.getAllKeys()
+          : target.getAllKeys(query);
+      }).then((keys) => keys.map(toStorageKey));
+    },
+    openCursorByIndex<T>(
+      store: string,
+      index: string,
+      query?: StorageKey,
+    ): Promise<StorageCursor<T> | null> {
+      try {
+        const target = tx.objectStore(store).index(index);
+        const request =
+          query === undefined
+            ? target.openCursor()
+            : target.openCursor(query);
+        return new Promise<StorageCursor<T> | null>((resolve, reject) => {
+          request.onsuccess = () => {
+            const cursor = request.result;
+            resolve(cursor === null ? null : wrapCursor<T>(cursor, request));
+          };
+          request.onerror = () => {
+            reject(
+              mapStorageError(
+                request.error ?? new Error('storage cursor failed'),
+              ),
+            );
+          };
+        });
+      } catch (error) {
+        return Promise.reject(mapStorageError(error));
+      }
     },
     count(store: string): Promise<number> {
       return run<number>(() => tx.objectStore(store).count());
@@ -211,6 +268,53 @@ function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
       );
     };
   });
+}
+
+function wrapCursor<T>(
+  cursor: IDBCursorWithValue,
+  request: IDBRequest<IDBCursorWithValue | null>,
+): StorageCursor<T> {
+  return {
+    key: toStorageKey(cursor.key),
+    primaryKey: toStorageKey(cursor.primaryKey),
+    value: cursor.value as T,
+    continue(): Promise<StorageCursor<T> | null> {
+      return new Promise<StorageCursor<T> | null>((resolve, reject) => {
+        request.onsuccess = () => {
+          const next = request.result;
+          resolve(next === null ? null : wrapCursor<T>(next, request));
+        };
+        request.onerror = () => {
+          reject(
+            mapStorageError(request.error ?? new Error('storage cursor failed')),
+          );
+        };
+        try {
+          cursor.continue();
+        } catch (error) {
+          reject(mapStorageError(error));
+        }
+      });
+    },
+  };
+}
+
+function toStorageKey(key: IDBValidKey): StorageKey {
+  if (typeof key === 'string' || typeof key === 'number') return key;
+  if (Array.isArray(key)) {
+    const composite: (string | number)[] = [];
+    for (const part of key) {
+      if (typeof part !== 'string' && typeof part !== 'number') {
+        throw new UserDataError(
+          'INVALID_INPUT',
+          'unsupported composite storage key',
+        );
+      }
+      composite.push(part);
+    }
+    return composite;
+  }
+  throw new UserDataError('INVALID_INPUT', 'unsupported storage key');
 }
 
 const ERROR_MESSAGES = {

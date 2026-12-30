@@ -11,14 +11,34 @@ export type StorageKey = string | number | (string | number)[];
 
 export type StorageTransactionMode = 'readonly' | 'readwrite';
 
+export interface StorageCursor<T> {
+  /** Index key for index cursors, primary key for store cursors. */
+  readonly key: StorageKey;
+  readonly primaryKey: StorageKey;
+  readonly value: T;
+  continue(): Promise<StorageCursor<T> | null>;
+}
+
 export interface StorageTransaction {
   get<T>(store: string, key: StorageKey): Promise<T | undefined>;
-  getAll<T>(store: string): Promise<T[]>;
+  getAll<T>(store: string, limit?: number): Promise<T[]>;
+  getAllKeys(store: string): Promise<StorageKey[]>;
   getAllByIndex<T>(
     store: string,
     index: string,
     query?: StorageKey,
+    limit?: number,
   ): Promise<T[]>;
+  getAllKeysByIndex(
+    store: string,
+    index: string,
+    query?: StorageKey,
+  ): Promise<StorageKey[]>;
+  openCursorByIndex<T>(
+    store: string,
+    index: string,
+    query?: StorageKey,
+  ): Promise<StorageCursor<T> | null>;
   count(store: string): Promise<number>;
   put<T>(store: string, value: T): Promise<void>;
   delete(store: string, key: StorageKey): Promise<void>;

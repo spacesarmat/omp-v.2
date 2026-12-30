@@ -11,6 +11,7 @@ import { DB_SCHEMA_VERSION, USER_DATA_STORES } from '../schema.js';
 import type {
   StorageBackend,
   StorageDatabase,
+  StorageKey,
   StorageOpenOptions,
 } from './types.js';
 
@@ -153,6 +154,148 @@ export function describeStorageContract(
         expect(
           await db.transaction('meta', 'readonly', (tx) => tx.getAll('meta')),
         ).toEqual([]);
+      });
+    });
+
+    it('returns store and index keys', async () => {
+      const backend = createBackend();
+      await withDatabase(backend, 'contract-keys', async (db) => {
+        const rows = [
+          { ...PROGRESS, profileId: 'p1', tmdbId: 550 },
+          { ...PROGRESS, profileId: 'p1', tmdbId: 551 },
+          { ...PROGRESS, profileId: 'p2', tmdbId: 550 },
+        ];
+        await db.transaction(['progress', 'outbox'], 'readwrite', async (tx) => {
+          for (const row of rows) {
+            await tx.put('progress', row);
+          }
+          await tx.put('outbox', {
+            opId: 'op1',
+            entity: 'meta',
+            createdAt: 1,
+          });
+          await tx.put('outbox', {
+            opId: 'op2',
+            entity: 'meta',
+            createdAt: 2,
+          });
+        });
+
+        expect(
+          await db.transaction('progress', 'readonly', (tx) =>
+            tx.getAllKeys('progress'),
+          ),
+        ).toEqual([
+          ['p1', 'movie', 550, 0, 0],
+          ['p1', 'movie', 551, 0, 0],
+          ['p2', 'movie', 550, 0, 0],
+        ]);
+        expect(
+          await db.transaction('outbox', 'readonly', (tx) =>
+            tx.getAllKeys('outbox'),
+          ),
+        ).toEqual(['op1', 'op2']);
+        expect(
+          await db.transaction('progress', 'readonly', (tx) =>
+            tx.getAllKeysByIndex('progress', 'byProfile', 'p1'),
+          ),
+        ).toEqual([
+          ['p1', 'movie', 550, 0, 0],
+          ['p1', 'movie', 551, 0, 0],
+        ]);
+        expect(
+          await db.transaction('progress', 'readonly', (tx) =>
+            tx.getAllKeysByIndex('progress', 'byProfile'),
+          ),
+        ).toHaveLength(3);
+      });
+    });
+
+    it('iterates index cursors and applies getAll limits', async () => {
+      const backend = createBackend();
+      await withDatabase(backend, 'contract-cursor-limit', async (db) => {
+        const rows = [
+          { ...PROGRESS, profileId: 'p1', tmdbId: 550 },
+          { ...PROGRESS, profileId: 'p1', tmdbId: 551 },
+          { ...PROGRESS, profileId: 'p2', tmdbId: 550 },
+        ];
+        await db.transaction('progress', 'readwrite', async (tx) => {
+          for (const row of rows) {
+            await tx.put('progress', row);
+          }
+        });
+
+        const limited = await db.transaction('progress', 'readonly', (tx) =>
+          tx.getAll<typeof PROGRESS>('progress', 2),
+        );
+        expect(limited.map((row) => row.tmdbId)).toEqual([550, 551]);
+
+        const limitedByProfile = await db.transaction(
+          'progress',
+          'readonly',
+          (tx) =>
+            tx.getAllByIndex<typeof PROGRESS>(
+              'progress',
+              'byProfile',
+              'p1',
+              1,
+            ),
+        );
+        expect(limitedByProfile.map((row) => row.tmdbId)).toEqual([550]);
+
+        const limitedAll = await db.transaction('progress', 'readonly', (tx) =>
+          tx.getAllByIndex<typeof PROGRESS>(
+            'progress',
+            'byProfile',
+            undefined,
+            2,
+          ),
+        );
+        expect(limitedAll).toHaveLength(2);
+
+        const visited = await db.transaction(
+          'progress',
+          'readonly',
+          async (tx) => {
+            const result: Array<{
+              key: StorageKey;
+              primaryKey: StorageKey;
+              tmdbId: number;
+            }> = [];
+            let cursor = await tx.openCursorByIndex<typeof PROGRESS>(
+              'progress',
+              'byProfile',
+              'p1',
+            );
+            while (cursor !== null) {
+              result.push({
+                key: cursor.key,
+                primaryKey: cursor.primaryKey,
+                tmdbId: cursor.value.tmdbId,
+              });
+              cursor = await cursor.continue();
+            }
+            return result;
+          },
+        );
+        expect(visited).toEqual([
+          {
+            key: 'p1',
+            primaryKey: ['p1', 'movie', 550, 0, 0],
+            tmdbId: 550,
+          },
+          {
+            key: 'p1',
+            primaryKey: ['p1', 'movie', 551, 0, 0],
+            tmdbId: 551,
+          },
+        ]);
+
+        expect(
+          await db.transaction('progress', 'readonly', (tx) =>
+            tx.openCursorByIndex('progress', 'byProfile', 'missing'),
+          ),
+        ).toBeNull();
       });
     });
 
