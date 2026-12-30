@@ -149,18 +149,19 @@ IndexedDB на устройстве (storage). Сети нет (транспор
   отклоняется (`SCHEMA_DOWNGRADE`); неизвестная версия - `SCHEMA_VERSION_UNKNOWN`.
 - Per-account изоляция: `omp-userdata-<accountId>`; logout удаляет БД при
   пустом outbox (ADR-016 п.6, срез 2).
-- Контракт ADR-039 (approved 2026-12-30; в коде модуля новые поля и
-  delete-op ещё не реализованы): `WatchlistItem` получает `status`
-  (`added|watching|watched`) и `updatedAt` (epoch ms; задаёт клиент, LWW по
-  `seq`); `HistoryEvent` - `deleted` (tombstone удаления/очистки) и
-  `deviceName` (снимок имени, канонический NULL/1-100 рун); `Progress` -
-  `deleted` (tombstone «Очистить историю»; LWW, новая запись снимает
-  tombstone). В текущем коде `Progress.deleted?: boolean` и
-  `HistoryEvent.deleted?: boolean` уже есть, `listContinueWatching`
-  (`src/store.ts`) фильтрует `deleted !== true`, `listHistory`/`family.ts`
-  тоже пропускают `deleted`; `deleted` у `history` пока не входит в
-  серверный контракт (append-only), `deviceName` и `watchlist.status`/
-  `updatedAt` отсутствуют.
+- Контракт ADR-039 (approved 2026-12-30; backend реализован): типы
+  `WatchlistItem` (`status`: `added|watching|watched`, `updatedAt`: epoch ms;
+  обязательные поля, для старых локальных строк `listWatchlist` подставляет
+  `added`/`addedAt`), `HistoryEvent`/`HistoryItem` (`deleted`, `deviceName`),
+  `Progress` (`deleted`) обновлены. В
+  `UserDataStore` добавлены `deleteHistory`, `deleteProgress` и
+  `clearHistory`: они ставят локальный tombstone и формируют канонический
+  delete-op (верхний `deleted: true`, полная строка в `fields` с
+  `deleted: true`); обычная запись `progress` снимает tombstone по LWW.
+  `listContinueWatching`, `listHistory`, `listWatchlist` и `family.ts`
+  фильтруют `deleted === true`. Запись `watchlist` со `status`/`updatedAt`
+  через отдельный store-API и клиентская нормализация `deviceName` остаются
+  следующими шагами.
 - Удаление профиля (правило 16, ADR-039): `history` и `progress` физически
   удаляются и не восстанавливаются; `watchlist` остаётся в каскаде с
   `cascade_deleted_by` и восстанавливается с прежними `status`/`updatedAt`.
@@ -171,7 +172,7 @@ IndexedDB на устройстве (storage). Сети нет (транспор
   ADR-039 раздел 7.5); при подключении использовать `listContinueWatching`
   или явный фильтр `deleted !== true`.
 - Retention/purge tombstones - серверная зона (ADR-039: `deletion_audit`,
-  purge job пока отсутствует); клиент хранит `deleted`-строки до pull/clear
+  `Service.PurgeRetention`); клиент хранит `deleted`-строки до pull/clear
   и не удаляет их по серверному retention.
 
 ## Security

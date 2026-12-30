@@ -8,7 +8,7 @@ import {
 import { createProfile, setFamilyVisible } from './profiles.js';
 import { UserDataStore } from './store.js';
 import { FAMILY_PROFILE_ID } from './types.js';
-import type { Profile } from './types.js';
+import type { Profile, WatchlistItem, WatchlistStatus } from './types.js';
 
 function txDone(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -67,12 +67,18 @@ function watchlistItem(input: {
   profileId: string;
   tmdbId: number;
   addedAt: number;
-}) {
+  status?: WatchlistStatus;
+  updatedAt?: number;
+  deleted?: boolean;
+}): WatchlistItem {
   return {
     profileId: input.profileId,
     mediaType: 'movie' as const,
     tmdbId: input.tmdbId,
     addedAt: input.addedAt,
+    status: input.status ?? 'added',
+    updatedAt: input.updatedAt ?? input.addedAt,
+    ...(input.deleted !== undefined ? { deleted: input.deleted } : {}),
   };
 }
 
@@ -153,6 +159,48 @@ describe('family screen (task 2.8: aggregation over visible profiles)', () => {
     expect(cards).toHaveLength(1);
     expect(cards[0]?.profileId).toBe(alice.profileId);
     expect(cards[0]?.positionMs).toBe(100_000);
+  });
+
+  it('ADR-039: deleted history/progress/watchlist tombstones are hidden', async () => {
+    await store.putProgress(
+      progress({ profileId: alice.profileId, mediaType: 'movie', tmdbId: 700, positionMs: 100_000, updatedAt: 1000 }),
+    );
+    await store.deleteProgress({
+      profileId: alice.profileId,
+      mediaType: 'movie',
+      tmdbId: 700,
+      season: 0,
+      episode: 0,
+    });
+    await store.addHistory(historyEvent({ eventId: 'del-1', profileId: alice.profileId, tmdbId: 700, startedAt: 1000 }));
+    await store.deleteHistory('del-1');
+    await store.addHistory(historyEvent({ eventId: 'live-1', profileId: bob.profileId, tmdbId: 701, startedAt: 2000 }));
+    await putWatchlist(
+      store,
+      watchlistItem({
+        profileId: alice.profileId,
+        tmdbId: 700,
+        addedAt: 1000,
+        status: 'watching',
+        updatedAt: 1000,
+        deleted: true,
+      }),
+    );
+    await putWatchlist(
+      store,
+      watchlistItem({
+        profileId: bob.profileId,
+        tmdbId: 701,
+        addedAt: 2000,
+        status: 'watching',
+        updatedAt: 2000,
+      }),
+    );
+
+    expect(await familyContinueWatching(store)).toEqual([]);
+    expect((await familyHistory(store, 0, 10)).events.map((e) => e.eventId)).toEqual(['live-1']);
+    expect((await familyWatchlist(store)).map((w) => w.tmdbId)).toEqual([701]);
+    expect(await store.listWatchlist(alice.profileId)).toEqual([]);
   });
 
   it('familyVisible=false hides a profile; toggling visibility changes the screen immediately', async () => {

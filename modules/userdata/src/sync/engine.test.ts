@@ -19,7 +19,15 @@ function watchlistKey(profileId: string, tmdbId: number): string {
 }
 
 function watchlistRow(profileId: string, tmdbId: number, addedAt: number): WatchlistItem {
-  return { profileId, mediaType: 'movie', tmdbId, addedAt, deleted: false };
+  return {
+    profileId,
+    mediaType: 'movie',
+    tmdbId,
+    addedAt,
+    status: 'added',
+    updatedAt: addedAt,
+    deleted: false,
+  };
 }
 
 async function readAll<T>(store: UserDataStore, name: string): Promise<T[]> {

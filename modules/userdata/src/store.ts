@@ -518,6 +518,26 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
+/** ADR-039 canonical delete-op: top-level and fields.deleted are true, no intent/revive. */
+function deleteTombstoneOp(
+  entity: 'history' | 'progress',
+  entityKey: string,
+  tombstone: HistoryEvent | Progress,
+  profileDataEpoch: string | undefined,
+  opId: string,
+  createdAt: number,
+): OutboxOp {
+  return {
+    opId,
+    entity,
+    entityKey,
+    fields: { ...tombstone },
+    deleted: true,
+    ...(profileDataEpoch ? { profileDataEpoch } : {}),
+    createdAt,
+  };
+}
+
 export interface UserDataStoreOptions {
   /** Platform IDBFactory (injected; tests use fake-indexeddb). */
   factory: IDBFactory;
@@ -670,7 +690,10 @@ export class UserDataStore {
       profileRequest.onsuccess = () => {
         const epoch =
           value.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
-        const stamped: Progress = epoch !== undefined ? { ...value, dataEpoch: epoch } : value;
+        // ADR-039 7.4: an ordinary progress write revives a tombstone by LWW.
+        const live: Progress = { ...value };
+        delete live.deleted;
+        const stamped: Progress = epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
         tx.objectStore('progress').put(stamped);
         const op: OutboxOp = {
           opId: opts.opId ?? this.#randomId(),
@@ -1566,7 +1589,10 @@ export class UserDataStore {
     profileRequest.onsuccess = () => {
       const epoch =
         event.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
-      const stamped: HistoryEvent = epoch !== undefined ? { ...event, dataEpoch: epoch } : event;
+      // New history events are live; tombstones exist only via deleteHistory.
+      const live: HistoryEvent = { ...event };
+      delete live.deleted;
+      const stamped: HistoryEvent = epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
       history.put(stamped);
       const op: OutboxOp = {
         opId: this.#randomId(),
@@ -1599,11 +1625,216 @@ export class UserDataStore {
   }
 
   /**
+   * ADR-039: tombstones one live history event and queues its canonical
+   * delete-op (top-level `deleted: true`, full row in `fields` with
+   * `deleted: true`, no intent/revive). The row stays locally as a tombstone
+   * until pull/clear; already tombstoned events are a no-op.
+   */
+  async deleteHistory(eventId: string, opts: { opId?: string } = {}): Promise<void> {
+    if (typeof eventId !== 'string' || eventId.trim() === '') {
+      throw new UserDataError('INVALID_INPUT', 'history event requires an eventId');
+    }
+    const db = this.database;
+    const tx = db.db.transaction(['history', 'outbox', 'meta', 'profiles'], 'readwrite');
+    const history = tx.objectStore('history');
+    const profiles = tx.objectStore('profiles');
+    let missing = false;
+    const request = history.get(eventId);
+    request.onsuccess = () => {
+      const row = request.result as HistoryEvent | undefined;
+      if (row === undefined) {
+        missing = true;
+        return;
+      }
+      if (row.deleted === true) {
+        return;
+      }
+      const profileRequest = profiles.get(row.profileId);
+      profileRequest.onsuccess = () => {
+        const epoch =
+          row.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
+        const tombstone: HistoryEvent = { ...row, deleted: true };
+        history.put(tombstone);
+        putOpWithQueueOrder(
+          tx,
+          deleteTombstoneOp(
+            'history',
+            row.eventId,
+            tombstone,
+            epoch,
+            opts.opId ?? this.#randomId(),
+            this.#now(),
+          ),
+        );
+      };
+      profileRequest.onerror = () => tx.abort();
+    };
+    request.onerror = () => tx.abort();
+    await done(tx);
+    if (missing) {
+      throw new UserDataError('INVALID_INPUT', 'history event not found');
+    }
+  }
+
+  /**
+   * ADR-039: tombstones one live progress row and queues its canonical
+   * delete-op (top-level `deleted: true`, full row in `fields` with
+   * `deleted: true`, no intent/revive). Already tombstoned rows are a no-op.
+   */
+  async deleteProgress(
+    key: Pick<Progress, 'profileId' | 'mediaType' | 'tmdbId' | 'season' | 'episode'>,
+    opts: { opId?: string } = {},
+  ): Promise<void> {
+    if (typeof key.profileId !== 'string' || key.profileId.trim() === '') {
+      throw new UserDataError('INVALID_INPUT', 'progress requires a profileId');
+    }
+    if (key.profileId === FAMILY_PROFILE_ID) {
+      throw new UserDataError(
+        'PROFILE_FAMILY_READONLY',
+        'the family screen is virtual and never stores progress',
+      );
+    }
+    const idbKey: IDBValidKey = [
+      key.profileId,
+      key.mediaType,
+      key.tmdbId,
+      key.season,
+      key.episode,
+    ];
+    const db = this.database;
+    const tx = db.db.transaction(['progress', 'outbox', 'meta', 'profiles'], 'readwrite');
+    const progress = tx.objectStore('progress');
+    const profiles = tx.objectStore('profiles');
+    let missing = false;
+    const request = progress.get(idbKey);
+    request.onsuccess = () => {
+      const row = request.result as Progress | undefined;
+      if (row === undefined) {
+        missing = true;
+        return;
+      }
+      if (row.deleted === true) {
+        return;
+      }
+      const profileRequest = profiles.get(row.profileId);
+      profileRequest.onsuccess = () => {
+        const epoch =
+          row.dataEpoch ?? knownProfileEpoch(profileRequest.result as Profile | undefined);
+        const tombstone: Progress = { ...row, deleted: true };
+        progress.put(tombstone);
+        putOpWithQueueOrder(
+          tx,
+          deleteTombstoneOp(
+            'progress',
+            progressKey(row),
+            tombstone,
+            epoch,
+            opts.opId ?? this.#randomId(),
+            this.#now(),
+          ),
+        );
+      };
+      profileRequest.onerror = () => tx.abort();
+    };
+    request.onerror = () => tx.abort();
+    await done(tx);
+    if (missing) {
+      throw new UserDataError('INVALID_INPUT', 'progress not found');
+    }
+  }
+
+  /**
+   * ADR-039 «Очистить историю» for one profile: atomically tombstones every
+   * LIVE history and progress row of the profile and queues one canonical
+   * delete-op per row. Already tombstoned rows are skipped; other profiles
+   * and the outbox are untouched.
+   */
+  async clearHistory(profileId: string): Promise<void> {
+    if (typeof profileId !== 'string' || profileId.trim() === '') {
+      throw new UserDataError('INVALID_INPUT', 'clearHistory requires a profileId');
+    }
+    if (profileId === FAMILY_PROFILE_ID) {
+      throw new UserDataError(
+        'PROFILE_FAMILY_READONLY',
+        'the family screen is virtual and never stores history',
+      );
+    }
+    const db = this.database;
+    const tx = db.db.transaction(
+      ['history', 'progress', 'outbox', 'meta', 'profiles'],
+      'readwrite',
+    );
+    const historyOs = tx.objectStore('history');
+    const progressOs = tx.objectStore('progress');
+    const profileRequest = tx.objectStore('profiles').get(profileId);
+    profileRequest.onsuccess = () => {
+      const fallbackEpoch = knownProfileEpoch(profileRequest.result as Profile | undefined);
+      let historyRows: HistoryEvent[] | undefined;
+      let progressRows: Progress[] | undefined;
+      const queueTombstones = (): void => {
+        if (historyRows === undefined || progressRows === undefined) {
+          return;
+        }
+        const ops: OutboxOp[] = [];
+        for (const row of historyRows) {
+          if (row.deleted === true) {
+            continue;
+          }
+          const tombstone: HistoryEvent = { ...row, deleted: true };
+          historyOs.put(tombstone);
+          ops.push(
+            deleteTombstoneOp(
+              'history',
+              row.eventId,
+              tombstone,
+              row.dataEpoch ?? fallbackEpoch,
+              this.#randomId(),
+              this.#now(),
+            ),
+          );
+        }
+        for (const row of progressRows) {
+          if (row.deleted === true) {
+            continue;
+          }
+          const tombstone: Progress = { ...row, deleted: true };
+          progressOs.put(tombstone);
+          ops.push(
+            deleteTombstoneOp(
+              'progress',
+              progressKey(row),
+              tombstone,
+              row.dataEpoch ?? fallbackEpoch,
+              this.#randomId(),
+              this.#now(),
+            ),
+          );
+        }
+        stampQueueOrders(tx, ops);
+      };
+      const historyRequest = historyOs.index('byProfile').getAll(profileId);
+      historyRequest.onsuccess = () => {
+        historyRows = historyRequest.result as HistoryEvent[];
+        queueTombstones();
+      };
+      const progressRequest = progressOs.index('byProfile').getAll(profileId);
+      progressRequest.onsuccess = () => {
+        progressRows = progressRequest.result as Progress[];
+        queueTombstones();
+      };
+      historyRequest.onerror = () => tx.abort();
+      progressRequest.onerror = () => tx.abort();
+    };
+    profileRequest.onerror = () => tx.abort();
+    await done(tx);
+  }
+
+  /**
    * "Продолжить просмотр": progress records with positionMs > 2% of
    * durationMs and completed = false. Series collapse to their latest
    * eligible episode; results sort by updatedAt desc. Tombstoned rows
-   * (deleted profiles, plan 2.5) are excluded; `opts.profileId` scopes the
-   * selection to one profile.
+   * (deleted profiles, plan 2.5; ADR-039 progress delete-op) are excluded;
+   * `opts.profileId` scopes the selection to one profile.
    */
   async listContinueWatching(
     limit: number,
@@ -1701,6 +1932,13 @@ export class UserDataStore {
     await done(tx);
     return rows
       .filter((w) => w.deleted !== true)
+      .map((w) => ({
+        ...w,
+        // ADR-039 1.5: pre-migration local rows default to status='added'
+        // and updatedAt=addedAt.
+        status: w.status ?? 'added',
+        updatedAt: w.updatedAt ?? w.addedAt,
+      }))
       .sort((a, b) => b.addedAt - a.addedAt);
   }
 

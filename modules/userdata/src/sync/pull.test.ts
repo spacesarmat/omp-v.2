@@ -96,7 +96,15 @@ async function putRow(store: UserDataStore, name: string, record: unknown): Prom
 }
 
 function watchlistRow(tmdbId: number, addedAt: number): WatchlistItem {
-  return { profileId: 'p1', mediaType: 'movie', tmdbId, addedAt, deleted: false };
+  return {
+    profileId: 'p1',
+    mediaType: 'movie',
+    tmdbId,
+    addedAt,
+    status: 'added',
+    updatedAt: addedAt,
+    deleted: false,
+  };
 }
 
 function watchlistChange(tmdbId: number, addedAt: number, seq: number): PullChange {

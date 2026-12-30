@@ -21,7 +21,7 @@ export interface Progress {
   updatedAt: number;
   /** Write-epoch of the profile at write time (spec: profile data). */
   dataEpoch?: string;
-  /** Soft-delete marker (tombstoned with a deleted profile, plan 2.5). */
+  /** ADR-039 tombstone set by a progress delete-op; an ordinary LWW write clears it. */
   deleted?: boolean;
 }
 
@@ -319,12 +319,18 @@ export interface Profile {
   updatedAt?: number;
 }
 
+export type WatchlistStatus = 'added' | 'watching' | 'watched';
+
 /** Watchlist entry; key (profileId, mediaType, tmdbId). */
 export interface WatchlistItem {
   profileId: string;
   mediaType: MediaType;
   tmdbId: number;
   addedAt: number;
+  /** ADR-039 status; legacy local rows are read as 'added'. */
+  status: WatchlistStatus;
+  /** ADR-039 client-set display timestamp (epoch ms); legacy local rows fall back to addedAt. */
+  updatedAt: number;
   deleted?: boolean;
 }
 
@@ -419,11 +425,16 @@ export interface HistoryEvent {
   startedAt: number;
   endedAt?: number;
   deviceId: string;
+  /** ADR-039 canonical device label snapshot; absent/null means "Это устройство". */
+  deviceName?: string | null;
   /** Write-epoch of the profile (spec: history ops carry it). */
   dataEpoch?: string;
-  /** Soft-delete marker (tombstoned with a deleted profile, plan 2.5). */
+  /** ADR-039 tombstone set by a history delete-op (append-only exception). */
   deleted?: boolean;
 }
+
+/** ADR-039 name for a history row; HistoryEvent remains the canonical type. */
+export type HistoryItem = HistoryEvent;
 
 /** One "Продолжить просмотр" card (a progress record). */
 export type ContinueItem = Progress;

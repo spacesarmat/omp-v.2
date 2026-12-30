@@ -260,11 +260,25 @@ async function seedMatrix(): Promise<PendingSetup> {
     entityKey: compositeKey([LOCAL_ID, 'movie', 550, 0, 0]),
     fields: progressRow(LOCAL_ID, 1),
   });
-  await putRow(store, 'watchlist', { profileId: LOCAL_ID, mediaType: 'movie', tmdbId: 7, addedAt: 1 });
+  await putRow(store, 'watchlist', {
+    profileId: LOCAL_ID,
+    mediaType: 'movie',
+    tmdbId: 7,
+    addedAt: 1,
+    status: 'added',
+    updatedAt: 1,
+  });
   await store.enqueue({
     entity: 'watchlist',
     entityKey: compositeKey([LOCAL_ID, 'movie', 7]),
-    fields: { profileId: LOCAL_ID, mediaType: 'movie', tmdbId: 7, addedAt: 1 },
+    fields: {
+      profileId: LOCAL_ID,
+      mediaType: 'movie',
+      tmdbId: 7,
+      addedAt: 1,
+      status: 'added',
+      updatedAt: 1,
+    },
   });
   await putRow(store, 'favorites', { profileId: LOCAL_ID, mediaType: 'movie', tmdbId: 9, addedAt: 1 });
   await store.enqueue({
@@ -727,11 +741,25 @@ describe('resolveReconciliation map (ADR-020 §16, phase 1 Task 6)', () => {
     const localProfile = await ensureFirstProfile(storeA);
     const localId = localProfile.profileId;
     const watchlistKey = compositeKey([localId, 'movie', 7]);
-    await putRow(storeA, 'watchlist', { profileId: localId, mediaType: 'movie', tmdbId: 7, addedAt: 1 });
+    await putRow(storeA, 'watchlist', {
+      profileId: localId,
+      mediaType: 'movie',
+      tmdbId: 7,
+      addedAt: 1,
+      status: 'added',
+      updatedAt: 1,
+    });
     await storeA.enqueue({
       entity: 'watchlist',
       entityKey: watchlistKey,
-      fields: { profileId: localId, mediaType: 'movie', tmdbId: 7, addedAt: 1 },
+      fields: {
+        profileId: localId,
+        mediaType: 'movie',
+        tmdbId: 7,
+        addedAt: 1,
+        status: 'added',
+        updatedAt: 1,
+      },
     });
 
     // A pushes: the creation is rejected NAME_TAKEN -> held; the watchlist op
