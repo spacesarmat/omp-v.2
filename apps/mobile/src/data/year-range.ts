@@ -1,5 +1,6 @@
 // «Год» filter helpers for the mobile catalog: a single year (1999) or a
-// year range (1995-2000, also en/em dash) - owner request 2026-12-29.
+// year range (1995-2000, also en/em dash, written as \u2013/\u2014 escapes) -
+// owner request 2026-12-29.
 export interface YearRange {
   from: number;
   to: number;
@@ -13,10 +14,11 @@ export function decadeRange(decade: number): YearRange {
   return { from: decade, to: decade + 9 };
 }
 
-/** Parses «1999» or «1995-2000» (hyphen, optional spaces). Returns
- * null for anything else or out-of-range years; reversed ranges are swapped. */
+/** Parses «1999» or «1995-2000» (hyphen, en dash or em dash, optional
+ * spaces). Returns null for anything else or out-of-range years; reversed
+ * ranges are swapped. */
 export function parseYearRange(input: string): YearRange | null {
-  const match = /^(\d{4})(?:\s*-\s*(\d{4}))?$/.exec(input.trim());
+  const match = /^(\d{4})(?:\s*[-\u2013\u2014]\s*(\d{4}))?$/.exec(input.trim());
   if (match === null) {
     return null;
   }

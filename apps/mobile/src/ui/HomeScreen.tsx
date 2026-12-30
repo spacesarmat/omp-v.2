@@ -228,11 +228,14 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
   // Owner 2026-12-29: «Каталог и подборки» - catalog-only settings block in
   // the Настройки tab; CatalogScreen reads them on mount (tab switch remounts).
   const [catalogSettings, setCatalogSettings] = useState<CatalogSettings>(DEFAULT_CATALOG_SETTINGS);
+  // A late initial load must not overwrite a setting the user already edited
+  // (CodeRabbit PR #95).
+  const settingsEditedRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
     loadCatalogSettings()
       .then((s) => {
-        if (!cancelled) {
+        if (!cancelled && !settingsEditedRef.current) {
           setCatalogSettings(s);
         }
       })
@@ -242,6 +245,7 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
     };
   }, []);
   function updateCatalogSettings(patch: Partial<CatalogSettings>) {
+    settingsEditedRef.current = true;
     const next = { ...catalogSettings, ...patch };
     setCatalogSettings(next);
     saveCatalogSettings(next).catch(() => undefined);
@@ -301,6 +305,8 @@ export function HomeScreen({ onOpenTorrServer, detailDeps, onToggleDevTools, ini
     // Hide the exit hint on any tab change and clear a pending timer on unmount.
     setBackHint(false);
     return () => {
+      // Unmount also cancels a pending «Моё» card open (CodeRabbit PR #95).
+      mineOpenReqRef.current += 1;
       if (hintTimerRef.current !== null) {
         clearTimeout(hintTimerRef.current);
         hintTimerRef.current = null;

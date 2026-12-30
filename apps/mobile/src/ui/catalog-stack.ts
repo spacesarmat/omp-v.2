@@ -82,3 +82,18 @@ export function nextBackStack(
   }
   return { entries: state.entries.concat([{ kind: 'person', person }]) };
 }
+
+/** Remove ONE specific entry (the layer that finished its close animation).
+ * If that entry is no longer in the stack (the stack was replaced or the
+ * entry already left), the state is returned unchanged - a newer layer on
+ * top is never popped by an older layer's exit (CodeRabbit PR #95). */
+export function removeBackStackEntry(
+  state: BackStackState,
+  entry: BackStackEntry,
+): BackStackState {
+  const index = state.entries.indexOf(entry);
+  if (index === -1) {
+    return state;
+  }
+  return { entries: state.entries.filter((item) => item !== entry) };
+}

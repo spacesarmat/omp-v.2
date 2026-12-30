@@ -165,12 +165,16 @@ export function createTmdbClient(opts: TmdbClientOptions): TmdbClient {
     }
     // List bodies carry `results`; detail/person/collection bodies carry a
     // numeric `id` (owner 2026-12-30: those are cached too, so they must
-    // survive a reload from storage). Anything else is malformed.
-    const data = entry.d as { results?: unknown; id?: unknown } | null;
+    // survive a reload from storage); genre lists (`/genre/*/list`) carry a
+    // `genres` array (CodeRabbit PR #95: without this the detailed rows lose
+    // genre names after an offline restart). Anything else is malformed.
+    const data = entry.d as { results?: unknown; id?: unknown; genres?: unknown } | null;
     return (
       typeof data === 'object' &&
       data !== null &&
-      (Array.isArray(data.results) || typeof data.id === 'number')
+      (Array.isArray(data.results) ||
+        typeof data.id === 'number' ||
+        Array.isArray(data.genres))
     );
   }
 

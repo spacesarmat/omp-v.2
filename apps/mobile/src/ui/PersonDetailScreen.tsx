@@ -76,8 +76,10 @@ export function PersonDetailScreen(props: {
   onOpenChip?: (chip: Chip) => void;
   /** False for a covered layer: hardware Back belongs to the top layer only. */
   active?: boolean;
+  /** Called once when the close animation starts (overlay stack guard). */
+  onCloseStart?: () => void;
 }) {
-  const { person, client, onClose, onOpenChip, active = true } = props;
+  const { person, client, onClose, onOpenChip, active = true, onCloseStart } = props;
   const [phase, setPhase] = useState<PersonPhase>({ name: 'loading' });
   const [biographyExpanded, setBiographyExpanded] = useState(false);
   // Фильмография: фильтр «Все / Фильмы / Сериалы» и показ первых 12 строк.
@@ -87,7 +89,10 @@ export function PersonDetailScreen(props: {
   const closedRef = useRef(false);
   // Owner 2026-12-30: въезд/выезд слоя, свайп вправо и «Назад» - общий хук
   // useSwipeBack (как у карточки материала и коллекции).
-  const { animatedStyle, panHandlers, close, onLayerLayout } = useSwipeBack({ onClose });
+  const { animatedStyle, panHandlers, close, onLayerLayout } = useSwipeBack({
+    onClose,
+    onCloseStart,
+  });
 
   // Memoized: a fresh id per render would re-run the load effect deps
   // (CatalogDetailScreen ref-memo pattern).
@@ -153,6 +158,7 @@ export function PersonDetailScreen(props: {
       style={[styles.container, animatedStyle]}
       {...panHandlers}
       onLayout={onLayerLayout}
+      onAccessibilityEscape={close}
     >
       <OfflineNotice visible={phase.name === 'ready' && phase.stale} floating />
       <CinematicBackdrop

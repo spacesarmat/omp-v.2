@@ -12,6 +12,11 @@ describe('parseYearRange', () => {
     expect(parseYearRange('1995 - 2000')).toEqual({ from: 1995, to: 2000 });
   });
 
+  it('accepts en dash and em dash separators (CodeRabbit PR #95)', () => {
+    expect(parseYearRange('1995\u20132000')).toEqual({ from: 1995, to: 2000 });
+    expect(parseYearRange('1995\u20142000')).toEqual({ from: 1995, to: 2000 });
+  });
+
   it('swaps a reversed range', () => {
     expect(parseYearRange('2000-1995')).toEqual({ from: 1995, to: 2000 });
   });

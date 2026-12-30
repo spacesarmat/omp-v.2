@@ -197,6 +197,8 @@ export function CatalogDetailScreen(props: {
   onOpenCollection?: (collection: DetailCollection) => void;
   /** False for a covered layer: hardware Back belongs to the top layer only. */
   active?: boolean;
+  /** Called once when the close animation starts (overlay stack guard). */
+  onCloseStart?: () => void;
 }) {
   const {
     chip,
@@ -208,6 +210,7 @@ export function CatalogDetailScreen(props: {
     onSelectGenre,
     onOpenCollection,
     active = true,
+    onCloseStart,
   } = props;
   const [phase, setPhase] = useState<DetailPhase>({ name: 'loading' });
   const [watch, setWatch] = useState<WatchPhase>({ name: 'idle' });
@@ -278,6 +281,7 @@ export function CatalogDetailScreen(props: {
   } = useSwipeBack({
     enabled: !sheetOpen && !trailerOpen && authPending === null,
     onClose,
+    onCloseStart,
   });
   // Owner 2026-12-30: подсказка «Свайп вправо - назад» плавно исчезает через
   // 3,5 с после открытия карточки.
@@ -315,6 +319,48 @@ export function CatalogDetailScreen(props: {
   // depth exceeded, device smoke 2026-12-28).
   const ref = useMemo(() => chipRefFromKey(chip.key), [chip.key]);
 
+  // Hardware Back / iOS accessibility escape: dismiss the topmost sheet or
+  // prompt first, then close this layer (one step per action). Shared by the
+  // BackHandler and onAccessibilityEscape (CodeRabbit PR #95).
+  const handleBack = useCallback((): boolean => {
+    // CodeRabbit PR #94 F-C: with the AuthModal visible, Back dismisses the
+    // modal ALONE (the same cancellation as its Cancel button) - it must
+    // never close the sheet/detail behind it.
+    if (authPending !== null) {
+      authPendingRef.current = null;
+      setAuthPending(null);
+      return true;
+    }
+    // Plan 2026-12-29 Task 4 (spec §2): the trailer sheet closes FIRST, the
+    // same one-step-per-press rule the WatchSheet follows below.
+    if (trailerOpen) {
+      setTrailerOpen(false);
+      return true;
+    }
+    if (sheetOpen) {
+      // Greptile PR #93 P1 (F1): the Back path applies the SAME abort rule
+      // as the sheet's onClose - closing the sheet with Back while a
+      // handoff is in flight invalidates the pending attempt through its
+      // controller, so the torrent can never dispatch after the user
+      // closed the sheet. `watch` is a dep so the handler always reads the
+      // LATEST phase (results -> handingoff keeps sheetOpen true).
+      if (watch.name === 'handingoff') {
+        handoffControllerRef.current?.abort();
+        // CodeRabbit PR #93 (round 2): dismissal also CLAIMS the next
+        // generation - abort alone does not invalidate ownership, so a stale
+        // attempt settling while the user already started a fresh SEARCH
+        // ('searching') would still pass ownsAttempt() and clobber it. The
+        // generation bump makes ownsAttempt() false for ALL its later
+        // writes, including finally and outcome/catch messages.
+        ++handoffAttemptRef.current;
+      }
+      setWatch({ name: 'idle' });
+      return true;
+    }
+    closeAnimated();
+    return true;
+  }, [closeAnimated, sheetOpen, watch, trailerOpen, authPending]);
+
   useEffect(() => {
     if (ref === null) {
       if (!closedRef.current) {
@@ -328,50 +374,9 @@ export function CatalogDetailScreen(props: {
     if (!active) {
       return;
     }
-    // Hardware back closes ONLY this window while it is mounted; while the
-    // watch sheet is open it closes the sheet FIRST (one step per press).
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      // CodeRabbit PR #94 F-C: with the AuthModal visible, Back dismisses the
-      // modal ALONE (the same cancellation as its Cancel button) - it must
-      // never close the sheet/detail behind it.
-      if (authPending !== null) {
-        authPendingRef.current = null;
-        setAuthPending(null);
-        return true;
-      }
-      // Plan 2026-12-29 Task 4 (spec §2): the trailer sheet closes FIRST, the
-      // same one-step-per-press rule the WatchSheet follows below.
-      if (trailerOpen) {
-        setTrailerOpen(false);
-        return true;
-      }
-      if (sheetOpen) {
-        // Greptile PR #93 P1 (F1): the Back path applies the SAME abort rule
-        // as the sheet's onClose - closing the sheet with Back while a
-        // handoff is in flight invalidates the pending attempt through its
-        // controller, so the torrent can never dispatch after the user
-        // closed the sheet. `watch` is a dep so the handler always reads the
-        // LATEST phase (results -> handingoff keeps sheetOpen true).
-        if (watch.name === 'handingoff') {
-          handoffControllerRef.current?.abort();
-          // CodeRabbit PR #93 (round 2): dismissal also CLAIMS the next
-          // generation - abort alone does not invalidate ownership, so a stale
-          // attempt settling while the user already started a fresh SEARCH
-          // ('searching') would still pass ownsAttempt() and clobber it. The
-          // generation bump makes ownsAttempt() false for ALL its later
-          // writes, including finally and outcome/catch messages.
-          ++handoffAttemptRef.current;
-        }
-        setWatch({ name: 'idle' });
-        return true;
-      }
-      closeAnimated();
-      return true;
-    });
+    const sub = BackHandler.addEventListener('hardwareBackPress', handleBack);
     return () => sub.remove();
-    // CodeRabbit PR #94 F-C: authPending is a dep so the Back handler always
-    // reads the LATEST modal state (one dep per state the handler branches on).
-  }, [ref, onClose, closeAnimated, sheetOpen, watch, trailerOpen, authPending, active]);
+  }, [ref, onClose, handleBack, active]);
 
   const load = useCallback(async () => {
     if (ref === null) return;
@@ -716,6 +721,9 @@ export function CatalogDetailScreen(props: {
       style={[styles.container, animatedStyle]}
       {...panHandlers}
       onLayout={onLayerLayout}
+      onAccessibilityEscape={() => {
+        handleBack();
+      }}
     >
       <OfflineNotice visible={staleOffline} floating />
       {/* Owner 2026-12-29: кинематографический фон из постера (CinematicBackdrop)
@@ -1006,7 +1014,19 @@ export function CatalogDetailScreen(props: {
                       <Text style={styles.muted}>Загрузка серий…</Text>
                     ) : null}
                     {episodesPhase.name === 'error' ? (
-                      <Text style={styles.muted}>Не удалось загрузить серии</Text>
+                      <>
+                        <Text style={styles.muted}>Не удалось загрузить серии</Text>
+                        {seasonNumber !== null ? (
+                          <Pressable
+                            onPress={() => void loadEpisodes(detail.id, seasonNumber)}
+                            hitSlop={8}
+                            accessibilityRole="button"
+                            style={styles.moreLinkWrap}
+                          >
+                            <Text style={styles.moreLink}>Повторить</Text>
+                          </Pressable>
+                        ) : null}
+                      </>
                     ) : null}
                     {episodesPhase.name === 'ready' && episodesPhase.episodes.length === 0 ? (
                       <Text style={styles.muted}>Серий нет</Text>

@@ -68,7 +68,13 @@ import { capitalizeFirst, truncateByWords } from './card-title';
 import { ModeSegments } from './ModeSegments';
 import { HeroCarousel } from './HeroCarousel';
 import { pickHeroChips } from './catalog-hero';
-import { EMPTY_BACK_STACK, nextBackStack, type BackStackState } from './catalog-stack';
+import {
+  EMPTY_BACK_STACK,
+  nextBackStack,
+  removeBackStackEntry,
+  type BackStackEntry,
+  type BackStackState,
+} from './catalog-stack';
 import { pinchGridStep } from './catalog-pinch';
 import {
   decadeRange,
@@ -307,6 +313,12 @@ export function CatalogScreen({
   const [selectedGenre, setSelectedGenre] = useState<number | null>(
     initialGenre === null ? null : initialGenre.genreId,
   );
+  // Kind the selected genre id belongs to (a seeded genre exists before the
+  // genre list is loaded; tracking it separately keeps pagination on the same
+  // filter as page 1 after a kind switch, CodeRabbit PR #95).
+  const selectedGenreKindRef = useRef<MediaKind | null>(
+    initialGenre === null ? null : initialGenre.kind,
+  );
   // Clear the one-shot initial genre after the initial state above consumed it.
   const initialGenreConsumedRef = useRef(false);
   useEffect(() => {
@@ -347,9 +359,11 @@ export function CatalogScreen({
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState(false);
   const [moreOffline, setMoreOffline] = useState(false);
-  // Owner 2026-12-30: true when the current feed/people data came from an
-  // expired cache (per-screen; no shared store).
+  // Owner 2026-12-30: true when the current media feed came from an expired
+  // cache (per-screen; no shared store). People keep their own flag so a mode
+  // switch does not lose or borrow the notice (CodeRabbit PR #95).
   const [staleOffline, setStaleOffline] = useState(false);
+  const [peopleStale, setPeopleStale] = useState(false);
   // People feed state (mode «Люди»).
   const [people, setPeople] = useState<PersonCard[]>([]);
   const [peoplePage, setPeoplePage] = useState(0);
@@ -467,9 +481,13 @@ export function CatalogScreen({
   const showImages = gridMode === 'cols2' || gridMode === 'cols3' || gridMode === 'detailed';
 
   function appendChips(incoming: Chip[]) {
-    const fresh = incoming.filter((chip) => !seenRef.current.has(chip.key));
-    for (const chip of fresh) {
+    // Dedupe while merging: one batch can hold the same key on two pages
+    // (CodeRabbit PR #95).
+    const fresh: Chip[] = [];
+    for (const chip of incoming) {
+      if (seenRef.current.has(chip.key)) continue;
       seenRef.current.add(chip.key);
+      fresh.push(chip);
     }
     if (fresh.length > 0) {
       setChips((prev) => prev.concat(fresh));
@@ -477,9 +495,11 @@ export function CatalogScreen({
   }
 
   function appendPeople(incoming: PersonCard[]) {
-    const fresh = incoming.filter((p) => !seenPeopleRef.current.has(p.key));
-    for (const p of fresh) {
+    const fresh: PersonCard[] = [];
+    for (const p of incoming) {
+      if (seenPeopleRef.current.has(p.key)) continue;
       seenPeopleRef.current.add(p.key);
+      fresh.push(p);
     }
     if (fresh.length > 0) {
       setPeople((prev) => prev.concat(fresh));
@@ -504,8 +524,10 @@ export function CatalogScreen({
     setBackStack((prev) => nextBackStack(prev, 'pushCollection', collection));
   }
 
-  function popOverlay() {
-    setBackStack((prev) => nextBackStack(prev, 'pop'));
+  /** Close ONE overlay entry (the layer that finished its exit animation);
+   * a newer entry on top is never popped by an older layer's exit. */
+  function closeOverlayEntry(entry: BackStackEntry) {
+    setBackStack((prev) => removeBackStackEntry(prev, entry));
   }
 
   /** Owner design pass 2026-12-29: genre chip tap in the detail screen closes
@@ -516,6 +538,7 @@ export function CatalogScreen({
     const nextMode: Mode = kind === 'tv' ? 'series' : 'films';
     setMode(nextMode);
     setSelectedGenre(genreId);
+    selectedGenreKindRef.current = kind;
     // Genre and title search are mutually exclusive: drop the search.
     setSearchQuery('');
     setSearchDraft('');
@@ -673,7 +696,7 @@ export function CatalogScreen({
     const gen = genRef.current;
     const pages = pagesPerLoad(catalogSettingsRef.current.pageSize);
     if (pageToLoad === 1) {
-      setStaleOffline(false);
+      setPeopleStale(false);
     }
     try {
       const results = await Promise.all(
@@ -685,8 +708,8 @@ export function CatalogScreen({
       for (const res of results) {
         appendPeople(res.cards);
       }
-      const peopleStale = results.some((res) => res.stale);
-      setStaleOffline((prev) => (pageToLoad === 1 ? peopleStale : prev || peopleStale));
+      const stale = results.some((res) => res.stale);
+      setPeopleStale((prev) => (pageToLoad === 1 ? stale : prev || stale));
       setPeoplePage(pageToLoad + pages - 1);
       setPeopleHasMore(results[results.length - 1]?.hasMore ?? false);
       // Mobile UI audit FIX-1: a successful first page clears the people
@@ -707,7 +730,7 @@ export function CatalogScreen({
       // First page failure with nothing rendered yet -> dedicated people
       // error state with a visible retry (no footer exists without rows).
       if (pageToLoad === 1 && people.length === 0) {
-        setStaleOffline(false);
+        setPeopleStale(false);
         setPeopleError(true);
         peopleOfflineRef.current = isTmdbNetworkError(error);
         setPeopleOffline(peopleOfflineRef.current);
@@ -823,8 +846,14 @@ export function CatalogScreen({
       // BEFORE loadFeed reads it (its default genreId would carry the old
       // kind's id into the new feed) and let the panel refetch for the
       // new kind (genresKindRef gate in onFilterToggle).
-      if (genresKindRef.current !== null && genresKindRef.current !== kind) {
+      // CodeRabbit PR #95: a seeded genre may exist while the genre list has
+      // not loaded yet (genresKindRef is null) - clear it when its kind
+      // differs so pagination and sorting use the same filter as page 1.
+      if (selectedGenre !== null && selectedGenreKindRef.current !== kind) {
         setSelectedGenre(null);
+        selectedGenreKindRef.current = null;
+      }
+      if (genresKindRef.current !== null && genresKindRef.current !== kind) {
         setGenres([]);
         genresKindRef.current = null;
         // CodeRabbit PR #79: an OPEN filter panel must show the new kind's
@@ -835,7 +864,8 @@ export function CatalogScreen({
           requestGenres(clientRef.current, kind);
         }
       }
-      void loadFeed(kind, sortId, genresKindRef.current === kind ? selectedGenre : null, activeRange, null);
+      const nextGenre = selectedGenreKindRef.current === kind ? selectedGenre : null;
+      void loadFeed(kind, sortId, nextGenre, activeRange, null);
     } else {
       // CodeRabbit PR #79: entering People establishes its OWN phase (the
       // global error branch renders before the people states and would hide
@@ -872,7 +902,7 @@ export function CatalogScreen({
   }
 
   function onSortPick(next: SortId) {
-    if (next === sortId) {
+    if (next === sortId || searchQuery !== '') {
       return;
     }
     setSortId(next);
@@ -919,6 +949,19 @@ export function CatalogScreen({
     }
   }
 
+  // Detailed rows show genre names; fetch the matching genre list when the
+  // grid enters detailed mode without waiting for the filter sheet
+  // (CodeRabbit PR #95).
+  useEffect(() => {
+    if (gridMode !== 'detailed') return;
+    const kind = kindForMode(mode);
+    if (kind === null || genresKindRef.current === kind || clientRef.current === null) {
+      return;
+    }
+    genresKindRef.current = kind;
+    requestGenres(clientRef.current, kind);
+  }, [gridMode, mode]);
+
   function onFilterClose() {
     Keyboard.dismiss();
     setFilterOpen(false);
@@ -926,10 +969,11 @@ export function CatalogScreen({
 
   // A filter chip replaces the title search (one narrowing mode at a time).
   function onGenrePress(id: number | null) {
+    const kind = kindForMode(mode);
     setSelectedGenre(id);
+    selectedGenreKindRef.current = id === null ? null : kind;
     setSearchQuery('');
     setSearchDraft('');
-    const kind = kindForMode(mode);
     if (kind !== null) {
       void loadFeed(kind, sortId, id, activeRange, null);
     }
@@ -978,6 +1022,7 @@ export function CatalogScreen({
     const query = searchDraft.trim();
     setSearchQuery(query);
     setSelectedGenre(null);
+    selectedGenreKindRef.current = null;
     setDecade(null);
     setYearRange(null);
     setYearDraft('');
@@ -1002,6 +1047,7 @@ export function CatalogScreen({
       return;
     }
     setSelectedGenre(null);
+    selectedGenreKindRef.current = null;
     setDecade(null);
     setYearRange(null);
     setYearDraft('');
@@ -1420,15 +1466,19 @@ export function CatalogScreen({
         <View style={styles.topIcons}>
           {mode === 'films' || mode === 'series' ? (
             <>
-              <Pressable
-                style={[styles.topIcon, sortOpen || sortActive ? styles.topIconActive : null]}
-                onPress={onSortOpen}
-                accessibilityRole="button"
-                accessibilityLabel={`Сортировка: ${SORT_LABELS[sortId]}`}
-                accessibilityState={{ selected: sortOpen || sortActive }}
-              >
-                <SortGlyph color={sortOpen || sortActive ? colors.onAccent : colors.muted} />
-              </Pressable>
+              {/* Title search ignores sort, so the sort control is hidden
+                  while a search query is active (CodeRabbit PR #95). */}
+              {searchQuery === '' ? (
+                <Pressable
+                  style={[styles.topIcon, sortOpen || sortActive ? styles.topIconActive : null]}
+                  onPress={onSortOpen}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Сортировка: ${SORT_LABELS[sortId]}`}
+                  accessibilityState={{ selected: sortOpen || sortActive }}
+                >
+                  <SortGlyph color={sortOpen || sortActive ? colors.onAccent : colors.muted} />
+                </Pressable>
+              ) : null}
               <Pressable
                 style={[
                   styles.topIcon,
@@ -1468,7 +1518,7 @@ export function CatalogScreen({
           ) : null}
         </View>
       </View>
-      <OfflineNotice visible={staleOffline} />
+      <OfflineNotice visible={mode === 'people' ? peopleStale : staleOffline} />
       {/* Reset chip gets its own row only while a filter is selected. */}
       {filtersActive ? (
         <View style={styles.filterRow}>
@@ -1641,7 +1691,7 @@ export function CatalogScreen({
           client={overlayClient}
           deps={detailDeps}
           topInset={overlayTopInset}
-          onClose={popOverlay}
+          onClose={closeOverlayEntry}
           onOpenChip={openChip}
           onOpenPerson={openPerson}
           onOpenCollection={openCollection}

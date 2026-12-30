@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Chip, MediaKind } from '../../../client/src/tmdb/catalog';
 import type { PersonCard } from '../data/tmdb-people';
-import { EMPTY_BACK_STACK, nextBackStack, type BackStackState } from './catalog-stack';
+import { EMPTY_BACK_STACK, nextBackStack, removeBackStackEntry, type BackStackState } from './catalog-stack';
 
 function chip(id: number, kind: MediaKind = 'movie'): Chip {
   return {
@@ -125,6 +125,20 @@ describe('nextBackStack', () => {
     const collection = { id: 726871, name: 'Дюна: Коллекция', poster: null };
     const state = nextBackStack(EMPTY_BACK_STACK, 'pushCollection', collection);
     expect(nextBackStack(state, 'pushCollection', collection)).toBe(state);
+  });
+
+  it('removeBackStackEntry removes only the entry that finished closing', () => {
+    // CodeRabbit PR #95: an old layer finishing its exit must not pop a newer
+    // layer that was opened above it.
+    const base = nextBackStack(EMPTY_BACK_STACK, 'pushPerson', person);
+    const oldEntry = base.entries[0];
+    const state = nextBackStack(base, 'pushChip', chip(1));
+    if (oldEntry === undefined) throw new Error('missing entry');
+    const next = removeBackStackEntry(state, oldEntry);
+    expect(keys(next)).toEqual(['movie:1']);
+    // A second completion for the already-removed entry is a no-op.
+    expect(removeBackStackEntry(next, oldEntry)).toBe(next);
+    expect(keys(removeBackStackEntry(state, state.entries[1]!))).toEqual(['person:7']);
   });
 
   it('pushes do not mutate the previous state', () => {

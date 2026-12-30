@@ -30,6 +30,9 @@ export interface SwipeBackOptions {
   /** False disables the gesture (e.g. while a modal/sheet is open). */
   enabled?: boolean;
   onClose: () => void;
+  /** Called once when the close animation starts (the overlay stack blocks
+   * new pushes while an entry is leaving, CodeRabbit PR #95). */
+  onCloseStart?: () => void;
 }
 
 export interface SwipeBack {
@@ -46,7 +49,7 @@ export interface SwipeBack {
 }
 
 export function useSwipeBack(options: SwipeBackOptions): SwipeBack {
-  const { enabled = true, onClose } = options;
+  const { enabled = true, onClose, onCloseStart } = options;
   // One captured width: the off-screen start and the close target always match.
   const widthRef = useRef(Dimensions.get('window').width);
   const slideX = useRef(new Animated.Value(widthRef.current)).current;
@@ -55,6 +58,8 @@ export function useSwipeBack(options: SwipeBackOptions): SwipeBack {
   enabledRef.current = enabled;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onCloseStartRef = useRef(onCloseStart);
+  onCloseStartRef.current = onCloseStart;
   const enteredRef = useRef(false);
   const closingRef = useRef(false);
   const startedRef = useRef(false);
@@ -63,6 +68,7 @@ export function useSwipeBack(options: SwipeBackOptions): SwipeBack {
   const close = useCallback(() => {
     if (closingRef.current) return;
     closingRef.current = true;
+    onCloseStartRef.current?.();
     Animated.timing(slideX, {
       toValue: widthRef.current,
       duration: CLOSE_DURATION,

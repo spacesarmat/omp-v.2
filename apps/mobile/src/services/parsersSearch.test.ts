@@ -141,6 +141,24 @@ describe('WatchSheet title filters (design pass 2026-12-29)', () => {
     ).toHaveLength(0);
   });
 
+  it('keeps season packs whose range contains the selected season (CodeRabbit PR #95)', () => {
+    const packs = [
+      resultFixture({ title: 'Show S01-S03 1080p' }),
+      resultFixture({ title: 'Show 1-3 сезон 1080p' }),
+      resultFixture({ title: 'Show S01E01-E10 1080p' }),
+    ];
+    expect(filterResultsBySeason(packs, 2).map((r) => r.title)).toEqual([
+      packs[0]?.title,
+      packs[1]?.title,
+    ]);
+    expect(filterResultsBySeason(packs, 1).map((r) => r.title)).toEqual([
+      packs[0]?.title,
+      packs[1]?.title,
+      packs[2]?.title,
+    ]);
+    expect(filterResultsBySeason(packs, 4)).toEqual([]);
+  });
+
   it('filters by quality (4K matches 2160p/4K/UHD), keeping order', () => {
     expect(filterResultsByQuality(results, null)).toBe(results);
     expect(filterResultsByQuality(results, '2160p').map((r) => r.title)).toEqual([

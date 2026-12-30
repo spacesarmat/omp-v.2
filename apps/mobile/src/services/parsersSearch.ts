@@ -287,7 +287,10 @@ const QUALITY_PATTERNS: Record<QualityKey, RegExp> = {
 };
 
 /** Title-based release filter by season number (S01 / s1 / «1 сезон» /
- * «сезон 1» / «Season 1»). null = no filter; input order is preserved. */
+ * «сезон 1» / «Season 1»), including explicit season ranges («S01-S03»,
+ * «1-3 сезон», «сезон 1-3») that contain the selected season (CodeRabbit
+ * PR #95). Episode ranges (S01E01-E10) and year ranges do not match. null =
+ * no filter; input order is preserved. */
 export function filterResultsBySeason(
   results: TorrentResult[],
   season: number | null,
@@ -299,7 +302,26 @@ export function filterResultsBySeason(
     new RegExp('(?:^|[^0-9])0*' + n + '\\s*(?:сезон|season)(?![a-z])', 'i'),
     new RegExp('(?:сезон|season)\\s*0*' + n + '(?![0-9])', 'i'),
   ];
-  return results.filter((result) => patterns.some((re) => re.test(result.title)));
+  const rangePatterns = [
+    /(?:^|[^a-z0-9])s\s*0*(\d+)\s*[-\u2013\u2014]\s*s?0*(\d+)(?![0-9])/i,
+    /(?:^|[^0-9])0*(\d+)\s*[-\u2013\u2014]\s*0*(\d+)\s*(?:сезон|season)(?![a-z])/i,
+    /(?:сезон|season)\s*0*(\d+)\s*[-\u2013\u2014]\s*0*(\d+)(?![0-9])/i,
+  ];
+  return results.filter((result) => {
+    if (patterns.some((re) => re.test(result.title))) return true;
+    for (const re of rangePatterns) {
+      const match = re.exec(result.title);
+      if (match === null) continue;
+      const lo = Number(match[1]);
+      const hi = Number(match[2]);
+      if (Number.isFinite(lo) && Number.isFinite(hi)) {
+        const from = Math.min(lo, hi);
+        const to = Math.max(lo, hi);
+        if (season >= from && season <= to) return true;
+      }
+    }
+    return false;
+  });
 }
 
 /** Title-based release filter by quality; 2160p also matches 4K/UHD. null =

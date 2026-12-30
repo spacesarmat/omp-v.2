@@ -63,14 +63,19 @@ export function CollectionScreen(props: {
   onOpenChip?: (chip: Chip) => void;
   /** False for a covered layer: hardware Back belongs to the top layer only. */
   active?: boolean;
+  /** Called once when the close animation starts (overlay stack guard). */
+  onCloseStart?: () => void;
 }) {
-  const { collection, client, onClose, onOpenChip, active = true } = props;
+  const { collection, client, onClose, onOpenChip, active = true, onCloseStart } = props;
   const [phase, setPhase] = useState<CollectionPhase>({ name: 'loading' });
   const [overviewExpanded, setOverviewExpanded] = useState(false);
   const [sortMode, setSortMode] = useState<CollectionSort>('date');
   // Owner 2026-12-30: въезд/выезд слоя, свайп вправо и «Назад» - общий хук
   // useSwipeBack (как у карточки материала и человека).
-  const { animatedStyle, panHandlers, close, onLayerLayout } = useSwipeBack({ onClose });
+  const { animatedStyle, panHandlers, close, onLayerLayout } = useSwipeBack({
+    onClose,
+    onCloseStart,
+  });
 
   useEffect(() => {
     if (!active) {
@@ -109,6 +114,7 @@ export function CollectionScreen(props: {
       style={[styles.container, animatedStyle]}
       {...panHandlers}
       onLayout={onLayerLayout}
+      onAccessibilityEscape={close}
     >
       <OfflineNotice visible={phase.name === 'ready' && phase.stale} floating />
       <CinematicBackdrop

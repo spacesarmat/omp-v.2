@@ -3,6 +3,7 @@
 // layers of a BackStackState (top layer takes input, lower layers stay mounted
 // behind it during the swipe transition). The parent owns the stack state and
 // the TMDB client.
+import { useRef } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { CatalogDetailScreen, type DetailDeps } from './CatalogDetailScreen';
 import { PersonDetailScreen } from './PersonDetailScreen';
@@ -20,7 +21,8 @@ export function CatalogOverlayStack(props: {
   /** Height of the Home header block above the screen: the layer starts this
    * far higher so the card covers the whole screen (0 on the Home root). */
   topInset?: number;
-  onClose: () => void;
+  /** Close ONE entry (the layer that finished its exit animation). */
+  onClose: (entry: BackStackEntry) => void;
   onOpenChip: (chip: Chip) => void;
   onOpenPerson: (person: PersonCard) => void;
   onOpenCollection: (collection: DetailCollection) => void;
@@ -37,6 +39,10 @@ export function CatalogOverlayStack(props: {
     onOpenCollection,
     onSelectGenre,
   } = props;
+  // Entry whose close animation is running: new pushes are ignored until its
+  // exit completes, so an exiting layer can never sit under a newer one.
+  const closingRef = useRef<Set<BackStackEntry>>(new Set());
+  const canPush = () => closingRef.current.size === 0;
   return (
     <>
       {entries.map((entry, index) => {
@@ -60,28 +66,52 @@ export function CatalogOverlayStack(props: {
                 chip={entry.chip}
                 client={client}
                 deps={deps}
-                onOpenChip={onOpenChip}
-                onOpenPerson={onOpenPerson}
-                onOpenCollection={onOpenCollection}
-                onSelectGenre={onSelectGenre}
+                onOpenChip={(chip) => {
+                  if (canPush()) onOpenChip(chip);
+                }}
+                onOpenPerson={(person) => {
+                  if (canPush()) onOpenPerson(person);
+                }}
+                onOpenCollection={(collection) => {
+                  if (canPush()) onOpenCollection(collection);
+                }}
+                onSelectGenre={(kind, genreId) => {
+                  if (canPush()) onSelectGenre(kind, genreId);
+                }}
                 active={isTop}
-                onClose={onClose}
+                onClose={() => {
+                  closingRef.current.delete(entry);
+                  onClose(entry);
+                }}
+                onCloseStart={() => closingRef.current.add(entry)}
               />
             ) : entry.kind === 'person' ? (
               <PersonDetailScreen
                 person={entry.person}
                 client={client}
-                onOpenChip={onOpenChip}
+                onOpenChip={(chip) => {
+                  if (canPush()) onOpenChip(chip);
+                }}
                 active={isTop}
-                onClose={onClose}
+                onClose={() => {
+                  closingRef.current.delete(entry);
+                  onClose(entry);
+                }}
+                onCloseStart={() => closingRef.current.add(entry)}
               />
             ) : (
               <CollectionScreen
                 collection={entry.collection}
                 client={client}
-                onOpenChip={onOpenChip}
+                onOpenChip={(chip) => {
+                  if (canPush()) onOpenChip(chip);
+                }}
                 active={isTop}
-                onClose={onClose}
+                onClose={() => {
+                  closingRef.current.delete(entry);
+                  onClose(entry);
+                }}
+                onCloseStart={() => closingRef.current.add(entry)}
               />
             )}
           </View>
