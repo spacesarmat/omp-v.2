@@ -1,4 +1,4 @@
-// audit.go — append-only audit sink for sensitive auth operations
+// audit.go - append-only audit sink for sensitive auth operations
 // (ADR-005 MVP; 0010_auth.sql auth_audit table).
 //
 // Privacy rule (0003 deletion_audit precedent): callers pass the SHA-256

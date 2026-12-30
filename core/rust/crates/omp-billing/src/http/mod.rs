@@ -2,7 +2,7 @@
 //! error-response helper. Routes:
 //! - `GET /healthz` → `{"status":"ok"}` (compose healthcheck, ADR-010);
 //! - `GET /v1/billing/parsers` → open registry + cached health status (no
-//!   auth — owner decision: open access);
+//!   auth - owner decision: open access);
 //! - admin `POST/PATCH/DELETE /v1/billing/admin/parsers[/{id}]` guarded by
 //!   the `X-Billing-Admin-Key` header (constant-time compare; rejected while
 //!   the key is unset). Admin routes are NOT proxied by nginx (design §5.1).

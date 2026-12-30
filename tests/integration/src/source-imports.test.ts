@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 // The contracts/core packages compile with `moduleResolution: Bundler`
 // (see the SDD ledger ruling for Task 2), which ACCEPTS extensionless
-// relative imports — but the emitted dist runs under real Node, where they
+// relative imports - but the emitted dist runs under real Node, where they
 // fail with ERR_MODULE_NOT_FOUND. The global constraint (explicit `.js`
 // relative extensions) is therefore enforced here as a regression guard.
 const REPO_ROOT = join(import.meta.dirname, '..', '..', '..');

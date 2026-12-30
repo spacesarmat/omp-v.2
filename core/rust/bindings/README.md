@@ -4,20 +4,20 @@ Generated UniFFI bindings for `core/rust/crates/omp-ffi` (package
 `uniffi.omp_ffi`, JNA direct mapping). Committed per repository convention
 for generated artifacts (same as `contracts/torrent-engine/dist`).
 
-**Do not edit by hand** — regenerate (commands below).
+**Do not edit by hand** - regenerate (commands below).
 
 ## Status
 
 - Generated and committed as the canonical artifact of plan Phase 4 part 1
   (`docs/superpowers/plans/2026-12-11-rust-ffi-phase4.md`, Task 5); refreshed
-  2026-12-13 (plan Task 14, R18-CARRY — see «Optional formatting» below).
+  2026-12-13 (plan Task 14, R18-CARRY - see «Optional formatting» below).
 - **Compilation wired** (plan Task 14): the bindings are compiled as part of
-  the `apps/mobile` gradle build — `core/rust/bindings/kotlin/` is added to
+  the `apps/mobile` gradle build - `core/rust/bindings/kotlin/` is added to
   the app's java source set (`apps/mobile/android/app/build.gradle`) and the
   TurboModule wrapper
   (`apps/mobile/android/app/src/main/kotlin/com/omp/torrent/engine/`)
   compiles against them (`assembleDebug` green). Build result: Task 14
-  report. **Not yet device-smoke verified** — device verification lands
+  report. **Not yet device-smoke verified** - device verification lands
   with Task 15 (two-stage S21 smoke).
 - Device smoke: still deferred (plan Task 15; ENC-3B platform-verifier init
   is a Task 15 requirement).
@@ -37,7 +37,7 @@ cargo install --locked uniffi --version 0.33.0 --features cli --bin uniffi-bindg
 
 ## Regeneration
 
-Run from `core/rust/` (Windows host — the same requirement as the Android
+Run from `core/rust/` (Windows host - the same requirement as the Android
 build script below):
 
 ```pwsh
@@ -49,12 +49,12 @@ build script below):
 $hostTriple = (rustc -vV | Select-String '^host: ').Line.Split(' ')[1]
 cargo build -p omp-ffi --release --target $hostTriple --target-dir target
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed - not generating bindings" }
-# 2. generate from the library (NOT from `src:omp-ffi` — see note below)
+# 2. generate from the library (NOT from `src:omp-ffi` - see note below)
 uniffi-bindgen generate "target/$hostTriple/release/omp_ffi.dll" --language kotlin --out-dir bindings/kotlin
 ```
 
 Generation config lives in `core/rust/crates/omp-ffi/uniffi.toml`
-(`java_8_compatible = true`, discovered automatically by the generator) —
+(`java_8_compatible = true`, discovered automatically by the generator) -
 keep it in the tree; see «Platform constraint resolved» below.
 
 **Why library mode, not `src:omp-ffi`:** uniffi-bindgen 0.33.0 intentionally
@@ -67,7 +67,7 @@ real (CodeRabbit PR #25, thread 1). Checksums are derived from the full
 signature metadata *including the docstring* (`uniffi_macros` 0.33.0
 `src/fnsig.rs:367-382`: the constructor buffer ends with
 `.concat_long_str(#docstring)`; the checksum is an FNV hash of that buffer,
-`uniffi_meta` 0.33.0 `src/metadata.rs:83-101`) — a doc-comment edit alone
+`uniffi_meta` 0.33.0 `src/metadata.rs:83-101`) - a doc-comment edit alone
 moves the checksum. They are identical for the host `.dll` and the Android
 `.so` built from the same code. Side effect: the crate-level doc header
 (`lib.rs` `//!` docs) appears only in src-mode output; the committed file
@@ -94,7 +94,7 @@ some non-auto-fixable style findings on the generated templates
 
 - The bindings load a library named `omp_ffi` via JNA direct mapping
   (`Native.register`); on Android that is `libomp_ffi.so`.
-- Build it with `core/rust/build-android-ffi.ps1` — **Windows host required**
+- Build it with `core/rust/build-android-ffi.ps1` - **Windows host required**
   (the script resolves the NDK's `windows-x86_64` prebuilt layout and
   `clang.cmd`; CodeRabbit PR #25, thread 8). aarch64-linux-android,
   NDK 28.2.13676358; artifact:
@@ -111,36 +111,36 @@ some non-auto-fixable style findings on the generated templates
 Default uniffi Kotlin output calls `Reference.reachabilityFence` in the
 clone path (Android API 28+). These bindings are instead generated with
 `java_8_compatible = true` from `core/rust/crates/omp-ffi/uniffi.toml`
-(the `[bindings.kotlin]` section — a flat top-level key is ignored by the
+(the `[bindings.kotlin]` section - a flat top-level key is ignored by the
 Kotlin generator): the clone path toggles a `@Volatile` field instead
 (upstream template: «achieves the same thing at the cost of some
 performance»), so the bindings impose **no API 28 floor** (an Android TV
-target on API 26–27 works). Side effect: object finalization uses the JNA
+target on API 26-27 works). Side effect: object finalization uses the JNA
 cleaner directly instead of the runtime-checked `java.lang.ref.Cleaner`
 path (JNA is already a required dependency). Do not delete `uniffi.toml`
-when regenerating — the API 28 floor returns without it. History: CodeRabbit
-PR #25, thread 2 — originally documented as an open minSdk item; resolved
+when regenerating - the API 28 floor returns without it. History: CodeRabbit
+PR #25, thread 2 - originally documented as an open minSdk item; resolved
 by owner decision 2026-12-11 (apply the flag). Generated files are still
 never hand-edited; the constraint is a generation config.
 
 ## Runtime dependencies (RN side, added in `apps/mobile`)
 
-- **JNA >= 5.12.0** — required by the generated bindings (ADR-026
+- **JNA >= 5.12.0** - required by the generated bindings (ADR-026
   decision 4). The bindings import only `com.sun.jna.*` + JDK. On Android
   use the **AAR** coordinate (`net.java.dev.jna:jna:<version>@aar`): the
   plain JAR lacks the ARM64 `libjnidispatch.so` that `Native.register`
   needs (CodeRabbit PR #25, thread 7; see `turbomodule/README.md`).
-- **kotlinx-coroutines >= 1.6.4** — NOT needed by the current sync-first
+- **kotlinx-coroutines >= 1.6.4** - NOT needed by the current sync-first
   surface; becomes relevant only when async/event APIs appear (R-2,
   plan Phase 5+). Listed here so the version floor is not lost.
 
 ## Known mapping notes
 
 - Rust `u64` fields (`downloadRateBps`, `totalSizeBytes`, ...) map to
-  `kotlin.ULong`. The React Native JS bridge loses precision above 2^53 —
+  `kotlin.ULong`. The React Native JS bridge loses precision above 2^53 -
   see the R1 doc (plan Task 7) for the agreed handling.
 - Enum variants are **UPPER_SNAKE_CASE** on the Kotlin side (e.g.
-  `EngineState.READY`, `TorrentState.QUEUED` — generated names, verified in
+  `EngineState.READY`, `TorrentState.QUEUED` - generated names, verified in
   the committed file); the contract's wire values are lowercase strings, so
   the RN-side mapping must bridge `READY` <-> `"ready"` (CodeRabbit PR #25,
   thread 3).

@@ -1,7 +1,7 @@
 /**
  * XHR port adapter (design §7): Promise-wrapped XMLHttpRequest for the
  * Chromium 53 baseline (Tizen 4+/webOS 4+). No fetch, no async/await.
- * Dumb port: non-2xx resolves as-is — error mapping is the client's job.
+ * Dumb port: non-2xx resolves as-is - error mapping is the client's job.
  */
 import type { HttpPort, HttpPortRequest, HttpPortResponse } from './port.js';
 

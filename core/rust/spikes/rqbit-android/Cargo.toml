@@ -23,7 +23,7 @@ publish = false
 # http-api = axum + tower-http: built-in HTTP API with
 #   GET /torrents/{id}/stream/{file_id} (Range/seek), GET /dht/stats, /dht/table,
 #   POST /torrents, POST /torrents/limits, POST /torrents/{id}/pause|start.
-# tracing-subscriber-utils: REQUIRED with http-api on 9.1.0 — the /stream_logs
+# tracing-subscriber-utils: REQUIRED with http-api on 9.1.0 - the /stream_logs
 #   handler calls Api::api_log_lines_stream which is cfg-gated behind this
 #   feature, but http-api does not declare it (upstream feature-gating bug;
 #   recorded in the Phase 3 spike report).
@@ -33,7 +33,7 @@ librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls
 librqbit-dualstack-sockets = { version = "0.7", features = ["axum"] }
 # Random per-session HTTP API password (CodeRabbit PR #24, CWE-306: loopback does
 # not isolate apps on Android; the built-in API has no other access control).
-# rand 0.9.5 is already in the lock graph via librqbit — no new supply-chain surface.
+# rand 0.9.5 is already in the lock graph via librqbit - no new supply-chain surface.
 rand = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 anyhow = "1"

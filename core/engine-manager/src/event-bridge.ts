@@ -159,8 +159,8 @@ export function createEventBridge(deps: EventBridgeDeps): {
    * One polling cycle (plan task 12). NEVER REJECTS: adapter rejections
    * (phase 'poll') AND throws from contract-violating RESOLVES during
    * snapshot derivation (phase 'derive') are both caught and recorded, and
-   * the cycle always resolves. A failed poll — rejection or malformed
-   * resolve — neither establishes nor advances the baseline (R31/R33: the
+   * the cycle always resolves. A failed poll - rejection or malformed
+   * resolve - neither establishes nor advances the baseline (R31/R33: the
    * snapshot was not trustworthy, treat it like a failed poll). After a
    * successful poll the baseline advances regardless of individual publish
    * outcomes (R33: the snapshot is truth). EngineStopped is emitted only on
@@ -188,7 +188,7 @@ export function createEventBridge(deps: EventBridgeDeps): {
     // (allSettled). Promise.all coupled them: after a normal stop the Rust
     // backends REJECT listTorrents() with engine_stopped while
     // getEngineStatus() still resolves 'stopped', so the coupled await
-    // rejected and returned before the lifecycle check — the bridge never
+    // rejected and returned before the lifecycle check - the bridge never
     // published engine-stopped for a normal stop.
     const [listResult, statusResult] = await Promise.allSettled([
       adapter.listTorrents(),
@@ -211,7 +211,7 @@ export function createEventBridge(deps: EventBridgeDeps): {
 
     if (listResult.status === 'rejected') {
       const reason = listResult.reason;
-      // KN: the EXPECTED stop — listTorrents rejects with engine_stopped
+      // KN: the EXPECTED stop - listTorrents rejects with engine_stopped
       // AND the status confirms 'stopped'. Process the lifecycle transition
       // exactly once and PRESERVE the torrent baseline (there is no
       // trustworthy list to commit). An UNRELATED listing failure (any other
@@ -243,7 +243,7 @@ export function createEventBridge(deps: EventBridgeDeps): {
       // resolved with a malformed value (e.g. undefined), the lifecycle
       // check short-circuited on a null prevEngineState, the torrent
       // baseline was committed, and only THEN did reading status.state
-      // throw — leaving the snapshot advanced while the engine-state memory
+      // throw - leaving the snapshot advanced while the engine-state memory
       // stayed stale (the next poll would emit events instead of the
       // required silent baseline). Reading status.state first makes a
       // malformed resolve throw BEFORE any commit.
@@ -287,7 +287,7 @@ export function createEventBridge(deps: EventBridgeDeps): {
    *
    * J40 (PR #28 review): captures the run token BEFORE queueing. If stop()
    * bumps pollRunId while this body is queued behind a pending poll, the
-   * token check skips it — no adapter calls, no baseline updates, no event
+   * token check skips it - no adapter calls, no baseline updates, no event
    * publishing after stop(). Direct pollOnce() calls are unaffected (they
    * do not carry a token).
    */

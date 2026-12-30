@@ -6,10 +6,10 @@ import { describe, expect, it } from 'vitest';
 // integers. Forbidden tokens (case-sensitive):
 //   BigInt              wrapper name; /BigInt/ also covers BigInt64Array
 //                       via substring match (BigUint64Array does NOT contain
-//                       "BigInt" — it needs its own pattern below)
+//                       "BigInt" - it needs its own pattern below)
 //   \bbigint\b          bigint primitive type annotation
 //   \d+n\b              decimal bigint literal (e.g. 123n)
-//   0[xX][0-9a-fA-F_]+n\b  hex bigint literal — both prefix cases (0x/0X)
+//   0[xX][0-9a-fA-F_]+n\b  hex bigint literal - both prefix cases (0x/0X)
 //                       and _ separators (e.g. 0xffn, 0XFFn, 0xFF_FFn)
 //   BigUint64Array      unsigned 64-bit typed array
 // Scan set mirrors tsconfig.json exclude: all src/**/*.ts except

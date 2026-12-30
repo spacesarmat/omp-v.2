@@ -1,4 +1,4 @@
-// handler.go — HTTP surface for passwordless email login (ADR-005 MVP).
+// handler.go - HTTP surface for passwordless email login (ADR-005 MVP).
 //
 // Endpoints (design spec §3):
 //

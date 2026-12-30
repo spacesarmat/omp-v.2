@@ -11,7 +11,7 @@
 #   pwsh -File build-android-ffi.ps1 [-NdkVersion 28.2.13676358] [-ApiLevel 24] [-DebugBuild] [-Librqbit]
 #
 # -Librqbit (plan Task 14, R14-2): enables the omp-ffi `librqbit` feature
-# (passthrough to omp-engine/librqbit — the production rust-local backend,
+# (passthrough to omp-engine/librqbit - the production rust-local backend,
 # librqbit 9.1.0/tokio). Without it the cdylib builds the feature-off
 # StubEngine configuration (~0.67 MB baseline). The artifact name is the
 # same either way; the configuration is a build-time decision (record which

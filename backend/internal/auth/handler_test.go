@@ -1,4 +1,4 @@
-// handler_test.go — HTTP surface tests for /v1/auth/* (ADR-005 MVP, task 7).
+// handler_test.go - HTTP surface tests for /v1/auth/* (ADR-005 MVP, task 7).
 //
 // Every test drives the REAL endpoints through httptest against the real
 // testcontainers Postgres (testPool): the wire contract (status codes,

@@ -90,7 +90,7 @@ export interface SecureTransportOptions {
 
 /**
  * Policy-enforcing transport wrapper:
- * - validates every URL (initial and each redirect hop) — http/https only,
+ * - validates every URL (initial and each redirect hop) - http/https only,
  *   non-empty host, no embedded credentials;
  * - applies the credentials/TLS gate (TLS 1.2+, loopback-only HTTP creds,
  *   confirmed fingerprints for self-signed) before each dispatch;

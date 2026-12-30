@@ -503,7 +503,7 @@ async function applyPullPage(
     const profileWipe = collectProfileWipes(valid);
     // Rule-16 observation: a profile tombstone or wipe marker (progressHistoryWiped)
     // delivered by this page marks the profile recovery-observed EVEN IF a later
-    // change on the same page revives it — the device observed the deletion, so
+    // change on the same page revives it - the device observed the deletion, so
     // pre-deletion epoch-less ops stay held for the explicit keep/discard choice
     // instead of being auto-stamped with a restored epoch (CodeRabbit Major,
     // PR #41; spec: «если удаление обнаружено ... автоматически не штампуются»).

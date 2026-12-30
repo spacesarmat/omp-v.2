@@ -1,6 +1,6 @@
 /**
  * HTTP port for the user-data transport (design §3): the injected
- * transport primitive, following the TMDB `TmdbTransport` precedent —
+ * transport primitive, following the TMDB `TmdbTransport` precedent -
  * the client knows nothing about XHR/fetch.
  *
  * Chromium 53 baseline (Tizen 4+/webOS 4+): adapters must work with

@@ -2,7 +2,7 @@
  * Migration chain (plan 2, task 2.1).
  *
  * Declarative: each step creates the stores introduced in that version
- * (VERSION_STORES in schema.ts). Upgrades are additive — existing stores and
+ * (VERSION_STORES in schema.ts). Upgrades are additive - existing stores and
  * their data are never dropped or rewritten here; data transformations get
  * their own explicit steps when a future schema version needs them.
  */

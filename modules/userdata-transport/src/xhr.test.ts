@@ -1,5 +1,5 @@
 /**
- * XHR adapter (design §7): Chromium 53 baseline — Promise-wrapped XHR,
+ * XHR adapter (design §7): Chromium 53 baseline - Promise-wrapped XHR,
  * lower-case response headers, explicit responseType, timeout only when > 0.
  * The fake XHR is hand-rolled: no DOM, no new test dependencies.
  */

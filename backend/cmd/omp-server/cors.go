@@ -11,7 +11,7 @@ import (
 // this middleware the TV E2E dies at preflight before any handler runs.
 //
 // Access-Control-Allow-Origin: * is deliberate and safe here: auth is
-// Bearer-in-header only — the server sets no cookies and never reads
+// Bearer-in-header only - the server sets no cookies and never reads
 // ambient credentials, so a malicious web page cannot exploit the relaxed
 // policy to reach the API (it would need the token, which CORS never
 // grants). Handlers themselves stay the security boundary.
@@ -27,7 +27,7 @@ func withCORS(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
 		if r.Method == http.MethodOptions {
 			// DELETE serves /v1/userdata (privacy wipe) and /v1/devices/{id}
-			// (revoke); X-Pairing-Secret authenticates pairing poll/cancel —
+			// (revoke); X-Pairing-Secret authenticates pairing poll/cancel -
 			// omitting either rejects the preflight and breaks those flows
 			// cross-origin (Greptile PR #78 P1).
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")

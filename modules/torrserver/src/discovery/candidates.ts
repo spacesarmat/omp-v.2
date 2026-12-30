@@ -31,7 +31,7 @@ export const LOOPBACK_PROBE_HOST = '127.0.0.1';
 /**
  * Loopback probe range (TorrServer Integration spec, discovery): TorrServer's
  * port is user-configurable, so the local instance may run on any port in the
- * managed-engine range — 8090 by default, 8091..8100 when occupied (the same
+ * managed-engine range - 8090 by default, 8091..8100 when occupied (the same
  * range task 1.6's LocalEngine.pickPort chooses from; the engine records its
  * actual port in a state file, which apps pass via
  * DiscoveryServiceOptions.loopbackPorts).

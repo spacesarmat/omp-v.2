@@ -35,7 +35,7 @@ const ENGINE_ERROR_CODES: ReadonlySet<string> = new Set([
  * Async operational failure (R26): select() and health() reject ONLY with
  * this class. It extends Error and implements the EngineError contract shape
  * ({ code, retryable, message }); the EngineErrorCode vocabulary is shared
- * with diagnostics (OmpError.code — single error vocabulary).
+ * with diagnostics (OmpError.code - single error vocabulary).
  */
 export class EngineManagerError extends Error implements EngineError {
   readonly code: EngineErrorCode;
@@ -55,7 +55,7 @@ export interface EngineManagerDeps {
 }
 
 /**
- * Engine selection / fallback manager — the TOR-005 core (design lines
+ * Engine selection / fallback manager - the TOR-005 core (design lines
  * 180-197). Owns the registered engine adapters, the health cache and the
  * active-engine pointer; selection and failover follow the fallback policy.
  */
@@ -291,7 +291,7 @@ export class EngineManager {
   /**
    * Best-effort health refresh over ALL registered adapters (R27).
    *
-   * Promise.allSettled — refresh() NEVER rejects. A per-adapter probe
+   * Promise.allSettled - refresh() NEVER rejects. A per-adapter probe
    * failure is recorded (logger.error + errorRecorder) and the engine's
    * cache entry is DELETED: stale is worse than absent, the next health(id)
    * re-probes.

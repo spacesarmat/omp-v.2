@@ -13,7 +13,7 @@
  *   the conflict later via resolveTorrentMetadataConflict - spec
  *   «Дубликаты торрентов», ADR-019 amendment).
  *   Exception (rule 16): ops the user explicitly saved during profile
- *   recovery are DEFERRED — they stay in the outbox for an explicit user
+ *   recovery are DEFERRED - they stay in the outbox for an explicit user
  *   resolution instead of being overwritten silently;
  * - `rejected PROFILE_VISIBLE_REQUIRES_CONSENT` -> durable hold until a
  *   fresh consent token attaches (POST /v1/sync/consent, rule 15);
@@ -228,7 +228,7 @@ function isPushable(op: OutboxOp, now: number): boolean {
 /**
  * Entities the server stores in a data-epoch-scoped table: it REJECTS an op
  * without `profileDataEpoch` (PROFILE_DATA_EPOCH_REQUIRED), and a plain
- * rejection drops the op — so such ops must never reach the wire until they
+ * rejection drops the op - so such ops must never reach the wire until they
  * carry the profile's current epoch (CodeRabbit Major, PR #41).
  */
 const EPOCH_SCOPED_ENTITIES: ReadonlySet<string> = new Set(['progress', 'history']);
@@ -289,7 +289,7 @@ interface EpochStampResult {
  *
  * Rule-16 guard (CodeRabbit Major, PR #41): a profile whose deletion (tombstone)
  * or wipe marker (progressHistoryWiped) this device OBSERVED is never
- * auto-stamped — a restored epoch would bypass the STALE_EPOCH protection and
+ * auto-stamped - a restored epoch would bypass the STALE_EPOCH protection and
  * auto-revive data that predates the deletion (spec: «если удаление
  * обнаружено ... op'и, созданные до удаления, автоматически не штампуются»).
  * Their epoch-less ops stay held in the outbox for the explicit keep/discard
@@ -492,7 +492,7 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       return outcome;
     }
     // Network/transport failure: every sent op stays; attempts++ and the
-    // retry window grows exponentially (capped) — durable, restart-safe.
+    // retry window grows exponentially (capped) - durable, restart-safe.
     for (const op of batch) {
       const attempts = (op.attempts ?? 0) + 1;
       const delay = Math.min(maxBackoffMs, backoffMs * 2 ** (attempts - 1));
@@ -555,7 +555,7 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       if (op.userSaved === true) {
         // Rule 16 exception: the user explicitly saved this offline value
         // during profile recovery. Show both values; overwrite only after
-        // an explicit user action — the op stays in the outbox.
+        // an explicit user action - the op stays in the outbox.
         await store.updateOutboxOp(op.opId, { lastError: 'conflict' });
         outcome.deferred.push(op.opId);
         continue;
@@ -699,7 +699,7 @@ export async function pushPending(options: PushQueueOptions): Promise<PushOutcom
       continue;
     }
     // Plain rejection: drop the op and persist the reason. STALE_REVIVAL
-    // means the server confirmed a newer tombstone — the deletion stands,
+    // means the server confirmed a newer tombstone - the deletion stands,
     // so the revival op is dropped the same way (rule 11).
     await store.logRejection({
       opId: op.opId,

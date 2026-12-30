@@ -6,7 +6,7 @@
  * so that no upstream field name or shape leaks into the UI.
  */
 
-/** Result of `GET /echo` — the server is alive and reports its version. */
+/** Result of `GET /echo` - the server is alive and reports its version. */
 export interface TorrServerStatus {
   version: string;
 }

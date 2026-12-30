@@ -1,7 +1,7 @@
 /**
  * Device-local torrent source availability (plan 2, task 2.7).
  *
- * Spec: docs/knowledge/06-Backend/User Data and Sync.md — torrentSources
+ * Spec: docs/knowledge/06-Backend/User Data and Sync.md - torrentSources
  * (sourceId, infohash, fileIndex, availability) never leave the device:
  * they are NOT queued in the outbox and NOT included in exports (the export
  * allowlist already excludes the store; this module additionally never

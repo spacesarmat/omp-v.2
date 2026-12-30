@@ -21,7 +21,7 @@
  *   {action:'set', sets}` (full BTSets object) and restores it afterwards.
  * - `/stream` with an unknown hash holds the connection open (waits for
  *   peers); `/play/{unknown}` answers HTTP 500 immediately. Neither answers
- *   401 — the unauthenticated-media-endpoints risk is pinned below.
+ *   401 - the unauthenticated-media-endpoints risk is pinned below.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { TorrServerApiClient } from '@omp/torrserver';
@@ -150,7 +150,7 @@ describe('contract: viewed set/list round-trip', () => {
 
 describe('contract: stream URL', () => {
   it('buildStreamUrl forms the documented /stream link without a request', () => {
-    // HTTP 200/206 is NOT required without peers — only URL formation is
+    // HTTP 200/206 is NOT required without peers - only URL formation is
     // contractual (plan task 1.3).
     const url = client.buildStreamUrl(STREAM_HASH, 0);
     expect(url).toBe(`${BASE_URL}/stream?link=${STREAM_HASH}&index=0&play=`);
@@ -161,12 +161,12 @@ describe('contract: unauthenticated media endpoints (documented risk)', () => {
   // TorrServer serves /stream and /play WITHOUT Basic auth by design: any
   // host on the LAN can open a stream from a foreign instance. This is a
   // documented trust-model risk (TorrServer Integration spec, CodeRabbit
-  // PR #8) shown to the user on connect — NOT something to "fix" in the
+  // PR #8) shown to the user on connect - NOT something to "fix" in the
   // client. The tests pin the behavior: these endpoints must not start
   // returning 401 challenges without a server-side change.
   //
   // A timeout is a PASS here: /stream with a link holds the connection open
-  // (waiting for peers) — which itself proves no auth challenge was issued.
+  // (waiting for peers) - which itself proves no auth challenge was issued.
 
   it('/stream answers without an auth challenge', async () => {
     try {

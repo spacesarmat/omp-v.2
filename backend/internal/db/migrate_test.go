@@ -160,7 +160,7 @@ func TestMigrateRerunIsNoop(t *testing.T) {
 // error naming it; earlier files stay applied and recorded; the failed file
 // is NOT recorded; a corrected re-run resumes and does NOT re-execute the
 // earlier file (its CREATE TABLE lacks IF NOT EXISTS, so a re-run would
-// error — success proves the resume).
+// error - success proves the resume).
 func TestMigrateFailureIsFixForward(t *testing.T) {
 	pool := newTestDB(t)
 	bad := fstest.MapFS{

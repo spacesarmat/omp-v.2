@@ -1,6 +1,6 @@
 //! Cross-language contract tests (serde side).
 //!
-//! Runs the SHARED fixture set from `contracts/torrent-engine/fixtures/` — the
+//! Runs the SHARED fixture set from `contracts/torrent-engine/fixtures/` - the
 //! same set the TS/ajv side runs (`contracts/torrent-engine/src/validate.test.ts`).
 //! Plan Phase 2 (R0) exit criterion: "cross-language contract tests green in CI
 //! (ajv + cargo test on the common fixture set)".

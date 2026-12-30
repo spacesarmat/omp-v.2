@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# omp-billing image — design 2026-12-26 §5.2/§5.6 (multi-stage: rust builder →
+# omp-billing image - design 2026-12-26 §5.2/§5.6 (multi-stage: rust builder →
 # slim nonroot runtime; static binary + embedded migrations).
 #
 # PLACEMENT (builder's call, documented): this Dockerfile lives in the crate
@@ -10,7 +10,7 @@
 #       context: ../../core/rust              # (path relative to docker-compose.yml)
 #       dockerfile: crates/omp-billing/Dockerfile
 # Migrations are embedded in the binary via include_str! (backend/migrations/
-# embed.go precedent) — no runtime files needed.
+# embed.go precedent) - no runtime files needed.
 #
 # Toolchain: rust:1.100.1 = the workspace pin (ADR-025 decision 2).
 # Static musl binary → no glibc dependency in the runtime image.
@@ -24,7 +24,7 @@ RUN rustup target add x86_64-unknown-linux-musl
 
 # Workspace manifests + every member's sources (cargo parses all member
 # manifests AND requires their target files to exist, even though only
-# -p omp-billing is compiled — the librqbit/UniFFI trees stay out of the
+# -p omp-billing is compiled - the librqbit/UniFFI trees stay out of the
 # compiled graph, keeping the image lean).
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates/omp-engine/Cargo.toml crates/omp-engine/

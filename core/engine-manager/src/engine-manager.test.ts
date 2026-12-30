@@ -130,7 +130,7 @@ class FakeEngine implements TorrentEngineAdapter {
     value: undefined,
   };
   /**
-   * KG (PR #28 review): optional manual gate for getEngineStatus — the probe
+   * KG (PR #28 review): optional manual gate for getEngineStatus - the probe
    * stays pending until release()/reject() is called, so a test can interleave
    * unregister()/register() with an in-flight probe (registration-generation
    * scenarios).
@@ -240,7 +240,7 @@ function primaryOf(policy: EngineFallbackPolicy): 'network' | 'local' {
   return CONFIGS[policy].preferredEngine === NETWORK_ID ? 'network' : 'local';
 }
 
-describe('EngineManager.select() — TOR-005 matrix (R24)', () => {
+describe('EngineManager.select() - TOR-005 matrix (R24)', () => {
   const HEALTH_CASES: Array<{ label: string; state: EngineStatus['state'] }> =
     [
       { label: 'healthy', state: 'ready' },
@@ -301,7 +301,7 @@ describe('EngineManager.select() — TOR-005 matrix (R24)', () => {
     }
   }
 
-  // R24: the manager performs NO kind check — selection follows the config
+  // R24: the manager performs NO kind check - selection follows the config
   // ids unconditionally, even when the policy name and the preferred engine's
   // kind disagree (the contract validates pattern+enum only).
   it('no kind check: prefer-network with a LOCAL preferred engine selects the config preferredEngine', async () => {
@@ -340,7 +340,7 @@ describe('EngineManager.select() — TOR-005 matrix (R24)', () => {
   });
 });
 
-describe('EngineManager.select() — prefer-* without a registered fallback', () => {
+describe('EngineManager.select() - prefer-* without a registered fallback', () => {
   it.each([
     { state: 'stopped' as const, code: 'engine_stopped' as const },
     { state: 'error' as const, code: 'unknown' as const },
@@ -363,7 +363,7 @@ describe('EngineManager.select() — prefer-* without a registered fallback', ()
   );
 });
 
-describe('EngineManager.select() — unregistered primary (R24)', () => {
+describe('EngineManager.select() - unregistered primary (R24)', () => {
   it('prefer-network: primary unregistered -> fallback selected', async () => {
     const { manager, network, local } = setup('prefer-network');
     manager.unregister(NETWORK_ID);
@@ -392,7 +392,7 @@ describe('EngineManager.select() — unregistered primary (R24)', () => {
   });
 });
 
-describe('EngineManager.select() — probe rejection handling (R24/R26)', () => {
+describe('EngineManager.select() - probe rejection handling (R24/R26)', () => {
   it('prefer-network: primary probe rejects -> fallback selected, failure recorded', async () => {
     const { logger, entries } = createCapturingLogger();
     const recorder = new ErrorRecorder();
@@ -441,7 +441,7 @@ describe('EngineManager.select() — probe rejection handling (R24/R26)', () => 
     });
 
     const rejected = await rejectionOf(manager.select());
-    // R24: selection failures never pass adapter codes through — a probe
+    // R24: selection failures never pass adapter codes through - a probe
     // rejection is 'unknown'/retryable at the selection boundary.
     expectEngineError(rejected, { code: 'unknown', retryable: true });
     // R26: the normalized (pass-through) code reaches the diagnostics.
@@ -465,7 +465,7 @@ describe('EngineManager.register()', () => {
   });
 });
 
-describe('EngineManager constructor — config validation (R25)', () => {
+describe('EngineManager constructor - config validation (R25)', () => {
   it('throws with the validator errors joined by "; " on an invalid engine id', () => {
     const bad: EngineManagerConfig = {
       preferredEngine: 'UPPER',
@@ -689,7 +689,7 @@ describe('EngineManager.refresh()', () => {
   });
 });
 
-describe('EngineManager — registration generation (KG, PR #28 review)', () => {
+describe('EngineManager - registration generation (KG, PR #28 review)', () => {
   it('a probe in flight during unregister() does NOT restore the health-cache entry', async () => {
     const { manager, local } = setup('local-only');
     const gate = local.gateProbe();
@@ -702,7 +702,7 @@ describe('EngineManager — registration generation (KG, PR #28 review)', () => 
     gate.release({ state: 'ready', message: null });
 
     // The in-flight probe completes (its value was computed for the adapter
-    // that WAS registered at call time) — but the result is stale: the cache
+    // that WAS registered at call time) - but the result is stale: the cache
     // write is skipped.
     await expect(probe).resolves.toMatchObject({
       engineId: LOCAL_ID,

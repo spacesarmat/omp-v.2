@@ -100,7 +100,7 @@ func TestHijackCleanerPropagatesError(t *testing.T) {
 }
 
 // TestWithHijackCleanerPassthrough: a plain (non-hijacking) handler served
-// through the middleware is unaffected — headers and body pass through.
+// through the middleware is unaffected - headers and body pass through.
 func TestWithHijackCleanerPassthrough(t *testing.T) {
 	handler := withHijackCleaner(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Test", "passthrough")

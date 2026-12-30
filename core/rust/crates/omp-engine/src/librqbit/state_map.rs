@@ -14,7 +14,7 @@ use crate::models::{TorrentFile, TorrentState, TorrentStatus, Validate};
 
 /// Maps librqbit's [`TorrentStats`] to the contract's [`TorrentState`].
 ///
-/// The table below is fixed by the task brief (priority order matters — the
+/// The table below is fixed by the task brief (priority order matters - the
 /// first matching row wins):
 ///
 /// | Priority | Condition (librqbit `TorrentStats`)                  | Contract `TorrentState` |
@@ -49,7 +49,7 @@ pub fn map_state(stats: &TorrentStats) -> TorrentState {
                 TorrentState::Metadata
             }
         }
-        // Priority 6: live -> downloading (rate 0 — waiting for peers).
+        // Priority 6: live -> downloading (rate 0 - waiting for peers).
         TorrentStatsState::Live => TorrentState::Downloading,
     }
 }

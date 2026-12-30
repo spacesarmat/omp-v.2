@@ -7,7 +7,7 @@
  *   no silent data loss);
  * - outbox ops are deduped by opId (re-put replaces, never duplicates);
  * - ackOps removes exactly the acknowledged ops (the sync engine acks only
- *   after the server accepted them — durable hold semantics live in plan 3);
+ *   after the server accepted them - durable hold semantics live in plan 3);
  * - the cursor lives in `meta` and is device-local (never synced/exported).
  */
 
@@ -526,7 +526,7 @@ export interface UserDataStoreOptions {
   /** Op id generator; injectable for deterministic tests. */
   randomId?: () => string;
   /**
-   * Entity UUID (v7) generator; injected from the composition root; default —
+   * Entity UUID (v7) generator; injected from the composition root; default -
    * UUIDv7 over crypto.getRandomValues, fail-closed when absent (ADR-030 D4.1/F3).
    */
   uuidProvider?: () => string;
@@ -558,7 +558,7 @@ export class UserDataStore {
       opts.historyMaxEvents ?? DEFAULT_HISTORY_MAX_EVENTS;
     this.#randomId = opts.randomId ?? defaultStoreRandomId;
     // Lazy default (ADR-030 D4.1/F3): throws on the first nextEntityId() call,
-    // not at construction — same pattern as the #randomId default above.
+    // not at construction - same pattern as the #randomId default above.
     this.#uuidProvider = opts.uuidProvider ?? (() => defaultUuid7()());
   }
 
@@ -579,7 +579,7 @@ export class UserDataStore {
   /**
    * Device UUID (v7), device-local (ADR-030 D3.1): generated once via
    * nextEntityId() and persisted in `meta` under DEVICE_ID_META_KEY; never
-   * synced or exported. Idempotent — the same UUID means the same logical
+   * synced or exported. Idempotent - the same UUID means the same logical
    * device (ADR-030 D3.4); a reinstall starts a fresh store and mints a new
    * UUID. Fail-closed: without a CSPRNG the call rejects and nothing is
    * written (ADR-030 D4.1/F3).
@@ -907,7 +907,7 @@ export class UserDataStore {
    * Releases EVERY DEVICE_UNKNOWN hold currently queued (ADR-030 D5.2/F4):
    * the caller invokes this once a successful device registration is known,
    * and the next push round sends the held ops. Sweeps the WHOLE outbox via
-   * a readwrite IDB cursor — no paging window, so no op is left held behind
+   * a readwrite IDB cursor - no paging window, so no op is left held behind
    * the sweep (Greptile PR #73). Other hold kinds (consent) and missing ops
    * are untouched no-ops. Returns the number of holds cleared. Idempotent.
    */
@@ -1536,7 +1536,7 @@ export class UserDataStore {
 
   /**
    * Appends a history event and queues its sync op atomically, then trims
-   * the store to `historyMaxEvents` (oldest first) IN THE SAME transaction —
+   * the store to `historyMaxEvents` (oldest first) IN THE SAME transaction -
    * a failed write leaves neither event nor op, and trimming never races the
    * append. Progress aggregates live in a separate store and are untouched.
    *
@@ -1713,7 +1713,7 @@ export class UserDataStore {
 
   /**
    * Imports a bundle additively into the syncable stores. Duplicate keys
-   * merge (last writer wins — bundles are full snapshots, and a duplicate
+   * merge (last writer wins - bundles are full snapshots, and a duplicate
    * infohash must not create two torrent records). Unknown stores or newer
    * bundle versions are rejected BEFORE any write; quota failures surface as
    * QUOTA_EXCEEDED with nothing half-written (single transaction).

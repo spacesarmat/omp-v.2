@@ -39,7 +39,7 @@ async fn healthz() -> Response {
 }
 
 /// Open registry endpoint (design §5.2: registry + cached health status, no
-/// auth — owner decision: open access). Response: `{"parsers":[...]}` with
+/// auth - owner decision: open access). Response: `{"parsers":[...]}` with
 /// camelCase fields mirroring the mobile ParserEntry contract (§5.4).
 async fn list_parsers<S: ParserStore>(State(state): State<Arc<AppState<S>>>) -> Response {
     match state.store.list_parsers().await {
@@ -226,7 +226,7 @@ fn valid_patch(patch: &ParserPatch) -> bool {
 }
 
 /// Strict base-URL validation (CodeRabbit PR #86): the old prefix check
-/// accepted malformed authorities (`http://[bad` passed and was persisted —
+/// accepted malformed authorities (`http://[bad` passed and was persisted -
 /// reqwest only fails later, at probe time). Parse the URL, require an
 /// http/https scheme and a non-empty host.
 fn valid_base_url(url: &str) -> bool {
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// CodeRabbit PR #86: malformed base URLs (`http://[bad` — invalid
+    /// CodeRabbit PR #86: malformed base URLs (`http://[bad` - invalid
     /// authority) must be rejected with 400 invalid_body on BOTH POST and
     /// PATCH, not persisted (the old prefix check accepted them).
     #[tokio::test]

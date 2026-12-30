@@ -4,8 +4,8 @@
 //! method is a plain synchronous call; no async, no callbacks, no events in
 //! the minimal contract. The object holds a `Box<dyn EngineBackend>`; the
 //! default backend is selected by the `librqbit` cargo feature (off by
-//! default): feature on — `LibrqbitBackend`, the librqbit adapter (plan
-//! Phase 5, task 8); feature off — the in-memory `StubEngine`. The UniFFI
+//! default): feature on - `LibrqbitBackend`, the librqbit adapter (plan
+//! Phase 5, task 8); feature off - the in-memory `StubEngine`. The UniFFI
 //! surface (this object's signature, the records, the errors) is identical
 //! in both configurations, pinned by the ADR-026 bindings checksum-guard.
 //!
@@ -33,9 +33,9 @@ pub struct RustEngine {
 #[uniffi::export]
 impl RustEngine {
     /// Creates the engine wired to the default backend, which the
-    /// `librqbit` cargo feature selects (off by default): feature on —
+    /// `librqbit` cargo feature selects (off by default): feature on -
     /// `LibrqbitBackend`, the librqbit adapter (plan Phase 5, task 8);
-    /// feature off — the in-memory `StubEngine`. The UniFFI surface (this
+    /// feature off - the in-memory `StubEngine`. The UniFFI surface (this
     /// signature, records, errors) is identical in both configurations
     /// (ADR-026; bindings checksum-guard).
     #[uniffi::constructor]
@@ -50,9 +50,9 @@ impl RustEngine {
 #[uniffi::export]
 impl RustEngine {
     /// Creates the engine wired to the default backend, which the
-    /// `librqbit` cargo feature selects (off by default): feature on —
+    /// `librqbit` cargo feature selects (off by default): feature on -
     /// `LibrqbitBackend`, the librqbit adapter (plan Phase 5, task 8);
-    /// feature off — the in-memory `StubEngine`. The UniFFI surface (this
+    /// feature off - the in-memory `StubEngine`. The UniFFI surface (this
     /// signature, records, errors) is identical in both configurations
     /// (ADR-026; bindings checksum-guard).
     #[uniffi::constructor]

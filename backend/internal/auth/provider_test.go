@@ -1,4 +1,4 @@
-// provider_test.go — EmailProvider port + DevEmailProvider tests
+// provider_test.go - EmailProvider port + DevEmailProvider tests
 // (ADR-005 MVP, task 4).
 //
 // The dev driver must satisfy the privacy rule: with the default flag the

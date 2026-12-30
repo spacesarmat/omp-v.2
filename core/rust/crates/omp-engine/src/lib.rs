@@ -8,7 +8,7 @@
 //! TS/ajv side (`contracts/torrent-engine/src/validate.test.ts`).
 //!
 //! Drift detection: a schema change must update the schema, the TS codegen, the
-//! fixtures, and these structs together — the fixture tests fail otherwise.
+//! fixtures, and these structs together - the fixture tests fail otherwise.
 //! Schema patterns that serde cannot express (`infoHash` 40-hex, `EngineId`)
 //! are enforced by hand-written checks in `models::validate` (no extra
 //! dependency; license position: ADR-025 decision 5).

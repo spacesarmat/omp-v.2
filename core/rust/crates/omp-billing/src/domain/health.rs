@@ -28,7 +28,7 @@ type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// probed against (CodeRabbit PR #86). Keying by id alone let a PATCH that
 /// changes `internal_base_url` (or a delete+recreate of the same id) report
 /// the OLD target's cached status for the new one; keying by identity makes
-/// a stale entry unreachable — including from an in-flight probe for the old
+/// a stale entry unreachable - including from an in-flight probe for the old
 /// target, which repopulates only its own (old) key. Trailing slashes are
 /// normalized so `/host:9117` and `/host:9117/` share one entry.
 fn cache_key(id: &str, target: &str) -> String {
@@ -80,7 +80,7 @@ impl HealthCache {
     }
 }
 
-/// Periodic health poller. Every failure path logs and continues — the poll
+/// Periodic health poller. Every failure path logs and continues - the poll
 /// task must never crash the service (design §5.2).
 pub struct HealthPoller<S: ParserStore> {
     store: Arc<S>,
@@ -115,7 +115,7 @@ impl<S: ParserStore + 'static> HealthPoller<S> {
 
     /// One poll pass over all enabled parsers. Probes run CONCURRENTLY
     /// (CodeRabbit PR #86): sequentially, seven parsers hitting the 5 s
-    /// timeout push a responsive parser's refresh ~35 s out — beyond the
+    /// timeout push a responsive parser's refresh ~35 s out - beyond the
     /// 30 s cache TTL, so the registry would report `unknown` between
     /// successful probes. Concurrently a pass takes ~REQUEST_TIMEOUT
     /// regardless of parser count. Public for tests.

@@ -8,7 +8,7 @@ members = ["crates/omp-engine", "crates/omp-ffi", "crates/omp-billing"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# MSRV: ADR-025 decision 2 / plan Q-3 — pin stable 1.100.1, MSRV workspace 1.100.1.
+# MSRV: ADR-025 decision 2 / plan Q-3 - pin stable 1.100.1, MSRV workspace 1.100.1.
 rust-version = "1.100.1"
 
 # Workspace-pinned dependency versions (plan Phase 5, task 1:

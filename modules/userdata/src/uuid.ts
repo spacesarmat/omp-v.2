@@ -1,4 +1,4 @@
-// UUIDv7 generator (RFC 9562) for entity ids — ADR-030 D4.1/F3, phase 1 Task 1.
+// UUIDv7 generator (RFC 9562) for entity ids - ADR-030 D4.1/F3, phase 1 Task 1.
 //
 // Layout (16 bytes, big-endian): bytes[0..5] unix_ts_ms (48 bit);
 // bytes[6] = 0x70 | rand_a high nibble; bytes[7] = rand_a low byte (rand_a = 12 bit);
@@ -10,7 +10,7 @@
 // state (lastMs/counter) is committed only AFTER randomSource succeeds: a throwing
 // source leaves the previous state intact (fail-closed, no partial mutation).
 // The CSPRNG is injectable and fail-closed: without crypto.getRandomValues nothing is
-// generated (no Math.random fallback) — ADR-030 D4.1/F3.
+// generated (no Math.random fallback) - ADR-030 D4.1/F3.
 // The 74-bit counter is carried as two exact Number limbs (high = bits 73..53,
 // low = bits 52..0): no big-integer types, per ADR-030 slice 2 (Chromium 53
 // bundle constraint).
@@ -150,7 +150,7 @@ export function createUuid4(options: CreateUuid4Options): () => string {
 /** Default CSPRNG source over crypto.getRandomValues (secure context).
  * Fail-closed: no getRandomValues -> UserDataError('INVALID_INPUT'); never Math.random.
  * Chromium 53 baseline: the bare `crypto` global is window-scope and available
- * there; `globalThis` is NOT (Chrome 71+) — reading `globalThis.crypto` throws
+ * there; `globalThis` is NOT (Chrome 71+) - reading `globalThis.crypto` throws
  * a ReferenceError on the real webOS 4.0 TV instead of the fail-closed error
  * (live finding 2026-12-24), so the lookup goes through the bare global with
  * a typeof guard. */

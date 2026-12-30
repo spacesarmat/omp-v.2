@@ -64,8 +64,8 @@ fn join_errors(errors: Vec<ValidationError>) -> ValidationError {
 // Integer parse types (JSON Schema `type: integer`)
 // ---------------------------------------------------------------------------
 
-/// Accepts both integer (`1`) and integral-float (`1.0`) spellings — the
-/// schema treats both as integers and the TS/ajv side accepts both — while
+/// Accepts both integer (`1`) and integral-float (`1.0`) spellings - the
+/// schema treats both as integers and the TS/ajv side accepts both - while
 /// rejecting fractional, negative and out-of-range values.
 struct IntegralU64(u64);
 

@@ -1,4 +1,4 @@
-// store.go — persistent session store (ADR-005 MVP, task 5).
+// store.go - persistent session store (ADR-005 MVP, task 5).
 //
 // Postgres-backed mirror of the in-memory userdata.SessionStore: same
 // watcher semantics (fire outside the lock, "already gone -> fn immediately"
@@ -47,7 +47,7 @@ const (
 )
 
 // revokeWatcher wraps one revocation callback (a live WS socket) so the
-// store can unregister it by identity — mirrors userdata.revokeWatcher.
+// store can unregister it by identity - mirrors userdata.revokeWatcher.
 type revokeWatcher struct {
 	fn func()
 }
@@ -73,7 +73,7 @@ func NewStore(pool *pgxpool.Pool) *Store {
 	}
 }
 
-// hashToken returns the SHA-256 hex digest of a bearer token — the sessions
+// hashToken returns the SHA-256 hex digest of a bearer token - the sessions
 // primary key form (0010_auth.sql). Every DB comparison and every in-memory
 // map key uses it; the plaintext token only ever leaves Issue's return.
 func hashToken(token string) string {
@@ -107,8 +107,8 @@ func (s *Store) Issue(ctx context.Context, accountID uuid.UUID, deviceID string)
 // instead of surviving until its next failed Lookup (PR #65 review, CWE-613).
 // A later OnRevoke for that token likewise fires immediately.
 //
-// No error channel (task 6 interface): a database error fails CLOSED —
-// (uuid.Nil, false) — because an auth check that cannot reach the database
+// No error channel (task 6 interface): a database error fails CLOSED -
+// (uuid.Nil, false) - because an auth check that cannot reach the database
 // must not admit the session.
 func (s *Store) Lookup(ctx context.Context, token string) (uuid.UUID, bool) {
 	hash := hashToken(token)
@@ -117,7 +117,7 @@ func (s *Store) Lookup(ctx context.Context, token string) (uuid.UUID, bool) {
 		`SELECT account_id FROM sessions WHERE token_hash = $1 AND last_seen_at + $2::interval >= now()`,
 		hash, SessionTTL).Scan(&accountID)
 	if err == nil {
-		// Alive: renew last_seen_at, write-coalesced in ONE statement —
+		// Alive: renew last_seen_at, write-coalesced in ONE statement -
 		// only rows older than sessionTouchInterval are touched. A failed
 		// renewal must not fail the (successful) lookup, so the error is
 		// dropped; the janitor sweep bounds staleness either way.
@@ -208,7 +208,7 @@ func (s *Store) Revoke(ctx context.Context, token string) error {
 // would need a durable revocation marker to close fully; the single-node
 // MVP relies on the handler's 500 + client retry.)
 // deviceID "" matches nothing: user sessions carry device_id NULL and
-// NULL = "" is not true in SQL — a NULL-safe no-op (intended).
+// NULL = "" is not true in SQL - a NULL-safe no-op (intended).
 func (s *Store) RevokeDeviceSessions(ctx context.Context, deviceID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -245,7 +245,7 @@ func (s *Store) RevokeDeviceSessions(ctx context.Context, deviceID string) error
 
 // OnRevoke registers fn to run when the token is revoked. If the token was
 // already revoked in THIS process (its hash is in the revoked set), fn runs
-// IMMEDIATELY — the race closer mirrored from userdata.SessionStore.OnRevoke
+// IMMEDIATELY - the race closer mirrored from userdata.SessionStore.OnRevoke
 // (a socket authenticated just before a revoke must not survive it). The
 // returned func unregisters fn by identity; double-unwatch is a no-op.
 //
@@ -264,13 +264,13 @@ func (s *Store) RevokeDeviceSessions(ctx context.Context, deviceID string) error
 //
 //  3. Lazy DB expiry DOES fire live watchers (PR #65 review fix): when
 //     Lookup or SweepExpired deletes an expired row it funnels the hash
-//     through markRevoked — recorded in the revoked set AND watchers
+//     through markRevoked - recorded in the revoked set AND watchers
 //     registered BEFORE the expiry fire then. The closure is
 //     CLEANUP-TRIGGERED, not deadline-triggered: no expiry timer exists,
 //     so a responsive socket stays open until the next Lookup on that
 //     token or a janitor sweep processes the expiry (automatic sweeping is
-//     deferred - plan F7). (The old MVP edge documented here — watchers
-//     keep waiting after lazy expiry — is gone.)
+//     deferred - plan F7). (The old MVP edge documented here - watchers
+//     keep waiting after lazy expiry - is gone.)
 func (s *Store) OnRevoke(token string, fn func()) func() {
 	hash := hashToken(token)
 	s.mu.Lock()

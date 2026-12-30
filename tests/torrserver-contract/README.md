@@ -30,11 +30,11 @@ message containing the docker command above.
 
 - `ping` (`GET /echo`), `getSettings`, `listTorrents`, `getViewed` (set/list
   round-trip incl. raw `action:'rem'` cleanup), `buildStreamUrl` (URL formation
-  only — HTTP 200/206 is NOT required without peers).
+  only - HTTP 200/206 is NOT required without peers).
 - `hasTorrent` on an unknown hash: upstream 404 mapped to `NOT_FOUND`,
   client resolves `false`.
 - **Documented risk (pinned by test):** `/stream` and `/play/{hash}/{id}` are
-  served WITHOUT Basic auth by TorrServer design — any host on the LAN can
+  served WITHOUT Basic auth by TorrServer design - any host on the LAN can
   open a stream from a foreign instance. This is a trust-model risk shown to
   the user on connect (see `docs/knowledge/07-Integrations/TorrServer
   Integration.md`, security section), NOT something to "fix" in the client.
@@ -48,7 +48,7 @@ message containing the docker command above.
   The viewed round-trip test enables it via `POST /settings {action:'set',
   sets}` (the full BTSets object) and restores the original value afterwards.
   Implication for OMP: TorrServer cannot be the source of resume timecodes
-  unless this flag is on — OMP userdata keeps its own timecode truth.
+  unless this flag is on - OMP userdata keeps its own timecode truth.
 - **`GET /stream?link=<hash>` creates the torrent on demand.** The suite uses
   a distinct fake infohash per concern and removes torrents it creates, so
   tests stay order-independent. `POST /torrents {action:'get'}` itself does

@@ -108,7 +108,7 @@ class BridgeFakeEngine implements TorrentEngineAdapter {
     value: undefined,
   };
   /**
-   * KS (PR #28 review): manual gate for getEngineStatus — the probe stays
+   * KS (PR #28 review): manual gate for getEngineStatus - the probe stays
    * pending until release() is called, so a test can interleave overlapping
    * pollOnce() calls with an in-flight poll.
    */
@@ -280,7 +280,7 @@ function flushMicrotasks(): Promise<void> {
   });
 }
 
-describe('createEventBridge — fixed poll sequence (R31 baseline, diff rules)', () => {
+describe('createEventBridge - fixed poll sequence (R31 baseline, diff rules)', () => {
   it('poll 1 establishes the baseline with ZERO publishes even with pre-existing torrents', async () => {
     const { engine, envelopes, bridge } = setup();
     engine.queueLists([status(HASH_A, 0.25, 100)]);
@@ -289,7 +289,7 @@ describe('createEventBridge — fixed poll sequence (R31 baseline, diff rules)',
 
     expect(engine.listTorrents).toHaveBeenCalledTimes(1);
     expect(engine.getEngineStatus).toHaveBeenCalledTimes(1);
-    // R31: the first successful poll is the baseline — no added-flood of
+    // R31: the first successful poll is the baseline - no added-flood of
     // pre-existing torrents.
     expect(envelopes).toHaveLength(0);
   });
@@ -357,7 +357,7 @@ describe('createEventBridge — fixed poll sequence (R31 baseline, diff rules)',
     // (torrent-added, torrent-progress, torrent-completed and the strict
     // single-field engine-stopped payload): every captured envelope must
     // satisfy the event-envelope schema (the bridge itself does NOT
-    // duplicate this — EventBus.publish validates, design line 226).
+    // duplicate this - EventBus.publish validates, design line 226).
     const validatedTypes = new Set<string>();
     for (const captured of envelopes) {
       const validation = validateEventEnvelope(captured);
@@ -434,7 +434,7 @@ describe('createEventBridge — fixed poll sequence (R31 baseline, diff rules)',
     await bridge.pollOnce();
 
     // Rule 1 emits Added for B; the Kg rule (deriveEvents phase 2) also
-    // emits Completed — later snapshots would never derive it (rule 2
+    // emits Completed - later snapshots would never derive it (rule 2
     // requires prev.progress < 1.0). Order per rule 5: ALL Added first,
     // then completed/progress in curr order.
     expect(envelopes.map((envelope) => envelope.type)).toEqual([
@@ -452,7 +452,7 @@ describe('createEventBridge — fixed poll sequence (R31 baseline, diff rules)',
   });
 });
 
-describe('createEventBridge — envelope format (D4)', () => {
+describe('createEventBridge - envelope format (D4)', () => {
   it('type/schemaVersion/source/timestamp/uuid/payload per D4; every envelope passes validateEventEnvelope', async () => {
     const { engine, envelopes, bridge } = setup();
     engine.queueLists(
@@ -479,7 +479,7 @@ describe('createEventBridge — envelope format (D4)', () => {
     });
 
     // Integration confidence: every captured envelope satisfies the
-    // event-envelope schema (the bridge itself does NOT duplicate this —
+    // event-envelope schema (the bridge itself does NOT duplicate this -
     // EventBus.publish validates, design line 226).
     for (const captured of envelopes) {
       const validation = validateEventEnvelope(captured);
@@ -546,7 +546,7 @@ describe('createEventBridge — envelope format (D4)', () => {
   });
 });
 
-describe('createEventBridge — invalid payload (R30/R33)', () => {
+describe('createEventBridge - invalid payload (R30/R33)', () => {
   it('invalid payload is not published, is recorded invalid_input, baseline still advances, other events still published', async () => {
     const { logger, entries } = createCapturingLogger();
     const recorder = new ErrorRecorder();
@@ -556,7 +556,7 @@ describe('createEventBridge — invalid payload (R30/R33)', () => {
       // poll 2: one torrent with an invalid infoHash (Added fails
       // validateEngineEvent) + one valid torrent.
       [status(BAD_HASH, 0.0), status(HASH_A, 0.0)],
-      // poll 3: proves the baseline advanced despite the invalid event —
+      // poll 3: proves the baseline advanced despite the invalid event -
       // BAD_HASH is now part of the snapshot, so an unchanged BAD_HASH
       // yields no event; only A's progress is emitted.
       [status(BAD_HASH, 0.0), status(HASH_A, 0.5)],
@@ -573,7 +573,7 @@ describe('createEventBridge — invalid payload (R30/R33)', () => {
       name: `torrent-${HASH_A}`,
     });
 
-    // Diagnostics: exactly one record — code invalid_input, scope
+    // Diagnostics: exactly one record - code invalid_input, scope
     // event-bridge, details {engineId, phase}.
     expect(recorder.items).toHaveLength(1);
     expect(recorder.items[0]?.code).toBe('invalid_input');
@@ -602,7 +602,7 @@ describe('createEventBridge — invalid payload (R30/R33)', () => {
   });
 });
 
-describe('createEventBridge — poll errors (R31 baseline, plan:453)', () => {
+describe('createEventBridge - poll errors (R31 baseline, plan:453)', () => {
   it('listTorrents rejection: pollOnce resolves, diagnostics recorded, failed poll does NOT advance the baseline', async () => {
     const { logger, entries } = createCapturingLogger();
     const recorder = new ErrorRecorder();
@@ -631,7 +631,7 @@ describe('createEventBridge — poll errors (R31 baseline, plan:453)', () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]?.scope).toBe('event-bridge');
 
-    // R31: the failed poll did not advance the baseline — poll 3 diffs
+    // R31: the failed poll did not advance the baseline - poll 3 diffs
     // against poll 1's snapshot (A at 0.25) and emits the progress event.
     expect(envelopes).toHaveLength(1);
     expect(envelopes[0]?.payload).toEqual({
@@ -682,7 +682,7 @@ describe('createEventBridge — poll errors (R31 baseline, plan:453)', () => {
 
     await bridge.pollOnce(); // poll 1: baseline established
     // Poll 2: listTorrents RESOLVES with contract-violating data (undefined
-    // is not iterable) — the derive phase throws; pollOnce must still
+    // is not iterable) - the derive phase throws; pollOnce must still
     // resolve and the failure must be recorded.
     engine.setListResolveOverride(undefined);
     await expect(bridge.pollOnce()).resolves.toBeUndefined();
@@ -783,7 +783,7 @@ describe('createEventBridge — poll errors (R31 baseline, plan:453)', () => {
     });
   });
 
-  it('KP: a malformed status resolve commits NEITHER baseline — the next successful poll establishes the silent baseline', async () => {
+  it('KP: a malformed status resolve commits NEITHER baseline - the next successful poll establishes the silent baseline', async () => {
     const recorder = new ErrorRecorder();
     const { engine, envelopes, bridge } = setup({ errorRecorder: recorder });
 
@@ -825,7 +825,7 @@ describe('createEventBridge — poll errors (R31 baseline, plan:453)', () => {
   });
 });
 
-describe('createEventBridge — poll serialization (KS, PR #28 review)', () => {
+describe('createEventBridge - poll serialization (KS, PR #28 review)', () => {
   it('overlapping polls are serialized: a slow poll cannot commit a stale snapshot over a newer baseline', async () => {
     const { engine, envelopes, bridge } = setup();
     engine.queueLists([status(HASH_A, 0.25)]); // poll 1: baseline
@@ -841,7 +841,7 @@ describe('createEventBridge — poll serialization (KS, PR #28 review)', () => {
     await flushMicrotasks();
     expect(engine.listTorrents).toHaveBeenCalledTimes(2); // baseline + A
 
-    // Poll B: chains behind A (shared serialization) — it must NOT start
+    // Poll B: chains behind A (shared serialization) - it must NOT start
     // while A is in flight. (Pre-KS code ran polls concurrently: B would
     // have read the list here and committed 0.5 while A was still pending.)
     const pollB = bridge.pollOnce();
@@ -899,7 +899,7 @@ describe('createEventBridge — poll serialization (KS, PR #28 review)', () => {
   });
 });
 
-describe('createEventBridge — publish failures (R33 best-effort)', () => {
+describe('createEventBridge - publish failures (R33 best-effort)', () => {
   it('an invalid PublishResult does not crash the bridge; remaining events are still attempted', async () => {
     const recorder = new ErrorRecorder();
     const { logger, entries } = createCapturingLogger();
@@ -940,7 +940,7 @@ describe('createEventBridge — publish failures (R33 best-effort)', () => {
   });
 });
 
-describe('createEventBridge — start()/stop() lifecycle', () => {
+describe('createEventBridge - start()/stop() lifecycle', () => {
   afterEach(() => {
     vi.useRealTimers();
   });

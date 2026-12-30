@@ -11,7 +11,7 @@
  * - familyVisible defaults: adult=true, kids=false. Toggling it syncs the
  *   profile but never creates ops for the family screen.
  * - Deleting a personal profile TOMBSTONES the profile and all its data
- *   (30-day retention, then purge — purge scheduling is app-layer, plan 4).
+ *   (30-day retention, then purge - purge scheduling is app-layer, plan 4).
  * - activeProfileId lives in meta and is device-local: switching it writes no
  *   outbox ops. The torrent library is account-level and profile-independent.
  */
@@ -563,7 +563,7 @@ export async function setFamilyVisible(
 
 /**
  * Switches the active profile (meta.activeProfileId, device-local). Writes no
- * outbox ops — the family screen can never be active.
+ * outbox ops - the family screen can never be active.
  */
 export async function setActiveProfile(
   store: UserDataStore,
