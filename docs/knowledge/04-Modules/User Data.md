@@ -163,6 +163,9 @@ decimal-строк epoch'ов outbox без BigInt; из `index.ts` не реэ�
   `SqliteStorageBackend` с fake-драйвером
   (`storage/fakeSqliteDriver.testutil.ts`); `storage/sqliteBackend.test.ts`
   проверяет схему, `PRAGMA user_version`, апгрейд v2 -> v3, ошибки и откат.
+- `accountId` проверяется до формирования имени SQLite-базы: допустимы
+  только `[A-Za-z0-9_-]+`, иначе `INVALID_INPUT`; это не даёт WP4-драйверу
+  выйти за пределы каталога баз.
 - Реальный драйвер `@op-engineering/op-sqlite@19.1.1` и integration на
   устройстве - WP4; секреты в БД не хранятся, логи не содержат payload.
 

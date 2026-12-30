@@ -230,6 +230,39 @@ describe('SqliteStorageBackend specifics', () => {
     }
   });
 
+  it('rejects unsafe account ids before forming a SQLite database name', async () => {
+    const driver = new FakeSqliteDriver();
+    const backend = new SqliteStorageBackend({ driver });
+    for (const accountId of [
+      '../escape',
+      'a/b',
+      'a\\b',
+      '..',
+      'a.b',
+      'a b',
+      '',
+    ]) {
+      const openError = await backend
+        .open(accountId)
+        .catch((caught: unknown) => caught);
+      expect(openError, `open ${JSON.stringify(accountId)}`).toBeInstanceOf(
+        UserDataError,
+      );
+      expect((openError as UserDataError).code).toBe('INVALID_INPUT');
+      const deleteError = await backend
+        .deleteDatabase(accountId)
+        .catch((caught: unknown) => caught);
+      expect(deleteError, `delete ${JSON.stringify(accountId)}`).toBeInstanceOf(
+        UserDataError,
+      );
+      expect((deleteError as UserDataError).code).toBe('INVALID_INPUT');
+    }
+    expect(driver.databaseNames()).toEqual([]);
+
+    const safe = await backend.open('Safe_Account-1');
+    safe.close();
+  });
+
   it('rejects an unknown version before creating a database', async () => {
     const driver = new FakeSqliteDriver();
     const backend = new SqliteStorageBackend({ driver });

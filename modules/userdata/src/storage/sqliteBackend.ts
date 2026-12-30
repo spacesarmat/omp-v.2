@@ -77,7 +77,7 @@ export class SqliteStorageBackend implements StorageBackend {
     accountId: string,
     options: StorageOpenOptions = {},
   ): Promise<StorageDatabase> {
-    const name = userDataDatabaseName(accountId);
+    const name = sqliteDatabaseName(accountId);
     const requested = options.version ?? DB_SCHEMA_VERSION;
     if (!Number.isInteger(requested) || !hasSqliteMigration(requested)) {
       throw new UserDataError(
@@ -130,7 +130,7 @@ export class SqliteStorageBackend implements StorageBackend {
   }
 
   async deleteDatabase(accountId: string): Promise<void> {
-    const name = userDataDatabaseName(accountId);
+    const name = sqliteDatabaseName(accountId);
     return this.lifecycleQueue(name).run(async () => {
       await this.waitForClosingDrains(name);
       if ((this.openCounts.get(name) ?? 0) > 0) {
@@ -198,6 +198,18 @@ export class SqliteStorageBackend implements StorageBackend {
       await Promise.all([...drains]);
     }
   }
+}
+
+const SAFE_ACCOUNT_ID = /^[A-Za-z0-9_-]+$/;
+
+function sqliteDatabaseName(accountId: string): string {
+  if (typeof accountId !== 'string' || !SAFE_ACCOUNT_ID.test(accountId)) {
+    throw new UserDataError(
+      'INVALID_INPUT',
+      'accountId must contain only letters, digits, "_" and "-"',
+    );
+  }
+  return userDataDatabaseName(accountId);
 }
 
 function downgradeError(name: string, current: number, requested: number): UserDataError {
