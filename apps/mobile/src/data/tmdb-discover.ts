@@ -33,13 +33,15 @@ export interface GenreOption {
   name: string;
 }
 
+/** Genre list for the filter sheet and detailed rows; stale is true when the
+ * list came from the expired cache after a network failure. */
 export async function fetchGenres(
   client: TmdbClient,
   kind: MediaKind,
-): Promise<GenreOption[]> {
+): Promise<{ genres: GenreOption[]; stale: boolean }> {
   const res = await client.get(kind === 'movie' ? '/genre/movie/list' : '/genre/tv/list');
   const list = (res as { genres?: GenreOption[] }).genres || [];
-  return list;
+  return { genres: list, stale: res.stale === true };
 }
 
 export async function fetchDiscoverPage(

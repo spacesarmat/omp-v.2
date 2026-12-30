@@ -51,7 +51,12 @@ import {
 } from '../data/tmdb-discover';
 import type { GenreOption, SortId } from '../data/tmdb-discover';
 import { fetchSearchMultiPage, fetchSearchPage } from '../data/tmdb-search';
-import { fetchHomeSections, type HomeSection } from '../data/tmdb-home';
+import {
+  HOME_RAILS,
+  fetchHomeSections,
+  type HomeRailId,
+  type HomeSection,
+} from '../data/tmdb-home';
 import { fetchPageBatch } from '../data/page-batch';
 import { genreNames } from '../data/chip-genres';
 import {
@@ -311,6 +316,7 @@ export function CatalogScreen({
   const [filterOpen, setFilterOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
   const [genres, setGenres] = useState<GenreOption[]>([]);
+  const [genresStale, setGenresStale] = useState(false);
   const [selectedGenre, setSelectedGenre] = useState<number | null>(
     initialGenre === null ? null : initialGenre.genreId,
   );
@@ -355,6 +361,11 @@ export function CatalogScreen({
   // Owner 2026-12-29: «В тренде» shows TMDB home-page style rails with
   // headings (data/tmdb-home.ts), each fetched in full on open.
   const [homeRails, setHomeRails] = useState<HomeSection[]>([]);
+  // Rails that failed in the current «В тренде» load; a separate message
+  // with «Повторить» (not the stale notice) tells the user about them.
+  const [homeMissing, setHomeMissing] = useState<HomeRailId[]>([]);
+  const [homeMissingOffline, setHomeMissingOffline] = useState(false);
+  const [homeRetrying, setHomeRetrying] = useState(false);
   // Owner 2026-12-29: catalog-only settings («Каталог и подборки» block in the
   // Настройки tab) - posters per «В тренде» rail and cards per feed load.
   // Settings are read on mount (tab switch remounts CatalogScreen).
@@ -580,6 +591,7 @@ export function CatalogScreen({
     setPeopleOffline(false);
     if (genresKindRef.current !== kind && clientRef.current !== null) {
       setGenres([]);
+      setGenresStale(false);
       genresKindRef.current = kind;
       requestGenres(clientRef.current, kind);
     }
@@ -632,6 +644,9 @@ export function CatalogScreen({
     feedPagesRef.current = new Map();
     setChips([]);
     setHomeRails([]);
+    setHomeMissing([]);
+    setHomeMissingOffline(false);
+    setHomeRetrying(false);
     setPage(0);
     setHasMore(false);
     setMoreError(false);
@@ -651,11 +666,13 @@ export function CatalogScreen({
         if (query === null) {
           // Home rails: hero = first 5 of «Популярное сегодня», rows carry
           // their own headings; no vertical paging (rails are complete).
-          const { sections, stale } = await fetchHomeSections(client);
+          const { sections, stale, missing, offline } = await fetchHomeSections(client);
           if (gen !== genRef.current) {
             return;
           }
           setHomeRails(sections);
+          setHomeMissing(missing);
+          setHomeMissingOffline(offline);
           const top = sections[0]?.chips ?? [];
           setChips(top);
           setStaleOffline(stale);
@@ -950,6 +967,7 @@ export function CatalogScreen({
       }
       if (genresKindRef.current !== null && genresKindRef.current !== kind) {
         setGenres([]);
+        setGenresStale(false);
         genresKindRef.current = null;
         // CodeRabbit PR #79: an OPEN filter panel must show the new kind's
         // genres immediately; the toggle-only fetch in onFilterToggle would
@@ -1012,15 +1030,17 @@ export function CatalogScreen({
 
   function requestGenres(client: TmdbClient, kind: MediaKind) {
     const req = (genreReqRef.current += 1);
+    setGenresStale(false);
     void fetchGenres(client, kind)
-      .then((list) => {
+      .then((result) => {
         // CodeRabbit PR #79: apply only while this request still owns the
         // genre state - a films response landing after a series switch must
         // not populate the series panel with movie genre ids.
         if (genreReqRef.current !== req || genresKindRef.current !== kind) {
           return;
         }
-        setGenres(list);
+        setGenres(result.genres);
+        setGenresStale(result.stale);
       })
       .catch(() => {
         if (genreReqRef.current !== req) {
@@ -1028,6 +1048,7 @@ export function CatalogScreen({
         }
         // Reset the marker so the next open retries the fetch.
         genresKindRef.current = null;
+        setGenresStale(false);
       });
   }
 
@@ -1368,6 +1389,53 @@ export function CatalogScreen({
     </View>
   );
 
+  async function retryHomeMissing() {
+    const client = clientRef.current;
+    if (client === null || homeMissing.length === 0 || homeRetrying) {
+      return;
+    }
+    const gen = genRef.current;
+    const rails = HOME_RAILS.filter((rail) => homeMissing.includes(rail.id));
+    if (rails.length === 0) {
+      return;
+    }
+    setHomeRetrying(true);
+    try {
+      const result = await fetchHomeSections(client, rails);
+      if (gen !== genRef.current) {
+        return;
+      }
+      // Merge reloaded rails into the current list in display order.
+      const byId = new Map<HomeRailId, HomeSection>();
+      for (const section of homeRails) {
+        byId.set(section.id, section);
+      }
+      for (const section of result.sections) {
+        byId.set(section.id, section);
+      }
+      const merged: HomeSection[] = [];
+      for (const rail of HOME_RAILS) {
+        const section = byId.get(rail.id);
+        if (section !== undefined) {
+          merged.push(section);
+        }
+      }
+      setHomeRails(merged);
+      setHomeMissing(result.missing);
+      setHomeMissingOffline(result.offline);
+      setStaleOffline((prev) => prev || result.stale);
+    } catch (error) {
+      // All retried rails failed: keep the current rails and the message.
+      if (gen === genRef.current) {
+        setHomeMissingOffline(isTmdbNetworkError(error));
+      }
+    } finally {
+      if (gen === genRef.current) {
+        setHomeRetrying(false);
+      }
+    }
+  }
+
   function retryPeople() {
     setPeopleError(false);
     setPeopleOffline(false);
@@ -1618,7 +1686,14 @@ export function CatalogScreen({
           ) : null}
         </View>
       </View>
-      <OfflineNotice visible={mode === 'people' ? peopleStale : staleOffline} />
+      <OfflineNotice
+        visible={
+          mode === 'people'
+            ? peopleStale
+            : staleOffline ||
+              (phase.name === 'ready' && kindForMode(mode) !== null && genresStale)
+        }
+      />
       {/* Reset chip gets its own row only while a filter is selected. */}
       {filtersActive ? (
         <View style={styles.filterRow}>
@@ -1712,7 +1787,27 @@ export function CatalogScreen({
           keyExtractor={(row) => row.key}
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.trendingContent}
-          ListHeaderComponent={<HeroCarousel chips={heroChips} onPress={openChip} />}
+          ListHeaderComponent={
+            <>
+              <HeroCarousel chips={heroChips} onPress={openChip} />
+              {homeMissing.length > 0 ? (
+                <View style={styles.homePartial}>
+                  <Text style={styles.footerText}>
+                    {homeMissingOffline
+                      ? 'Нет сети. Проверьте подключение'
+                      : 'Не удалось загрузить все ленты'}
+                  </Text>
+                  <OmpButton
+                    label="Повторить"
+                    padHorizontal={24}
+                    loading={homeRetrying}
+                    disabled={homeRetrying}
+                    onPress={() => void retryHomeMissing()}
+                  />
+                </View>
+              ) : null}
+            </>
+          }
           renderItem={({ item: row }) => (
             <View style={styles.rowWrap}>
               <Text style={styles.rowLabel}>{row.title}</Text>
@@ -1865,6 +1960,9 @@ export function CatalogScreen({
                 {mode !== 'trending' ? (
                   <>
                 <Text style={styles.sheetLabel}>Жанр</Text>
+                {/* The sheet covers the catalog notice, so show the stale-genres
+                    notice here. */}
+                <OfflineNotice visible={genresStale} compact />
                 <View style={styles.sheetChips}>
                   <SheetChip
                     label="Все"
@@ -2588,6 +2686,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     marginVertical: 8,
+  },
+  homePartial: {
+    alignItems: 'center',
+    gap: 8,
+    marginVertical: 8,
+    paddingHorizontal: 16,
   },
   // Owner 2026-12-29: без фона - при свайпе карточки вправо под ней видна сетка.
 });
