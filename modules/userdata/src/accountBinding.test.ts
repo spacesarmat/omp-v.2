@@ -55,7 +55,10 @@ async function readAllFromDb<T>(db: UserDataDatabase, name: string): Promise<T[]
   return rows;
 }
 
-function delayFirstRead(storage: StorageDatabase): {
+function delayRead(
+  storage: StorageDatabase,
+  readNumber = 1,
+): {
   wrapped: StorageDatabase;
   readDone: Promise<void>;
   release: () => void;
@@ -68,7 +71,7 @@ function delayFirstRead(storage: StorageDatabase): {
   const gate = new Promise<void>((resolve) => {
     resolveGate = resolve;
   });
-  let delayed = false;
+  let readsStarted = 0;
   const wrapped: StorageDatabase = {
     accountId: storage.accountId,
     version: storage.version,
@@ -78,12 +81,14 @@ function delayFirstRead(storage: StorageDatabase): {
       mode: StorageTransactionMode,
       work: (tx: StorageTransaction) => Promise<T> | T,
     ): Promise<T> {
-      if (!delayed && mode === 'readonly') {
-        delayed = true;
-        const result = await storage.transaction(stores, mode, work);
-        resolveReadDone();
-        await gate;
-        return result;
+      if (mode === 'readonly') {
+        readsStarted += 1;
+        if (readsStarted === readNumber) {
+          const result = await storage.transaction(stores, mode, work);
+          resolveReadDone();
+          await gate;
+          return result;
+        }
       }
       return storage.transaction(stores, mode, work);
     },
@@ -97,6 +102,8 @@ interface RebindContext {
 
 interface RebindScenario {
   name: string;
+  /** Readonly transaction number after which the store is re-bound (1-based). */
+  delayRead?: number;
   seed?: (store: UserDataStore) => Promise<RebindContext>;
   run: (store: UserDataStore, context: RebindContext) => Promise<unknown>;
 }
@@ -163,6 +170,13 @@ const scenarios: RebindScenario[] = [
       renameProfile(store, context.profileId, 'Renamed profile'),
   },
   {
+    name: 'renameProfile (rebind after final read)',
+    delayRead: 2,
+    seed: seedProfile,
+    run: (store, context) =>
+      renameProfile(store, context.profileId, 'Renamed profile'),
+  },
+  {
     name: 'deleteProfile',
     seed: seedProfile,
     run: (store, context) => deleteProfile(store, context.profileId),
@@ -189,6 +203,19 @@ const scenarios: RebindScenario[] = [
   },
   {
     name: 'removeTorrent',
+    seed: async (store) => {
+      await upsertTorrent(store, {
+        infohash: HEX,
+        title: 'Torrent',
+        sizeBytes: 100,
+      });
+      return EMPTY_CONTEXT;
+    },
+    run: (store) => removeTorrent(store, HEX),
+  },
+  {
+    name: 'removeTorrent (rebind after final read)',
+    delayRead: 2,
     seed: async (store) => {
       await upsertTorrent(store, {
         infohash: HEX,
@@ -233,7 +260,8 @@ const scenarios: RebindScenario[] = [
 
 describe('domain operations stay bound to their initial account', () => {
   for (const scenario of scenarios) {
-    it(`${scenario.name} does not modify a newly selected account when the initial read is pending`, async () => {
+    const readNumber = scenario.delayRead ?? 1;
+    it(`${scenario.name} does not modify a newly selected account when read ${String(readNumber)} is pending`, async () => {
       const factory = new IDBFactory();
       const store = new UserDataStore({ factory });
       try {
@@ -243,7 +271,7 @@ describe('domain operations stay bound to their initial account', () => {
             ? EMPTY_CONTEXT
             : await scenario.seed(store);
 
-        const delayed = delayFirstRead(storageOf(store));
+        const delayed = delayRead(storageOf(store), readNumber);
         bindStoreStorage(store, delayed.wrapped);
         const pending = scenario.run(store, context);
         await delayed.readDone;
