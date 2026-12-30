@@ -4,7 +4,7 @@
  * This file is the Codegen input (RN 0.89, New Architecture): the Android
  * build turns it into the abstract `NativeOmpTorrentEngineSpec` Java class
  * that `OmpTorrentEngineModule` extends (plan Task 14, R14-8). The file
- * name must keep the `Native` prefix — RN codegen's file filter only
+ * name must keep the `Native` prefix - RN codegen's file filter only
  * accepts `Native*` / `*NativeComponent` spec files, and the generated
  * class name is derived from the file name (`<name>Spec`). The TurboModule
  * registry name (`OmpTorrentEngine`, in the `getEnforcing` call below) is

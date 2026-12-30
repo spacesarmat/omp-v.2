@@ -1,8 +1,8 @@
 /**
  * Watch-results bottom sheet for the catalog detail screen (plan
- * 2026-12-28-catalog-redesign, Task 4) — the parser-search results moved out
+ * 2026-12-28-catalog-redesign, Task 4) - the parser-search results moved out
  * of the inline detail list into an Apple-TV-style sheet: dimmed full-screen
- * overlay (tokens colors.overlay — the detailChip overlay pattern), a surface
+ * overlay (tokens colors.overlay - the detailChip overlay pattern), a surface
  * panel with grab-handle, one row per release (title numberOfLines 1, the
  * «size · seeds · parser» line, «Скачать» accent pill) and the «Показать ещё»
  * cap control (RESULT_RENDER_CAP steps via detailWatch.visibleResults).
@@ -11,7 +11,7 @@
  * handler closes the sheet first while it is open. Device-smoke fix (Task 6,
  * S21 2026-12-28): the panel gets an EXPLICIT height budget (a collapsed
  * auto-height panel + flex:1 ScrollView rendered zero rows) and sits 260 px
- * ABOVE the screen bottom (absolute bottom offset) — outside the HomeScreen
+ * ABOVE the screen bottom (absolute bottom offset) - outside the HomeScreen
  * bottom-bar overlap zone, so rows and «×» are visible and tappable (the old
  * internal paddingBottom 260 guard is removed as redundant).
  *
@@ -40,14 +40,14 @@ interface WatchSheetProps {
   onMore: () => void;
   /** Closes the sheet (scrim tap / «×»; back gesture is the parent's job). */
   onClose: () => void;
-  /** «Скачать» — magnet handoff (the parent's onHandoff). */
+  /** «Скачать» - magnet handoff (the parent's onHandoff). */
   onPick: (result: TorrentResult) => void;
   /** Handoff in flight: rows and «Показать ещё» are disabled and the
    * «Добавляю…» hint renders inside the sheet (the body hint is covered by
    * the overlay). Mirrors the old inline list's handingoff-disabled rule. */
   busy?: boolean;
   /** Greptile PR #93 P2 (F3): the handoff outcome message, rendered inside
-   * the sheet next to the busy hint — at body level it would be covered by
+   * the sheet next to the busy hint - at body level it would be covered by
    * the overlay panel. null/'' renders nothing. */
   message?: string | null;
   /** TV season numbers for the season filter chips (empty = no season row). */
@@ -73,7 +73,7 @@ export function WatchSheet({
     <View style={styles.overlay}>
       {/* Outside tap closes the sheet; the panel lives inside the box-none
           panelZone, so taps there still reach the scrim underneath.
-          Mobile UI audit FIX-7: the scrim is a full-screen tap target — name
+          Mobile UI audit FIX-7: the scrim is a full-screen tap target - name
           it for screen readers (same pattern as the «×» button). */}
       <Pressable
         style={styles.scrim}
@@ -194,7 +194,7 @@ export function WatchSheet({
               );
             })}
             {busy ? <Text style={styles.busy}>Добавляю…</Text> : null}
-            {/* Greptile PR #93 P2 (F3): the outcome renders INSIDE the sheet —
+            {/* Greptile PR #93 P2 (F3): the outcome renders INSIDE the sheet -
                 the body-level message is covered by the panel while open. Same
                 ok/error rule as CatalogDetailScreen's body message. */}
             {message !== null && message !== '' ? (
@@ -230,7 +230,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.overlay,
   },
   // CodeRabbit PR #93 round 3 (R3): the scrim fills the WHOLE overlay behind
-  // the panel (absolute fill) — the old flex:1 scrim covered only the space
+  // the panel (absolute fill) - the old flex:1 scrim covered only the space
   // ABOVE the panel, leaving the dimmed zone below it outside the scrim
   // Pressable (outside taps there did not close the sheet).
   scrim: {
@@ -241,13 +241,13 @@ const styles = StyleSheet.create({
     bottom: 0,
   },
   // Greptile PR #93 round 3 (panel overflow): the zone spans the full width
-  // from the overlay top down to the 260 px bottom offset — exactly the
+  // from the overlay top down to the 260 px bottom offset - exactly the
   // space available to the panel. Mobile UI audit FIX-11: 260 is NOT the bar
-  // height — the HomeScreen bar is 64 px; 260 is the device-smoke verified
+  // height - the HomeScreen bar is 64 px; 260 is the device-smoke verified
   // clearance over the 64 px bar plus the Android gesture area (same
   // rationale as CatalogDetailScreen scrollContent). On screens shorter than
   // ~578 dp the old bottom:260 + height:'55%' (of the FULL screen) pushed the
-  // panel top to 0.45H - 260 < 0, i.e. ABOVE the overlay — the heading and
+  // panel top to 0.45H - 260 < 0, i.e. ABOVE the overlay - the heading and
   // «×» left the tappable area. Inside the zone the panel's 55% is measured
   // against the available space (H - 260), so its top is clamped to >= 0
   // everywhere.
@@ -334,7 +334,7 @@ const styles = StyleSheet.create({
   },
   pickText: { color: colors.onAccent, fontSize: fontSize.sm, fontWeight: fontWeight.semibold },
   busy: { color: colors.muted, fontSize: fontSize.lg },
-  // Greptile PR #93 P2 (F3): in-sheet outcome message — same palette rule as
+  // Greptile PR #93 P2 (F3): in-sheet outcome message - same palette rule as
   // the detail body (ok for the success string, muted for everything else).
   message: { color: colors.muted, fontSize: fontSize.lg },
   messageOk: { color: colors.ok, fontSize: fontSize.lg, fontWeight: fontWeight.medium },

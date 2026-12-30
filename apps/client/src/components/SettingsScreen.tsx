@@ -38,7 +38,7 @@ export interface SettingsScreenProps {
   // commits stay atomic; the export UI lands in Task 13.
   sync: UserDataSyncServices;
   // Logout-flow navigation gate (Greptile PR #69): Shell holds ALL route
-  // changes while the drain/warning flow is active — leaving Settings
+  // changes while the drain/warning flow is active - leaving Settings
   // mid-flow would unmount the flow state and lose the 'unpushed' warning
   // while the session stays signed in. Active flag reported to Shell.
   onLogoutFlowChange: (active: boolean) => void;
@@ -81,7 +81,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const exportStateRef = useRef<{ text: string | null; summary: string | null } | null>(null);
   const preRef = useRef<HTMLPreElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
-  // syncError surfaced in Settings (follow-up key): read once on mount — the
+  // syncError surfaced in Settings (follow-up key): read once on mount - the
   // service records start/logout failures fail-safe; null = nothing to show.
   const [syncErrorShown, setSyncErrorShown] = useState(false);
   // Re-pairing (ADR-021): started from the conflict card; the run state
@@ -194,7 +194,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
       return;
     }
     // Wait for the cancel to succeed before leaving 'ready': a network
-    // failure or server refusal must be VISIBLE (the request stays active —
+    // failure or server refusal must be VISIBLE (the request stays active -
     // silently clearing the preview told the user the pairing was dead
     // while it was not, Greptile PR #75).
     setCompanionState('approving');
@@ -211,7 +211,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
 
   function formControls(): HTMLElement[] {
     // Overlay open: restrict the d-pad scope to the overlay's Close button
-    // (CodeRabbit PR #69) — arrows must not move through the covered,
+    // (CodeRabbit PR #69) - arrows must not move through the covered,
     // disabled Settings controls behind it.
     if (exportStateRef.current !== null) {
       const out: HTMLElement[] = [];
@@ -235,7 +235,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
     push(withoutExportRef.current);
     push(exportCloseRef.current);
     // Re-pairing controls (conflict card / pairing screen): registered the
-    // same null-safe way — the refs are null while not rendered.
+    // same null-safe way - the refs are null while not rendered.
     push(pairingStartRef.current);
     push(pairingCancelRef.current);
     push(pairingRefreshRef.current);
@@ -284,7 +284,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   function handleRebindStart(): void {
     setPairingError(null);
     setPairingState('starting');
-    // Run token: invalidates THIS run on unmount/logout/cancel — a stale
+    // Run token: invalidates THIS run on unmount/logout/cancel - a stale
     // loop's approved outcome must not act on shared registration state
     // (Greptile PR #75).
     const runToken: { cancelled: boolean } = { cancelled: false };
@@ -325,7 +325,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
               return;
             }
             if (loop.outcome === 'approved') {
-              // Re-paired: the backend issued a NEW device identity — the
+              // Re-paired: the backend issued a NEW device identity - the
               // per-install registration under the old id may STILL be
               // bound to the other account (Greptile PR #75). Register and
               // let the recorded error decide the visible state: success ->
@@ -339,7 +339,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                     setPairingState('idle');
                     return;
                   }
-                  // Registration OK: restart sync — ensureDeviceRegistered
+                  // Registration OK: restart sync - ensureDeviceRegistered
                   // only records the result, the listener only updates the
                   // screen; without an explicit start sync stays stopped
                   // until the 5-minute timer (Greptile PR #75).
@@ -469,9 +469,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
 
   useEffect(() => {
     // Overlay input scope (CodeRabbit PR #69): Escape closes the overlay
-    // (routes Back through closeExportOverlay instead of leaving Settings —
+    // (routes Back through closeExportOverlay instead of leaving Settings -
     // Shell's Escape is gated inert while the logout flow is active), and
-    // Up/Down scroll the backup content — CSS overflow alone is not
+    // Up/Down scroll the backup content - CSS overflow alone is not
     // remote-operable because Shell consumes arrow keys for focus. The
     // locked form scope above consumes those arrows without disengaging.
     if (exportState === null) {
@@ -485,7 +485,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
       }
       if (event.key === 'Tab') {
         // Native focus containment (CodeRabbit PR #69 round 6): the
-        // overlay's only focusable control is Close — keep Tab focus inside
+        // overlay's only focusable control is Close - keep Tab focus inside
         // the dialog instead of reaching covered Settings controls.
         event.preventDefault();
         if (exportCloseRef.current !== null) {
@@ -899,7 +899,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
           {/* Unpushed remainder (inline, no modal - TV d-pad friendly): the
               number is a separate element, translate() has no interpolation.
               CodeRabbit PR #69 round 7: the blocked-delete outcome must NOT
-              promise retention or recommend export — separate warning. */}
+              promise retention or recommend export - separate warning. */}
           {logoutOutcome !== null && logoutOutcome.state === 'unpushed' ? (
             <div class="omp-settings__row">
               <span class="omp-settings__text">
@@ -912,7 +912,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
               ) : null}
               {/* Greptile PR #69 round 5: after a blocked/failed database
                   delete no store is retained, so exportBackup() can only
-                  reject — explain instead of offering a dead button. */}
+                  reject - explain instead of offering a dead button. */}
               {logoutOutcome.exportAvailable === false ? (
                 <span class="omp-settings__text omp-settings__text--error">
                   {props.translate('settings.account.exportUnavailable')}
@@ -950,7 +950,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
               Dialog semantics + DOM focus (CodeRabbit PR #69 round 6): named
               modal dialog; DOM focus moves to Close on open (engage() only
               sets the d-pad ring) and native Tab focus is contained while it
-              is open — the d-pad lock and explicit remote scrolling stay. */}
+              is open - the d-pad lock and explicit remote scrolling stay. */}
           {exportState !== null ? (
             <div
               class="omp-settings__overlay"

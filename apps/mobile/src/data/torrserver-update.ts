@@ -1,8 +1,8 @@
-// TorrServer update check (owner 2026-12-25: repo YouROK/TorrServer — when a
+// TorrServer update check (owner 2026-12-25: repo YouROK/TorrServer - when a
 // new version appears, the app asks the owner to update). Latest release is
 // fetched from the GitHub releases API (no token needed for public repos);
 // the running server version comes from TorrServer's own GET /version endpoint
-// once a real connection exists (mDNS bridge, ADR-033) — until then the modal
+// once a real connection exists (mDNS bridge, ADR-033) - until then the modal
 // is driven by the last version the owner dismissed (AsyncStorage), so each
 // new release asks exactly once.
 import AsyncStorage from '@react-native-async-storage/async-storage';

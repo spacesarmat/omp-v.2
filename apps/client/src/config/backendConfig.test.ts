@@ -150,7 +150,7 @@ describe('createBackendConfig', () => {
   });
 });
 
-// ADR-032: plaintext http is accepted for private-LAN (RFC1918) backends —
+// ADR-032: plaintext http is accepted for private-LAN (RFC1918) backends -
 // self-hosted omp-server on the user's home network; TV is a first-class
 // packaged platform and cannot point at loopback.
 describe('LAN http exception (ADR-032)', () => {
@@ -205,7 +205,7 @@ describe('LAN http exception (ADR-032)', () => {
   });
 
   // Userinfo (`@`) authority confusion: WHATWG resolves the REAL host AFTER
-  // the last `@`, so a crafted "private" prefix must never validate — the
+  // the last `@`, so a crafted "private" prefix must never validate - the
   // Bearer session would be sent to a public/hostnamed target in plaintext
   // (final-review Critical; Greptile PR #77 P2). '\' is rejected alongside:
   // it can hide authority components from naive parsers too.

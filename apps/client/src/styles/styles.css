@@ -534,7 +534,7 @@ body {
 }
 
 /* Login screen fields (LoginScreen, follow-up batch): same field styling
-   as Settings — before this the login inputs/labels had no rules at all
+   as Settings - before this the login inputs/labels had no rules at all
    (backend-UAT observation). */
 .omp-field label {
   display: block;
@@ -659,7 +659,7 @@ body {
 .omp-pairing__qr {
   border-collapse: collapse;
   /* Scanners expect a LIGHT quiet zone at least 4 modules wide around the
-     symbol — a dark 1-module border broke detection against the dark
+     symbol - a dark 1-module border broke detection against the dark
      Settings surface (Greptile PR #75). */
   border: 16px solid var(--omp-color-text);
   background: var(--omp-color-text);
@@ -1039,7 +1039,7 @@ body {
 }
 
 /* Live indicator for «Смотрят сейчас» (TZ mechanics note, Penpot board
-   «Каталог TMDB — рельсы»). Derived: 8px dot, 4px gap. */
+   «Каталог TMDB - рельсы»). Derived: 8px dot, 4px gap. */
 .omp-catalog__live-dot {
   width: 8px;
   height: 8px;

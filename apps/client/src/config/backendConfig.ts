@@ -26,7 +26,7 @@ export interface CreateBackendConfigOptions {
 const BACKEND_URL_RE = /^https?:\/\/[^\s]+$/;
 
 // http:// credentials travel in cleartext, so plain http is only accepted
-// on loopback or on private-LAN (RFC1918) hosts — the self-hosted omp-server
+// on loopback or on private-LAN (RFC1918) hosts - the self-hosted omp-server
 // runs on the user's home network and the TV (a first-class packaged
 // platform) cannot point at loopback; LAN is not an "external connection"
 // per ADR-032. Public hosts and bare hostnames stay https-only / rejected:
@@ -83,7 +83,7 @@ function extractHost(value: string): string | undefined {
   }
   const rest = value.slice(schemeSep + 3);
   let end = rest.length;
-  // IPv6 literal in brackets: [::1]:port — the port colon comes after ']'.
+  // IPv6 literal in brackets: [::1]:port - the port colon comes after ']'.
   if (rest.startsWith('[')) {
     const bracketEnd = rest.indexOf(']');
     if (bracketEnd !== -1) {
@@ -117,7 +117,7 @@ function isValidBaseUrl(value: unknown): value is string {
     return false;
   }
   // Query strings and fragments would swallow the /v1/... path that requests
-  // append — reject them at save time (Greptile P2).
+  // append - reject them at save time (Greptile P2).
   if (value.indexOf('?') !== -1 || value.indexOf('#') !== -1) {
     return false;
   }
@@ -141,7 +141,7 @@ function isValidBaseUrl(value: unknown): value is string {
   }
   // ADR-032: plaintext http is loopback-only PLUS RFC1918 private LAN
   // (the self-hosted backend's home network). TorrServer keeps its own,
-  // narrower credentials rule — the two are intentionally different now.
+  // narrower credentials rule - the two are intentionally different now.
   return isLoopbackHost(host) || isPrivateLanHost(host);
 }
 

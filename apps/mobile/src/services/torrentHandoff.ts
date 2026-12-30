@@ -4,7 +4,7 @@
 // the stored tlsFingerprint -> platform.createTransport(trust) -> addTorrent.
 // The clientFactory seam keeps the flow testable in plain Node (task 2 tests
 // inject a fake); the default factory builds the real TorrServerApiClient over
-// the same opts. Console output is TAG-ONLY (errorTag / fixed tags) — messages,
+// the same opts. Console output is TAG-ONLY (errorTag / fixed tags) - messages,
 // URLs and upstream data are never logged (ADR-023 hygiene).
 //
 // Outcome mapping: TorrServerAuthError (401) -> auth_failed so the UI opens the

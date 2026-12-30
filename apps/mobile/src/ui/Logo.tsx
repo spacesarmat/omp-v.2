@@ -5,8 +5,8 @@
  * scaled to `size`. The frame stroke emulates SVG
  * `vector-effect: non-scaling-stroke` (owner decision 2026-12-25), capped
  * at 7 screen px: below that cap the stroke scales with size (a pure fixed
- * 7px rendered the 28px header logo as an unreadable blob — device check).
- * (react-native-svg types vectorEffect but does not implement it natively —
+ * 7px rendered the 28px header logo as an unreadable blob - device check).
+ * (react-native-svg types vectorEffect but does not implement it natively -
  * issue #885, hence the manual emulation.)
  */
 import { View } from 'react-native';
@@ -51,7 +51,7 @@ export function Logo({ size }: LogoProps) {
       {[0, 1, 2, 3, 4].map((i) => square(i, false))}
       {/* Play triangle: path M44 41 L59 50 L44 59 Z, fill #E8EAF0 (border
           trick; the vertex circles used for rounded joins rendered broken
-          on Android — dropped, 2026-12-25). */}
+          on Android - dropped, 2026-12-25). */}
       <View
         style={{
           position: 'absolute',

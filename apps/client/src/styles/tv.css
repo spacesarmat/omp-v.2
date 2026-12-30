@@ -5,7 +5,7 @@
  * Loaded after styles.css and desktop.css from main.tsx; active only
  * when <html data-omp-platform="tv"> is set by the ?platform= gate.
  *
- * PRODUCTION DESIGN — direction B «Библиотека» (owner-approved
+ * PRODUCTION DESIGN - direction B «Библиотека» (owner-approved
  * 2026-12-25, brainstorm session 1816-1798172997; live iteration on
  * the webOS 4 TV through the hosted app + CDP). Colors come ONLY from
  * the Penpot tokens; every constant below is a derived layout value
@@ -174,7 +174,7 @@
 
 [data-omp-platform="tv"] .omp-nav__item {
   /* Left-aligned full-width item; text nav (icon nav is mobile-only,
-     owner decision 2026-12-11 — labels restored, icons hidden below). */
+     owner decision 2026-12-11 - labels restored, icons hidden below). */
   flex: 0 0 auto;
   width: 100%;
   box-sizing: border-box;
@@ -217,7 +217,7 @@
 
 /*
  * Icon nav is mobile-only (owner decision 2026-12-11): the TV column
- * keeps text labels — hide the icons/logo mark inside the items.
+ * keeps text labels - hide the icons/logo mark inside the items.
  */
 [data-omp-platform="tv"] .omp-nav__icon,
 [data-omp-platform="tv"] .omp-nav__logo-icon {
@@ -229,7 +229,7 @@
 }
 
 /*
- * Nav status footer (design B): server URL, sync state, device id —
+ * Nav status footer (design B): server URL, sync state, device id -
  * pinned to the column bottom above a hairline divider. Hidden on
  * other platforms (the markup exists only when the Shell passes it).
  */
@@ -254,12 +254,12 @@
 
 /*
  * Catalog content above the ambient layer. A positioned ::before with
- * z-index 0 paints over STATIC siblings — without position:relative +
+ * z-index 0 paints over STATIC siblings - without position:relative +
  * z-index:1 on .omp-catalog the opaque ambient gradient covered every
  * static element in it (card titles, card backgrounds, rail headers
  * vanished; posters survived only because their wrapper is
  * position:relative). Found by live device diagnosis. (The ambient now
- * paints on BODY — kept the layering anyway: cheap and future-proof.)
+ * paints on BODY - kept the layering anyway: cheap and future-proof.)
  */
 [data-omp-platform="tv"] .omp-catalog {
   position: relative;
@@ -268,8 +268,8 @@
 
 /*
  * App background (owner decision 2026-12-25, уточнение: плоскость ПОД
- * формой входа — ровно #0D1117, без тонировок): the TV canvas is a
- * FLAT #0D1117 — the ambient radials tinted it away from the
+ * формой входа - ровно #0D1117, без тонировок): the TV canvas is a
+ * FLAT #0D1117 - the ambient radials tinted it away from the
  * documented value and were removed by the owner. The Penpot token
  * stays #101115 for mobile/desktop; tv.css overrides --omp-color-bg so
  * every token consumer matches.
@@ -496,10 +496,10 @@
 
 /*
  * Content rails (when the catalog fills): the base geometry is mobile
- * (poster 104x156, title 12px) — unreadable at 10-foot distance, which
+ * (poster 104x156, title 12px) - unreadable at 10-foot distance, which
  * read as «нет надписей / масштаб не работает» on the device. TV scale:
  * posters 184x276 (2:3), titles 20px two-line, rail headers 22px,
- * badges 30px. Focused card scales up (1.08 — visible against
+ * badges 30px. Focused card scales up (1.08 - visible against
  * neighbours at this size) with ring + glow + elevation.
  */
 [data-omp-platform="tv"] .omp-catalog__chip {
@@ -596,7 +596,7 @@
 }
 
 /*
- * Search FAB (production): 72px accent circle with a warm shadow —
+ * Search FAB (production): 72px accent circle with a warm shadow -
  * the single strongest color block on the screen, per design B.
  */
 [data-omp-platform="tv"] .omp-catalog__fab {
@@ -825,7 +825,7 @@
 }
 
 /*
- * Language chips (.omp-settings__option) are buttons too — normalized
+ * Language chips (.omp-settings__option) are buttons too - normalized
  * to the same control rhythm as the other buttons (they were tiny at
  * the base 12px scale; owner live-feedback on the settings screen).
  */
@@ -960,7 +960,7 @@
 
 /* Collapsed items: icons visible (they are hidden in the expanded TV
    column), labels hidden, everything centered. The Моё item's logo mark
-   (omp-nav__logo-icon) is a normal icon here — without this it renders
+   (omp-nav__logo-icon) is a normal icon here - without this it renders
    as an EMPTY tile in the collapsed rail. Icons bumped to 26px for
    icon-only readability (base 24px is mobile-bar sized). */
 [data-omp-platform="tv"] .omp-shell[data-omp-nav='collapsed'] .omp-nav__icon {

@@ -1,6 +1,6 @@
 // Task 13 credential persistence tests. Same pattern as
 // torrserverDiscovery.test.ts: in-memory fakes for StorageLike/SecretStore,
-// assertions on REAL persisted state (storage dump, secret dump) — never
+// assertions on REAL persisted state (storage dump, secret dump) - never
 // mocks of the unit under test. The binding check: the password NEVER lands
 // in StorageLike (fake persistence cannot see it).
 import { describe, expect, it } from 'vitest';

@@ -1,6 +1,6 @@
 /**
  * Task 15 device smoke (plan R15-1 / R15-2): the full engine lifecycle
- * driven through the RN layer — composition root (engine.ts) ->
+ * driven through the RN layer - composition root (engine.ts) ->
  * EngineManager -> RustLocalEngineAdapter -> TurboModule -> libomp_ffi.so.
  *
  * ## What runs here
@@ -252,7 +252,7 @@ export async function runLifecycleSmoke(
 
     // Diagnostic probe (stage-1 evidence): the bridge records publish/derive
     // failures through an injected logger/errorRecorder, and createAppEngine
-    // wires neither (NOOP defaults) — so a silent bridge failure is
+    // wires neither (NOOP defaults) - so a silent bridge failure is
     // invisible. This publishes the SAME envelope shape the bridge builds,
     // directly on the bus, and reports both outcomes:
     //   - publish {ok:false}  -> envelope/payload validation rejected it;
@@ -308,7 +308,7 @@ export async function runLifecycleSmoke(
 
   if (started) {
     // Best-effort: one explicit poll with the engine stopped should emit
-    // engine-stopped on the ready->stopped transition — IF the adapter still
+    // engine-stopped on the ready->stopped transition - IF the adapter still
     // answers listTorrents after stop. A failed poll is recorded inside the
     // bridge (phase 'poll'), never thrown, so this step is safe either way.
     await step('engine-stopped-probe', async () => {
@@ -338,7 +338,7 @@ export async function runLifecycleSmoke(
  * Stage-2 fastresume proof (plan design line 250): after a force-stop and
  * relaunch, the previously added torrent must be listed from the persisted
  * session (session.json + .torrent/.bitv) WITHOUT re-adding the magnet and
- * WITHOUT re-fetching metadata — the restored status carries the torrent
+ * WITHOUT re-fetching metadata - the restored status carries the torrent
  * name from the persisted metadata.
  *
  * The restored torrent is re-loaded asynchronously on session start, so
@@ -459,7 +459,7 @@ export async function runRestoreSmoke(
 /**
  * Sustained load run (plan R15-3 device metrics): the same lifecycle, but
  * the engine stays RUNNING for `durationMs` (default 5 minutes) so external
- * device metrics (dumpsys meminfo TOTAL PSS, /proc/<pid>/stat CPU, battery —
+ * device metrics (dumpsys meminfo TOTAL PSS, /proc/<pid>/stat CPU, battery -
  * sampled every ~30-60 s by task15-metrics/sample.ps1) capture the
  * steady-state cost of an ACTIVE torrent download. That is the comparable
  * condition for the spike baselines (native RAM ~32.6/38 MB, CPU ~90-98% of

@@ -116,7 +116,7 @@ android {
             // jniLibs: AGP's default source dir is already src/main/jniLibs; no
             // extra srcDir is needed. NOTE: core/rust/build-android-ffi.ps1 only
             // BUILDS libomp_ffi.so (into core/rust/target/<abi>/<profile>/) and
-            // checks that it exists — it does NOT copy the artifact. Copy
+            // checks that it exists - it does NOT copy the artifact. Copy
             // libomp_ffi.so manually to src/main/jniLibs/arm64-v8a/ before
             // assembling the APK, or the first engine call fails at runtime (the
             // generated bindings load the library through JNA Native.register).
@@ -130,8 +130,8 @@ dependencies {
     implementation("com.facebook.react:react-android")
 
     // JNA (ADR-026 decision 4): the UniFFI-generated bindings use JNA direct
-    // mapping (Native.register) to call into libomp_ffi.so. The AAR — not the
-    // plain JAR — is required: it packages jni/<abi>/libjnidispatch.so for
+    // mapping (Native.register) to call into libomp_ffi.so. The AAR - not the
+    // plain JAR - is required: it packages jni/<abi>/libjnidispatch.so for
     // arm64-v8a, which JNA needs before Native.register can run
     // (CodeRabbit PR #25, thread 7). Floor >= 5.12.0 per ADR-026.
     // No kotlinx-coroutines: the TurboModule contract is sync-first

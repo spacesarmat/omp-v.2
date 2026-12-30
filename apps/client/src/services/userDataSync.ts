@@ -9,7 +9,7 @@
 // chain at its checkpoints, so it can never reopen a just-cleared DB or
 // pair stores with the wrong account (Greptile PR #69).
 // Chromium 53 baseline: no async/await, no optional chaining, no nullish
-// coalescing, no object spread — explicit .then/.catch chains only
+// coalescing, no object spread - explicit .then/.catch chains only
 // (repo rule + backend.ts precedent).
 
 import type { ExportBundle, SyncApi, SyncTriggerReason } from '@omp/userdata';
@@ -26,7 +26,7 @@ import { appRandomSource } from '../session/csprng';
 import type { BackendServices } from './backend';
 
 /** Outcome of the pre-logout drain (design §6.2). `exportAvailable` is
- *  present (false) ONLY when no store is retained — a blocked/failed
+ *  present (false) ONLY when no store is retained - a blocked/failed
  *  database delete publishes no store (Fix L), so Settings must not offer
  *  a backup export that cannot work; absent = export possible. */
 export type LogoutOutcome =
@@ -89,7 +89,7 @@ export interface UserDataSyncServices {
 
 export interface CreateUserDataSyncOptions {
   services: BackendServices;
-  /** IDBFactory; default — bare `indexedDB` with a typeof guard (globalThis
+  /** IDBFactory; default - bare `indexedDB` with a typeof guard (globalThis
    *  does NOT exist in Chromium 53). Absent -> fail-safe syncError recorded,
    *  sync disabled, login NOT blocked. */
   factory?: IDBFactory;
@@ -127,7 +127,7 @@ export function createUserDataSync(
   // ID generators fed by the shared app CSPRNG (R2): the module defaults
   // (crypto.randomUUID / defaultUuid7 via globalThis) are NOT Chromium 53-
   // safe. uuid7 -> entity ids (uuidProvider, ADR-030 D4.1); uuid4 -> outbox
-  // operation ids (randomId) — ADR-030 Q4 keeps opIds v4 (sortability is not
+  // operation ids (randomId) - ADR-030 Q4 keeps opIds v4 (sortability is not
   // needed for outbox ops). Both injected, both CSPRNG-fed.
   const uuid7 = createUuid7({ randomSource: appRandomSource });
   const uuid4 = createUuid4({ randomSource: appRandomSource });
@@ -227,7 +227,7 @@ export function createUserDataSync(
     Promise.resolve()
       .then(() => services.waitForLoginRegistration())
       .then(() => {
-        // Checkpoint: superseded (logout or account-switch bump) — the new
+        // Checkpoint: superseded (logout or account-switch bump) - the new
         // owner controls the flags; do NOT touch them.
         if (generation !== startGeneration) {
           return;
@@ -242,9 +242,9 @@ export function createUserDataSync(
         }
         // A fresh start for THIS account supersedes any recorded error from
         // a previous account/session (CodeRabbit PR #73): clear it BEFORE
-        // any early return — including the registration-error one, so
+        // any early return - including the registration-error one, so
         // account B with a failed registration does not see account A's
-        // failure — and before this chain runs, so its own failures
+        // failure - and before this chain runs, so its own failures
         // re-record it for the current account only.
         if (generation === startGeneration) {
           syncError = null;
@@ -273,7 +273,7 @@ export function createUserDataSync(
         return seams
           .openStore(accountId, factory)
           .then((opened) => {
-            // Checkpoint: superseded mid-open — drop the opened store, do
+            // Checkpoint: superseded mid-open - drop the opened store, do
             // NOT assign storeRef/engineRef/pendingStore.
             if (generation !== startGeneration) {
               opened.close();
@@ -292,8 +292,8 @@ export function createUserDataSync(
             // gate passed. The sweep is AWAITED before the engine starts so
             // the FIRST round already sees the cleared holds (fire-and-forget
             // would race syncOnce's queue read and delay recovery to the
-            // 5-minute timer — Greptile PR #73). Fail-safe: a release failure
-            // is recorded as syncError and does NOT block startup — the holds
+            // 5-minute timer - Greptile PR #73). Fail-safe: a release failure
+            // is recorded as syncError and does NOT block startup - the holds
             // survive and the next start() releases again (also covers the
             // leftover store from an unpushed logout, whose ops may carry
             // deviceUnknown holds).
@@ -308,10 +308,10 @@ export function createUserDataSync(
                 }
               })
               .then((): void => {
-                // Checkpoint: superseded during the sweep — drop the opened
+                // Checkpoint: superseded during the sweep - drop the opened
                 // store, do NOT publish anything. Ownership-guarded: a NEWER
                 // startup may already own the shared pendingStore reference
-                // (Greptile PR #73) — clear it only if it still points at
+                // (Greptile PR #73) - clear it only if it still points at
                 // THIS startup's store.
                 if (generation !== startGeneration) {
                   opened.close();
@@ -340,7 +340,7 @@ export function createUserDataSync(
                 void engine.syncOnce(reason);
                 // Ownership handoff AFTER both startup calls: a synchronous
                 // throw from engine.start()/syncOnce() (Chromium 53 had one
-                // at run.finally — fixed in engine.ts) leaves
+                // at run.finally - fixed in engine.ts) leaves
                 // pendingEngine/storeRef set for the catch below, which now
                 // closes the store and stops the engine instead of leaking
                 // them (Greptile PR #73).
@@ -360,7 +360,7 @@ export function createUserDataSync(
         syncError = toError(error, 'userDataSync: sync start failed');
         // Full cleanup INCLUDING published refs: a synchronous throw from
         // engine.start()/syncOnce() after the ownership handoff leaves
-        // storeRef/engineRef set (Greptile PR #73) — without this, a failed
+        // storeRef/engineRef set (Greptile PR #73) - without this, a failed
         // startup would leak a running engine + open store.
         if (pendingStore !== undefined) {
           pendingStore.close();
@@ -398,14 +398,14 @@ export function createUserDataSync(
       // start never completed (failed / not attempted): nothing to drain.
       // A retained store (previous unpushed logout) MUST NOT be reported as
       // cleared (CodeRabbit PR #69): keep it for the backup export and
-      // return the conservative 'unpushed' outcome (no count — unknown); the
+      // return the conservative 'unpushed' outcome (no count - unknown); the
       // next start() closes the leftover (design §6.1 step 4). Fail-safe:
       // reset engine state; there is nothing to close.
       resetEngineState();
       if (storeRef !== undefined || pendingStore !== undefined) {
         // CodeRabbit PR #73: a store still OPENING (the device-hold sweep is
         // in flight) owns the database via pendingStore while storeRef/
-        // engineRef are still undefined — logout must not report cleared
+        // engineRef are still undefined - logout must not report cleared
         // without inspecting it. A retained store keeps the backup export
         // working; a pending one publishes nothing yet, so export is
         // unavailable (round-5 semantics). The superseded startup
@@ -433,7 +433,7 @@ export function createUserDataSync(
           store.close();
           storeRef = undefined;
           resetEngineState();
-          // R1: explicit database name — deleteUserDataDatabase takes a
+          // R1: explicit database name - deleteUserDataDatabase takes a
           // REQUIRED name (no default in the module).
           return seams
             .deleteDatabase(userDataDatabaseName(accountId))
@@ -441,15 +441,15 @@ export function createUserDataSync(
               (): LogoutOutcome => ({ state: 'cleared' }),
               (error: unknown): LogoutOutcome => {
                 // Blocked/failed delete (Greptile PR #69, Fix L): per the
-                // IndexedDB spec, a blocked delete is QUEUED — NOT cancelled
-                // — and completes once the blocking connections close. A
+                // IndexedDB spec, a blocked delete is QUEUED - NOT cancelled
+                // - and completes once the blocking connections close. A
                 // same-name open issued now waits in the connection queue
                 // behind the delete (spec §2.8.2), and when the delete
                 // completes it wipes the database, so reopening cannot
                 // preserve data or guarantee an export window (cross-tab
-                // coordination would be needed — follow-up). Do NOT reopen:
+                // coordination would be needed - follow-up). Do NOT reopen:
                 // record the error and return the conservative 'unpushed'
-                // outcome promptly (no count — unknown; data retention is
+                // outcome promptly (no count - unknown; data retention is
                 // NOT assumed). storeRef stays undefined; exportBackup
                 // rejects until a later start() opens a fresh store.
                 // Greptile PR #69 round 5: exportAvailable=false tells

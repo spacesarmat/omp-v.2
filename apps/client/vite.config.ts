@@ -17,13 +17,13 @@ export default defineConfig({
     // transform always writes type="module" + crossorigin regardless of the
     // output format, but Chromium 53 does not execute module scripts
     // (ES modules are Chrome 61+). The emitted chunk IS IIFE
-    // (build.rollupOptions.output.format), so the tag must be classic —
+    // (build.rollupOptions.output.format), so the tag must be classic -
     // and it needs `defer`: a classic script in <head> executes immediately
     // during parsing, BEFORE <div id="root"> exists (module scripts are
     // deferred by default, which is why the ESM build worked). `defer`
     // restores the post-parse execution; supported since the oldest
     // Chromium. Generic replacement: any module script tag the build emits
-    // (hash in src stays). Dev server is untouched — its tags reference
+    // (hash in src stays). Dev server is untouched - its tags reference
     // /main.tsx and /@vite/client, not a built chunk.
     {
       name: 'omp:classic-script-tag',
@@ -58,9 +58,9 @@ export default defineConfig({
     // classic IIFE chunk is emitted instead of ESM. One classic script runs
     // on every platform (modern browsers execute classic scripts natively);
     // runtime API polyfills live in src/polyfills.ts (imported FIRST in the
-    // entry — inside the single chunk execution order follows import order).
+    // entry - inside the single chunk execution order follows import order).
     // No legacy/system-js machinery at this bundle size. Rollup IIFE
-    // constraints: inline dynamic imports (already the repo policy — no code
+    // constraints: inline dynamic imports (already the repo policy - no code
     // splitting) and no modulePreload (module-only feature). The hashed
     // chunk name stays for web cache-busting; the plugin below rewrites the
     // HTML tag for the classic (non-module) script.

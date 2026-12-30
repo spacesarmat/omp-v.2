@@ -1,9 +1,9 @@
 /**
  * Mode segment control for the catalog redesign (plan 2026-12-28-catalog-
- * redesign, Task 2) — iOS-style pill segments (В тренде / Фильмы / Сериалы /
+ * redesign, Task 2) - iOS-style pill segments (В тренде / Фильмы / Сериалы /
  * Люди / Поиск) in a horizontally scrollable row (scrolls on overflow, per
  * the spec's segment decision). Active segment: accent bg + onAccent text;
- * inactive: surface bg + muted text — the established CatalogScreen
+ * inactive: surface bg + muted text - the established CatalogScreen
  * filter-chip pattern. Pure presentational: the parent owns mode state and
  * all side effects (feed loading, etc.).
  */

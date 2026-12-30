@@ -75,7 +75,7 @@ export function LoginScreen(props: LoginScreenProps) {
   const backRef = useRef<HTMLButtonElement | null>(null);
   const qrButtonRef = useRef<HTMLButtonElement | null>(null);
   // The control query is registered via setQuery() below (it depends on the
-  // per-render `step`), so the model starts with an empty query — the same
+  // per-render `step`), so the model starts with an empty query - the same
   // pattern App.tsx uses for the shared Shell form-focus model.
   const [formFocus] = useState(() => createFormFocusModel(() => []));
 
@@ -113,8 +113,8 @@ export function LoginScreen(props: LoginScreenProps) {
     }
     // Keep the focus query fresh across login steps: formControls closes over
     // `step`, so it must be re-registered whenever the step changes. Without
-    // this the d-pad scope keeps the first render's email-step controls —
-    // their refs are null once the code step mounts — so the code, verify and
+    // this the d-pad scope keeps the first render's email-step controls -
+    // their refs are null once the code step mounts - so the code, verify and
     // back buttons become unreachable with a TV remote (stale-closure fix;
     // mirrors SettingsScreen, which registers its controls via setQuery too).
     formFocus.setQuery(formControls);
@@ -298,7 +298,7 @@ export function LoginScreen(props: LoginScreenProps) {
   }
 
   // Unmount: invalidate the QR run (a stale poll must not act after the
-  // screen is gone — SettingsScreen rebind lesson, Greptile PR #75).
+  // screen is gone - SettingsScreen rebind lesson, Greptile PR #75).
   useEffect(() => {
     return function (): void {
       if (qrRunTokenRef.current !== null) {
@@ -445,7 +445,7 @@ export function LoginScreen(props: LoginScreenProps) {
               <p class="omp-login__qr-hint">{props.translate('login.qr.hint')}</p>
             </>
           ) : null}
-          {/* Status shows in EVERY state — the old template rendered only
+          {/* Status shows in EVERY state - the old template rendered only
               «Готовим QR…» while qrPayload was null, hiding start errors
               forever (live finding on the device). */}
           {qrState === 'starting' ? (

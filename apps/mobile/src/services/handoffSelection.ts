@@ -1,7 +1,7 @@
 // Handoff selection target shared by every screen that hands magnets off
 // (TorrServerScreen, catalog detail screen). Greptile PR #92 P1 (r2): the
 // target is the user's LATEST selection, tracked in one App-owned ref instead
-// of being inferred from engine state — `localEngine.isActive()` alone
+// of being inferred from engine state - `localEngine.isActive()` alone
 // over-blocks (selecting the local engine and THEN an HTTP TorrServer leaves
 // isActive() true, which wrongly blocked the catalog handoff). This is the
 // same notion as TorrServerScreen's CodeRabbit/Greptile PR #91
@@ -18,7 +18,7 @@ export type HandoffSelection = 'local' | string | null;
  * CodeRabbit PR #92 follow-up (sticky invalidation): `generation` is a
  * monotonic counter advanced by EVERY selection write (user selects AND the
  * SSID auto-switch), so an in-flight handoff detects ANY change of the
- * target — including a change away and BACK (A -> B -> A during the pending
+ * target - including a change away and BACK (A -> B -> A during the pending
  * TLS wait), which a value comparison of `current` cannot see. Writes MUST go
  * through writeHandoffSelection so the counter never skips a write. */
 export type HandoffSelectionRef = {
@@ -39,7 +39,7 @@ export function writeHandoffSelection(
 }
 
 /** CodeRabbit PR #92 follow-up: sticky staleness check for a handoff started
- * at `startedGeneration` — true once ANY selection write landed since the
+ * at `startedGeneration` - true once ANY selection write landed since the
  * capture (A -> B -> A included; the old value comparison returned false for
  * that round-trip and dispatched to the stale starting target). */
 export function isSelectionStale(
@@ -61,7 +61,7 @@ export type HandoffTarget =
  *   magnet must never reach a stale saved HTTP source (fail-closed, the same
  *   rule as the TorrServerScreen seed effect, PR #91).
  * - selection = sourceId -> exactly that source, EVEN while the engine is
- *   still active: the engine-then-HTTP case of Greptile PR #92 P1 — the
+ *   still active: the engine-then-HTTP case of Greptile PR #92 P1 - the
  *   latest explicit choice wins over the engine state.
  * - selection null (nothing chosen this session) -> seed from persisted state
  *   with the PR #91 priority: an active engine selection wins (blocked),

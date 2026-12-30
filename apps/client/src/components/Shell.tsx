@@ -38,7 +38,7 @@ import { CatalogScreen } from './CatalogScreen';
 import { SettingsScreen, LANGUAGES } from './SettingsScreen';
 // Owner brand asset (same source of truth as the splash logo). The SVG
 // carries its colors as literals (accent/logo tokens' values), so an
-// <img> render is safe (no CSS-variable dependency — splash decision).
+// <img> render is safe (no CSS-variable dependency - splash decision).
 import logoUrl from '../assets/logo.svg';
 
 // localStorage key for the TV nav collapse state (design B).
@@ -152,7 +152,7 @@ function handleKeyDown(
       // left to the TV device-verification slice.
       // Language-cycle gate (Greptile PR #69 round 2): while the logout
       // flow (drain -> warning -> backup overlay) is active, Up/Down
-      // belongs to the overlay — it scrolls the backup <pre> — so the
+      // belongs to the overlay - it scrolls the backup <pre> - so the
       // saved language must not change behind it. Same ref-based gate as
       // Enter/Escape below (the window listener attaches once).
       if (
@@ -176,7 +176,7 @@ function handleKeyDown(
       event.preventDefault();
       const target = ROUTE_IDS[props.focus.current()];
       // Navigation gate (Greptile PR #69 finding): while the logout sync
-      // flow is active, Enter must not leave Settings — the unpushed
+      // flow is active, Enter must not leave Settings - the unpushed
       // warning would be lost on unmount. Read via the ref: the window
       // listener attaches once (deps are the stable stores only).
       if (
@@ -216,7 +216,7 @@ export function Shell(props: ShellProps) {
 
   // TV nav collapse (design B, owner request 2026-12-25): the left rail
   // folds to icon-only. Persisted in localStorage under omp.tv.nav.v1
-  // (Chromium 53-safe try/catch — corrupted values fall back to expanded).
+  // (Chromium 53-safe try/catch - corrupted values fall back to expanded).
   const [navCollapsed, setNavCollapsed] = useState(function (): boolean {
     try {
       return localStorage.getItem(NAV_COLLAPSE_KEY) === 'collapsed';
@@ -238,10 +238,10 @@ export function Shell(props: ShellProps) {
   }
   // Logout-flow navigation gate (Greptile PR #69 finding): while
   // SettingsScreen runs the logout drain/unpushed-warning flow, ALL route
-  // changes are held — leaving Settings mid-flow would unmount the flow
+  // changes are held - leaving Settings mid-flow would unmount the flow
   // state and lose the 'unpushed' warning while the session stays signed
   // in. The ref mirrors the state for the attach-once window listener
-  // (deps stay the stable stores only — do NOT add state to the deps).
+  // (deps stay the stable stores only - do NOT add state to the deps).
   const [logoutFlowActive, setLogoutFlowActive] = useState(false);
   const logoutFlowActiveRef = useRef(false);
   // Stable header for Settings (CodeRabbit PR #69 round 4): SettingsScreen's
@@ -341,7 +341,7 @@ export function Shell(props: ShellProps) {
   };
 
   // TV nav status footer (design B, owner-approved 2026-12-25): server
-  // URL, sync state and the short device id. Computed per render — the
+  // URL, sync state and the short device id. Computed per render - the
   // status is informative, not live-updating (sync errors surface in
   // Settings); Chromium 53-safe string building (no template concat APIs
   // beyond slice, which exists).

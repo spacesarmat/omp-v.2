@@ -1,5 +1,5 @@
 // Pairing transport unit tests (re-pairing slice): the pairing client over
-// the ADR-021 endpoints via the project HttpPort (backend.ts:54-57 — ONE
+// the ADR-021 endpoints via the project HttpPort (backend.ts:54-57 - ONE
 // prefixed port for ALL backend calls). Chromium 53 baseline: promise .then
 // chains, no async/await, no optional chaining, no nullish coalescing.
 // Secrets hygiene: pollSecret/deviceToken never appear in error messages.
@@ -214,7 +214,7 @@ describe('createPairingClient', () => {
       expect(req.method).toBe('POST');
       expect(req.path).toBe('/v1/pairing/p-1/cancel');
       // The backend cancel handler reads the credential from the HEADER
-      // (handler.go:888-889) and the approving identity from Authorization —
+      // (handler.go:888-889) and the approving identity from Authorization -
       // a JSON body is ignored (Greptile PR #75).
       expect(req.headers['X-Pairing-Secret']).toBe('sec-1');
       expect(req.headers['Authorization']).toBe('Bearer sess-token');
@@ -273,7 +273,7 @@ describe('createPairingClient', () => {
       const loopPromise = client
         .pollLoop('p-1', 'sec-1', { intervalMs: 1500, timeoutMs: 300000 });
       // Round 1 ran synchronously (pending); the scheduled round 2 fires
-      // after the microtask chain settles scheduleNext — flush a macro-
+      // after the microtask chain settles scheduleNext - flush a macro-
       // task first, then advance the scripted clock.
       return flush()
         .then(() => {
@@ -396,7 +396,7 @@ describe('createPairingClient', () => {
     });
 
     // Live finding 2026-12-25: the E2E server restart rejected the in-flight
-    // poll and the OLD loop ended on it — the TV sat on a dead QR. Transient
+    // poll and the OLD loop ended on it - the TV sat on a dead QR. Transient
     // transport failures must retry within a bounded budget.
     function transientClient(failures: number): {
       client: ReturnType<typeof createPairingClient>;

@@ -35,7 +35,7 @@ export interface SessionStore {
   set(session: Session): void;
   // Returns true when the session is cleared in storage (or no storage:
   // in-memory only). Returns false when the persisted write did not stick
-  // (throwing setItem / quota-exceeded) — the caller should surface it
+  // (throwing setItem / quota-exceeded) - the caller should surface it
   // instead of silently showing "logged out" while the token remains.
   clear(): boolean;
   subscribe(listener: (state: Session | null) => void): () => void;
@@ -168,7 +168,7 @@ export function createSessionStore(
 }
 
 // Browser wrapper: mirrors createBrowserSettingsStore (settings.ts:166-182)
-// — the typeof guard lives INSIDE the try because restricted WebViews throw
+// - the typeof guard lives INSIDE the try because restricted WebViews throw
 // when evaluating the localStorage getter itself.
 export function createBrowserStorage(): StorageLike | null {
   try {

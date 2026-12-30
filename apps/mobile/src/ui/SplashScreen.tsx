@@ -1,5 +1,5 @@
 /**
- * Splash screen — Penpot board «Splash / Mobile» (0,0 360x800): bg #101115,
+ * Splash screen - Penpot board «Splash / Mobile» (0,0 360x800): bg #101115,
  * logo only (no wordmark), size max(128, 35.56vmin) per owner decision.
  */
 import { Dimensions, StyleSheet, View } from 'react-native';

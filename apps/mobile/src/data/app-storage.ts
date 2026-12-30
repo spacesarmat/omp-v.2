@@ -2,7 +2,7 @@
 // (task 13 seam; the task 16 composition root may replace it with the wired
 // stores). StorageLike is synchronous (services/backendAuth.ts contract) while
 // AsyncStorage is async, so the adapter preloads the requested keys into memory
-// at creation and writes back fire-and-forget — the tmdb-cache-storage
+// at creation and writes back fire-and-forget - the tmdb-cache-storage
 // precedent (data/tmdb-cache-storage.ts) with the same degradation policy:
 // reads never throw (missing keys read as "nothing stored"), writes are
 // best-effort. Passwords never pass through here (SecretStore only).

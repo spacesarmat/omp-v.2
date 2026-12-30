@@ -36,7 +36,7 @@ export interface NavBarProps {
   // TV (design B, owner-approved 2026-12-25): the left nav column renders
   // a brand header and a device/server status footer; hidden on other
   // platforms (the block is display:none outside [data-omp-platform=tv]
-  // in tv.css). Undefined on mobile/desktop — no markup change there.
+  // in tv.css). Undefined on mobile/desktop - no markup change there.
   brand?: boolean;
   statusLines?: Array<string>;
   // TV collapsed rail (owner request 2026-12-25): icon-only column; the
