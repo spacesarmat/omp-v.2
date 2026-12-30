@@ -123,6 +123,7 @@ mobile и TV-рантаймах (WebView без нативных БД-мосто
 ## Related Documents
 
 - ADR-017 (User Data Sync Protocol), ADR-019 (Torrent Library Sync),
-  ADR-020 (User Profiles and Family Screen)
+  ADR-020 (User Profiles and Family Screen), ADR-039 (Watchlist and History
+  Contract Extensions, approved 2026-12-30)
 - `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md` (Data Model,
   План 2)

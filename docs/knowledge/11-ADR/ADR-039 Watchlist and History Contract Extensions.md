@@ -1,8 +1,9 @@
 ---
 type: adr
 id: ADR-039
-status: draft
+status: approved
 date: 2026-12-30
+approved: 2026-12-30
 decision_owner: spacesarmat (repository owner)
 tags: [adr, userdata, sync, watchlist, history, progress, mobile, contract]
 ---
@@ -11,19 +12,21 @@ tags: [adr, userdata, sync, watchlist, history, progress, mobile, contract]
 
 ## Status
 
-Draft (proposed, редакция 3 от 2026-12-30). Не утверждён. Подготовлен по
-черновику ТЗ `01-Project/Mobile Watchlist and New Releases Specification.md`;
-решения по открытым вопросам зафиксированы в версии 0.2. Код не изменён.
-Номер 039 - следующий после draft ADR-038.
+Approved (редакция 3 от 2026-12-30, утверждён владельцем 2026-12-30).
+Подготовлен по черновику ТЗ `01-Project/Mobile Watchlist and New Releases
+Specification.md`; решения по открытым вопросам зафиксированы в версии 0.2.
+Код не изменён. Номер 039 - следующий после draft ADR-038. Утверждение
+включает amend к ADR-017 (запись от 2026-12-30 в разделе Amendment).
 
 Блокеры ревью закрыты: удаление и revival профиля - раздел 5, retention -
 раздел 6, синхронизация удаления `progress` - раздел 7, точный контракт
-delete-op - разделы 3 и 7.3.
+delete-op - разделы 3 и 7.3. Purge job для retention в коде пока отсутствует
+(раздел 6.3).
 
 Связан с ADR-016 (stores), ADR-017 (протокол sync), ADR-020 (профили),
 ADR-023 (mobile storage), ADR-029 (wipe generation), ADR-030 (offline-first).
 Amend'ит правило append-only для `history` и правило tombstone для `progress`
-из ADR-017 в части удаления.
+из ADR-017 в части удаления (approved 2026-12-30).
 
 ## Context
 
@@ -272,25 +275,63 @@ Wire-поля `deviceName` и `deleted` добавляются в `entitySpec` `
 
 ### 6. Retention
 
-- Tombstones от обычного удаления записи `history` и от очистки по сроку
-  хранятся 90 дней (общее правило ADR-017 для сущностей кроме профилей),
-  затем purge job удаляет строку и в той же транзакции поднимает
-  `retained_seq`. Клиент с курсором ниже `retained_seq` получает
-  `full_resync_required` и bootstrap.
-- Tombstones `progress`, созданные при «Очистить историю», живут 90 дней,
-  затем purge job удаляет их по тому же правилу и поднимает `retained_seq`.
-- Tombstones `history` и `progress`, созданные каскадом при удалении
-  профиля, не создаются: профиль удаляет обе сущности сразу (0 дней) по
-  правилу 16.
-- Tombstones `watchlist` живут по текущим правилам: 90 дней для обычных
-  удалений, 30 дней для каскадных tombstones удаления профиля (приоритет
-  правила профиля).
+6.1. **Механизм: `deletion_audit`, без колонки `deleted_at`.**
+- Источник срока хранения tombstone - существующая append-only таблица
+  `deletion_audit(id, account_id, entity, seq, at)`
+  (`backend/migrations/0003_deletion_audit.sql`). Она уже хранит `entity`,
+  `seq` и `at` коммита удаления (только account/entity/seq/at, без
+  персональных данных). Push delete-op пишет audit-строку в той же
+  транзакции через `PGDeletionAuditor` (`SetDeletionAuditor` в
+  `backend/cmd/omp-server/main.go`).
+- `deleted_at` не добавляется: он потребовал бы новую колонку и заполнение
+  времени во всех tombstone-таблицах, тогда как `deletion_audit` уже даёт
+  время и `seq`. Условие корректности: любая ветка, создающая tombstone с
+  retention, пишет `deletion_audit` в той же транзакции с тем же `seq`.
+- Сейчас это условие выполнено не для всех веток: push delete-op должен
+  помечать удаление как `wasDeletion=true` для `history`/`progress`; каскад
+  удаления профиля (`cascadeProfileDelete`) создаёт tombstones `watchlist` и
+  других сущностей без записи в `deletion_audit`. При реализации purge в
+  `cascadeProfileDelete` нужно добавить audit-строки на каждый каскадный
+  tombstone (`entity`, `seq`, `at` транзакции). Для `history`/`progress`
+  удаление профиля физически удаляет строки и tombstones не создаёт
+  (раздел 5).
+- Tombstones без пары в `deletion_audit` (в том числе старые каскадные
+  tombstones до этой доработки) purge не удаляет: без audit-времени срок не
+  считается. Нужен ли backfill таких строк - открытый вопрос реализации
+  (Open Questions).
+
+6.2. **Сроки и условия purge.**
+- Tombstones `history` (обычное удаление и очистка по сроку хранения) и
+  `progress` (только «Очистить историю»): 90 дней от `deletion_audit.at`.
+- Tombstones `watchlist`: 90 дней для обычных удалений; 30 дней для
+  каскадных tombstones удаления профиля (`cascade_deleted_by IS NOT NULL`),
+  срок считается от `deletion_audit.at` каскада.
+- Удаление профиля для `history`/`progress`: 0 дней, физическое удаление
+  сразу (раздел 5).
+- Целевое правило для purge job: удалять строку только если она всё ещё
+  `deleted=true` и её текущий `seq` равен `deletion_audit.seq` для
+  `(account_id, entity)`. Если `progress` возрождён новой записью
+  (`deleted=false`, новый `seq`) или строка перезаписана, старый audit не
+  трогает живую строку. Живые строки purge не удаляет.
+- При реализации purge должен идти в одной транзакции на аккаунт под
+  `lockAccount`: физически удалять подходящие строки и поднимать
+  `retained_seq` до максимального удалённого `seq` (если удалённых нет, не
+  менять). При откате транзакции `retained_seq` не меняется. Клиент с
+  курсором ниже `retained_seq` получает `full_resync_required` и bootstrap.
 - После purge запись истории или прогресса не хранится и не
   восстанавливается; аудиторская копия удалённых записей не создаётся.
-  Purge не трогает живые записи.
+  `deletion_audit` остаётся append-only, и purge не должен его чистить.
 - Клиентский срок хранения 30/90/365 дней или «бессрочно» - отдельная
   пользовательская настройка: он лишь порождает delete-ops для `history`,
   а 90 дней в этом разделе - срок жизни tombstone на сервере.
+
+6.3. **Статус в коде (2026-12-30): purge job отсутствует.**
+- В `backend/internal/userdata` нет периодической задачи или обработчика,
+  который физически удаляет tombstones по сроку и поднимает `retained_seq`.
+  Тесты сейчас поднимают `retained_seq` вручную (`handler_test.go:398`,
+  `pushpull_test.go:1645`). Сроки и правила выше - целевой контракт после
+  реализации, а не уже работающее поведение. Без purge job retention не
+  удаляет данные.
 
 ### 7. Удаление `progress` и синхронизация «Очистить историю»
 
@@ -403,8 +444,8 @@ append-only. Строки с `deleted=true` не показываются в «�
 - `watchlist` и `history` остаются в одном протоколе sync; новых сущностей
   и новых pull/push-механизмов нет.
 - Появляется явное исключение из append-only для `history` (только delete-op
-  по правилам раздела 3). Нужно обновить правило 3/4 ADR-017 и
-  `06-Backend/User Data and Sync.md`.
+  по правилам раздела 3). Правило 3/4 ADR-017 обновлено Amendment 2026-12-30,
+  `06-Backend/User Data and Sync.md` обновлён под ADR-039.
 - Клиентские типы `WatchlistItem`/`HistoryItem` в `modules/userdata`
   получают новые поля; IndexedDB-значения расширяются без смены ключей и
   индексов; mobile SQLite-схема создаётся сразу с новыми колонками.
@@ -420,12 +461,16 @@ append-only. Строки с `deleted=true` не показываются в «�
   подключении экранов к `progress`; использовать фильтр обязательно.
 - Нужна миграция
   `backend/migrations/0011_watchlist_history_progress_fields.sql`
-  (additive, порядок после `0010_auth.sql`).
+  (additive, порядок после `0010_auth.sql`); колонка `deleted_at` не
+  добавляется (раздел 6.1).
+- Retention требует нового purge job по `deletion_audit`; пока его нет в
+  коде, сроки хранения не применяются (раздел 6.3).
 - Тесты: миграция и defaults, push/pull полей, delete-op истории и progress
   (включая отсутствующую строку, повторный delete, `baseSeq`, старую эпоху),
   LWW-возрождение progress, conflicts, обратная совместимость старых ops,
-  retention 90 дней, удаление и revival профиля (история и прогресс не
-  восстанавливаются), канонический формат `deviceName`.
+  удаление и revival профиля (история и прогресс не восстанавливаются),
+  канонический формат `deviceName`; retention 90/30 дней проверить после
+  реализации purge job (раздел 6.2, Implementation п.6).
 
 ## Security and Platform Impact
 
@@ -476,14 +521,41 @@ append-only. Строки с `deleted=true` не показываются в «�
    обновление типов и парсеров (неизвестные поля игнорируются, `deleted=true`
    в `progress` фильтруется, проверить); `watchlist` в `favorites` не
    переименовывать в этом ADR.
-5. Документация: `06-Backend/User Data and Sync.md` (сущности, правила
-   удаления истории и прогресса, retention), `04-Modules/User Data.md`,
-   черновик ТЗ, Wiki Clients.
+5. Документация (обновлена 2026-12-30): `06-Backend/User Data and Sync.md`
+   (сущности, правила удаления истории и прогресса, retention),
+   `04-Modules/User Data.md`, черновик ТЗ, Wiki Clients и Backend.
+6. Retention purge job (сейчас отсутствует в коде, обязателен для работы
+   retention):
+   - добавить периодическую backend-задачу/worker (или отдельную команду,
+     запускаемую по расписанию), которая выбирает tombstone-строки
+     `history`/`progress`/`watchlist` по `deletion_audit` и срокам 6.2;
+   - обеспечить запись `deletion_audit` в той же транзакции для push
+     delete-op `history`/`progress` (`wasDeletion=true`) и для каждого
+     каскадного tombstone `cascadeProfileDelete`;
+   - удалять строки и поднимать `retained_seq` в одной транзакции под
+     `lockAccount`; повторный запуск идемпотентен;
+   - тесты: 89/90/91 день для `history`/`progress`/обычного `watchlist`,
+     29/30/31 день для каскадного `watchlist`, возрождённый `progress` и
+     живые строки не удаляются, старый audit не трогает строку с новым
+     `seq`, откат не поднимает `retained_seq`, курсор ниже `retained_seq`
+     получает `full_resync_required`;
+   - без этого пункта ADR-039 не считается реализованным, а retention не
+     работает.
 
 ## Open Questions
 
-Блокеров ревью не осталось; открытых вопросов по контракту нет. Проверка
-TV/desktop и mobile выполнена (раздел 7.5): общий слой фильтрует
+Блокеров ревью не осталось; открытых вопросов по контракту нет. Открытые
+вопросы реализации (не блокируют утверждение контракта, но блокируют
+обещание работающего retention):
+
+1. Purge job в коде пока отсутствует (раздел 6.3). Нужно выбрать механизм
+   запуска (встроенный periodic worker или отдельная команда по расписанию)
+   и реализовать его по разделу 6 и Implementation п.6.
+2. Старые tombstones без пары в `deletion_audit`: сделать одноразовый
+   backfill с `at` = момент миграции или оставить без purge. До решения они
+   не удаляются по сроку.
+
+Проверка TV/desktop и mobile выполнена (раздел 7.5): общий слой фильтрует
 `progress.deleted`, но экраны «Продолжить» пока читают не `progress`. Условие
 реализации - при подключении экранов использовать `listContinueWatching` или
 явный фильтр `deleted !== true`.
@@ -500,6 +572,9 @@ TV/desktop и mobile выполнена (раздел 7.5): общий слой 
 - [[11-ADR/ADR-029 Wipe Generation Counter|ADR-029]] - wipe generation.
 - [[11-ADR/ADR-030 Offline-First Identity Model|ADR-030]] - offline-first,
   app-wiring sync.
+- [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft) - Player API
+  и события плеера для истории и прогресса.
 - [[06-Backend/User Data and Sync|User Data and Sync]] - контракт
   `/v1/sync/*`.
 - [[04-Modules/User Data|User Data]] - stores и SyncEngine.
+- [[11-ADR/Decision Log|Decision Log]] - запись об утверждении 2026-12-30.

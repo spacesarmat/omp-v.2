@@ -11,8 +11,8 @@ tags: [specification, mobile, watchlist, releases, sync, userdata]
 # Mobile: добавление материала, «Моё» и «Новинки» (черновик ТЗ)
 
 Статус `proposed`: документ для обсуждения. Решения ниже - рекомендации по
-умолчанию, согласованные в обсуждении открытых вопросов; они не утверждены
-до отдельного подтверждения и ADR там, где меняются contracts.
+умолчанию, согласованные в обсуждении открытых вопросов; сам документ не
+утверждён, а изменения contracts утверждены ADR-039 (approved 2026-12-30).
 
 ## Статус решений
 
@@ -22,7 +22,13 @@ tags: [specification, mobile, watchlist, releases, sync, userdata]
   «Исследование `op-sqlite`»). Библиотека тяжёлая, другие зависимости не
   обновлять; добавлять только exact-версию отдельной задачей.
 - Удаление истории и очистка - через tombstone `deleted`, синхронизация на все
-  устройства; срок хранения чистит записи везде через tombstone.
+  устройства; «Очистить историю» ставит tombstone на `history` и живой
+  `progress` профиля, новая запись прогресса снимает tombstone по LWW; срок
+  хранения чистит `history` через tombstone (детали - ADR-039).
+- При удалении профиля `history` и `progress` физически удаляются без tombstone
+  и не восстанавливаются при revival; retention tombstones: `history`/`progress`
+  от очистки - 90 дней, `watchlist` - 90 дней, каскадные `watchlist` - 30 дней
+  (ADR-039).
 - `deviceName` пишется снимком в `history`.
 - Фильм переходит в «Просмотрено» автоматически при `completed=true`, сериал -
   вручную.
@@ -34,10 +40,10 @@ tags: [specification, mobile, watchlist, releases, sync, userdata]
 - «Избранное»: новые записи только в `watchlist`, `favorites` - для чтения
   старых клиентов.
 
-Код не начат. Черновик ADR по новым полям контрактов `watchlist` и `history`
-подготовлен: [[11-ADR/ADR-039 Watchlist and History Contract Extensions|ADR-039]]
-(draft, не утверждён). Что нужно сделать до draft ADR по mobile-хранилищу -
-в разделе «Что осталось перед draft ADR».
+Код не начат. Контракт по новым полям `watchlist`, `history` и `progress`
+утверждён: [[11-ADR/ADR-039 Watchlist and History Contract Extensions|ADR-039]]
+(approved, редакция 3, 2026-12-30). Что осталось до draft ADR по
+mobile-хранилищу - в разделе «Что осталось до draft ADR по mobile-хранилищу».
 
 ## Purpose
 
@@ -159,7 +165,7 @@ tags: [specification, mobile, watchlist, releases, sync, userdata]
     хранения синхронизируются между устройствами: `history` получает
     tombstone (`deleted`), а «Очистить историю» дополнительно ставит
     tombstone (`deleted`) на живой `progress` профиля. Это additive-миграция
-    и ADR (ADR-039).
+    по ADR-039 (approved 2026-12-30).
 16. В `history` пишется снимок `deviceName` (имя устройства на момент
     события); переименование устройства не меняет старые записи.
 17. Настройки «Моё», истории и «Новинок» живут отдельным блоком во вкладке
@@ -326,8 +332,9 @@ mediaType, tmdbId) -> addedAt / deleted` (`06-Backend/User Data and Sync.md`).
 Рекомендация: расширить `watchlist` аддитивно полями `status` и `updatedAt`,
 чтобы статусы синхронизировались между устройствами. Старые записи при
 миграции получают `status='added'` и `updatedAt=addedAt`. Изменение статуса -
-update-op, удаление - tombstone. Нужны additive-миграция и ADR или правка
-ADR-016/ADR-017.
+update-op, удаление - tombstone. Additive-миграция, поля и правила удаления
+описаны в ADR-039 (approved 2026-12-30); ADR-016/ADR-017 и
+`06-Backend/User Data and Sync.md` обновлены под ADR-039.
 
 Данные для показа (название, постер, год, рейтинг) - device-local кеш
 метаданных (`mediaMeta`), не синхронизируются: на другом устройстве они
@@ -500,8 +507,10 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
 - Одновременное изменение статуса на двух устройствах -> побеждает более
   поздний `seq` на сервере; второе устройство получает серверное значение.
 - История и прогресс синхронизируются существующими сущностями
-  `history` и `progress`: `history` append-only с дедупликацией по `eventId`,
-  `progress` - LWW по `seq` (последняя запись побеждает).
+  `history` и `progress`: обычные записи `history` append-only с дедупликацией
+  по `eventId`, удаление `history` - delete-op с tombstone по ADR-039;
+  `progress` - LWW по `seq` (последняя запись побеждает), `deleted` тоже по LWW
+  (ADR-039).
 - Просмотр на телефоне: события плеера создают запись `history` и `progress`
   в outbox -> push -> ТВ pull -> «Продолжить» показывает серию и время
   остановки, история показывает устройство и время.
@@ -522,8 +531,9 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
 ## Dependencies
 
 - `modules/userdata`, `modules/userdata-transport`, backend `/v1/sync/*` -
-  существующие, требуют подключения на mobile. Для удаления истории нужен
-  tombstone в `history` (сейчас `history` append-only без `deleted`).
+  существующие, требуют подключения на mobile. Tombstone для `history` и
+  `progress` описан в ADR-039 (approved 2026-12-30); в коде `history` пока
+  append-only без `deleted`, реализация - отдельной задачей.
 - Mobile SQLite backing для `UserDataStore` (ADR-023) - ещё не реализован.
   Кандидат драйвера `@op-engineering/op-sqlite@19.1.1` (MIT, ~352 МБ
   распакованного пакета, APK +5.9 МиБ в spike); добавлять только
@@ -654,9 +664,12 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   `omp.history.v1` -> записи `history` в userdata (с `watchedAt` как
   `startedAt`/`endedAt`, без серии и позиции - 0) и статус `watching`.
   Старые ключи не удалять до подтверждения миграции.
-- Нужны additive-миграции и ADR: `watchlist.status`, `watchlist.updated_at`,
-  `history.deleted` (tombstone), `history.device_name`. Старые записи истории
-  получают `deleted=false` и пустой `deviceName`.
+- Additive-миграции и контракт описаны в ADR-039 (approved 2026-12-30):
+  `watchlist.status`, `watchlist.updated_at`, `history.deleted` (tombstone),
+  `history.device_name`, `progress.deleted` (tombstone). Старые записи истории
+  и прогресса получают `deleted=false`, старые записи истории - пустой
+  `deviceName` (NULL); старые записи `watchlist` - `status='added'`,
+  `updatedAt=addedAt`.
 - Настройки «Моё и Новинки» получают значения по умолчанию без миграции.
 - Перенос локального контейнера `omp-userdata-local` в аккаунт - с явным
   подтверждением пользователя; локальный контейнер удаляется после успешного
@@ -664,16 +677,17 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
 - Подключение mobile userdata: SQLite backing и sync engine (ADR-023,
   ADR-030 app-wiring) - отдельные задачи-предшественники.
 - Расширение серверного `watchlist` (`status`, `updatedAt`) - additive
-  миграция, отдельный ADR и подтверждение владельца.
+  миграция по ADR-039 (approved 2026-12-30), реализация - отдельной задачей.
 - Другие клиенты: новые записи только в `watchlist`; `favorites` остаётся
   для чтения до отдельной миграции.
 - Android local notifications и WorkManager - в MVP; серверные push и
   iOS background - после MVP, отдельным ТЗ.
 
-## Что осталось перед draft ADR
+## Что осталось до draft ADR по mobile-хранилищу
 
-Решения по открытым вопросам зафиксированы; до draft ADR нужно выполнить
-проверки и подготовить входные данные:
+Решения по открытым вопросам зафиксированы; ADR-039 утверждён 2026-12-30.
+До draft ADR по mobile-хранилищу нужно выполнить проверки и подготовить
+входные данные:
 
 1. Завершить build spike `@op-engineering/op-sqlite@19.1.1` (см. «Исследование
    `op-sqlite`»): Android release-сборка, транзакции, индексы, миграции,
@@ -690,21 +704,25 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
    POST_NOTIFICATIONS (Android 13+) и поведение без разрешения.
 4. Проверить TMDB `release_dates`: поля, тип Digital, код региона и fallback
    на `release_date` / «Released» при отсутствии страны.
-5. Вынести на утверждение черновик
+5. Реализовать контракт
    [[11-ADR/ADR-039 Watchlist and History Contract Extensions|ADR-039]]
-   (additive-миграции `watchlist.status`/`updatedAt`, `history.deleted`/
-   `deviceName`, tombstone-семантика `history`); после утверждения обновить
-   `06-Backend/User Data and Sync.md` и типы `modules/userdata`.
+   (approved 2026-12-30): additive-миграции `watchlist.status`/`updatedAt`,
+   `history.deleted`/`deviceName`, `progress.deleted`, tombstone-семантика
+   `history`/`progress`, удаление профиля, retention через `deletion_audit`
+   и purge job; после реализации обновить типы `modules/userdata`.
 6. Подготовить план переноса `omp.favorites.v1` / `omp.history.v1` и
    локального контейнера `omp-userdata-local` в аккаунт (ADR/amend ADR-030).
 
-После этого - оставшиеся draft ADR (mobile-хранилище), обновление Wiki и
-только затем реализация.
+После этого - draft ADR по mobile-хранилищу (ADR-023/SQLite) и только затем
+реализация. Документация `06-Backend/User Data and Sync.md`, `04-Modules/User
+Data.md` и Wiki `Clients` обновлена под ADR-039 (approved).
 
 ## Open Questions
 
-Решения по ранее открытым вопросам зафиксированы выше. Открытыми остались
-только будущие вопросы вне текущего MVP, которые не блокируют draft ADR:
+Решения по ранее открытым вопросам зафиксированы выше; вопрос об удалении
+`progress` при «Очистить историю» закрыт в ADR-039 (`progress.deleted`, LWW).
+Открытыми остались только будущие вопросы вне текущего MVP, которые не
+блокируют реализацию по ADR-039:
 
 1. iOS: нужны ли фоновая проверка «Новинок» и серверные push после MVP и
    когда.
@@ -712,10 +730,8 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
    прогресса - отдельным ТЗ.
 3. Сроки и порядок перехода других клиентов (TV/desktop) с `favorites` на
    `watchlist` после обновления mobile.
-4. Удаление `progress` при «Очистить историю»: нужен tombstone в `progress`
-   или отдельное правило (сейчас `progress` без `deleted`, см. ADR-039).
 
-## Related ADRs
+## Related Documents
 
 - [[11-ADR/ADR-016 Device User Data Store|ADR-016]] - stores и device-local
   данные.
@@ -728,8 +744,9 @@ TV/desktop: те же stores в IndexedDB (ADR-016), без изменений �
   первый профиль, app-wiring sync.
 - [[11-ADR/ADR-038 Player Engine and Player API|ADR-038]] (draft) - Player API
   и события плеера для истории и прогресса.
-- [[11-ADR/ADR-039 Watchlist and History Contract Extensions|ADR-039]] (draft) -
-  поля `watchlist` и `history`, tombstone удаления истории.
+- [[11-ADR/ADR-039 Watchlist and History Contract Extensions|ADR-039]] (approved
+  2026-12-30) - поля `watchlist`/`history`/`progress`, tombstone истории и
+  прогресса, удаление профиля, retention.
 - [[07-Integrations/Player Integration|Player Integration]] (proposed) -
   контракт Player API.
 - [[04-Modules/User Data|User Data]] - stores и SyncEngine.

@@ -245,6 +245,8 @@ OMP - семейное приложение: несколько взрослых
 ## Related Documents
 
 - ADR-016 (Device User Data Store), ADR-017 (User Data Sync Protocol),
-  ADR-019 (Torrent Library Sync), ADR-021 (QR Pairing)
+  ADR-019 (Torrent Library Sync), ADR-021 (QR Pairing), ADR-039 (Watchlist and
+  History Contract Extensions, approved 2026-12-30; удаление профиля и retention для
+  `history`/`progress`/`watchlist`)
 - `docs/superpowers/plans/2026-12-08-torrserver-userdata-sync.md`
   (Профили пользователей, Sync Protocol)

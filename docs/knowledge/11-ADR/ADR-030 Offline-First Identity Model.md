@@ -737,7 +737,9 @@ stateDiagram-v2
 - ADR-005 (Email/Telegram login; user_id из сессии), ADR-016 (Device User
   Data Store), ADR-017 (User Data Sync Protocol), ADR-020 (User Profiles;
   §16 reconciliation), ADR-021 (QR Pairing; deviceToken), ADR-023 (Mobile
-  User Data Storage), ADR-025 (Rust Core Stack), ADR-029 (Wipe Generation).
+  User Data Storage), ADR-025 (Rust Core Stack), ADR-029 (Wipe Generation),
+  ADR-039 (Watchlist and History Contract Extensions, approved 2026-12-30 -
+  контракт `watchlist`/`history`/`progress` для offline-first данных).
 - `06-Backend/User Data and Sync.md` (спека; amend при утверждении:
   строки 141-145; контракт push:165; pairing:695-775).
 - Мастер-план 4.4-4.8
