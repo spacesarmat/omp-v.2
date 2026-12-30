@@ -1,5 +1,5 @@
 /**
- * App shell — UI flow from the Penpot «OMP Mobile» boards (2026-12-25):
+ * App shell - UI flow from the Penpot «OMP Mobile» boards (2026-12-25):
  * Splash (logo only) -> gate decision -> Home / TorrServer; the auth modal
  * opens for instances that need a key. Backend wiring (mDNS bridge,
  * TorrServer connect, account binding) is separate tasks.
@@ -26,7 +26,7 @@
  * live from app start.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { BackHandler, Pressable, Text, View } from 'react-native';
 import type { SecretStore } from '@omp/torrserver';
 import { AuthModal } from '../ui/AuthModal';
 import { HomeScreen } from '../ui/HomeScreen';
@@ -40,6 +40,7 @@ import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../se
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
 import { initFavorites, STORAGE_KEY as FAVORITES_STORAGE_KEY } from '../services/favorites';
+import { initHistory, STORAGE_KEY as HISTORY_STORAGE_KEY } from '../services/history';
 import { writeHandoffSelection, type HandoffSelectionRef } from '../services/handoffSelection';
 import {
   NETWORK_BINDINGS_KEY,
@@ -91,6 +92,9 @@ export function App() {
   const [authTarget, setAuthTarget] = useState<AuthTarget | null>(null);
   const [report, setReport] = useState<SmokeReport | null>(null);
   const [smokeRunning, setSmokeRunning] = useState(false);
+  // Dev-only smoke row is hidden by default; long-press on the Home header
+  // logo reveals it (owner design request: no debug text over the header).
+  const [devToolsVisible, setDevToolsVisible] = useState(false);
 
   // Task 16: mirror of the current screen for the async startup gate - the
   // gate must not clobber a navigation the SSID resolver already made while
@@ -104,10 +108,32 @@ export function App() {
   // the optimistic entry, so a resolver auto-switch landing mid-probe is
   // never clobbered by a stale verdict for the old active source.
   const navGenRef = useRef(0);
-  function navigate(next: Screen) {
+  // Owner 2026-12-29: hardware Back on the TorrServer screen returns to Home
+  // only when Home was already shown in this session (e.g. opened from
+  // «Настройки»); on the first-launch gate the system default applies.
+  const homeVisitedRef = useRef(false);
+  // Owner 2026-12-29: tab HomeScreen opens on next mount (Back from TorrServer
+  // returns to «Каталог»; other navigations keep the default tab).
+  const [homeStartTab, setHomeStartTab] = useState<string | undefined>(undefined);
+  function navigate(next: Screen, homeTab?: string) {
     navGenRef.current += 1;
+    if (next === 'home') {
+      homeVisitedRef.current = true;
+    }
+    setHomeStartTab(next === 'home' ? homeTab : undefined);
     setScreen(next);
   }
+
+  useEffect(() => {
+    if (screen !== 'torr' || !homeVisitedRef.current) {
+      return undefined;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      navigate('home', 'Каталог');
+      return true;
+    });
+    return () => sub.remove();
+  }, [screen]);
 
   // Task 16: the local-engine stack is built once at mount (construction is
   // side-effect free - initialize/start stay explicit user actions, ADR-018
@@ -160,6 +186,8 @@ export function App() {
       // Device smoke: preload favorites so initFavorites finds the persisted
       // list on restart (getItem is memory-only; writes DO reach AsyncStorage).
       FAVORITES_STORAGE_KEY,
+      // Owner 2026-12-30: same for the local watch history («Продолжить»).
+      HISTORY_STORAGE_KEY,
     ])
       .then((storage) => {
         storageRef.current = storage;
@@ -237,15 +265,16 @@ export function App() {
 
   // Plan 2026-12-29 (Task 5 senior scope carry): seed the favorites store
   // from the App storage seam (Task 1 initFavorites) so heart seeding and
-  // the «Моё» tab are live from app start. Fire-and-forget with a tag-only
+  // the «Моё» tab are live from app start. Owner 2026-12-30: the watch
+  // history store is seeded the same way. Fire-and-forget with a tag-only
   // catch (ADR-023); the once-ref keeps StrictMode/re-renders from re-seeding
-  // mid-session (initFavorites itself is idempotent).
+  // mid-session (both inits are idempotent).
   const favoritesInitRef = useRef(false);
   useEffect(() => {
     if (favoritesInitRef.current) return;
     favoritesInitRef.current = true;
     void ensureStorage()
-      .then((storage) => initFavorites(storage))
+      .then((storage) => Promise.all([initFavorites(storage), initHistory(storage)]))
       .catch((error) => {
         console.warn('[omp] favorites init failed:', errorTag(error));
       });
@@ -509,7 +538,9 @@ export function App() {
         />
       ) : (
         <HomeScreen
+          initialTab={homeStartTab}
           onOpenTorrServer={() => navigate('torr')}
+          onToggleDevTools={() => setDevToolsVisible((v) => !v)}
           detailDeps={{
             billing: wiring?.billing ?? null,
             ensureStorage,
@@ -538,7 +569,7 @@ export function App() {
         />
       ) : null}
 
-      {__DEV__ ? (
+      {__DEV__ && devToolsVisible ? (
         <View style={styles.devRow}>
           {/* All three device smokes stay reachable behind __DEV__ (CodeRabbit
               PR #79): lifecycle, fastresume-after-relaunch restore, and the

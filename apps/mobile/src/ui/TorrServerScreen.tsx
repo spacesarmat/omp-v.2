@@ -1234,7 +1234,6 @@ export function TorrServerScreen({
             label={t('torrserver.trust.retry')}
             variant="ghost"
             onPress={() => void loadAll()}
-            radiusOverride={radius.sm}
             padHorizontal={8}
           />
         </View>
@@ -1285,7 +1284,6 @@ export function TorrServerScreen({
               <OmpButton
                 label={t('torrserver.select')}
                 onPress={onSelectLocalEngine}
-                radiusOverride={radius.sm}
                 padHorizontal={8}
               />
             </View>
@@ -1300,7 +1298,6 @@ export function TorrServerScreen({
                 }
                 variant="ghost"
                 onPress={onToggleLocalEngine}
-                radiusOverride={radius.sm}
                 padHorizontal={8}
               />
             </View>
@@ -1399,7 +1396,6 @@ export function TorrServerScreen({
                   <OmpButton
                     label={t('torrserver.edit.save')}
                     onPress={onSaveEdit}
-                    radiusOverride={radius.sm}
                     padHorizontal={8}
                   />
                 </View>
@@ -1408,7 +1404,6 @@ export function TorrServerScreen({
                     label={t('torrserver.edit.cancel')}
                     variant="ghost"
                     onPress={onCancelEdit}
-                    radiusOverride={radius.sm}
                     padHorizontal={8}
                   />
                 </View>
@@ -1423,7 +1418,6 @@ export function TorrServerScreen({
                 <OmpButton
                   label={t('torrserver.select')}
                   onPress={() => onSelect(row)}
-                  radiusOverride={radius.sm}
                   padHorizontal={8}
                 />
               </View>
@@ -1432,7 +1426,6 @@ export function TorrServerScreen({
                   label={t('torrserver.rename')}
                   variant="ghost"
                   onPress={() => onEditSource(row)}
-                  radiusOverride={radius.sm}
                   padHorizontal={8}
                 />
               </View>
@@ -1442,7 +1435,6 @@ export function TorrServerScreen({
                     label={t('torrserver.remove')}
                     variant="ghost"
                     onPress={() => onRemove(row.sourceId)}
-                    radiusOverride={radius.sm}
                     padHorizontal={8}
                   />
                 </View>
@@ -1500,7 +1492,6 @@ export function TorrServerScreen({
                 label={t('torrserver.trust.retry')}
                 variant="ghost"
                 onPress={() => void onSearch()}
-                radiusOverride={radius.sm}
                 padHorizontal={8}
               />
             </View>
@@ -1587,7 +1578,6 @@ export function TorrServerScreen({
                 <OmpButton
                   label={`Показать ещё (${String(sortedResults.length - resultsShown)})`}
                   padHorizontal={16}
-                  radiusOverride={radius.pill}
                   onPress={() => setResultsShown((shown) => shown + RESULT_RENDER_CAP)}
                 />
               ) : null}
@@ -1606,7 +1596,6 @@ export function TorrServerScreen({
               label={t('torrserver.bind.action')}
               onPress={onBindCurrentNetwork}
               variant="ghost"
-              radiusOverride={radius.sm}
               padHorizontal={8}
             />
           ) : null}
@@ -1622,7 +1611,6 @@ export function TorrServerScreen({
                   label={t('torrserver.bind.unbind')}
                   variant="ghost"
                   onPress={() => onUnbind(binding.ssid)}
-                  radiusOverride={radius.sm}
                   padHorizontal={8}
                 />
               </View>
@@ -1664,7 +1652,6 @@ export function TorrServerScreen({
             label={t('omp.backend.logout')}
             variant="ghost"
             onPress={onLogout}
-            radiusOverride={radius.sm}
           />
         </View>
       ) : (
@@ -1712,7 +1699,6 @@ export function TorrServerScreen({
       <OmpButton
         label="Установить на устройство"
         onPress={() => onConnected('demo')}
-        radiusOverride={radius.sm}
       />
 
       {/* Task 16 (spec §5): TorrServe APK handoff - official releases page,
@@ -1721,7 +1707,6 @@ export function TorrServerScreen({
         label={t('torrserver.handoff')}
         variant="ghost"
         onPress={onHandoff}
-        radiusOverride={radius.sm}
       />
       {handoffError ? (
         <Text style={styles.errorText}>{t('torrserver.handoff.error')}</Text>
@@ -1732,7 +1717,7 @@ export function TorrServerScreen({
       {/* Mobile UI audit FIX-8: placeholder until the Telegram account
           binding feature lands — disabled + dimmed so the control reads as
           inert. OmpButton has no disabled prop, so this Pressable mirrors
-          the primary button geometry (the old radiusOverride was radius.sm),
+          the primary button geometry (radius.sm, same as OmpButton),
           same pattern as downloadButton above. */}
       <Pressable disabled style={styles.telegramPlaceholderButton}>
         <Text style={styles.telegramPlaceholderText}>Привязать Telegram</Text>
@@ -1922,7 +1907,7 @@ const styles = StyleSheet.create({
   },
   sortChip: {
     backgroundColor: colors.bg,
-    borderRadius: radius.pill,
+    borderRadius: radius.sm,
     paddingHorizontal: 12,
     paddingVertical: 6,
   },
@@ -2007,7 +1992,7 @@ const styles = StyleSheet.create({
     fontWeight: fontWeight.regular,
   },
   // Mobile UI audit FIX-8: placeholder «Привязать Telegram» — primary-button
-  // geometry (radius.sm per the old radiusOverride) dimmed to 0.45 so the
+  // geometry (radius.sm, same as OmpButton) dimmed to 0.45 so the
   // inert control reads as disabled until the feature lands.
   telegramPlaceholderButton: {
     height: 44,

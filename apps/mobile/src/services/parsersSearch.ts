@@ -276,6 +276,65 @@ export function defaultSortKey(results: TorrentResult[]): SortKey {
     : 'date';
 }
 
+/** WatchSheet filter keys (detail screen, owner design pass 2026-12-29). */
+export type QualityKey = '2160p' | '1080p' | '720p' | '480p';
+
+const QUALITY_PATTERNS: Record<QualityKey, RegExp> = {
+  '2160p': /(?:^|[^0-9])(?:2160p|2160|4k|uhd)(?:[^0-9a-z]|$)/i,
+  '1080p': /(?:^|[^0-9])1080p?(?:[^0-9a-z]|$)/i,
+  '720p': /(?:^|[^0-9])720p?(?:[^0-9a-z]|$)/i,
+  '480p': /(?:^|[^0-9])480p?(?:[^0-9a-z]|$)/i,
+};
+
+/** Title-based release filter by season number (S01 / s1 / «1 сезон» /
+ * «сезон 1» / «Season 1»), including explicit season ranges («S01-S03»,
+ * «1-3 сезон», «сезон 1-3») that contain the selected season (CodeRabbit
+ * PR #95). Episode ranges (S01E01-E10) and year ranges do not match. null =
+ * no filter; input order is preserved. */
+export function filterResultsBySeason(
+  results: TorrentResult[],
+  season: number | null,
+): TorrentResult[] {
+  if (season === null) return results;
+  const n = String(season);
+  const patterns = [
+    new RegExp('(?:^|[^a-z0-9])s0*' + n + '(?![0-9])', 'i'),
+    new RegExp('(?:^|[^0-9])0*' + n + '\\s*(?:сезон|season)(?![a-z])', 'i'),
+    new RegExp('(?:сезон|season)\\s*0*' + n + '(?![0-9])', 'i'),
+  ];
+  const rangePatterns = [
+    /(?:^|[^a-z0-9])s0*(\d+)\s*[-\u2013\u2014]\s*s0*(\d+)(?![0-9a-z])/i,
+    /(?:^|[^0-9])0*(\d+)\s*[-\u2013\u2014]\s*0*(\d+)\s*(?:сезон|season)(?![a-z])/i,
+    /(?:сезон|season)\s*0*(\d+)\s*[-\u2013\u2014]\s*0*(\d+)(?![0-9a-z])/i,
+  ];
+  return results.filter((result) => {
+    if (patterns.some((re) => re.test(result.title))) return true;
+    for (const re of rangePatterns) {
+      const match = re.exec(result.title);
+      if (match === null) continue;
+      const lo = Number(match[1]);
+      const hi = Number(match[2]);
+      if (Number.isFinite(lo) && Number.isFinite(hi)) {
+        const from = Math.min(lo, hi);
+        const to = Math.max(lo, hi);
+        if (season >= from && season <= to) return true;
+      }
+    }
+    return false;
+  });
+}
+
+/** Title-based release filter by quality; 2160p also matches 4K/UHD. null =
+ * no filter; input order is preserved. */
+export function filterResultsByQuality(
+  results: TorrentResult[],
+  quality: QualityKey | null,
+): TorrentResult[] {
+  if (quality === null) return results;
+  const re = QUALITY_PATTERNS[quality];
+  return results.filter((result) => re.test(result.title));
+}
+
 /** Pure client-side sort (spec §4). Nulls ALWAYS sort last, independent of
  * dir; dir only flips the order of present values. Input is not mutated. */
 export function sortResults(

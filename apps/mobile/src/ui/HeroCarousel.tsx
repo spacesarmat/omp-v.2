@@ -159,15 +159,19 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
         // longer than RESUME_MS must not rotate under the finger.
         onPressIn={pauseRotation}
         onPressOut={scheduleResume}
-        style={({ pressed }) => [styles.backdrop, pressed ? styles.backdropPressed : null]}
+        style={({ pressed }) => [styles.card, pressed ? styles.backdropPressed : null]}
       >
-        <Animated.View style={[StyleSheet.absoluteFill, { opacity: fade }]}>
-          {/* Greptile PR #93 P2 (F5): wide backdrop for the 16:9 frame; the
-              portrait poster is the fallback, then the placeholder chain. */}
-          {imageBlock(chip.backdrop ?? chip.poster, StyleSheet.absoluteFill)}
-        </Animated.View>
+        {/* Owner 2026-12-29: no shading over the artwork - the picture shows
+            clean, the title/rating/CTA live in a solid surface panel below. */}
+        <View style={styles.backdrop}>
+          <Animated.View style={[StyleSheet.absoluteFill, { opacity: fade }]}>
+            {/* Greptile PR #93 P2 (F5): wide backdrop for the 16:9 frame; the
+                portrait poster is the fallback, then the placeholder chain. */}
+            {imageBlock(chip.backdrop ?? chip.poster, StyleSheet.absoluteFill)}
+          </Animated.View>
+        </View>
         <View style={styles.info}>
-          <Text style={styles.title} numberOfLines={1}>
+          <Text style={styles.title} numberOfLines={2}>
             {chip.title}
           </Text>
           <View style={styles.ctaRow}>
@@ -175,7 +179,6 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
             <View style={styles.ctaWrap}>
               <OmpButton
                 label="▶ Смотреть"
-                radiusOverride={radius.pill}
                 padHorizontal={20}
                 onPress={openChip}
                 // CodeRabbit PR #93 round 2: pause the rotation for the full
@@ -192,7 +195,7 @@ export function HeroCarousel({ chips, onPress }: HeroCarouselProps): ReactElemen
           {hero.map((item, dotIndex) => (
             <Pressable
               key={item.key}
-              hitSlop={8}
+              hitSlop={12}
               // CodeRabbit PR #93 round 3 (R1): a bare dot View has no
               // accessible name — expose the chip title and the selection
               // state to screen readers.
@@ -226,11 +229,15 @@ const styles = StyleSheet.create({
   container: {
     marginHorizontal: 16,
   },
+  // Rounded card: 16:9 artwork on top, solid surface caption below.
+  card: {
+    borderRadius: radius.lg,
+    overflow: 'hidden',
+    backgroundColor: colors.surface,
+  },
   backdrop: {
     width: '100%',
     aspectRatio: 16 / 9,
-    borderRadius: radius.lg,
-    overflow: 'hidden',
     backgroundColor: colors.surface,
   },
   backdropPressed: {
@@ -240,11 +247,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
   },
   info: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: colors.overlay,
+    backgroundColor: colors.surface,
     paddingHorizontal: 12,
     paddingVertical: 10,
     gap: 8,
@@ -269,16 +272,20 @@ const styles = StyleSheet.create({
   dots: {
     flexDirection: 'row',
     justifyContent: 'center',
+    alignItems: 'center',
     gap: 6,
     marginTop: 8,
   },
+  // Owner 2026-12-29: dots 8 dp, the active one is a wider pill.
   dot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
     backgroundColor: colors.muted,
   },
   dotActive: {
+    width: 16,
+    borderRadius: 4,
     backgroundColor: colors.accent,
   },
 });

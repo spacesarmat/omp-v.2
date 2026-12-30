@@ -53,18 +53,26 @@ export function ModeSegments({ modes, active, onPress }: ModeSegmentsProps) {
 }
 
 const styles = StyleSheet.create({
+  // Row height equals filterChip (26 dp). flexShrink 0 is required: RN's
+  // ScrollView base style sets flexShrink 1 and shrank the row in the
+  // catalog column, clipping the pills.
   scroll: {
     flexGrow: 0,
+    flexShrink: 0,
+    height: 26,
   },
   content: {
     paddingHorizontal: 16,
     gap: 8,
   },
+  // Height matches filterChip; label is centred with no Android font padding.
   segment: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
+    height: 26,
+    paddingHorizontal: 8,
+    borderRadius: radius.sm,
     backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   segmentActive: {
     backgroundColor: colors.accent,
@@ -72,6 +80,9 @@ const styles = StyleSheet.create({
   label: {
     color: colors.muted,
     fontSize: fontSize.sm,
+    lineHeight: 14,
+    includeFontPadding: false,
+    textAlignVertical: 'center',
     fontWeight: fontWeight.medium,
   },
   labelActive: {

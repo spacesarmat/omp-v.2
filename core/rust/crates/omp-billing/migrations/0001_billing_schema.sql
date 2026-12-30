@@ -1,4 +1,4 @@
--- 0001_billing_schema.sql — billing payment schema skeleton (TABLES ONLY).
+-- 0001_billing_schema.sql - billing payment schema skeleton (TABLES ONLY).
 -- Sources: docs/superpowers/specs/2026-12-25-billing-server-design.md §5.2
 -- (plans / subscriptions / payment_orders / entitlements / billing_audit)
 -- and ADR-037 decision 1 (billing_* tables in pgrust).
@@ -6,7 +6,7 @@
 -- jurisdiction + legal preconditions are not passed); this file creates the
 -- tables ONLY, as a skeleton for the future billing domain.
 -- pgrust v0.4-beta note (ADR-034): DELETE ... USING and UPDATE ... FROM
--- (CTE) shapes are refused — this file is pure DDL and uses neither.
+-- (CTE) shapes are refused - this file is pure DDL and uses neither.
 
 CREATE TABLE IF NOT EXISTS billing_plans (
     id            text        PRIMARY KEY,
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS billing_entitlements (
 
 -- Append-only audit (precedent backend/migrations/0003_deletion_audit.sql).
 -- PRIVACY RULE (0003/0010 precedent, billing spec §5.2): rows carry HASHES
--- only — never plaintext personal data (email_hash, never the email).
+-- only - never plaintext personal data (email_hash, never the email).
 CREATE TABLE IF NOT EXISTS billing_audit (
     id         bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     account_id text,

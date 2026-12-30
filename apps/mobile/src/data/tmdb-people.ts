@@ -14,7 +14,7 @@ export interface PersonCard {
 export async function fetchPeoplePage(
   client: TmdbClient,
   page: number,
-): Promise<{ cards: PersonCard[]; hasMore: boolean }> {
+): Promise<{ cards: PersonCard[]; hasMore: boolean; stale: boolean }> {
   const res = await client.get('/person/popular', { page });
   const list = res.results || [];
   const cards: PersonCard[] = [];
@@ -33,12 +33,13 @@ export async function fetchPeoplePage(
     };
     cards.push({
       key: 'person:' + raw.id,
-      name: raw.name || raw.original_name || '—',
+      name: raw.name || raw.original_name || '-',
       photo: raw.profile_path ? TMDB_IMAGE_BASE + raw.profile_path : null,
     });
   }
   return {
     cards,
     hasMore: page < TRENDING_MAX_PAGES && list.length >= TRENDING_PAGE_SIZE,
+    stale: res.stale === true,
   };
 }

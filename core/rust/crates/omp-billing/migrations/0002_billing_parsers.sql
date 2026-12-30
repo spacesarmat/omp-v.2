@@ -1,8 +1,8 @@
--- 0002_billing_parsers.sql — parser registry (design 2026-12-26 §5.2).
+-- 0002_billing_parsers.sql - parser registry (design 2026-12-26 §5.2).
 -- Runtime registry for Ulov + Jackett parsers (owner decision 2026-12-26:
 -- variant 1 "registry + status"). Seeding is RUNTIME logic from env
 -- (senior decision Q3), not static SQL in this file.
--- NO api_key column — senior decision Q2 (builder-check): the source of
+-- NO api_key column - senior decision Q2 (builder-check): the source of
 -- truth for the Jackett apikey stays in .env (JACKETT_API_KEY) and nginx
 -- injects ?apikey= from its own env; the registry stores metadata + status
 -- only, never secrets.

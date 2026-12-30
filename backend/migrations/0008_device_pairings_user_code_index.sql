@@ -1,4 +1,4 @@
--- 0008_device_pairings_user_code_index.sql — index for the pairing code
+-- 0008_device_pairings_user_code_index.sql - index for the pairing code
 -- quarantine lookup (task 4.8 whole-branch review finding; ADR-021 pairing
 -- contract, spec pairing rule 1).
 --

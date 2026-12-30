@@ -153,6 +153,23 @@ describe('mapChip', () => {
     expect(chip.year).toBe('2020');
   });
 
+  it('maps the original title (original_title / original_name), empty when absent (design 2026-12-29)', () => {
+    const movie = mapChip(
+      { id: 1, title: 'Дюна', original_title: 'Dune' },
+      'movie',
+      'ru',
+    );
+    expect(movie.title).toBe('Дюна');
+    expect(movie.originalTitle).toBe('Dune');
+    const tv = mapChip(
+      { id: 2, name: 'Тьма', original_name: 'Dark' },
+      'tv',
+      'ru',
+    );
+    expect(tv.originalTitle).toBe('Dark');
+    expect(mapChip({ id: 3, title: 'Only' }, 'movie', 'ru').originalTitle).toBe('');
+  });
+
   it('hides the rating badge without votes and the poster without a path', () => {
     const chip = mapChip(
       { id: 9, title: 'No votes', vote_average: 0, vote_count: 0 },

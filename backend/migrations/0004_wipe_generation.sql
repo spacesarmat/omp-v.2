@@ -1,4 +1,4 @@
--- 0004_wipe_generation.sql — per-account wipe generation counter (plan
+-- 0004_wipe_generation.sql - per-account wipe generation counter (plan
 -- follow-up to task 4.4, ADR-029).
 -- Sources: docs/knowledge/06-Backend/"User Data and Sync.md" (wipe contract
 -- + residual-window open question); ADR-017 §3 (sync contract, amended by

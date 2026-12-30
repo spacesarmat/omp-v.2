@@ -13,7 +13,22 @@ export function createFetchTransport(): TmdbTransport {
         void error;
         throw new Error('tmdb:network');
       }
-      const body = await response.text();
+      // A known HTTP error does not need a readable body: the client decides
+      // by status, and a failed body read must not turn 401/404 into a network
+      // fallback over stale cache (CodeRabbit PR #95).
+      if (response.status !== 200) {
+        return { status: response.status, body: '' };
+      }
+      let body: string;
+      try {
+        // A connection drop after headers makes response.text() fail too;
+        // that is a network failure and must hit the offline cache fallback
+        // (Greptile PR #95).
+        body = await response.text();
+      } catch (error) {
+        void error;
+        throw new Error('tmdb:network');
+      }
       return { status: response.status, body };
     },
   };
