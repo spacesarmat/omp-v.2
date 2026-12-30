@@ -552,10 +552,48 @@ function isValidWatchlistTimestamp(value: unknown): value is number {
 /** Watchlist row as stored locally; `seq` is sync metadata, never public API. */
 type StoredWatchlistRow = WatchlistItem & { seq?: number };
 
-// Unicode White_Space (same set as Go strings.TrimSpace used by the server).
-const DEVICE_NAME_TRIM_START = /^[\u0009\u000A\u000B\u000C\u000D \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/;
-const DEVICE_NAME_TRIM_END = /[\u0009\u000A\u000B\u000C\u000D \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+$/;
-const DEVICE_NAME_CONTROL = /[\u0000-\u001F\u007F-\u009F]/;
+/** Unicode White_Space (same set as Go strings.TrimSpace used by the server). */
+function isDeviceNameSpace(code: number): boolean {
+  return (
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0x0d ||
+    code === 0x20 ||
+    code === 0x85 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function trimDeviceNameSpaces(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isDeviceNameSpace(value.charCodeAt(start))) {
+    start += 1;
+  }
+  while (end > start && isDeviceNameSpace(value.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return value.slice(start, end);
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** Counts Unicode code points without relying on string iteration. */
 function countRunes(value: string): number {
@@ -587,14 +625,11 @@ function normalizeHistoryDeviceName(
   if (typeof value !== 'string') {
     throw new UserDataError('DEVICE_NAME_INVALID', 'deviceName must be a string or null');
   }
-  const normalized = value
-    .replace(DEVICE_NAME_TRIM_START, '')
-    .replace(DEVICE_NAME_TRIM_END, '')
-    .normalize('NFC');
+  const normalized = trimDeviceNameSpaces(value).normalize('NFC');
   if (normalized === '') {
     return undefined;
   }
-  if (DEVICE_NAME_CONTROL.test(normalized) || countRunes(normalized) > 100) {
+  if (hasControlCharacter(normalized) || countRunes(normalized) > 100) {
     throw new UserDataError(
       'DEVICE_NAME_INVALID',
       'deviceName must be 1-100 runes without control characters',
