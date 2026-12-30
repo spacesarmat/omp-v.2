@@ -2106,16 +2106,50 @@ export class UserDataStore {
         stored.seq = existing.seq;
       }
       watchlist.put(stored);
+      const entityKey = JSON.stringify([row.profileId, row.mediaType, row.tmdbId]);
       const op: OutboxOp = {
         opId: opts.opId ?? this.#randomId(),
         entity: 'watchlist',
-        entityKey: JSON.stringify([row.profileId, row.mediaType, row.tmdbId]),
+        entityKey,
         fields: { ...row },
         ...(revived ? { revive: true, intent: 'add' } : {}),
         ...(typeof existing?.seq === 'number' ? { baseSeq: existing.seq } : {}),
         createdAt: now,
       };
-      putOpWithQueueOrder(tx, op);
+      // Coalesce consecutive edits to a confirmed live row before sync: a
+      // second op with the same baseSeq would conflict with this device's
+      // own first write and overwrite the latest value with the first one.
+      const outbox = tx.objectStore('outbox');
+      const pendingReq = outbox.getAll();
+      pendingReq.onsuccess = () => {
+        const pending = (pendingReq.result as OutboxOp[])
+          .filter(
+            (o) =>
+              o.entity === 'watchlist' &&
+              o.entityKey === entityKey &&
+              o.hold === undefined &&
+              o.userSaved !== true,
+          )
+          .sort((a, b) => (a.queueOrder ?? 0) - (b.queueOrder ?? 0))
+          .pop();
+        if (
+          pending !== undefined &&
+          pending.revive !== true &&
+          !revived &&
+          (typeof existing?.seq === 'number' || pending.baseSeq !== undefined)
+        ) {
+          outbox.put({
+            ...pending,
+            fields: { ...row },
+            ...(pending.baseSeq === undefined && typeof existing?.seq === 'number'
+              ? { baseSeq: existing.seq }
+              : {}),
+          });
+          return;
+        }
+        putOpWithQueueOrder(tx, op);
+      };
+      pendingReq.onerror = () => tx.abort();
     };
     request.onerror = () => tx.abort();
     await done(tx);

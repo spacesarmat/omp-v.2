@@ -1218,6 +1218,35 @@ describe('UserDataStore (ADR-039 delete-ops)', () => {
     });
   });
 
+  it('putWatchlist coalesces pending edits to a confirmed row', async () => {
+    await putRaw(store.database, 'watchlist', {
+      profileId: 'p1', mediaType: 'movie', tmdbId: 17, addedAt: 1000,
+      status: 'added', updatedAt: 1000, seq: 88,
+    });
+    await store.putWatchlist(
+      { profileId: 'p1', mediaType: 'movie', tmdbId: 17, status: 'watching', updatedAt: 2000 },
+      { opId: 'wl-edit-1' },
+    );
+    await store.putWatchlist(
+      { profileId: 'p1', mediaType: 'movie', tmdbId: 17, status: 'watched', updatedAt: 3000 },
+      { opId: 'wl-edit-2' },
+    );
+    const ops = await readAll<OutboxOp>(store.database, 'outbox');
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.opId).toBe('wl-edit-1');
+    expect(ops[0]!.baseSeq).toBe(88);
+    expect(ops[0]!.fields).toEqual({
+      profileId: 'p1', mediaType: 'movie', tmdbId: 17,
+      addedAt: 1000, status: 'watched', updatedAt: 3000,
+    });
+    expect(await store.listWatchlist('p1')).toEqual([
+      {
+        profileId: 'p1', mediaType: 'movie', tmdbId: 17,
+        addedAt: 1000, status: 'watched', updatedAt: 3000,
+      },
+    ]);
+  });
+
   it('putWatchlist normalizes a legacy live row on partial update', async () => {
     await putRaw(store.database, 'watchlist', {
       profileId: 'p1', mediaType: 'movie', tmdbId: 13, addedAt: 1500,
