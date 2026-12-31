@@ -75,6 +75,7 @@ interface QueuedMutation {
   reload: boolean;
 }
 let queue: QueuedMutation[] = [];
+let queuePaused = false;
 let draining: Promise<void> | undefined;
 let needsReload = false;
 const listeners = new Set<() => void>();
@@ -109,7 +110,7 @@ async function refreshFromStore(): Promise<'updated' | 'skipped' | 'failed'> {
 }
 
 function scheduleDrain(): void {
-  if (draining !== undefined) return;
+  if (queuePaused || draining !== undefined) return;
   draining = drainQueue().finally(() => {
     draining = undefined;
     if (queue.length > 0) scheduleDrain();
@@ -288,9 +289,20 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
   pendingMigrationRemovals.clear();
   pendingMigrationWatches.clear();
   queue = [];
+  queuePaused = true;
   needsReload = false;
   stateVersion = 0;
   items = preInit.map((record) => ({ ...record }));
+  // Buffered watches go first so removals/clears made during init stay later
+  // in the queue. The queue is paused until the migration transaction ends.
+  for (const record of preInit) {
+    queue.push({
+      task: (activeStore) =>
+        recordLocalHistory(activeStore, toLocalHistoryInput(record)),
+      reload: false,
+    });
+  }
+  migrationPending = true;
   try {
     const result = await migrateLegacyHistory(migrationOptions(store, storage));
     migrationPending = result.status === 'pending';
@@ -298,12 +310,13 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
     warnFailure('init failed', error);
     migrationPending = true;
   }
-  for (const record of preInit) {
-    enqueueMutation((activeStore) =>
-      recordLocalHistory(activeStore, toLocalHistoryInput(record)),
-    );
+  queuePaused = false;
+  if (queue.length > 0) scheduleDrain();
+  if (migrationPending) {
+    await reconcile();
+  } else {
+    await completeMigration();
   }
-  await reconcile();
 }
 
 export function getHistory(): HistoryRecord[] {
