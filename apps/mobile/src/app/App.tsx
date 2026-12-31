@@ -26,14 +26,17 @@
  * live from app start.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BackHandler, Pressable, Text, View } from 'react-native';
+import { BackHandler, Platform, Pressable, Text, View } from 'react-native';
 import type { SecretStore } from '@omp/torrserver';
+import { createUserDataTransport } from '@omp/userdata-transport';
 import { AuthModal } from '../ui/AuthModal';
 import { HomeScreen } from '../ui/HomeScreen';
 import { SplashScreen } from '../ui/SplashScreen';
 import { TorrServerScreen } from '../ui/TorrServerScreen';
 import { colors } from '../ui/tokens';
 import { createAppStorage } from '../data/app-storage';
+import { createFetchPort } from '../services/userData/fetchPort';
+import type { MobileUserDataServices } from '../services/userData/userData';
 import { getCurrentSsid, watchSsid, type SsidWatcher } from '../platform/wifi';
 import type { StorageLike } from '../services/backendAuth';
 import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../services/backendAuth';
@@ -85,6 +88,7 @@ interface Wiring {
   bindings: NetworkBindings;
   discovery: MobileDiscovery;
   billing: BillingClient;
+  userData: MobileUserDataServices;
 }
 
 export function App() {
@@ -239,6 +243,36 @@ export function App() {
       if (!secrets) throw new Error('secure secret store unavailable');
       const auth = createBackendAuth(storage, secrets);
       const bindings = createNetworkBindings(storage);
+      // WP4 userdata composition root: op-sqlite driver + CSPRNG + transport
+      // client; opened lazily per container by start()/login/logout.
+      const [
+        { createOpSqliteDriver },
+        { createOpSqliteRandomSource },
+        { createMobileUserData },
+      ] = await Promise.all([
+        import('../platform/sqlite/opSqliteDriver'),
+        import('../platform/sqlite/randomSource'),
+        import('../services/userData/userData'),
+      ]);
+      const randomSource = createOpSqliteRandomSource();
+      const constants = Platform.constants as { Model?: unknown } | undefined;
+      const deviceName =
+        typeof constants?.Model === 'string' && constants.Model.trim() !== ''
+          ? constants.Model.trim()
+          : undefined;
+      const userDataTransport = createUserDataTransport({
+        port: createFetchPort({ getBaseUrl: () => auth.getBaseUrl() }),
+        getToken: () => auth.getSession()?.token ?? null,
+      });
+      const userData = createMobileUserData({
+        auth,
+        transport: userDataTransport,
+        driver: createOpSqliteDriver(),
+        secrets,
+        randomSource,
+        platform: Platform.OS,
+        deviceName,
+      });
       // Parsers+billing spec §5.4: the open registry needs no storage/secrets
       // seam (owner decision: open access); the client is stateless.
       const billing = createBillingClient();
@@ -253,7 +287,7 @@ export function App() {
         // and the service stops the providers when the window ends.
         announcementWindowMs: 2000,
       });
-      const wired: Wiring = { auth, bindings, discovery, billing };
+      const wired: Wiring = { auth, bindings, discovery, billing, userData };
       wiringRef.current = wired;
       return wired;
     })().finally(() => {
@@ -288,6 +322,9 @@ export function App() {
     void ensureWiring()
       .then(async (wired) => {
         if (!cancelled) setWiring(wired);
+        // App-start trigger: restores the session (auth.init) and opens the
+        // local container or the account container with SyncEngine.
+        wired.userData.start('app-start');
         // Parsers+billing spec §5.4: one-shot open registry preload through
         // the billing client. No parsers UI section here (parser search =
         // separate ТЗ, owner decision) - the preload only proves the connect
@@ -313,6 +350,7 @@ export function App() {
       // must not keep providers browsing after unmount (the windowed refresh
       // already stops them at window end; this covers a mid-window unmount).
       wiringRef.current?.discovery.service.stop();
+      void wiringRef.current?.userData.dispose();
     };
   }, [ensureWiring]);
 
@@ -535,6 +573,28 @@ export function App() {
           currentSsid={currentSsid}
           localEngine={localEngine}
           selectionRef={selectionRef}
+          onSignedIn={() => {
+            void ensureWiring()
+              .then((wired) => wired.userData.start('account-login'))
+              .catch((error) => {
+                console.warn('[omp] userdata start failed:', errorTag(error));
+              });
+          }}
+          onBeforeLogout={() =>
+            ensureWiring()
+              .then((wired) => wired.userData.handleLogout())
+              .then(() => undefined)
+              .catch((error) => {
+                console.warn('[omp] userdata logout drain failed:', errorTag(error));
+              })
+          }
+          onSignedOut={() => {
+            void ensureWiring()
+              .then((wired) => wired.userData.start('app-start'))
+              .catch((error) => {
+                console.warn('[omp] userdata start failed:', errorTag(error));
+              });
+          }}
         />
       ) : (
         <HomeScreen

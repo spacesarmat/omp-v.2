@@ -1,0 +1,462 @@
+// Mobile userdata composition root (WP4 slice 2).
+//
+// Chooses the SQLite container from the current auth session:
+// - no account: `omp-userdata-local` (account id 'local'), no network, no
+//   SyncEngine, no outbox sending;
+// - account: `omp-userdata-<accountId>`, device registration gate first, then
+//   UserDataStore + SyncEngine over the @omp/userdata-transport client.
+//
+// Lifecycle: start(reason) is coalesced and generation-guarded: a logout or
+// account switch supersedes an in-flight start at its next checkpoint, so a
+// stale chain never publishes a store or pairs an engine with the wrong
+// account. handleLogout drains the account engine, makes one best-effort push,
+// deletes only the account database when the outbox is empty, and never
+// touches `omp-userdata-local`. All failures are recorded in getSyncError()
+// (tag-only logs) and never throw into the UI.
+
+import type { SecretStore } from '@omp/torrserver';
+import {
+  SqliteStorageBackend,
+  SyncEngine,
+  createUuid4,
+  createUuid7,
+  type DeviceApi,
+  type SqliteDriver,
+  type SyncApi,
+  type SyncTriggerReason,
+  type UuidRandomSource,
+  UserDataStore,
+} from '@omp/userdata';
+import type { BackendAuth } from '../backendAuth';
+import { createDeviceIdStore, type DeviceIdStore } from './deviceId';
+
+export const LOCAL_ACCOUNT_ID = 'local';
+
+export type LogoutOutcome =
+  | { state: 'cleared' }
+  | { state: 'unpushed'; count?: number };
+
+export interface SyncResultLike {
+  ok: boolean;
+  error: string | null;
+}
+
+/** Structural view of UserDataStore the service drives. */
+export interface StoreSeam {
+  init(accountId: string): Promise<void>;
+  close(): void;
+  countOutbox(): Promise<number>;
+  releaseDeviceHolds(): Promise<number>;
+  ensureDeviceId(): Promise<string>;
+}
+
+/** Structural view of SyncEngine the service drives. */
+export interface EngineSeam {
+  start(): void;
+  stop(): void;
+  syncOnce(reason?: SyncTriggerReason): Promise<SyncResultLike>;
+  awaitIdle(): Promise<void>;
+}
+
+/** Transport seam: sync + device registration (UserDataTransport subset). */
+export type TransportSeam = SyncApi & DeviceApi;
+
+export interface EngineOptsSeam {
+  deviceId: string;
+  clientVersion?: string;
+}
+
+export interface MobileUserDataSeams {
+  openStore(accountId: string): Promise<StoreSeam>;
+  createEngine(
+    store: StoreSeam,
+    api: TransportSeam,
+    opts: EngineOptsSeam,
+  ): EngineSeam;
+  deleteDatabase(accountId: string): Promise<void>;
+}
+
+export interface MobileUserDataServices {
+  start(reason: SyncTriggerReason): void;
+  handleLogout(): Promise<LogoutOutcome>;
+  getSyncError(): Error | null;
+  dispose(): Promise<void>;
+  /** Test/introspection seam: reason the last start could not complete. */
+  flush(): Promise<void>;
+}
+
+export interface CreateMobileUserDataOptions {
+  auth: BackendAuth;
+  transport: TransportSeam;
+  driver: SqliteDriver;
+  secrets: SecretStore;
+  randomSource: UuidRandomSource & { close?: () => void };
+  /** Platform identifier for device registration ('android' | 'ios'). */
+  platform: string;
+  /** Display name from OS/settings; empty/absent falls back to 'OMP <platform>'. */
+  deviceName?: string;
+  /** Bare semver for X-Client-Version; undefined = legacy (header omitted). */
+  clientVersion?: string;
+  /** Test seam for the persisted device id (defaults to SecretStore-backed). */
+  deviceIdStore?: DeviceIdStore;
+  seams?: MobileUserDataSeams;
+}
+
+type ActiveContainer =
+  | { kind: 'local'; accountId: typeof LOCAL_ACCOUNT_ID }
+  | { kind: 'account'; accountId: string };
+
+function toError(error: unknown, fallback: string): Error {
+  return error instanceof Error ? error : new Error(fallback);
+}
+
+function defaultSeams(
+  driver: SqliteDriver,
+  backend: SqliteStorageBackend,
+  uuid4: () => string,
+  uuid7: () => string,
+): MobileUserDataSeams {
+  return {
+    async openStore(accountId: string): Promise<UserDataStore> {
+      const store = new UserDataStore({
+        storageBackend: backend,
+        randomId: uuid4,
+        uuidProvider: uuid7,
+      });
+      try {
+        await store.init(accountId);
+      } catch (error) {
+        store.close();
+        throw error;
+      }
+      return store;
+    },
+    createEngine(
+      store: StoreSeam,
+      api: TransportSeam,
+      engineOpts: EngineOptsSeam,
+    ): SyncEngine {
+      return new SyncEngine(
+        store as unknown as UserDataStore,
+        api,
+        engineOpts,
+      );
+    },
+    deleteDatabase(accountId: string): Promise<void> {
+      return backend.deleteDatabase(accountId);
+    },
+  };
+}
+
+export function createMobileUserData(
+  options: CreateMobileUserDataOptions,
+): MobileUserDataServices {
+  const { auth, transport, driver, secrets, randomSource } = options;
+  const uuid7 = createUuid7({ randomSource });
+  const uuid4 = createUuid4({ randomSource });
+  const backend = new SqliteStorageBackend({ driver });
+  const seams =
+    options.seams ?? defaultSeams(driver, backend, uuid4, uuid7);
+  const deviceIdStore =
+    options.deviceIdStore ?? createDeviceIdStore({ secrets, randomSource });
+  const platform = options.platform;
+  const displayName =
+    options.deviceName !== undefined && options.deviceName.trim() !== ''
+      ? options.deviceName.trim()
+      : undefined;
+  const registrationName = displayName ?? `OMP ${platform}`;
+
+  let storeRef: StoreSeam | undefined;
+  let engineRef: EngineSeam | undefined;
+  let activeContainer: ActiveContainer | undefined;
+  let startPromise: Promise<void> | undefined;
+  let pendingReason: SyncTriggerReason | undefined;
+  let startGeneration = 0;
+  let syncError: Error | null = null;
+  let disposed = false;
+
+  function stopRuntime(): void {
+    if (engineRef !== undefined) {
+      try {
+        engineRef.stop();
+      } catch {
+        // best-effort stop
+      }
+      engineRef = undefined;
+    }
+    if (storeRef !== undefined) {
+      try {
+        storeRef.close();
+      } catch {
+        // best-effort close
+      }
+      storeRef = undefined;
+    }
+    activeContainer = undefined;
+  }
+
+  function isStale(generation: number): boolean {
+    return disposed || generation !== startGeneration;
+  }
+
+  async function openLocal(generation: number): Promise<void> {
+    if (
+      activeContainer?.kind === 'local' &&
+      activeContainer.accountId === LOCAL_ACCOUNT_ID &&
+      storeRef !== undefined
+    ) {
+      return; // already in local mode
+    }
+    stopRuntime();
+    if (isStale(generation)) return;
+    syncError = null;
+    const store = await seams.openStore(LOCAL_ACCOUNT_ID);
+    if (isStale(generation)) {
+      store.close();
+      return;
+    }
+    // Device-local device id in the local container meta (used by the
+    // history import in WP5); fail-safe: the local container stays usable.
+    try {
+      await store.ensureDeviceId();
+    } catch (error) {
+      if (!isStale(generation)) {
+        syncError = toError(error, 'userData: local device id failed');
+      }
+    }
+    if (isStale(generation)) {
+      store.close();
+      return;
+    }
+    storeRef = store;
+    activeContainer = { kind: 'local', accountId: LOCAL_ACCOUNT_ID };
+  }
+
+  async function openAccount(
+    accountId: string,
+    reason: SyncTriggerReason,
+    generation: number,
+  ): Promise<void> {
+    if (
+      activeContainer?.kind === 'account' &&
+      activeContainer.accountId === accountId &&
+      storeRef !== undefined &&
+      engineRef !== undefined
+    ) {
+      void engineRef.syncOnce(reason);
+      return;
+    }
+    stopRuntime();
+    if (isStale(generation)) return;
+    syncError = null;
+    const deviceId = await deviceIdStore.get();
+    if (isStale(generation)) return;
+    // Registration gate (ADR-030 D5.2): no sync rounds before the device is
+    // registered. A failure is recorded and retried on the next start/login.
+    await transport.registerDevice({
+      deviceId,
+      name: registrationName,
+      platform,
+    });
+    if (isStale(generation)) return;
+    const store = await seams.openStore(accountId);
+    if (isStale(generation)) {
+      store.close();
+      return;
+    }
+    // Release DEVICE_UNKNOWN holds before the engine starts (client parity).
+    try {
+      await store.releaseDeviceHolds();
+    } catch (error) {
+      if (!isStale(generation)) {
+        syncError = toError(error, 'userData: device hold release failed');
+      }
+    }
+    if (isStale(generation)) {
+      store.close();
+      return;
+    }
+    let engine: EngineSeam;
+    try {
+      engine = seams.createEngine(store, transport, {
+        deviceId,
+        ...(options.clientVersion !== undefined
+          ? { clientVersion: options.clientVersion }
+          : {}),
+      });
+    } catch (error) {
+      store.close();
+      throw error;
+    }
+    storeRef = store;
+    engineRef = engine;
+    activeContainer = { kind: 'account', accountId };
+    engine.start();
+    void engine.syncOnce(reason);
+  }
+
+  async function startOnce(
+    reason: SyncTriggerReason,
+    generation: number,
+  ): Promise<void> {
+    try {
+      try {
+        await auth.init();
+      } catch (error) {
+        // Fail-safe: keep the current in-memory session and continue.
+        if (!isStale(generation)) {
+          syncError = toError(error, 'userData: auth init failed');
+        }
+      }
+      if (isStale(generation)) return;
+      const session = auth.getSession();
+      if (session === null) {
+        await openLocal(generation);
+        return;
+      }
+      const accountId = session.accountId;
+      if (typeof accountId !== 'string' || accountId === '') {
+        syncError = new Error('userData: session has no accountId');
+        stopRuntime();
+        return;
+      }
+      await openAccount(accountId, reason, generation);
+    } catch (error) {
+      if (isStale(generation)) return;
+      syncError = toError(error, 'userData: start failed');
+      stopRuntime();
+    }
+  }
+
+  function start(reason: SyncTriggerReason): void {
+    if (disposed) return;
+    pendingReason = reason;
+    if (startPromise !== undefined) return;
+    const chain = (async () => {
+      while (!disposed) {
+        const next = pendingReason;
+        if (next === undefined) break;
+        pendingReason = undefined;
+        const generation = startGeneration;
+        await startOnce(next, generation);
+      }
+    })().catch((error: unknown) => {
+      syncError = toError(error, 'userData: start chain failed');
+    });
+    startPromise = chain;
+    void chain.then(
+      () => {
+        if (startPromise === chain) startPromise = undefined;
+      },
+      () => {
+        if (startPromise === chain) startPromise = undefined;
+      },
+    );
+  }
+
+  function clearRuntimeRefs(
+    container: ActiveContainer,
+    store: StoreSeam,
+    engine: EngineSeam | undefined,
+  ): void {
+    if (storeRef === store) storeRef = undefined;
+    if (engineRef === engine) engineRef = undefined;
+    if (activeContainer === container) activeContainer = undefined;
+  }
+
+  async function handleLogout(): Promise<LogoutOutcome> {
+    startGeneration += 1;
+    pendingReason = undefined;
+    const inFlight = startPromise;
+    if (inFlight !== undefined) {
+      try {
+        await inFlight;
+      } catch {
+        // start chain never rejects
+      }
+    }
+    const container = activeContainer;
+    const store = storeRef;
+    const engine = engineRef;
+    if (container === undefined || store === undefined) {
+      stopRuntime();
+      return { state: 'cleared' };
+    }
+    if (container.kind === 'local') {
+      // Local container is device-owned and must survive logout.
+      return { state: 'cleared' };
+    }
+    try {
+      if (engine !== undefined) {
+        engine.stop();
+        await engine.awaitIdle();
+        await engine.syncOnce('manual');
+      }
+      const count = await store.countOutbox();
+      store.close();
+      clearRuntimeRefs(container, store, engine);
+      if (count > 0) {
+        // Keep the account DB for the next sign-in to finish syncing.
+        return { state: 'unpushed', count };
+      }
+      try {
+        await seams.deleteDatabase(container.accountId);
+        return { state: 'cleared' };
+      } catch (error) {
+        syncError = toError(error, 'userData: database delete failed');
+        return { state: 'unpushed' };
+      }
+    } catch (error) {
+      syncError = toError(error, 'userData: logout drain failed');
+      if (engine !== undefined) {
+        try {
+          engine.stop();
+        } catch {
+          // best-effort stop
+        }
+      }
+      try {
+        store.close();
+      } catch {
+        // best-effort close
+      }
+      clearRuntimeRefs(container, store, engine);
+      return { state: 'unpushed' };
+    }
+  }
+
+  async function dispose(): Promise<void> {
+    if (disposed) return;
+    disposed = true;
+    startGeneration += 1;
+    pendingReason = undefined;
+    const inFlight = startPromise;
+    if (inFlight !== undefined) {
+      try {
+        await inFlight;
+      } catch {
+        // start chain never rejects
+      }
+    }
+    stopRuntime();
+    try {
+      options.randomSource.close?.();
+    } catch {
+      // best-effort close of the CSPRNG handle
+    }
+  }
+
+  function flush(): Promise<void> {
+    return startPromise ?? Promise.resolve();
+  }
+
+  return {
+    start,
+    handleLogout,
+    getSyncError(): Error | null {
+      return syncError;
+    },
+    dispose,
+    flush,
+  };
+}

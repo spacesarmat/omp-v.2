@@ -171,6 +171,23 @@ describe('SyncEngine (task 3.4: triggers)', () => {
     engine.stop();
   });
 
+  it('start() tolerates a window global without EventTarget methods (React Native)', async () => {
+    await fresh();
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    (globalThis as { window?: unknown }).window = {};
+    try {
+      const engine = createEngine(undefined, { intervalMs: 1_000_000 });
+      expect(() => engine.start()).not.toThrow();
+      engine.stop();
+    } finally {
+      if (descriptor !== undefined) {
+        Object.defineProperty(globalThis, 'window', descriptor);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
+  });
+
   it('a failed pull is recorded in the result, never thrown; ops stay; the next sync recovers', async () => {
     await fresh();
     await store.enqueue({

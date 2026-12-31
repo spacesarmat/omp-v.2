@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SecretStore } from '@omp/torrserver';
 
 import {
+  ACCOUNT_ID_SECRET_REF,
   BACKEND_BASE_URL_KEY,
   SESSION_SECRET_REF,
   AuthError,
@@ -93,8 +94,9 @@ describe('createBackendAuth', () => {
       code: '123456',
     });
 
-    // Token ONLY in SecretStore under SESSION_SECRET_REF + in memory.
+    // Token and account id ONLY in SecretStore + in memory.
     expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-123');
+    expect(secrets.dump().get(ACCOUNT_ID_SECRET_REF)).toBe('acc-1');
     expect(auth.getSession()).toEqual({ token: 'tok-123', accountId: 'acc-1' });
 
     // Token NEVER in StorageLike: storage holds only the baseUrl key.
@@ -117,6 +119,17 @@ describe('createBackendAuth', () => {
     const auth = createBackendAuth(storage, secrets);
     await auth.init();
     expect(auth.getSession()).toEqual({ token: 'tok-restored' });
+
+    // A persisted account id restores the full session after restart.
+    const secretsWithAccount = createMemorySecretStore();
+    await secretsWithAccount.put(SESSION_SECRET_REF, 'tok-restored');
+    await secretsWithAccount.put(ACCOUNT_ID_SECRET_REF, 'acc-restored');
+    const restored = createBackendAuth(storage, secretsWithAccount);
+    await restored.init();
+    expect(restored.getSession()).toEqual({
+      token: 'tok-restored',
+      accountId: 'acc-restored',
+    });
   });
 
   it('verify error bodies are typed AuthErrors (invalid_code, rate_limited)', async () => {
@@ -284,6 +297,7 @@ describe('createBackendAuth', () => {
 
     expect(auth.getSession()).toBeNull();
     expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
+    expect(secrets.dump().has(ACCOUNT_ID_SECRET_REF)).toBe(false);
     // baseUrl (non-secret) survives logout.
     expect(auth.getBaseUrl()).toBe('https://backend.example.com');
   });

@@ -1,0 +1,482 @@
+import { describe, expect, it } from 'vitest';
+import type { SecretStore } from '@omp/torrserver';
+import type {
+  RegisterDeviceRequest,
+  RegisterDeviceResponse,
+  SqliteDriver,
+  SyncTriggerReason,
+} from '@omp/userdata';
+import type { BackendAuth, Session } from '../backendAuth';
+import { DEVICE_ID_SECRET_REF } from './deviceId';
+import {
+  LOCAL_ACCOUNT_ID,
+  createMobileUserData,
+  type EngineOptsSeam,
+  type EngineSeam,
+  type MobileUserDataSeams,
+  type StoreSeam,
+  type SyncResultLike,
+  type TransportSeam,
+} from './userData';
+
+function createMemorySecrets(): SecretStore & {
+  dump(): Map<string, string>;
+} {
+  const map = new Map<string, string>();
+  return {
+    put: async (ref, secret) => {
+      map.set(ref, secret);
+    },
+    get: async (ref) => map.get(ref),
+    delete: async (ref) => {
+      map.delete(ref);
+    },
+    dump: () => map,
+  };
+}
+
+function deterministicRandomSource(): (dest: Uint8Array) => void {
+  let counter = 0;
+  return (dest: Uint8Array) => {
+    counter += 1;
+    for (let i = 0; i < dest.length; i += 1) {
+      dest[i] = (counter * 41 + i * 17) & 0xff;
+    }
+  };
+}
+
+function createFakeAuth(
+  initial: Session | null = null,
+  options: { init?: () => Promise<void> } = {},
+) {
+  let session = initial;
+  const auth: BackendAuth = {
+    getBaseUrl: () => 'https://backend.example.com',
+    setBaseUrl: async () => undefined,
+    requestEmailCode: async () => undefined,
+    verifyEmailCode: async () => {
+      throw new Error('unused');
+    },
+    init: () => (options.init ? options.init() : Promise.resolve()),
+    getSession: () => session,
+    logout: async () => {
+      session = null;
+    },
+  };
+  return {
+    auth,
+    setSession(next: Session | null) {
+      session = next;
+    },
+  };
+}
+
+function createFakeTransport(options: {
+  register?: (req: RegisterDeviceRequest) => Promise<RegisterDeviceResponse>;
+} = {}) {
+  const registerCalls: RegisterDeviceRequest[] = [];
+  const transport: TransportSeam = {
+    push: async () => ({ results: [], cursor: 0 }),
+    pull: async () => ({ changes: [], nextCursor: 0, hasMore: false }),
+    bootstrap: async () => ({ snapshot: {}, cursor: 0 }),
+    registerDevice: async (req) => {
+      registerCalls.push(req);
+      if (options.register) return options.register(req);
+      return { status: 'registered', deviceId: req.deviceId };
+    },
+  };
+  return { transport, registerCalls };
+}
+
+interface FakeStore extends StoreSeam {
+  closed: boolean;
+  ensureDeviceIdCalls: number;
+  releaseDeviceHoldsCalls: number;
+  initCalls: string[];
+}
+
+interface FakeEngine extends EngineSeam {
+  store: StoreSeam;
+  opts: EngineOptsSeam;
+  started: boolean;
+  stopped: boolean;
+  awaited: number;
+  syncReasons: Array<SyncTriggerReason | undefined>;
+}
+
+function createFakeSeams() {
+  const openedStores: string[] = [];
+  const stores = new Map<string, FakeStore>();
+  const engines: FakeEngine[] = [];
+  const deleted: string[] = [];
+  let countOutbox = 0;
+  let deleteError: Error | undefined;
+
+  const seams: MobileUserDataSeams = {
+    openStore: async (accountId) => {
+      openedStores.push(accountId);
+      const store: FakeStore = {
+        closed: false,
+        ensureDeviceIdCalls: 0,
+        releaseDeviceHoldsCalls: 0,
+        initCalls: [],
+        async init(id) {
+          store.initCalls.push(id);
+        },
+        close() {
+          store.closed = true;
+        },
+        async countOutbox() {
+          return countOutbox;
+        },
+        async releaseDeviceHolds() {
+          store.releaseDeviceHoldsCalls += 1;
+          return 0;
+        },
+        async ensureDeviceId() {
+          store.ensureDeviceIdCalls += 1;
+          return 'device-id-from-meta';
+        },
+      };
+      stores.set(accountId, store);
+      return store;
+    },
+    createEngine(store, _api, opts) {
+      const engine: FakeEngine = {
+        store,
+        opts,
+        started: false,
+        stopped: false,
+        awaited: 0,
+        syncReasons: [],
+        start() {
+          engine.started = true;
+        },
+        stop() {
+          engine.stopped = true;
+        },
+        async syncOnce(reason) {
+          engine.syncReasons.push(reason);
+          return { ok: true, error: null } as SyncResultLike;
+        },
+        async awaitIdle() {
+          engine.awaited += 1;
+        },
+      };
+      engines.push(engine);
+      return engine;
+    },
+    deleteDatabase: async (accountId) => {
+      if (deleteError) throw deleteError;
+      deleted.push(accountId);
+    },
+  };
+
+  return {
+    seams,
+    openedStores,
+    stores,
+    engines,
+    deleted,
+    setCountOutbox(value: number) {
+      countOutbox = value;
+    },
+    setDeleteError(error: Error | undefined) {
+      deleteError = error;
+    },
+  };
+}
+
+function createService(
+  auth: BackendAuth,
+  transport: TransportSeam,
+  seams: MobileUserDataSeams,
+  extra: { deviceName?: string; randomSource?: (dest: Uint8Array) => void } = {},
+) {
+  const secrets = createMemorySecrets();
+  const service = createMobileUserData({
+    auth,
+    transport,
+    driver: {} as SqliteDriver,
+    secrets,
+    randomSource: extra.randomSource ?? deterministicRandomSource(),
+    platform: 'android',
+    ...(extra.deviceName !== undefined ? { deviceName: extra.deviceName } : {}),
+    clientVersion: '1.2.3',
+    seams,
+  });
+  return { service, secrets };
+}
+
+const SESSION_A: Session = { token: 'tok-a', accountId: 'acc-a' };
+const SESSION_B: Session = { token: 'tok-b', accountId: 'acc-b' };
+
+describe('createMobileUserData', () => {
+  it('uses omp-userdata-local without network when there is no session', async () => {
+    const { auth } = createFakeAuth(null);
+    const { transport, registerCalls } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+
+    expect(seams.openedStores).toEqual([LOCAL_ACCOUNT_ID]);
+    expect(seams.engines).toHaveLength(0);
+    expect(registerCalls).toHaveLength(0);
+    expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.ensureDeviceIdCalls).toBe(1);
+    expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.releaseDeviceHoldsCalls).toBe(0);
+
+    service.start('manual');
+    await service.flush();
+    expect(seams.openedStores).toEqual([LOCAL_ACCOUNT_ID]); // already open
+    expect(service.getSyncError()).toBeNull();
+  });
+
+  it('opens the account container after device registration and starts SyncEngine', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport, registerCalls } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service, secrets } = createService(auth, transport, seams.seams, {
+      deviceName: 'Pixel 9',
+    });
+
+    service.start('app-start');
+    await service.flush();
+
+    const deviceId = secrets.dump().get(DEVICE_ID_SECRET_REF);
+    expect(deviceId).toMatch(/^[0-9a-f-]+$/);
+    expect(registerCalls).toEqual([
+      { deviceId, name: 'Pixel 9', platform: 'android' },
+    ]);
+    expect(seams.openedStores).toEqual(['acc-a']);
+    const store = seams.stores.get('acc-a');
+    expect(store?.releaseDeviceHoldsCalls).toBe(1);
+    expect(seams.engines).toHaveLength(1);
+    const engine = seams.engines[0];
+    expect(engine?.opts).toEqual({ deviceId, clientVersion: '1.2.3' });
+    expect(engine?.started).toBe(true);
+    expect(engine?.syncReasons).toEqual(['app-start']);
+    expect(service.getSyncError()).toBeNull();
+  });
+
+  it('falls back to "OMP <platform>" when no device name is given', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport, registerCalls } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    expect(registerCalls[0]?.name).toBe('OMP android');
+  });
+
+  it('reuses the running engine on repeated start for the same account', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport, registerCalls } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    service.start('manual');
+    await service.flush();
+
+    expect(seams.openedStores).toEqual(['acc-a']);
+    expect(registerCalls).toHaveLength(1);
+    expect(seams.engines).toHaveLength(1);
+    expect(seams.engines[0]?.syncReasons).toEqual(['app-start', 'manual']);
+  });
+
+  it('does not open the store or start sync when device registration fails', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    let fail = true;
+    const { transport, registerCalls } = createFakeTransport({
+      register: async (req) => {
+        if (fail) throw new Error('device_account_conflict');
+        return { status: 'registered', deviceId: req.deviceId };
+      },
+    });
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+
+    expect(registerCalls).toHaveLength(1);
+    expect(seams.openedStores).toEqual([]);
+    expect(seams.engines).toHaveLength(0);
+    expect(service.getSyncError()).not.toBeNull();
+
+    fail = false;
+    service.start('account-login');
+    await service.flush();
+    expect(registerCalls).toHaveLength(2);
+    expect(seams.openedStores).toEqual(['acc-a']);
+    expect(seams.engines).toHaveLength(1);
+    expect(seams.engines[0]?.syncReasons).toEqual(['account-login']);
+    expect(service.getSyncError()).toBeNull();
+  });
+
+  it('records an error and stays stopped when the session has no accountId', async () => {
+    const { auth } = createFakeAuth({ token: 'tok' });
+    const { transport, registerCalls } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+
+    expect(seams.openedStores).toEqual([]);
+    expect(seams.engines).toHaveLength(0);
+    expect(registerCalls).toHaveLength(0);
+    expect(service.getSyncError()).not.toBeNull();
+  });
+
+  it('is fail-closed when the CSPRNG source throws', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport, registerCalls } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams, {
+      randomSource: () => {
+        throw new Error('no csprng');
+      },
+    });
+
+    service.start('app-start');
+    await service.flush();
+
+    expect(registerCalls).toHaveLength(0);
+    expect(seams.openedStores).toEqual([]);
+    expect(service.getSyncError()).not.toBeNull();
+  });
+
+  it('logout drains, deletes the empty account DB and never touches local', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    seams.setCountOutbox(0);
+
+    const outcome = await service.handleLogout();
+
+    expect(outcome).toEqual({ state: 'cleared' });
+    const engine = seams.engines[0];
+    expect(engine?.stopped).toBe(true);
+    expect(engine?.awaited).toBe(1);
+    expect(engine?.syncReasons).toEqual(['app-start', 'manual']);
+    expect(seams.stores.get('acc-a')?.closed).toBe(true);
+    expect(seams.deleted).toEqual(['acc-a']);
+  });
+
+  it('keeps the account DB and reports the count when ops are unpushed', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    seams.setCountOutbox(2);
+
+    const outcome = await service.handleLogout();
+
+    expect(outcome).toEqual({ state: 'unpushed', count: 2 });
+    expect(seams.stores.get('acc-a')?.closed).toBe(true);
+    expect(seams.deleted).toEqual([]);
+  });
+
+  it('logout of the local container never deletes or closes it', async () => {
+    const { auth } = createFakeAuth(null);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    const outcome = await service.handleLogout();
+
+    expect(outcome).toEqual({ state: 'cleared' });
+    expect(seams.deleted).toEqual([]);
+    expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.closed).toBe(false);
+  });
+
+  it('records a delete failure and returns unpushed', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    seams.setDeleteError(new Error('delete blocked'));
+
+    const outcome = await service.handleLogout();
+
+    expect(outcome).toEqual({ state: 'unpushed' });
+    expect(service.getSyncError()).not.toBeNull();
+  });
+
+  it('logout supersedes an in-flight start so the stale chain publishes nothing', async () => {
+    let releaseInit: (() => void) | undefined;
+    const initPromise = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+    const { auth } = createFakeAuth(SESSION_A, { init: () => initPromise });
+    const { transport, registerCalls } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    const logout = service.handleLogout();
+    releaseInit?.();
+    const outcome = await logout;
+    await service.flush();
+
+    expect(outcome).toEqual({ state: 'cleared' });
+    expect(registerCalls).toHaveLength(0);
+    expect(seams.openedStores).toEqual([]);
+    expect(seams.engines).toHaveLength(0);
+  });
+
+  it('account switch opens the new account DB; logout deletes only the old account', async () => {
+    const { auth, setSession } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    await service.handleLogout();
+    setSession(SESSION_B);
+    service.start('account-login');
+    await service.flush();
+
+    expect(seams.openedStores).toEqual(['acc-a', 'acc-b']);
+    expect(seams.deleted).toEqual(['acc-a']);
+    expect(seams.engines).toHaveLength(2);
+    expect(seams.engines[1]?.syncReasons).toEqual(['account-login']);
+  });
+
+  it('dispose stops the engine and closes the store without deleting data', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    await service.dispose();
+
+    expect(seams.engines[0]?.stopped).toBe(true);
+    expect(seams.stores.get('acc-a')?.closed).toBe(true);
+    expect(seams.deleted).toEqual([]);
+
+    service.start('manual');
+    await service.flush();
+    expect(seams.openedStores).toEqual(['acc-a']); // disposed: no restart
+  });
+});

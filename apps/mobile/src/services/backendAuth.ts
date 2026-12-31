@@ -42,6 +42,7 @@ export interface BackendAuth {
 
 export const BACKEND_BASE_URL_KEY = 'omp.backend.baseUrl.v1';
 export const SESSION_SECRET_REF = 'omp.backend.session';
+export const ACCOUNT_ID_SECRET_REF = 'omp.backend.accountId.v1';
 
 export type AuthErrorCode =
   | 'invalid_email'
@@ -375,6 +376,12 @@ export function createBackendAuth(
       if (generation !== baseUrlGeneration) throw stale();
       return runSecretOp(async () => {
         await secrets.put(SESSION_SECRET_REF, session.token);
+        // Account id is persisted next to the token so init() restores the
+        // full session after restart (WP4: account container selection and
+        // sync need it). It is an opaque id, never sent to logs.
+        if (session.accountId !== undefined) {
+          await secrets.put(ACCOUNT_ID_SECRET_REF, session.accountId);
+        }
         if (generation !== baseUrlGeneration) {
           // The URL changed while the token was persisting: drop it ONLY if it
           // is still ours (a newer verify may have replaced the slot), then
@@ -384,6 +391,9 @@ export function createBackendAuth(
               const current = await secrets.get(SESSION_SECRET_REF);
               if (current === session.token) {
                 await secrets.delete(SESSION_SECRET_REF);
+                if (session.accountId !== undefined) {
+                  await secrets.delete(ACCOUNT_ID_SECRET_REF);
+                }
               }
               break;
             } catch (error) {
@@ -409,14 +419,28 @@ export function createBackendAuth(
       // different URL.
       const baseUrl = getBaseUrl();
       let raw: string | undefined;
+      let rawAccountId: string | undefined;
       try {
         raw = await secrets.get(SESSION_SECRET_REF);
       } catch (error) {
         void error;
         raw = undefined;
       }
+      try {
+        rawAccountId = await secrets.get(ACCOUNT_ID_SECRET_REF);
+      } catch (error) {
+        void error;
+        rawAccountId = undefined;
+      }
       if (baseUrl !== null && baseUrl !== getBaseUrl()) return;
-      memorySession = raw !== undefined && raw !== '' ? { token: raw } : null;
+      if (raw === undefined || raw === '') {
+        memorySession = null;
+        return;
+      }
+      memorySession =
+        rawAccountId !== undefined && rawAccountId !== ''
+          ? { token: raw, accountId: rawAccountId }
+          : { token: raw };
     },
 
     getSession(): Session | null {
@@ -429,6 +453,7 @@ export function createBackendAuth(
       // follow-up): a delete can never interleave with a newer put.
       await runSecretOp(async () => {
         await secrets.delete(SESSION_SECRET_REF);
+        await secrets.delete(ACCOUNT_ID_SECRET_REF);
       });
     },
   };

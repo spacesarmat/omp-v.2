@@ -27,6 +27,7 @@
     "@omp/torrent-engine-contracts": "workspace:*",
     "@omp/torrserver": "workspace:*",
     "@omp/userdata": "workspace:*",
+    "@omp/userdata-transport": "workspace:*",
     "@op-engineering/op-sqlite": "19.1.1",
     "@react-native-async-storage/async-storage": "^3.2.1",
     "react": "19.3.0",

@@ -138,6 +138,12 @@ interface Props {
    * the sticky generation in-flight catalog handoffs compare against.
    */
   selectionRef: HandoffSelectionRef;
+  /** Userdata lifecycle hooks (WP4): called after email-code sign-in. */
+  onSignedIn?: () => void;
+  /** Called before auth.logout() while the session token is still alive. */
+  onBeforeLogout?: () => Promise<void>;
+  /** Called after auth.logout() completed (session cleared). */
+  onSignedOut?: () => void;
 }
 
 const t = createTranslator(DEFAULT_LANGUAGE);
@@ -250,6 +256,9 @@ export function TorrServerScreen({
   currentSsid,
   localEngine,
   selectionRef,
+  onSignedIn,
+  onBeforeLogout,
+  onSignedOut,
 }: Props) {
   const [rows, setRows] = useState<TorrServerRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -553,6 +562,7 @@ export function TorrServerScreen({
         await auth.verifyEmailCode(mail, verifyCode);
         setCode('');
         setAuthed(true);
+        onSignedIn?.();
       } catch (error) {
         setAuthError(authErrorKey(error));
       } finally {
@@ -564,6 +574,12 @@ export function TorrServerScreen({
   function onLogout() {
     if (auth === undefined) return;
     void (async () => {
+      // Userdata drain runs BEFORE auth.logout() while the token is alive.
+      try {
+        await onBeforeLogout?.();
+      } catch {
+        // fail-safe: logout continues even if the drain throws
+      }
       try {
         await auth.logout();
       } catch {
@@ -573,6 +589,7 @@ export function TorrServerScreen({
       setAuthed(false);
       setCode('');
       setAuthError(null);
+      onSignedOut?.();
     })();
   }
 
