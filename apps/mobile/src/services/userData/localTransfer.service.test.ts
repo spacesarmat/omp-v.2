@@ -764,12 +764,102 @@ describe('WP6 local transfer service', () => {
         rating: '8.4',
       });
       await flushHistory();
+      await waitFor(() =>
+        rawCount(driver, 'omp-userdata-local', 'history') === 1 ? true : undefined,
+      );
       expect(rawCount(driver, 'omp-userdata-local', 'history')).toBe(1);
 
       // The new watch stays in the fresh local container and is offered again.
       service.start('manual');
       const next = await waitFor(() => service.getLocalTransferPrompt());
       expect(next.counts.history).toBe(1);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('keeps a watch accepted during transfer when reopening the local store fails and recovers', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const randomSource = deterministicRandomSource();
+    const backend = new SqliteStorageBackend({ driver });
+    const uuid4 = createUuid4({ randomSource });
+    const uuid7 = createUuid7({ randomSource });
+    let failNextLocalOpens = 0;
+    let localOpenFailures = 0;
+    let deleteReached: (() => void) | undefined;
+    let releaseDelete: (() => void) | undefined;
+    const deleteStarted = new Promise<void>((resolve) => {
+      deleteReached = resolve;
+    });
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+    const seams: MobileUserDataSeams = {
+      async openStore(accountId) {
+        if (accountId === 'local' && failNextLocalOpens > 0) {
+          failNextLocalOpens -= 1;
+          localOpenFailures += 1;
+          throw new Error('reopen failed');
+        }
+        const store = new UserDataStore({
+          storageBackend: backend,
+          randomId: uuid4,
+          uuidProvider: uuid7,
+        });
+        await store.init(accountId);
+        return store;
+      },
+      createEngine(store, api, engineOpts) {
+        return new SyncEngine(store as unknown as UserDataStore, api, engineOpts);
+      },
+      async deleteDatabase(accountId) {
+        if (accountId === 'local') {
+          deleteReached?.();
+          await deleteGate;
+          failNextLocalOpens = 2;
+        }
+        await backend.deleteDatabase(accountId);
+      },
+    };
+    const service = createService({
+      driver,
+      server,
+      auth: fakeAuth.auth,
+      seams,
+    });
+    try {
+      const store = await service.getLocalHistoryStore();
+      const storage = createMemoryStorage();
+      await initHistory({ storage, store });
+      service.start('app-start');
+      await service.flush();
+      const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      const transferPromise = service.resolveLocalTransfer(
+        prompt.profiles[0]!.profileId,
+      );
+      await deleteStarted;
+      recordWatched({
+        key: 'movie:999',
+        kind: 'movie',
+        id: 999,
+        title: 'In flight',
+        poster: null,
+        year: '2020',
+        rating: '7.5',
+      });
+      releaseDelete?.();
+      const result = await transferPromise;
+      expect(result).toMatchObject({
+        status: 'transferred',
+        localDeleted: true,
+      });
+      const next = await waitFor(() => service.getLocalTransferPrompt());
+      expect(next.counts.history).toBe(1);
+      expect(localOpenFailures).toBe(2);
+      expect(rawCount(driver, 'omp-userdata-local', 'history')).toBe(1);
     } finally {
       await service.dispose();
     }

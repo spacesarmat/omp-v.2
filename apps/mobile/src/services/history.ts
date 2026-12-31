@@ -150,6 +150,7 @@ async function waitForQueue(): Promise<void> {
       await draining.catch(() => undefined);
       continue;
     }
+    if (queuePaused) return;
     if (queue.length > 0) {
       scheduleDrain();
       continue;

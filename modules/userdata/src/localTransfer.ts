@@ -292,18 +292,19 @@ export async function readLocalTransferSnapshot(
 async function writeLocalTransferredMarker(
   localStore: UserDataStore,
   accountId: string,
-): Promise<void> {
+): Promise<boolean> {
   const storage = storageOf(localStore);
-  await storage.transaction('meta', 'readwrite', async (tx) => {
+  return storage.transaction('meta', 'readwrite', async (tx) => {
     const current = await readMetaValue<unknown>(
       tx,
       LOCAL_TRANSFERRED_TO_ACCOUNT_META_KEY,
     );
-    if (current === accountId) return;
+    if (current === accountId) return false;
     await tx.put('meta', {
       key: LOCAL_TRANSFERRED_TO_ACCOUNT_META_KEY,
       value: accountId,
     });
+    return true;
   });
 }
 
@@ -373,9 +374,13 @@ export async function transferLocalContainerToAccount(
   const now = options.now ?? Date.now();
 
   // Claim the local container BEFORE the account commit so a crash in the
-  // commit window can never leave it unbound for a second account. A failed
-  // account transaction clears the claim again when the account has no marker.
-  await writeLocalTransferredMarker(options.localStore, accountId);
+  // commit window can never leave it unbound for a second account. Only a
+  // claim created by THIS attempt may be cleared again on a failed account
+  // transaction; a pre-existing binding is never erased.
+  const claimedByThisAttempt = await writeLocalTransferredMarker(
+    options.localStore,
+    accountId,
+  );
 
   let committed: { already: boolean; marker: LocalTransferMarker };
   try {
@@ -533,18 +538,21 @@ export async function transferLocalContainerToAccount(
     },
   );
   } catch (error) {
-    // Keep the claim when the account marker landed (or cannot be checked):
-    // fail closed for another account. Clear it only when this account really
+    // Keep the claim when the account marker landed (or cannot be checked),
+    // and never erase a binding that existed before this attempt: fail closed
+    // for another account. Clear only our own claim when this account really
     // has no transfer marker, so the same account can retry cleanly.
-    try {
-      if (
-        (await readLocalTransferAccountMarker(options.accountStore)) ===
-        undefined
-      ) {
-        await clearLocalTransferredMarker(options.localStore, accountId);
+    if (claimedByThisAttempt) {
+      try {
+        if (
+          (await readLocalTransferAccountMarker(options.accountStore)) ===
+          undefined
+        ) {
+          await clearLocalTransferredMarker(options.localStore, accountId);
+        }
+      } catch {
+        // Keep the local claim: fail closed.
       }
-    } catch {
-      // Keep the local claim: fail closed.
     }
     throw error;
   }

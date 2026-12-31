@@ -278,6 +278,7 @@ export function createMobileUserData(
   let localStorePromise: Promise<StoreSeam> | undefined;
   let localDeviceEnsured = false;
   let localCleanupDone = false;
+  let historyRebindPending = false;
   let engineRef: EngineSeam | undefined;
   let engineBinding: SessionBinding | undefined;
   let activeContainer: ActiveContainer | undefined;
@@ -462,7 +463,25 @@ export function createMobileUserData(
     localStoreRef = fresh;
     localStorePromise = undefined;
     localDeviceEnsured = false;
+    historyRebindPending = false;
     replaceHistoryStore(fresh as unknown as UserDataStore);
+  }
+
+  async function recoverHistoryRebind(): Promise<boolean> {
+    if (!historyRebindPending) return true;
+    try {
+      await rebindFreshLocalStore();
+      resumeHistoryAfterTransfer();
+      try {
+        await flushHistory();
+      } catch {
+        // queued writes stay in the facade and drain on the next attempt
+      }
+      return true;
+    } catch (error) {
+      console.warn('[omp] local history rebound failed:', errorTag(error));
+      return false;
+    }
   }
 
   async function cleanupLocalContainer(): Promise<boolean> {
@@ -497,10 +516,11 @@ export function createMobileUserData(
     if (historyActive) {
       try {
         await rebindFreshLocalStore();
+        resumeHistoryAfterTransfer();
       } catch (error) {
+        historyRebindPending = true;
         console.warn('[omp] local history rebound failed:', errorTag(error));
       }
-      resumeHistoryAfterTransfer();
     }
     return deleted;
   }
@@ -552,10 +572,25 @@ export function createMobileUserData(
     if (
       localCleanupDone &&
       localStoreRef === undefined &&
-      localStorePromise === undefined
+      localStorePromise === undefined &&
+      !historyRebindPending
     ) {
       setTransferPrompt(null);
       return;
+    }
+    if (!(await recoverHistoryRebind())) {
+      setTransferPrompt(null);
+      return;
+    }
+    const historyActive = hasHistoryStore();
+    if (historyActive) {
+      // Pause before inspection so a write accepted after the snapshot can
+      // never be deleted by cleanup; it stays queued for the fresh container.
+      try {
+        await pauseHistoryForTransfer();
+      } catch {
+        // best-effort pause
+      }
     }
     try {
       const localStore = await acquireLocalStore();
@@ -589,6 +624,10 @@ export function createMobileUserData(
     } catch (error) {
       if (evaluation === transferEvaluation) {
         console.warn('[omp] local transfer check failed:', errorTag(error));
+      }
+    } finally {
+      if (historyActive && !historyRebindPending) {
+        resumeHistoryAfterTransfer();
       }
     }
   }
@@ -975,6 +1014,9 @@ export function createMobileUserData(
     if (isHistoryMigrationPending()) {
       return { status: 'deferred', reason: 'not-ready' };
     }
+    if (!(await recoverHistoryRebind())) {
+      return { status: 'deferred', reason: 'not-ready' };
+    }
     const historyActive = hasHistoryStore();
     if (historyActive) {
       try {
@@ -1006,6 +1048,7 @@ export function createMobileUserData(
             try {
               await reboundFresh();
             } catch (error) {
+              historyRebindPending = true;
               console.warn(
                 '[omp] local history rebound failed:',
                 errorTag(error),
@@ -1035,11 +1078,14 @@ export function createMobileUserData(
         try {
           await reboundFresh();
         } catch (error) {
+          historyRebindPending = true;
           console.warn('[omp] local history rebound failed:', errorTag(error));
         }
       }
     } finally {
-      if (historyActive) resumeHistoryAfterTransfer();
+      if (historyActive && !historyRebindPending) {
+        resumeHistoryAfterTransfer();
+      }
     }
     setTransferPrompt(null);
     if (result.status === 'blocked') return result;

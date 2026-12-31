@@ -588,6 +588,42 @@ describe('localTransfer', () => {
     expect((await account.exportAll()).stores['history']).toHaveLength(2);
   });
 
+  it('keeps a pre-existing local binding when this attempt fails before committing', async () => {
+    let failMarker = false;
+    const driver = new FakeSqliteDriver({
+      failExecute: (sql, params) => {
+        if (
+          failMarker &&
+          sql.includes('INSERT') &&
+          params.includes(LOCAL_TRANSFER_ACCOUNT_META_KEY)
+        ) {
+          return new Error('injected marker failure');
+        }
+        return undefined;
+      },
+    });
+    const local = await seedLocal(driver);
+    const account = await seedAccount(driver);
+    const targetId = '01900000-0000-7000-8000-0000000000aa';
+    await storageOf(local).transaction('meta', 'readwrite', (tx) =>
+      tx.put('meta', {
+        key: LOCAL_TRANSFERRED_TO_ACCOUNT_META_KEY,
+        value: 'acc1',
+      }),
+    );
+    failMarker = true;
+    await expect(
+      transferLocalContainerToAccount({
+        localStore: local,
+        accountStore: account,
+        accountId: 'acc1',
+        targetProfileId: targetId,
+      }),
+    ).rejects.toThrow();
+    expect(await readLocalTransferAccountMarker(account)).toBeUndefined();
+    expect(await readLocalTransferAccountId(local)).toBe('acc1');
+  });
+
   it('blocks a second account when the local claim exists without an account commit and allows a same-account retry', async () => {
     const driver = new FakeSqliteDriver();
     const local = await seedLocal(driver);
