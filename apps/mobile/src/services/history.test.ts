@@ -3,11 +3,7 @@
 // source of truth is the local SQLite container (real node:sqlite driver).
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type {
-  HistoryEvent,
-  Progress,
-  UserDataStore,
-} from '@omp/userdata';
+import type { HistoryEvent, Progress } from '@omp/userdata';
 import type { StorageLike } from './backendAuth';
 import {
   createMemoryStorage,
