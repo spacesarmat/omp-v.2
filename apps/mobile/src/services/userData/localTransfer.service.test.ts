@@ -143,9 +143,11 @@ class FakeTransferServer implements SyncApi, TransportSeam {
 
   async pull(
     cursor: number,
-    _limit: number,
-    _generation: number,
+    limit: number,
+    generation: number,
   ): Promise<PullResponse> {
+    void limit;
+    void generation;
     if (!this.bootstrapped) {
       this.bootstrapped = true;
       throw new UserDataError('FULL_RESYNC_REQUIRED', 'bootstrap required');
