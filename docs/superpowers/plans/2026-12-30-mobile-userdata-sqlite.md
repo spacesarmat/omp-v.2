@@ -222,7 +222,9 @@ build spike и размер APK, утвердить/отклонить конт�
       key `[mediaType, tmdbId]` или `key` по решению дизайна) и индексы,
       нужные для выборок истории/прогресса/`watchlist`; новые поля
       `watchlist`/`history`/`progress` не требуют переписывания IDB-записей,
-      но SQLite-схема создаёт их сразу. **Сделано в `2487d02`.**
+      но SQLite-схема создаёт их сразу. **Схема v3 и `mediaMeta` сделаны в
+      `2487d02`.** Поля и индексы SQLite-схемы заданы отдельно в
+      `modules/userdata/src/storage/sqliteSchema.ts`.
 - [x] Проверить `listContinueWatching`, `listHistory`, `family.ts`: строки с
       `deleted=true` не показываются; нулевые `progress`-маркеры не попадают в
       «Продолжить» (см. Final Amendment 2 ADR-030).
