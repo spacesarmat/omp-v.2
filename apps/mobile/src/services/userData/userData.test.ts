@@ -7,8 +7,20 @@ import type {
   SqliteDriver,
   SyncTriggerReason,
 } from '@omp/userdata';
-import type { BackendAuth, Session } from '../backendAuth';
+import {
+  BACKEND_BASE_URL_KEY,
+  SESSION_RESET_KEY,
+  SESSION_SECRET_REF,
+  createBackendAuth,
+  type BackendAuth,
+  type Session,
+  type StorageLike,
+} from '../backendAuth';
 import { DEVICE_ID_SECRET_REF } from './deviceId';
+import {
+  recoverAfterFailedLogout,
+  shouldRestartAccountUserData,
+} from './logoutRecovery';
 import {
   LOCAL_ACCOUNT_ID,
   createMobileUserData,
@@ -664,5 +676,72 @@ describe('createMobileUserData', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // CodeRabbit PR #106: onBeforeLogout stops account userdata before
+  // auth.logout(); a logout failure that keeps the session must restart it.
+  it('restarts account userdata after a failed logout with a retained session', async () => {
+    const map = new Map<string, string>();
+    map.set(BACKEND_BASE_URL_KEY, 'https://backend.example.com');
+    const storage: StorageLike = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, value);
+      },
+      setItemAsync: async (key, value) => {
+        if (key === SESSION_RESET_KEY) throw new Error('marker write failed');
+        map.set(key, value);
+      },
+    };
+    const secrets = createMemorySecrets();
+    await secrets.put(
+      SESSION_SECRET_REF,
+      'omp-session-v1:' +
+        JSON.stringify({
+          token: 'tok-a',
+          accountId: 'acc-a',
+          baseUrl: 'https://backend.example.com',
+        }),
+    );
+    const auth = createBackendAuth(storage, secrets);
+    await auth.init();
+    expect(auth.getSession()).toEqual({ token: 'tok-a', accountId: 'acc-a' });
+
+    const { transport, registerCalls } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+    service.start('app-start');
+    await service.flush();
+    expect(seams.openedStores).toEqual(['acc-a']);
+    expect(seams.engines[0]?.started).toBe(true);
+
+    // onBeforeLogout drains and stops the account runtime.
+    await service.handleLogout();
+    expect(seams.engines[0]?.stopped).toBe(true);
+    expect(seams.stores.get('acc-a')?.closed).toBe(true);
+
+    // Logout fails before any state change: the session stays in memory.
+    await expect(auth.logout()).rejects.toThrow('marker write failed');
+    expect(auth.getSession()).not.toBeNull();
+
+    expect(shouldRestartAccountUserData(auth.getSession())).toBe(true);
+    expect(recoverAfterFailedLogout(auth, service)).toBe(true);
+    await service.flush();
+
+    expect(seams.openedStores).toEqual(['acc-a', 'acc-a']);
+    expect(seams.engines).toHaveLength(2);
+    expect(seams.engines[1]?.started).toBe(true);
+    expect(seams.engines[1]?.syncReasons).toEqual(['account-login']);
+    expect(seams.stores.get('acc-a')?.closed).toBe(false);
+    expect(registerCalls).toHaveLength(2);
+  });
+
+  it('does not restart account userdata when the session is already cleared', () => {
+    const { auth } = createFakeAuth(null);
+    const start = vi.fn();
+
+    expect(shouldRestartAccountUserData(null)).toBe(false);
+    expect(recoverAfterFailedLogout(auth, { start })).toBe(false);
+    expect(start).not.toHaveBeenCalled();
   });
 });

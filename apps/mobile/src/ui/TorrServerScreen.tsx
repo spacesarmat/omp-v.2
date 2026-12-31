@@ -40,6 +40,7 @@ import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton, OmpInput } from './components';
 import type { LocalEngineControl } from '../app/engine';
+import { shouldRestartAccountUserData } from '../services/userData/logoutRecovery';
 import {
   fetchLatestTorrServerRelease,
   isNewerRelease,
@@ -599,7 +600,7 @@ export function TorrServerScreen({
         // CodeRabbit PR #106: onBeforeLogout already stopped the userdata
         // runtime. If the session is still in memory (the reset-marker write
         // failed before any state change), restart account userdata.
-        if (auth.getSession() !== null) onLogoutFailed?.();
+        if (shouldRestartAccountUserData(auth.getSession())) onLogoutFailed?.();
         return;
       }
       setAuthed(false);

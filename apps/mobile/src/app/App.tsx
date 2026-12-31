@@ -36,6 +36,7 @@ import { TorrServerScreen } from '../ui/TorrServerScreen';
 import { colors } from '../ui/tokens';
 import { createAppStorage } from '../data/app-storage';
 import { createFetchPort } from '../services/userData/fetchPort';
+import { recoverAfterFailedLogout } from '../services/userData/logoutRecovery';
 import type { MobileUserDataServices } from '../services/userData/userData';
 import { getCurrentSsid, watchSsid, type SsidWatcher } from '../platform/wifi';
 import type { StorageLike } from '../services/backendAuth';
@@ -609,9 +610,7 @@ export function App() {
             // pending operations keep syncing under the retained session.
             void ensureWiring()
               .then((wired) => {
-                if (wired.auth.getSession() !== null) {
-                  wired.userData.start('account-login');
-                }
+                recoverAfterFailedLogout(wired.auth, wired.userData);
               })
               .catch((error) => {
                 console.warn('[omp] userdata restart failed:', errorTag(error));
