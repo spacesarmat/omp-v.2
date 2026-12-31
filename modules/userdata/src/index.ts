@@ -16,3 +16,11 @@ export * from './sync/pushQueue.js';
 export * from './sync/pull.js';
 export * from './sync/engine.js';
 export * from './uuid.js';
+export { SqliteStorageBackend } from './storage/sqliteBackend.js';
+export type {
+  SqliteConnection,
+  SqliteDriver,
+  SqliteStorageBackendOptions,
+} from './storage/sqliteBackend.js';
+export type { SqliteValue } from './storage/sqliteSchema.js';
+export type { StorageBackend } from './storage/types.js';

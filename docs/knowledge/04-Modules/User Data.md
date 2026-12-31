@@ -166,8 +166,14 @@ decimal-строк epoch'ов outbox без BigInt; из `index.ts` не реэ�
 - `accountId` проверяется до формирования имени SQLite-базы: допустимы
   только `[A-Za-z0-9_-]+`, иначе `INVALID_INPUT`; это не даёт WP4-драйверу
   выйти за пределы каталога баз.
-- Реальный драйвер `@op-engineering/op-sqlite@19.1.1` и integration на
-  устройстве - WP4; секреты в БД не хранятся, логи не содержат payload.
+- `UserDataStoreOptions` принимает либо `factory` (IDB, как раньше), либо
+  `storageBackend` (например, `SqliteStorageBackend`); `UserDataStore`
+  экспортирует `SqliteStorageBackend` и типы `SqliteDriver`/`SqliteConnection`.
+  Геттер `database` доступен только для IDB-режима.
+- Mobile-адаптер реального драйвера `@op-engineering/op-sqlite@19.1.1` -
+  `apps/mobile/src/platform/sqlite/opSqliteDriver.ts` (`createOpSqliteDriver`);
+  integration на устройстве и composition root - остаток WP4. Секреты в БД
+  не хранятся, логи не содержат payload.
 
 ## Dependencies
 

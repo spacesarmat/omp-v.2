@@ -31,6 +31,7 @@ import {
   type TombstoneCandidateIdentity,
 } from './storage/syncMeta.js';
 import type {
+  StorageBackend,
   StorageDatabase,
   StorageKey,
   StorageTransaction,
@@ -320,7 +321,13 @@ function normalizeHistoryDeviceName(
 
 export interface UserDataStoreOptions {
   /** Platform IDBFactory (injected; tests use fake-indexeddb). */
-  factory: IDBFactory;
+  factory?: IDBFactory;
+  /**
+   * Non-IDB storage backend (mobile SQLite in WP4). Pass either `factory` or
+   * `storageBackend`, not both. Existing IDB callers keep using `factory`
+   * unchanged.
+   */
+  storageBackend?: StorageBackend;
   /** Epoch-ms clock; injectable for deterministic tests. */
   now?: () => number;
   /** Op id generator; injectable for deterministic tests. */
@@ -340,7 +347,8 @@ export interface UserDataStoreOptions {
 }
 
 export class UserDataStore {
-  readonly #factory: IDBFactory;
+  readonly #factory?: IDBFactory;
+  readonly #storageBackend?: StorageBackend;
   readonly #now: () => number;
   readonly #randomId: () => string;
   readonly #uuidProvider: () => string;
@@ -349,10 +357,28 @@ export class UserDataStore {
   #storage?: StorageDatabase;
 
   constructor(opts: UserDataStoreOptions) {
-    if (opts?.factory === null || opts?.factory === undefined) {
-      throw new UserDataError('INVALID_INPUT', 'an IDBFactory is required');
+    const hasFactory = opts?.factory !== undefined && opts?.factory !== null;
+    const hasBackend = opts?.storageBackend !== undefined;
+    if (hasFactory && hasBackend) {
+      throw new UserDataError(
+        'INVALID_INPUT',
+        'pass either factory or storageBackend, not both',
+      );
     }
-    this.#factory = opts.factory;
+    if (!hasFactory && !hasBackend) {
+      throw new UserDataError(
+        'INVALID_INPUT',
+        'an IDBFactory or storageBackend is required',
+      );
+    }
+    if (hasBackend && opts?.database !== undefined) {
+      throw new UserDataError(
+        'INVALID_INPUT',
+        'a pre-opened IDB database cannot be combined with storageBackend',
+      );
+    }
+    this.#factory = hasFactory ? opts.factory : undefined;
+    this.#storageBackend = opts?.storageBackend;
     this.#database = opts.database;
     this.#storage =
       opts.database !== undefined ? wrapIdbDatabase(opts.database) : undefined;
@@ -409,11 +435,20 @@ export class UserDataStore {
 
   /** Opens (or re-opens for the same account) the per-account database. */
   async init(accountId: string): Promise<void> {
-    if (this.#database !== undefined) {
-      if (this.#database.accountId === accountId) {
+    if (this.#storage !== undefined) {
+      if (this.#storage.accountId === accountId) {
         return; // idempotent
       }
       this.close();
+    }
+    if (this.#storageBackend !== undefined) {
+      const storage = await this.#storageBackend.open(accountId);
+      this.#storage = storage;
+      bindStoreStorage(this, storage);
+      return;
+    }
+    if (this.#factory === undefined) {
+      throw new UserDataError('INVALID_INPUT', 'an IDBFactory is required');
     }
     const database = await openUserDataDatabase({
       factory: this.#factory,
@@ -436,6 +471,12 @@ export class UserDataStore {
 
   get database(): UserDataDatabase {
     if (this.#database === undefined) {
+      if (this.#storage !== undefined) {
+        throw new UserDataError(
+          'INVALID_INPUT',
+          'the database getter is only available for IndexedDB stores',
+        );
+      }
       throw new UserDataError(
         'INVALID_INPUT',
         'store is not initialized; call init(accountId) first',
