@@ -107,9 +107,11 @@ export async function inspectLocalTransfer(options: {
       snapshot.mediaMeta.length > 0);
   if (accountMarker !== undefined) {
     // Only the exact container and rows that were transferred may be cleaned
-    // up. A fresh container (empty or with new watches) stays intact, and new
-    // writes after a failed cleanup are offered for another transfer instead
-    // of being deleted by an old marker.
+    // up. A fresh empty container is also already-retired: the account marker
+    // proves the transfer happened, and the facade must use the account
+    // profile instead of a recreated local handle. A fresh container with new
+    // watches is offered for another transfer instead of being deleted by an
+    // old marker.
     const sameContainer =
       localAccountId === options.accountId ||
       (snapshot !== undefined &&
@@ -124,7 +126,7 @@ export async function inspectLocalTransfer(options: {
         return { kind: 'already', marker: accountMarker };
       }
     } else if (!hasLiveData) {
-      return { kind: 'none' };
+      return { kind: 'already', marker: accountMarker };
     }
   }
   if (snapshot === undefined) {

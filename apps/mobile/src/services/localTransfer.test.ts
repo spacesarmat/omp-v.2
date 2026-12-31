@@ -277,9 +277,30 @@ describe('mobile localTransfer', () => {
     });
     expect(freshState.kind).toBe('prompt');
     const count = raw.prepare('SELECT COUNT(*) AS c FROM history').get() as {
-      c: number;
+      c: number,
     };
     expect(count.c).toBe(2);
+  });
+
+  it('reports a fresh empty local container as already transferred', async () => {
+    const { local, account } = await setup();
+    const result = await executeLocalTransfer({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+      targetProfileId: TARGET_ID,
+      closeLocalStore: () => undefined,
+      deleteLocalDatabase: async () => undefined,
+    });
+    expect(result.status).toBe('transferred');
+    const freshDriver = createNodeSqliteDriver();
+    const fresh = await openLocalStore(freshDriver, 'local');
+    const state = await inspectLocalTransfer({
+      localStore: fresh,
+      accountStore: account,
+      accountId: 'acc1',
+    });
+    expect(state.kind).toBe('already');
   });
 
   it('offers and copies new local writes after a failed cleanup instead of deleting them', async () => {

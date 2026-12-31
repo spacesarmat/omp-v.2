@@ -505,6 +505,21 @@ function asDisplayText(value: unknown): string {
 }
 
 /**
+ * Writes the device-local display cache row used by the history view. Works
+ * for both the local container and an account container (mediaMeta is
+ * device-local in both schemas).
+ */
+export async function putLocalMediaMeta(
+  store: UserDataStore,
+  record: LocalHistoryImportRecord | LocalHistoryWriteInput,
+): Promise<void> {
+  const storage = storageOf(store);
+  await storage.transaction('mediaMeta', 'readwrite', (tx) =>
+    tx.put('mediaMeta', toMediaMeta(record)),
+  );
+}
+
+/**
  * SQLite-backed «Продолжить»/«Моё» view: newest live history event per
  * material, joined with the device-local mediaMeta display cache, limit 30.
  * Zero progress markers are not part of this view (and listContinueWatching
@@ -513,6 +528,7 @@ function asDisplayText(value: unknown): string {
 export async function listLocalHistory(
   store: UserDataStore,
   limit: number = LOCAL_HISTORY_VIEW_LIMIT,
+  opts: { profileId?: string } = {},
 ): Promise<LocalHistoryViewRecord[]> {
   const max = Math.floor(limit);
   if (!(max > 0)) return [];
@@ -521,8 +537,11 @@ export async function listLocalHistory(
     ['profiles', 'history', 'mediaMeta'],
     'readonly',
     async (tx) => {
-      const profile = await readLocalProfileInTx(tx);
-      if (profile === undefined) return [];
+      const profile =
+        opts.profileId !== undefined
+          ? await tx.get<Profile>('profiles', opts.profileId)
+          : await readLocalProfileInTx(tx);
+      if (profile === undefined || profile.deleted === true) return [];
       const rows = await tx.getAllByIndex<HistoryEvent>(
         'history',
         'byProfile',
