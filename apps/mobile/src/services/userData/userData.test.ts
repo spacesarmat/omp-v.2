@@ -366,7 +366,8 @@ describe('createMobileUserData', () => {
     expect(store?.releaseDeviceHoldsCalls).toBe(1);
     expect(seams.engines).toHaveLength(1);
     const engine = seams.engines[0];
-    expect(engine?.opts).toEqual({ deviceId, clientVersion: '1.2.3' });
+    expect(engine?.opts).toMatchObject({ deviceId, clientVersion: '1.2.3' });
+    expect(typeof engine?.opts.onResult).toBe('function');
     expect(engine?.started).toBe(true);
     expect(engine?.syncReasons).toEqual(['app-start']);
     expect(service.getSyncError()).toBeNull();

@@ -119,7 +119,7 @@ function scheduleDrain(): void {
 
 async function drainQueue(): Promise<void> {
   for (;;) {
-    while (queue.length > 0) {
+    while (!queuePaused && queue.length > 0) {
       const action = queue.shift() as QueuedMutation;
       const activeStore = store;
       if (activeStore === null) {
@@ -134,6 +134,7 @@ async function drainQueue(): Promise<void> {
         needsReload = true;
       }
     }
+    if (queuePaused) return;
     if (!needsReload) return;
     needsReload = false;
     const result = await refreshFromStore();
@@ -401,4 +402,47 @@ export async function flushHistory(): Promise<void> {
     await pendingRetry.catch(() => undefined);
   }
   await waitForQueue();
+}
+
+/** True while the legacy history preload is unresolved and import is pending. */
+export function isHistoryMigrationPending(): boolean {
+  return migrationPending;
+}
+
+/** True when the facade has an initialized store that later writes use. */
+export function hasHistoryStore(): boolean {
+  return store !== null;
+}
+
+/**
+ * Stops the write drain before the local container is retired so accepted
+ * watches queue up instead of hitting a closed store. Waits for the action
+ * already in flight (if any) to finish on the still-open old store.
+ */
+export async function pauseHistoryForTransfer(): Promise<void> {
+  queuePaused = true;
+  for (;;) {
+    const active = draining;
+    if (active === undefined) return;
+    await active.catch(() => undefined);
+  }
+}
+
+/** Swaps the persistence target while the queue is paused; items stay shown. */
+export function replaceHistoryStore(nextStore: UserDataStore): void {
+  store = nextStore;
+  stateVersion += 1;
+  migrationPending = false;
+  pendingMigrationClear = false;
+  pendingMigrationRemovals.clear();
+  pendingMigrationWatches.clear();
+  pendingBeforeInit = [];
+  needsReload = false;
+}
+
+/** Resumes the paused queue against the replacement store. */
+export function resumeHistoryAfterTransfer(): void {
+  if (!queuePaused) return;
+  queuePaused = false;
+  if (queue.length > 0) scheduleDrain();
 }

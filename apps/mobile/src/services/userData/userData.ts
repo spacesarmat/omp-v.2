@@ -32,7 +32,14 @@ import {
   type UuidRandomSource,
   UserDataStore,
 } from '@omp/userdata';
-import { flushHistory } from '../history';
+import {
+  flushHistory,
+  hasHistoryStore,
+  isHistoryMigrationPending,
+  pauseHistoryForTransfer,
+  replaceHistoryStore,
+  resumeHistoryAfterTransfer,
+} from '../history';
 import { errorTag } from '../errorTag';
 import {
   executeLocalTransfer,
@@ -80,6 +87,9 @@ export type TransportSeam = SyncApi & DeviceApi;
 export interface EngineOptsSeam {
   deviceId: string;
   clientVersion?: string;
+  backoffMs?: number;
+  intervalMs?: number;
+  onResult?: (result: SyncResultLike) => void;
 }
 
 export interface MobileUserDataSeams {
@@ -383,6 +393,20 @@ export function createMobileUserData(
     return disposed || generation !== startGeneration;
   }
 
+  function applySyncResult(result: SyncResultLike): void {
+    setSyncError(
+      result.ok ? null : new Error(result.error ?? 'userData: sync failed'),
+    );
+    if (
+      result.error === null &&
+      result.pull !== undefined &&
+      result.pull !== null
+    ) {
+      accountSyncReady = true;
+      void refreshTransferPrompt();
+    }
+  }
+
   function trackSync(
     engine: EngineSeam,
     reason: SyncTriggerReason,
@@ -391,19 +415,7 @@ export function createMobileUserData(
       (result) => {
         // CodeRabbit PR #106: a round from a replaced engine must not
         // overwrite the current engine's sync status.
-        if (engineRef === engine) {
-          setSyncError(
-            result.ok ? null : new Error(result.error ?? 'userData: sync failed'),
-          );
-          if (
-            result.error === null &&
-            result.pull !== undefined &&
-            result.pull !== null
-          ) {
-            accountSyncReady = true;
-            void refreshTransferPrompt();
-          }
-        }
+        if (engineRef === engine) applySyncResult(result);
         return result;
       },
       (error: unknown) => {
@@ -441,8 +453,28 @@ export function createMobileUserData(
     return promise;
   }
 
+  async function rebindFreshLocalStore(): Promise<void> {
+    const fresh = await seams.openStore(LOCAL_ACCOUNT_ID);
+    if (disposed) {
+      fresh.close();
+      return;
+    }
+    localStoreRef = fresh;
+    localStorePromise = undefined;
+    localDeviceEnsured = false;
+    replaceHistoryStore(fresh as unknown as UserDataStore);
+  }
+
   async function cleanupLocalContainer(): Promise<boolean> {
     const local = localStoreRef;
+    const historyActive = hasHistoryStore();
+    if (historyActive) {
+      try {
+        await pauseHistoryForTransfer();
+      } catch {
+        // best-effort pause; cleanup must still run
+      }
+    }
     localStoreRef = undefined;
     localStorePromise = undefined;
     localDeviceEnsured = false;
@@ -453,15 +485,24 @@ export function createMobileUserData(
         // best-effort close before delete
       }
     }
+    let deleted = false;
     try {
       await seams.deleteDatabase(LOCAL_ACCOUNT_ID);
       localCleanupDone = true;
-      return true;
+      deleted = true;
     } catch (error) {
       localCleanupDone = false;
       setSyncError(toError(error, 'userData: local database delete failed'));
-      return false;
     }
+    if (historyActive) {
+      try {
+        await rebindFreshLocalStore();
+      } catch (error) {
+        console.warn('[omp] local history rebound failed:', errorTag(error));
+      }
+      resumeHistoryAfterTransfer();
+    }
+    return deleted;
   }
 
   function readyAccountStore():
@@ -501,6 +542,10 @@ export function createMobileUserData(
     }
     const { accountId, accountStore } = ready;
     if (declinedAccountId === accountId) {
+      setTransferPrompt(null);
+      return;
+    }
+    if (isHistoryMigrationPending()) {
       setTransferPrompt(null);
       return;
     }
@@ -635,7 +680,7 @@ export function createMobileUserData(
       store.close();
       return;
     }
-    let engine: EngineSeam;
+    let createdEngine: EngineSeam | undefined;
     try {
       // CodeRabbit PR #106: bind each engine's transport to the session and
       // backend URL captured when the engine is created.
@@ -643,16 +688,22 @@ export function createMobileUserData(
         options.createTransport !== undefined
           ? options.createTransport(binding)
           : transport;
-      engine = seams.createEngine(store, api, {
+      createdEngine = seams.createEngine(store, api, {
         deviceId,
         ...(options.clientVersion !== undefined
           ? { clientVersion: options.clientVersion }
           : {}),
+        onResult: (result) => {
+          if (createdEngine !== undefined && engineRef === createdEngine) {
+            applySyncResult(result);
+          }
+        },
       });
     } catch (error) {
       store.close();
       throw error;
     }
+    const engine = createdEngine;
     storeRef = store;
     engineRef = engine;
     engineBinding = binding;
@@ -919,36 +970,90 @@ export function createMobileUserData(
     } catch (error) {
       console.warn('[omp] history flush before transfer failed:', errorTag(error));
     }
-    const localStore = await acquireLocalStore();
-    // A logout or account switch during the awaits supersedes this transfer.
-    if (readyAccountStore()?.accountStore !== accountStore) {
+    // A pending legacy preload has not been imported into SQLite yet: copying
+    // now and deleting the old key would lose those older records.
+    if (isHistoryMigrationPending()) {
       return { status: 'deferred', reason: 'not-ready' };
     }
-    const result = await executeLocalTransfer({
-      localStore: localStore as unknown as UserDataStore,
-      accountStore: accountStore as unknown as UserDataStore,
-      accountId,
-      targetProfileId,
-      deleteLocalDatabase: () => seams.deleteDatabase(LOCAL_ACCOUNT_ID),
-      closeLocalStore: () => {
-        if (localStoreRef === localStore) {
-          localStoreRef = undefined;
-          localStorePromise = undefined;
-          localDeviceEnsured = false;
-        }
+    const historyActive = hasHistoryStore();
+    if (historyActive) {
+      try {
+        await pauseHistoryForTransfer();
+      } catch {
+        // best-effort pause; transfer must still run
+      }
+    }
+    let rebound = false;
+    const reboundFresh = async (): Promise<void> => {
+      await rebindFreshLocalStore();
+      rebound = true;
+    };
+    let result: ExecuteLocalTransferResult;
+    try {
+      const localStore = await acquireLocalStore();
+      // A logout or account switch during the awaits supersedes this transfer.
+      if (readyAccountStore()?.accountStore !== accountStore) {
+        return { status: 'deferred', reason: 'not-ready' };
+      }
+      result = await executeLocalTransfer({
+        localStore: localStore as unknown as UserDataStore,
+        accountStore: accountStore as unknown as UserDataStore,
+        accountId,
+        targetProfileId,
+        deleteLocalDatabase: async () => {
+          await seams.deleteDatabase(LOCAL_ACCOUNT_ID);
+          if (historyActive) {
+            try {
+              await reboundFresh();
+            } catch (error) {
+              console.warn(
+                '[omp] local history rebound failed:',
+                errorTag(error),
+              );
+            }
+          }
+        },
+        closeLocalStore: () => {
+          if (localStoreRef === localStore) {
+            localStoreRef = undefined;
+            localStorePromise = undefined;
+            localDeviceEnsured = false;
+          }
+          try {
+            localStore.close();
+          } catch {
+            // best-effort close before delete
+          }
+        },
+        ...(options.deleteLegacyHistory !== undefined
+          ? { deleteLegacyHistory: options.deleteLegacyHistory }
+          : {}),
+      });
+      if (result.status === 'transferred' && historyActive && !rebound) {
+        // The local delete failed after the old store was closed: give the
+        // facade a live handle to the still-existing database.
         try {
-          localStore.close();
-        } catch {
-          // best-effort close before delete
+          await reboundFresh();
+        } catch (error) {
+          console.warn('[omp] local history rebound failed:', errorTag(error));
         }
-      },
-      ...(options.deleteLegacyHistory !== undefined
-        ? { deleteLegacyHistory: options.deleteLegacyHistory }
-        : {}),
-    });
+      }
+    } finally {
+      if (historyActive) resumeHistoryAfterTransfer();
+    }
     setTransferPrompt(null);
     if (result.status === 'blocked') return result;
+    if (historyActive) {
+      // Persist watches accepted while the transfer was running (queued on the
+      // paused facade) into the fresh local container before offering them.
+      try {
+        await flushHistory();
+      } catch {
+        // best-effort flush; the next start retries the pending write
+      }
+    }
     localCleanupDone = result.localDeleted;
+    void refreshTransferPrompt();
     void runManualSync(engineRef, 2).catch((error) => {
       console.warn('[omp] local transfer sync failed:', errorTag(error));
     });

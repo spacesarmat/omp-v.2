@@ -27,6 +27,10 @@ interface Props {
   onDecline: () => void;
 }
 
+function visibilityLabel(familyVisible: boolean): string {
+  return familyVisible ? 'виден семье' : 'личный';
+}
+
 export function LocalTransferModal({
   prompt,
   onTransfer,
@@ -90,7 +94,7 @@ export function LocalTransferModal({
                 {prompt.reconciliation.candidates.map((candidate) => (
                   <OmpButton
                     key={candidate.profileId}
-                    label={`Объединить с «${candidate.name}»`}
+                    label={`Объединить с «${candidate.name}» (${visibilityLabel(candidate.familyVisible)})`}
                     disabled={busy}
                     onPress={() =>
                       run(() =>
@@ -149,7 +153,7 @@ export function LocalTransferModal({
                           selected ? styles.optionTextActive : null,
                         ]}
                       >
-                        {profile.name}
+                        {profile.name} · {visibilityLabel(profile.familyVisible)}
                       </Text>
                     </Pressable>
                   );

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
   EXPORT_FORMAT,
   importLocalHistory,
+  recordLocalHistory,
   type HistoryEvent,
   type Profile,
 } from '@omp/userdata';
@@ -108,7 +109,10 @@ describe('mobile localTransfer', () => {
         closeCalls += 1;
         local.close();
       },
-      deleteLocalDatabase: () => driver.deleteDatabase('local'),
+      deleteLocalDatabase: async () => {
+        expect(driver.db('omp-userdata-local')).toBeDefined();
+        await driver.deleteDatabase('omp-userdata-local');
+      },
       deleteLegacyHistory: async () => {
         legacyDeletes += 1;
       },
@@ -128,7 +132,7 @@ describe('mobile localTransfer', () => {
     });
     expect(legacyDeletes).toBe(1);
     expect(closeCalls).toBe(1);
-    expect(driver.db('local')).toBeUndefined();
+    expect(driver.db('omp-userdata-local')).toBeUndefined();
     const history = (await account.exportAll()).stores['history'] as HistoryEvent[];
     expect(history).toHaveLength(2);
     expect(history.every((row) => row.profileId === TARGET_ID)).toBe(true);
@@ -173,7 +177,8 @@ describe('mobile localTransfer', () => {
       closeLocalStore: () => reopened.close(),
       deleteLocalDatabase: async () => {
         deleteCalls += 1;
-        await driver.deleteDatabase('local');
+        expect(driver.db('omp-userdata-local')).toBeDefined();
+        await driver.deleteDatabase('omp-userdata-local');
       },
     });
     expect(retry.status).toBe('transferred');
@@ -183,7 +188,7 @@ describe('mobile localTransfer', () => {
     expect(deleteCalls).toBe(2);
     expect(await account.countOutbox()).toBe(6);
     expect((await account.exportAll()).stores['history']).toHaveLength(2);
-    expect(driver.db('local')).toBeUndefined();
+    expect(driver.db('omp-userdata-local')).toBeUndefined();
   });
 
   it('blocks transfer into a second account and leaves the second container untouched', async () => {
@@ -237,7 +242,7 @@ describe('mobile localTransfer', () => {
     expect((await second.exportAll()).stores['history']).toEqual([]);
   });
 
-  it('cleans up only the transferred container and leaves a new local container intact', async () => {
+  it('offers a fresh local container instead of cleaning it up with an old marker', async () => {
     const { driver, local, account } = await setup();
     const result = await executeLocalTransfer({
       localStore: local,
@@ -270,11 +275,67 @@ describe('mobile localTransfer', () => {
       accountStore: account,
       accountId: 'acc1',
     });
-    expect(freshState).toEqual({ kind: 'none' });
+    expect(freshState.kind).toBe('prompt');
     const count = raw.prepare('SELECT COUNT(*) AS c FROM history').get() as {
       c: number;
     };
     expect(count.c).toBe(2);
+  });
+
+  it('offers and copies new local writes after a failed cleanup instead of deleting them', async () => {
+    const { local, account } = await setup();
+    const first = await executeLocalTransfer({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+      targetProfileId: TARGET_ID,
+      closeLocalStore: () => undefined,
+      deleteLocalDatabase: async () => {
+        throw new Error('delete failed');
+      },
+    });
+    expect(first).toMatchObject({
+      status: 'transferred',
+      localDeleted: false,
+    });
+    await recordLocalHistory(local, {
+      mediaType: 'movie',
+      tmdbId: 680,
+      title: 'New Film',
+      poster: null,
+      year: '1994',
+      rating: '8.9',
+      watchedAt: 9000,
+    });
+    const state = await inspectLocalTransfer({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+    });
+    expect(state.kind).toBe('prompt');
+    const second = await executeLocalTransfer({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+      targetProfileId: TARGET_ID,
+      closeLocalStore: () => undefined,
+      deleteLocalDatabase: async () => undefined,
+      now: 13_000,
+    });
+    expect(second).toMatchObject({
+      status: 'transferred',
+      already: false,
+      counts: { history: 1 },
+    });
+    const history = (await account.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history).toHaveLength(3);
+    expect(await account.countOutbox()).toBe(9);
+    const after = await inspectLocalTransfer({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+    });
+    expect(after.kind).toBe('already');
   });
 
   it('returns none when the local container has no live data', async () => {

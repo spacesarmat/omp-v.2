@@ -23,6 +23,13 @@ import {
 } from '@omp/userdata';
 import type { BackendAuth, Session } from '../backendAuth';
 import {
+  flushHistory,
+  hasHistoryStore,
+  initHistory,
+  recordWatched,
+} from '../history';
+import {
+  createMemoryStorage,
   createNodeSqliteDriver,
   deterministicRandomSource,
   openLocalStore,
@@ -343,6 +350,72 @@ describe('WP6 local transfer service', () => {
     }
   });
 
+  it('recovers transfer readiness from an automatic engine retry without a manual start', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const originalPull = server.pull.bind(server);
+    let pullFailures = 1;
+    server.pull = async (cursor, limit, generation) => {
+      if (pullFailures > 0) {
+        pullFailures -= 1;
+        throw new Error('offline');
+      }
+      return originalPull(cursor, limit, generation);
+    };
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const randomSource = deterministicRandomSource();
+    const backend = new SqliteStorageBackend({ driver });
+    const uuid4 = createUuid4({ randomSource });
+    const uuid7 = createUuid7({ randomSource });
+    const seams: MobileUserDataSeams = {
+      async openStore(accountId) {
+        const store = new UserDataStore({
+          storageBackend: backend,
+          randomId: uuid4,
+          uuidProvider: uuid7,
+        });
+        await store.init(accountId);
+        return store;
+      },
+      createEngine(store, api, engineOpts) {
+        return new SyncEngine(store as unknown as UserDataStore, api, {
+          ...engineOpts,
+          backoffMs: 5,
+          intervalMs: 60_000,
+        });
+      },
+      async deleteDatabase(accountId) {
+        await backend.deleteDatabase(accountId);
+      },
+    };
+    const service = createService({
+      driver,
+      server,
+      auth: fakeAuth.auth,
+      seams,
+    });
+    try {
+      service.start('app-start');
+      await service.flush();
+      await waitFor(() => service.getSyncError() !== null);
+      expect(service.getLocalTransferPrompt()).toBeNull();
+      const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      expect(prompt.counts).toEqual({
+        history: 2,
+        progress: 2,
+        watchlist: 2,
+        mediaMeta: 2,
+      });
+      const transferred = await service.resolveLocalTransfer(
+        prompt.profiles[0]!.profileId,
+      );
+      expect(transferred.status).toBe('transferred');
+    } finally {
+      await service.dispose();
+    }
+  });
+
   it('transfers on confirmation, deletes the local database and pushes epoch-stamped add ops', async () => {
     const driver = createNodeSqliteDriver();
     await seedLocal(driver);
@@ -652,6 +725,100 @@ describe('WP6 local transfer service', () => {
         already: true,
         localDeleted: true,
       });
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('keeps recording new watches after transfer through a rebound history store', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const service = createService({ driver, server, auth: fakeAuth.auth });
+    try {
+      const store = await service.getLocalHistoryStore();
+      const storage = createMemoryStorage();
+      await initHistory({ storage, store });
+      service.start('app-start');
+      await service.flush();
+      const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      const result = await service.resolveLocalTransfer(
+        prompt.profiles[0]!.profileId,
+      );
+      expect(result).toMatchObject({
+        status: 'transferred',
+        localDeleted: true,
+      });
+      // The facade was rebound to a fresh live local container after cleanup.
+      expect(hasHistoryStore()).toBe(true);
+      expect(driver.db('omp-userdata-local')).toBeDefined();
+
+      recordWatched({
+        key: 'movie:550',
+        kind: 'movie',
+        id: 550,
+        title: 'Film',
+        poster: null,
+        year: '1999',
+        rating: '8.4',
+      });
+      await flushHistory();
+      expect(rawCount(driver, 'omp-userdata-local', 'history')).toBe(1);
+
+      // The new watch stays in the fresh local container and is offered again.
+      service.start('manual');
+      const next = await waitFor(() => service.getLocalTransferPrompt());
+      expect(next.counts.history).toBe(1);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('defers transfer and keeps the legacy key while history migration is pending', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const service = createService({ driver, server, auth: fakeAuth.auth });
+    try {
+      const store = await service.getLocalHistoryStore();
+      const memory = createMemoryStorage({
+        'omp.history.v1': JSON.stringify([
+          {
+            key: 'movie:1',
+            kind: 'movie',
+            id: 1,
+            title: 'Legacy',
+            poster: null,
+            year: '2001',
+            rating: '7.0',
+            watchedAt: 100,
+          },
+        ]),
+      });
+      const storage = {
+        ...memory,
+        preFailures: (key: string) => key === 'omp.history.v1',
+      };
+      await initHistory({ storage, store });
+      service.start('app-start');
+      await service.flush();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(service.getLocalTransferPrompt()).toBeNull();
+      let legacyDeletes = 0;
+      const result = await service.resolveLocalTransfer(
+        '01900000-0000-7000-8000-0000000000aa',
+        {
+          deleteLegacyHistory: async () => {
+            legacyDeletes += 1;
+          },
+        },
+      );
+      expect(result).toEqual({ status: 'deferred', reason: 'not-ready' });
+      expect(legacyDeletes).toBe(0);
+      expect(memory.dump().has('omp.history.v1')).toBe(true);
+      expect(rawCount(driver, 'omp-userdata-local', 'history')).toBe(2);
     } finally {
       await service.dispose();
     }

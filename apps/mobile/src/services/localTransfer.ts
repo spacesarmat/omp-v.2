@@ -8,6 +8,7 @@ import {
   FAMILY_PROFILE_ID,
   getReconciliationContext,
   listProfiles,
+  localTransferSnapshotFingerprint,
   readLocalTransferAccountId,
   readLocalTransferAccountMarker,
   readLocalTransferSnapshot,
@@ -98,17 +99,33 @@ export async function inspectLocalTransfer(options: {
     options.accountStore,
   );
   const snapshot = await readLocalTransferSnapshot(options.localStore);
+  const hasLiveData =
+    snapshot !== undefined &&
+    (snapshot.history.length > 0 ||
+      snapshot.progress.length > 0 ||
+      snapshot.watchlist.length > 0 ||
+      snapshot.mediaMeta.length > 0);
   if (accountMarker !== undefined) {
-    // Only the container that was actually transferred may be cleaned up.
-    // A fresh local container (new watch history after the transfer) must stay
-    // intact: `already` is returned only when this container matches.
+    // Only the exact container and rows that were transferred may be cleaned
+    // up. A fresh container (empty or with new watches) stays intact, and new
+    // writes after a failed cleanup are offered for another transfer instead
+    // of being deleted by an old marker.
     const sameContainer =
       localAccountId === options.accountId ||
       (snapshot !== undefined &&
         snapshot.localContainerId === accountMarker.localContainerId);
-    return sameContainer
-      ? { kind: 'already', marker: accountMarker }
-      : { kind: 'none' };
+    if (sameContainer) {
+      const sameRows =
+        snapshot !== undefined &&
+        accountMarker.localFingerprint !== undefined &&
+        localTransferSnapshotFingerprint(snapshot) ===
+          accountMarker.localFingerprint;
+      if (sameRows || !hasLiveData) {
+        return { kind: 'already', marker: accountMarker };
+      }
+    } else if (!hasLiveData) {
+      return { kind: 'none' };
+    }
   }
   if (snapshot === undefined) {
     return { kind: 'none' };
@@ -134,7 +151,7 @@ export async function inspectLocalTransfer(options: {
     )
     .map(toOption);
   const reconciliation: LocalTransferReconciliationView | undefined =
-    reconciliationContext === undefined
+    reconciliationContext === undefined || accountMarker !== undefined
       ? undefined
       : {
           localProfileId: reconciliationContext.pending.localProfileId,

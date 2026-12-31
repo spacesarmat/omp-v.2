@@ -64,6 +64,8 @@ export interface LocalTransferMarker {
   targetProfileId: string;
   transferredAt: number;
   counts: LocalTransferCounts;
+  /** Fingerprint of the copied local live rows; detects writes after transfer. */
+  localFingerprint?: string;
 }
 
 export interface TransferLocalContainerOptions {
@@ -153,7 +155,43 @@ function normalizeMarker(value: unknown): LocalTransferMarker | undefined {
       mediaMeta: countOf(counts.mediaMeta),
       outbox: countOf(counts.outbox),
     },
+    ...(typeof raw.localFingerprint === 'string'
+      ? { localFingerprint: raw.localFingerprint }
+      : {}),
   };
+}
+
+/**
+ * Stable fingerprint of the live local rows. A new watch, progress update or
+ * watchlist/mediaMeta change in the same local container produces a different
+ * value, so an old account marker alone never authorizes cleanup of new data.
+ */
+export function localTransferSnapshotFingerprint(
+  snapshot: LocalTransferSnapshot,
+): string {
+  const stable = (rows: readonly unknown[]): string[] =>
+    rows.map((row) => JSON.stringify(row)).sort();
+  const payload = JSON.stringify({
+    history: stable(snapshot.history),
+    progress: stable(snapshot.progress),
+    watchlist: stable(snapshot.watchlist),
+    mediaMeta: stable(snapshot.mediaMeta),
+  });
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < payload.length; i += 1) {
+    hash ^= payload.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${payload.length.toString(16)}-${(hash >>> 0).toString(16)}`;
+}
+
+function snapshotHasLiveData(snapshot: LocalTransferSnapshot): boolean {
+  return (
+    snapshot.history.length > 0 ||
+    snapshot.progress.length > 0 ||
+    snapshot.watchlist.length > 0 ||
+    snapshot.mediaMeta.length > 0
+  );
 }
 
 async function readMetaValue<T>(
@@ -328,6 +366,8 @@ export async function transferLocalContainerToAccount(
     watchlist: [],
     mediaMeta: [],
   };
+  const snapshotFingerprint = localTransferSnapshotFingerprint(snapshot);
+  const hasLiveData = snapshotHasLiveData(snapshot);
   const { accountStore } = options;
   const accountStorage = storageOf(options.accountStore);
   const now = options.now ?? Date.now();
@@ -355,7 +395,14 @@ export async function transferLocalContainerToAccount(
         await readMetaValue<unknown>(tx, LOCAL_TRANSFER_ACCOUNT_META_KEY),
       );
       if (existingMarker !== undefined) {
-        return { already: true as const, marker: existingMarker };
+        // An old marker only authorizes `already` when it describes exactly the
+        // current local live rows. New writes after a failed cleanup (or in a
+        // fresh container) are copied incrementally into the target profile.
+        const sameRows =
+          existingMarker.localFingerprint === snapshotFingerprint;
+        if (sameRows || !hasLiveData) {
+          return { already: true as const, marker: existingMarker };
+        }
       }
 
       const target = await tx.get<Profile>('profiles', targetProfileId);
@@ -476,6 +523,7 @@ export async function transferLocalContainerToAccount(
         targetProfileId,
         transferredAt: now,
         counts,
+        localFingerprint: snapshotFingerprint,
       };
       await tx.put('meta', {
         key: LOCAL_TRANSFER_ACCOUNT_META_KEY,
