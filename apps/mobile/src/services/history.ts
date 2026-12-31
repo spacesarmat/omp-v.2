@@ -394,13 +394,37 @@ function maybeRetryMigration(): void {
     retryInFlight = false;
     return;
   }
+  const retryStore = store;
+  const retryProfileId = accountProfileId;
+  const retryStorage = storage;
   const task = readPromise
     .then(async () => {
-      if (store === null || storage === null) return;
+      if (
+        store === null ||
+        storage === null ||
+        store !== retryStore ||
+        storage !== retryStorage ||
+        accountProfileId !== retryProfileId
+      ) {
+        return;
+      }
+      const activeStorage = storage;
       if (appStorage.preFailures?.(STORAGE_KEY) === true) {
         return; // read failed again: the saved list is still untouched
       }
-      const result = await migrateLegacyHistory(migrationOptions(store, storage));
+      const result =
+        retryProfileId !== undefined
+          ? await importLegacyHistoryForAccount({
+              store: retryStore as UserDataStore,
+              profileId: retryProfileId,
+              storage: activeStorage,
+              ...(deviceName !== undefined ? { deviceName } : {}),
+              ...(deleteLegacyKey !== undefined ? { deleteLegacyKey } : {}),
+              now: clock,
+            })
+          : await migrateLegacyHistory(
+              migrationOptions(retryStore as UserDataStore, activeStorage),
+            );
       if (result.status === 'pending') return;
       await completeMigration();
     })
@@ -430,6 +454,12 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
     accountProfileId !== undefined &&
     store === options.store;
   if (keepAccountBinding) {
+    // Pause and wait for the in-flight drain before prepending buffered watches
+    // so the active action and the mutable queue never share a shifting head.
+    queuePaused = true;
+    if (draining !== undefined) {
+      await draining.catch(() => undefined);
+    }
     const preInit = pendingBeforeInit;
     pendingBeforeInit = [];
     const scope = currentScope();
@@ -648,12 +678,14 @@ function setHistoryBinding(
   pendingMigrationClear = false;
   pendingMigrationRemovals.clear();
   pendingMigrationWatches.clear();
+  const wasBlocked = queueBlocked;
   const nextQueue = queue.filter((action) => {
     const scope = action.scope ?? previousScope;
     return (
       scope === targetScope ||
       (moveLocalFailures &&
         scope === 'local' &&
+        action.kind === 'record' &&
         targetScope.startsWith('account:'))
     );
   });
@@ -661,7 +693,9 @@ function setHistoryBinding(
   queue = nextQueue;
   queueBlocked = false;
   clearMutationRetry();
-  if (dropped || previousScope !== targetScope) needsReload = true;
+  if (wasBlocked || dropped || previousScope !== targetScope) {
+    needsReload = true;
+  }
   if (!queuePaused && (queue.length > 0 || needsReload)) scheduleDrain();
 }
 
@@ -717,6 +751,7 @@ export async function refreshHistory(): Promise<void> {
 export function resumeHistoryAfterTransfer(token: HistoryPauseToken): void {
   if (!transferPauseTokens.delete(token)) return;
   if (transferPauseTokens.size > 0) return;
+  if (queueBlocked) needsReload = true;
   queueBlocked = false;
   clearMutationRetry();
   queuePaused = false;

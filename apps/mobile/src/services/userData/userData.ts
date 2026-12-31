@@ -23,6 +23,7 @@ import {
   createUuid7,
   ensureFirstProfile,
   getActiveProfileId,
+  listProfiles,
   readLocalTransferAccountMarker,
   resolveReconciliation,
   type DeviceApi,
@@ -283,13 +284,14 @@ export function createMobileUserData(
 
   let storeRef: StoreSeam | undefined;
   let accountOpenPromise:
-    | { accountId: string; promise: Promise<StoreSeam> }
+    | { accountId: string; generation: number; promise: Promise<StoreSeam> }
     | undefined;
   let localStoreRef: StoreSeam | undefined;
   let localStorePromise: Promise<StoreSeam> | undefined;
   let localDeviceEnsured = false;
   let localCleanupDone = false;
   let accountHistoryBoundThisRuntime = false;
+  let lastAccountHistoryProfileId: string | undefined;
   let transferLock: Promise<void> = Promise.resolve();
   let keepStoreOnStartFailure = false;
   let engineRef: EngineSeam | undefined;
@@ -438,7 +440,15 @@ export function createMobileUserData(
         // The first pull/bootstrap restored the account profiles; bind history
         // to the confirmed profile now instead of creating an unconfirmed one
         // before the pull.
-        void bindAccountHistoryFromMarker(container.accountId, store, true)
+        void bindAccountHistoryFromMarker(
+          container.accountId,
+          store,
+          true,
+          () =>
+            storeRef === store &&
+            activeContainer?.kind === 'account' &&
+            activeContainer.accountId === container.accountId,
+        )
           .catch((error) => {
             console.warn(
               '[omp] account history rebind failed:',
@@ -473,7 +483,11 @@ export function createMobileUserData(
     );
   }
 
-  async function acquireAccountStore(accountId: string): Promise<StoreSeam> {
+  async function acquireAccountStore(
+    accountId: string,
+    generation: number,
+    isCurrent: () => boolean,
+  ): Promise<StoreSeam> {
     if (
       activeContainer?.kind === 'account' &&
       activeContainer.accountId === accountId &&
@@ -481,14 +495,17 @@ export function createMobileUserData(
     ) {
       return storeRef;
     }
-    if (accountOpenPromise?.accountId === accountId) {
+    if (
+      accountOpenPromise?.accountId === accountId &&
+      accountOpenPromise.generation === generation
+    ) {
       return accountOpenPromise.promise;
     }
     const promise = (async () => {
       const opened = await seams.openStore(accountId);
-      if (disposed) {
+      if (disposed || !isCurrent()) {
         opened.close();
-        throw new Error('userData: disposed');
+        throw new Error('userData: account open superseded');
       }
       if (
         activeContainer?.kind === 'account' &&
@@ -504,7 +521,7 @@ export function createMobileUserData(
     })().finally(() => {
       if (accountOpenPromise?.promise === promise) accountOpenPromise = undefined;
     });
-    accountOpenPromise = { accountId, promise };
+    accountOpenPromise = { accountId, generation, promise };
     return promise;
   }
 
@@ -541,6 +558,7 @@ export function createMobileUserData(
     moveLocalFailures = false,
   ): void {
     accountHistoryBoundThisRuntime = true;
+    lastAccountHistoryProfileId = profileId;
     bindHistoryToAccount(accountStore as unknown as UserDataStore, profileId, {
       moveLocalFailures,
     });
@@ -555,6 +573,7 @@ export function createMobileUserData(
     accountId: string,
     accountStore: StoreSeam,
     allowProfileCreation = false,
+    isCurrent: () => boolean = () => true,
   ): Promise<boolean> {
     if (!(accountStore instanceof UserDataStore)) return false;
     let marker;
@@ -578,10 +597,25 @@ export function createMobileUserData(
           // Empty-outbox failed logout can delete the account DB together with
           // the marker. Only choose/create a profile after the pull restored
           // the account profiles, so no unconfirmed default is created.
-          const profile = await ensureFirstProfile(
-            accountStore as unknown as UserDataStore,
-          );
-          profileId = profile.profileId;
+          if (lastAccountHistoryProfileId !== undefined) {
+            const profiles = await listProfiles(
+              accountStore as unknown as UserDataStore,
+            );
+            if (
+              profiles.some(
+                (profile) =>
+                  profile.profileId === lastAccountHistoryProfileId,
+              )
+            ) {
+              profileId = lastAccountHistoryProfileId;
+            }
+          }
+          if (profileId === undefined || profileId === '') {
+            const profile = await ensureFirstProfile(
+              accountStore as unknown as UserDataStore,
+            );
+            profileId = profile.profileId;
+          }
         }
       } catch {
         profileId = undefined;
@@ -599,6 +633,7 @@ export function createMobileUserData(
     }
     const pause = await pauseHistoryForTransfer();
     try {
+      if (!isCurrent()) return false;
       bindAccountHistory(accountStore, profileId);
     } finally {
       resumeHistoryAfterTransfer(pause);
@@ -874,7 +909,13 @@ export function createMobileUserData(
         activeContainer.accountId === accountId
           ? storeRef
           : undefined;
-      store = reused ?? (await acquireAccountStore(accountId));
+      store =
+        reused ??
+        (await acquireAccountStore(
+          accountId,
+          generation,
+          () => !isStale(generation) && sessionMatches(),
+        ));
       if (isStale(generation) || !sessionMatches()) {
         if (reused === undefined && storeRef === store) stopRuntime();
         return;
@@ -886,6 +927,13 @@ export function createMobileUserData(
     const historyBound = await bindAccountHistoryFromMarker(
       accountId,
       store,
+      false,
+      () =>
+        !isStale(generation) &&
+        sessionMatches() &&
+        storeRef === store &&
+        activeContainer?.kind === 'account' &&
+        activeContainer.accountId === accountId,
     );
     if (isStale(generation) || !sessionMatches()) return;
     // Registration gate (ADR-030 D5.2): no sync rounds before the device is
@@ -1200,6 +1248,10 @@ export function createMobileUserData(
       const { accountId, accountStore } = ready;
       try {
         await flushHistory();
+        // Retry a blocked local head (for example a failed clear/remove) so
+        // destructive actions apply to local rows before the snapshot. They are
+        // never replayed against the whole account profile after the switch.
+        await refreshHistory();
       } catch (error) {
         console.warn(
           '[omp] history flush before transfer failed:',
@@ -1367,6 +1419,12 @@ export function createMobileUserData(
         const restored = await bindAccountHistoryFromMarker(
           active.accountId,
           activeStore,
+          false,
+          () =>
+            !disposed &&
+            storeRef === activeStore &&
+            activeContainer?.kind === 'account' &&
+            activeContainer.accountId === active.accountId,
         );
         if (restored) return activeStore as unknown as UserDataStore;
       } else if (!disposed && activeContainer === undefined) {
@@ -1384,13 +1442,28 @@ export function createMobileUserData(
             ? session.accountId
             : '';
         if (accountId !== '') {
+          const generation = startGeneration;
+          const expectedToken = session?.token;
           try {
             // Share the account-store open with startup so only one handle is
             // published and logout cannot leave an untracked connection open.
-            const accountStore = await acquireAccountStore(accountId);
+            const accountStore = await acquireAccountStore(
+              accountId,
+              generation,
+              () =>
+                !isStale(generation) &&
+                auth.getSession()?.accountId === accountId &&
+                auth.getSession()?.token === expectedToken,
+            );
             const restored = await bindAccountHistoryFromMarker(
               accountId,
               accountStore,
+              false,
+              () =>
+                !isStale(generation) &&
+                storeRef === accountStore &&
+                activeContainer?.kind === 'account' &&
+                activeContainer.accountId === accountId,
             );
             if (restored) {
               return accountStore as unknown as UserDataStore;

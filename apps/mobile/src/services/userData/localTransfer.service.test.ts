@@ -1398,7 +1398,8 @@ describe('WP6 local transfer service', () => {
     try {
       const store = await service.getLocalHistoryStore();
       let legacyDeletes = 0;
-      const storage = createMemoryStorage({
+      let preloadFailed = true;
+      const baseStorage = createMemoryStorage({
         'omp.history.v1': JSON.stringify([
           {
             key: 'movie:909',
@@ -1412,16 +1413,30 @@ describe('WP6 local transfer service', () => {
           },
         ]),
       });
+      const storage = {
+        ...baseStorage,
+        preFailures: (key: string) =>
+          key === 'omp.history.v1' && preloadFailed,
+        retryRead: async (key: string) => {
+          preloadFailed = false;
+          return baseStorage.getItem(key);
+        },
+      };
       await freshHistory.initHistory({
         storage,
         store,
         deleteLegacyKey: async () => {
           legacyDeletes += 1;
-          await storage.removeItemAsync?.('omp.history.v1');
+          await baseStorage.removeItemAsync?.('omp.history.v1');
         },
       });
+      expect(freshHistory.isHistoryMigrationPending()).toBe(true);
+      freshHistory.getHistory();
+      await waitFor(() =>
+        freshHistory.isHistoryMigrationPending() === false ? true : undefined,
+      );
       expect(legacyDeletes).toBe(1);
-      expect(storage.dump().has('omp.history.v1')).toBe(false);
+      expect(baseStorage.dump().has('omp.history.v1')).toBe(false);
       await waitFor(() =>
         rawCount(driver, 'omp-userdata-acc1', 'history') === 3
           ? true
@@ -1446,18 +1461,25 @@ describe('WP6 local transfer service', () => {
     }
   });
 
-  it('rebinds history to a fresh account store after an empty-outbox logout', async () => {
+  it('rebinds history to the selected profile after an empty-outbox logout', async () => {
     const driver = createNodeSqliteDriver();
     await seedLocal(driver);
-    const server = new FakeTransferServer([targetProfile()]);
+    const secondProfile = targetProfile({
+      profileId: '01900000-0000-7000-8000-0000000000bb',
+      name: 'Second',
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    const server = new FakeTransferServer([targetProfile(), secondProfile]);
     const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
     const service = createService({ driver, server, auth: fakeAuth.auth });
     try {
       service.start('app-start');
       await service.flush();
       const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      expect(prompt.profiles).toHaveLength(2);
       const result = await service.resolveLocalTransfer(
-        prompt.profiles[0]!.profileId,
+        '01900000-0000-7000-8000-0000000000bb',
       );
       expect(result).toMatchObject({ status: 'transferred', localDeleted: true });
       await waitFor(() =>
@@ -1483,7 +1505,10 @@ describe('WP6 local transfer service', () => {
           : undefined;
       });
       expect(getHistoryMode()).toBe('account');
-      expect(rawCount(driver, 'omp-userdata-acc1', 'profiles')).toBe(1);
+      expect(getHistoryBinding()?.profileId).toBe(
+        '01900000-0000-7000-8000-0000000000bb',
+      );
+      expect(rawCount(driver, 'omp-userdata-acc1', 'profiles')).toBe(2);
 
       recordWatched({
         key: 'movie:779',
@@ -1501,6 +1526,18 @@ describe('WP6 local transfer service', () => {
           : undefined,
       );
       expect(getHistory().map((item) => item.key)).toContain('movie:779');
+      const rows = driver
+        .db('omp-userdata-acc1')
+        ?.prepare('SELECT profile_id, data FROM history')
+        .all() as Array<{ profile_id?: string; data?: string }> | undefined;
+      const watchedRow = rows?.find(
+        (row) =>
+          (JSON.parse(row.data ?? '{}') as { tmdbId?: number }).tmdbId ===
+          779,
+      );
+      expect(watchedRow?.profile_id).toBe(
+        '01900000-0000-7000-8000-0000000000bb',
+      );
     } finally {
       await service.dispose();
     }
