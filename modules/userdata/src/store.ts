@@ -355,6 +355,8 @@ export class UserDataStore {
   readonly #historyMaxEvents: number;
   #database?: UserDataDatabase;
   #storage?: StorageDatabase;
+  #initGeneration = 0;
+  #pendingInit?: { readonly accountId: string; readonly promise: Promise<void> };
 
   constructor(opts: UserDataStoreOptions) {
     const hasFactory = opts?.factory !== undefined && opts?.factory !== null;
@@ -435,28 +437,56 @@ export class UserDataStore {
 
   /** Opens (or re-opens for the same account) the per-account database. */
   async init(accountId: string): Promise<void> {
+    if (this.#pendingInit !== undefined) {
+      if (this.#pendingInit.accountId === accountId) {
+        return this.#pendingInit.promise;
+      }
+      // Account switch supersedes the pending open; its connection must not be
+      // published once it resolves.
+      this.close();
+    }
     if (this.#storage !== undefined) {
       if (this.#storage.accountId === accountId) {
         return; // idempotent
       }
       this.close();
     }
+    const generation = ++this.#initGeneration;
+    const promise = this.#openStorage(accountId, generation);
+    const pendingInit = { accountId, promise };
+    this.#pendingInit = pendingInit;
+    try {
+      await promise;
+    } finally {
+      if (this.#pendingInit === pendingInit) {
+        this.#pendingInit = undefined;
+      }
+    }
+  }
+
+  async #openStorage(accountId: string, generation: number): Promise<void> {
+    let storage: StorageDatabase;
+    let database: UserDataDatabase | undefined;
     if (this.#storageBackend !== undefined) {
-      const storage = await this.#storageBackend.open(accountId);
-      this.#storage = storage;
-      bindStoreStorage(this, storage);
+      storage = await this.#storageBackend.open(accountId);
+    } else {
+      if (this.#factory === undefined) {
+        throw new UserDataError('INVALID_INPUT', 'an IDBFactory is required');
+      }
+      database = await openUserDataDatabase({
+        factory: this.#factory,
+        accountId,
+      });
+      storage = wrapIdbDatabase(database);
+    }
+    if (generation !== this.#initGeneration) {
+      // close() or an account switch superseded this open.
+      storage.close();
       return;
     }
-    if (this.#factory === undefined) {
-      throw new UserDataError('INVALID_INPUT', 'an IDBFactory is required');
-    }
-    const database = await openUserDataDatabase({
-      factory: this.#factory,
-      accountId,
-    });
     this.#database = database;
-    this.#storage = wrapIdbDatabase(database);
-    bindStoreStorage(this, this.#storage);
+    this.#storage = storage;
+    bindStoreStorage(this, storage);
   }
 
   #storageDatabase(): StorageDatabase {
@@ -486,6 +516,8 @@ export class UserDataStore {
   }
 
   close(): void {
+    this.#initGeneration += 1;
+    this.#pendingInit = undefined;
     this.#storage?.close();
     this.#database?.close();
     this.#database = undefined;

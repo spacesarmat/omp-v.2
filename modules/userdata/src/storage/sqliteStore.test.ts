@@ -3,6 +3,15 @@ import { SqliteStorageBackend } from './sqliteBackend.js';
 import { FakeSqliteDriver } from './fakeSqliteDriver.testutil.js';
 import { UserDataStore } from '../store.js';
 import type { Progress } from '../types.js';
+import type { StorageBackend } from './types.js';
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
 
 const PROGRESS: Progress = {
   profileId: 'p1',
@@ -66,5 +75,81 @@ describe('UserDataStore with SqliteStorageBackend', () => {
     await store.init('acc1');
     expect(() => store.database).toThrow(/only available for IndexedDB/);
     store.close();
+  });
+
+  it('shares one pending open for concurrent same-account init calls', async () => {
+    const base = new SqliteStorageBackend({ driver: new FakeSqliteDriver() });
+    const gate = deferred();
+    let opens = 0;
+    const backend: StorageBackend = {
+      async open(accountId, options) {
+        opens += 1;
+        const storage = await base.open(accountId, options);
+        await gate.promise;
+        return storage;
+      },
+      deleteDatabase: (accountId) => base.deleteDatabase(accountId),
+    };
+    const store = new UserDataStore({ storageBackend: backend });
+    const first = store.init('acc1');
+    const second = store.init('acc1');
+    expect(opens).toBe(1);
+    gate.resolve();
+    await Promise.all([first, second]);
+    store.close();
+    await expect(base.deleteDatabase('acc1')).resolves.toBeUndefined();
+  });
+
+  it('closes an open that finishes after close()', async () => {
+    const base = new SqliteStorageBackend({ driver: new FakeSqliteDriver() });
+    const gate = deferred();
+    const opened = deferred();
+    const backend: StorageBackend = {
+      async open(accountId, options) {
+        const storage = await base.open(accountId, options);
+        opened.resolve();
+        await gate.promise;
+        return storage;
+      },
+      deleteDatabase: (accountId) => base.deleteDatabase(accountId),
+    };
+    const store = new UserDataStore({ storageBackend: backend });
+    const pending = store.init('acc1');
+    await opened.promise;
+    store.close();
+    gate.resolve();
+    await pending;
+    await expect(base.deleteDatabase('acc1')).resolves.toBeUndefined();
+  });
+
+  it('closes a pending open superseded by an account switch', async () => {
+    const base = new SqliteStorageBackend({ driver: new FakeSqliteDriver() });
+    const gates = new Map<string, ReturnType<typeof deferred>>();
+    const opened = new Map<string, ReturnType<typeof deferred>>();
+    for (const accountId of ['acc1', 'acc2']) {
+      gates.set(accountId, deferred());
+      opened.set(accountId, deferred());
+    }
+    const backend: StorageBackend = {
+      async open(accountId, options) {
+        const storage = await base.open(accountId, options);
+        opened.get(accountId)!.resolve();
+        await gates.get(accountId)!.promise;
+        return storage;
+      },
+      deleteDatabase: (accountId) => base.deleteDatabase(accountId),
+    };
+    const store = new UserDataStore({ storageBackend: backend });
+    const first = store.init('acc1');
+    await opened.get('acc1')!.promise;
+    const second = store.init('acc2');
+    await opened.get('acc2')!.promise;
+    gates.get('acc2')!.resolve();
+    await second;
+    gates.get('acc1')!.resolve();
+    await first;
+    await expect(base.deleteDatabase('acc1')).resolves.toBeUndefined();
+    store.close();
+    await expect(base.deleteDatabase('acc2')).resolves.toBeUndefined();
   });
 });
