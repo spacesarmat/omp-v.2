@@ -588,6 +588,56 @@ describe('localTransfer', () => {
     expect((await account.exportAll()).stores['history']).toHaveLength(2);
   });
 
+  it('blocks a second account when the local claim exists without an account commit and allows a same-account retry', async () => {
+    const driver = new FakeSqliteDriver();
+    const local = await seedLocal(driver);
+    const account = await seedAccount(driver);
+    const targetId = '01900000-0000-7000-8000-0000000000aa';
+    await storageOf(local).transaction('meta', 'readwrite', (tx) =>
+      tx.put('meta', {
+        key: LOCAL_TRANSFERRED_TO_ACCOUNT_META_KEY,
+        value: 'acc1',
+      }),
+    );
+    expect(await readLocalTransferAccountMarker(account)).toBeUndefined();
+
+    const second = await createStore(driver, 'acc2').open();
+    const secondTarget: Profile = {
+      profileId: '01900000-0000-7000-8000-0000000000bb',
+      kind: 'adult',
+      name: 'Second',
+      familyVisible: true,
+      dataEpoch: 'E2',
+      deleted: false,
+      createdAt: 1,
+    };
+    await second.importAll(bundle({ profiles: [secondTarget] }));
+    const blocked = await transferLocalContainerToAccount({
+      localStore: local,
+      accountStore: second,
+      accountId: 'acc2',
+      targetProfileId: secondTarget.profileId,
+    });
+    expect(blocked).toEqual({
+      status: 'blocked',
+      reason: 'transferred-to-other-account',
+      accountId: 'acc1',
+    });
+    expect(await second.countOutbox()).toBe(0);
+
+    const retry = await transferLocalContainerToAccount({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+      targetProfileId: targetId,
+    });
+    expect(retry.status).toBe('transferred');
+    if (retry.status !== 'transferred') return;
+    expect(retry.already).toBe(false);
+    expect(retry.counts.history).toBe(2);
+    expect(await readLocalTransferAccountId(local)).toBe('acc1');
+  });
+
   it('rejects a local account id, the family profile and a missing target without writing markers', async () => {
     const driver = new FakeSqliteDriver();
     const local = await seedLocal(driver);

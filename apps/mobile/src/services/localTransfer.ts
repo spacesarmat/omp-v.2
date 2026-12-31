@@ -97,10 +97,19 @@ export async function inspectLocalTransfer(options: {
   const accountMarker = await readLocalTransferAccountMarker(
     options.accountStore,
   );
-  if (accountMarker !== undefined) {
-    return { kind: 'already', marker: accountMarker };
-  }
   const snapshot = await readLocalTransferSnapshot(options.localStore);
+  if (accountMarker !== undefined) {
+    // Only the container that was actually transferred may be cleaned up.
+    // A fresh local container (new watch history after the transfer) must stay
+    // intact: `already` is returned only when this container matches.
+    const sameContainer =
+      localAccountId === options.accountId ||
+      (snapshot !== undefined &&
+        snapshot.localContainerId === accountMarker.localContainerId);
+    return sameContainer
+      ? { kind: 'already', marker: accountMarker }
+      : { kind: 'none' };
+  }
   if (snapshot === undefined) {
     return { kind: 'none' };
   }

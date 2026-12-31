@@ -267,6 +267,7 @@ export function createMobileUserData(
   let localStoreRef: StoreSeam | undefined;
   let localStorePromise: Promise<StoreSeam> | undefined;
   let localDeviceEnsured = false;
+  let localCleanupDone = false;
   let engineRef: EngineSeam | undefined;
   let engineBinding: SessionBinding | undefined;
   let activeContainer: ActiveContainer | undefined;
@@ -414,6 +415,10 @@ export function createMobileUserData(
   }
 
   async function acquireLocalStore(): Promise<StoreSeam> {
+    // An explicit local-store request (history facade or local mode) cancels
+    // the skip that prevents refreshTransferPrompt from recreating a deleted
+    // local container on every sync round.
+    localCleanupDone = false;
     if (localStoreRef !== undefined) return localStoreRef;
     if (disposed) throw new Error('userData: disposed');
     if (localStorePromise !== undefined) return localStorePromise;
@@ -450,8 +455,10 @@ export function createMobileUserData(
     }
     try {
       await seams.deleteDatabase(LOCAL_ACCOUNT_ID);
+      localCleanupDone = true;
       return true;
     } catch (error) {
+      localCleanupDone = false;
       setSyncError(toError(error, 'userData: local database delete failed'));
       return false;
     }
@@ -494,6 +501,14 @@ export function createMobileUserData(
     }
     const { accountId, accountStore } = ready;
     if (declinedAccountId === accountId) {
+      setTransferPrompt(null);
+      return;
+    }
+    if (
+      localCleanupDone &&
+      localStoreRef === undefined &&
+      localStorePromise === undefined
+    ) {
       setTransferPrompt(null);
       return;
     }
@@ -933,6 +948,7 @@ export function createMobileUserData(
     });
     setTransferPrompt(null);
     if (result.status === 'blocked') return result;
+    localCleanupDone = result.localDeleted;
     void runManualSync(engineRef, 2).catch((error) => {
       console.warn('[omp] local transfer sync failed:', errorTag(error));
     });

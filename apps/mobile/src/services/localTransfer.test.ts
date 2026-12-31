@@ -237,6 +237,46 @@ describe('mobile localTransfer', () => {
     expect((await second.exportAll()).stores['history']).toEqual([]);
   });
 
+  it('cleans up only the transferred container and leaves a new local container intact', async () => {
+    const { driver, local, account } = await setup();
+    const result = await executeLocalTransfer({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+      targetProfileId: TARGET_ID,
+      closeLocalStore: () => undefined,
+      deleteLocalDatabase: async () => undefined,
+    });
+    expect(result.status).toBe('transferred');
+    const raw = driver.db('omp-userdata-local')!;
+
+    // Simulate a crash between the account commit and the local marker write:
+    // the container id still matches the account marker, so cleanup is allowed.
+    raw.prepare("DELETE FROM meta WHERE key = 'transferredToAccountId'").run();
+    const crashState = await inspectLocalTransfer({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+    });
+    expect(crashState.kind).toBe('already');
+
+    // Simulate a fresh local container created after the transfer (new id and
+    // new watch history): it must not be reported as already transferred.
+    raw
+      .prepare("UPDATE meta SET data = ? WHERE key = 'deviceId'")
+      .run(JSON.stringify({ key: 'deviceId', value: 'fresh-local-device' }));
+    const freshState = await inspectLocalTransfer({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+    });
+    expect(freshState).toEqual({ kind: 'none' });
+    const count = raw.prepare('SELECT COUNT(*) AS c FROM history').get() as {
+      c: number;
+    };
+    expect(count.c).toBe(2);
+  });
+
   it('returns none when the local container has no live data', async () => {
     const driver = createNodeSqliteDriver();
     const local = await openLocalStore(driver, 'local');
