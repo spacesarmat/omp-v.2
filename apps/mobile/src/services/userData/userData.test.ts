@@ -518,6 +518,44 @@ describe('createMobileUserData', () => {
     expect(service.getSyncError()).toBeNull();
   });
 
+  it('getLocalHistoryStore reuses the active local store and closes it on dispose', async () => {
+    const { auth } = createFakeAuth(null);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    const store = await service.getLocalHistoryStore();
+
+    expect(seams.openedStores).toEqual([LOCAL_ACCOUNT_ID]);
+    expect(store).toBe(seams.stores.get(LOCAL_ACCOUNT_ID));
+    await service.dispose();
+    expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.closed).toBe(true);
+  });
+
+  it('getLocalHistoryStore opens the local container alongside an account and keeps it on logout', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    const first = await service.getLocalHistoryStore();
+    const second = await service.getLocalHistoryStore();
+    expect(first).toBe(second);
+    expect(first).toBe(seams.stores.get(LOCAL_ACCOUNT_ID));
+    expect(seams.openedStores).toEqual(['acc-a', LOCAL_ACCOUNT_ID]);
+    expect(seams.stores.get('acc-a')?.closed).toBe(false);
+
+    await service.handleLogout();
+    expect(seams.stores.get('acc-a')?.closed).toBe(true);
+    expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.closed).toBe(false);
+    await service.dispose();
+    expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.closed).toBe(true);
+  });
+
   it('records an error and stays stopped when the session has no accountId', async () => {
     const { auth } = createFakeAuth({ token: 'tok' });
     const { transport, registerCalls } = createFakeTransport();

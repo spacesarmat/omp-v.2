@@ -1,27 +1,38 @@
-// Watch history store (owner 2026-12-30): local «Продолжить» records, keyed by
-// `kind:id`, persisted as one JSON array under STORAGE_KEY. A record is written
-// only after a successful handoff (added to TorrServer) and carries the same
-// display fields as FavoriteRecord, so the «Моё» tab paints offline without
-// TMDB. The newest watch is first; repeats move the record to the front; the
-// list is capped at HISTORY_LIMIT. ADR-023 hygiene: storage errors are
-// swallowed and logged as a tag only (errorTag) - never upstream payloads.
+// Watch history facade (WP5): «Продолжить»/«Моё» read and write the
+// device-local SQLite container through @omp/userdata helpers. The legacy
+// AsyncStorage key `omp.history.v1` is imported once at startup by
+// historyMigration.ts and deleted only after the SQLite commit.
 //
-// Greptile PR #95 (P1): a failed preload read must never erase saved history.
-// When the history key's read fails (thrown) or the adapter marks it failed
-// (AppStorage.preFailures - a degraded null is NOT proof of an empty list),
-// the store stays unhydrated: changes keep working in memory but persistence
-// is deferred until a trusted lazy re-read hydrates the store. Changes made
-// during the failure window are kept as pending deltas (adds / removals /
-// clear) and merged over the saved list on hydrate (same pattern as
-// services/favorites.ts, PR #94).
-import type { MediaKind } from '../../../client/src/tmdb/catalog';
+// The UI-facing API stays synchronous and optimistic: getHistory() returns the
+// in-memory snapshot, recordWatched/removeHistory/clearHistory update it
+// immediately and persist through a serialized SQLite queue. A failed write
+// re-reads the snapshot from SQLite. Logs are tag-only (no personal data).
+//
+// Trusted preload: when the legacy key's preload read failed, the import stays
+// pending. The old key is only read, never overwritten, and getHistory()
+// triggers AppStorage.retryRead once at a time. Removals/clear made during the
+// pending window are remembered and applied after the import commits.
+
+import type { UserDataStore } from '@omp/userdata';
+import {
+  clearLocalHistory,
+  listLocalHistory,
+  recordLocalHistory,
+  removeLocalHistory,
+} from '@omp/userdata';
 import type { AppStorage } from '../data/app-storage';
 import type { StorageLike } from './backendAuth';
 import { errorTag } from './errorTag';
+import {
+  LEGACY_HISTORY_KEY,
+  LEGACY_HISTORY_LIMIT,
+  migrateLegacyHistory,
+  type MigrateLegacyHistoryOptions,
+} from './historyMigration';
 
 export interface HistoryRecord {
   key: string;
-  kind: MediaKind;
+  kind: 'movie' | 'tv';
   id: number;
   title: string;
   poster: string | null;
@@ -33,79 +44,35 @@ export interface HistoryRecord {
 
 export type HistoryInput = Omit<HistoryRecord, 'watchedAt'>;
 
-export const STORAGE_KEY = 'omp.history.v1';
-export const HISTORY_LIMIT = 30;
+export interface HistoryInitOptions {
+  storage: StorageLike;
+  store: UserDataStore;
+  deviceName?: string;
+  /** Durable delete of the legacy key; called only after a successful commit. */
+  deleteLegacyKey?: () => Promise<void>;
+  now?: () => number;
+}
+
+export const STORAGE_KEY = LEGACY_HISTORY_KEY;
+export const HISTORY_LIMIT = LEGACY_HISTORY_LIMIT;
 
 let storage: StorageLike | null = null;
+let store: UserDataStore | null = null;
+let deviceName: string | undefined;
+let deleteLegacyKey: (() => Promise<void>) | undefined;
+let clock: () => number = () => Date.now();
 let items: HistoryRecord[] = [];
-// False while the seed came from a failed/untrusted preload (or no trusted
-// read has happened yet): writes mutate memory only until a trusted read
-// hydrates the store, so an empty seed never overwrites the saved list.
-let loaded = true;
-const listeners = new Set<() => void>();
-// Changes made while unhydrated, applied over the saved list on hydrate.
-const pendingAdds: HistoryRecord[] = [];
-const pendingRemovals = new Set<string>();
-let pendingClear = false;
-// At most one lazy retryRead at a time: a stale failed retry resolving after a
-// newer successful read must not hydrate an empty list over saved history
-// (CodeRabbit PR #95).
+let migrationPending = false;
 let retryInFlight = false;
+let retryTask: Promise<void> | undefined;
+let pendingMigrationClear = false;
+const pendingMigrationRemovals = new Set<string>();
+let opQueue: Promise<void> = Promise.resolve();
+let stateVersion = 0;
+const listeners = new Set<() => void>();
 
 function warnFailure(context: string, error?: unknown): void {
   console.warn('[omp] history ' + context + ':', errorTag(error));
-}
-
-function isHistoryRecord(value: unknown): value is HistoryRecord {
-  if (typeof value !== 'object' || value === null) return false;
-  const rec = value as Record<string, unknown>;
-  return (
-    typeof rec.key === 'string' &&
-    rec.key !== '' &&
-    (rec.kind === 'movie' || rec.kind === 'tv') &&
-    typeof rec.id === 'number' &&
-    Number.isFinite(rec.id) &&
-    typeof rec.title === 'string' &&
-    (typeof rec.poster === 'string' || rec.poster === null) &&
-    typeof rec.year === 'string' &&
-    typeof rec.rating === 'string' &&
-    typeof rec.watchedAt === 'number' &&
-    Number.isFinite(rec.watchedAt)
-  );
-}
-
-// Defensive parse: unknown/corrupt payloads degrade to empty (or to the valid
-// subset), duplicate keys collapse to the first occurrence (the newest).
-function parseStored(raw: string | null): HistoryRecord[] {
-  if (raw === null || raw === '') return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (error) {
-    warnFailure('load failed', error);
-    return [];
-  }
-  if (!Array.isArray(parsed)) {
-    warnFailure('load: bad payload');
-    return [];
-  }
-  const seen = new Set<string>();
-  const records: HistoryRecord[] = [];
-  for (const entry of parsed) {
-    if (!isHistoryRecord(entry) || seen.has(entry.key)) continue;
-    seen.add(entry.key);
-    records.push({
-      key: entry.key,
-      kind: entry.kind,
-      id: entry.id,
-      title: entry.title,
-      poster: entry.poster,
-      year: entry.year,
-      rating: entry.rating,
-      watchedAt: entry.watchedAt,
-    });
-  }
-  return records.slice(0, HISTORY_LIMIT);
 }
 
 function notifyListeners(): void {
@@ -118,151 +85,211 @@ function notifyListeners(): void {
   }
 }
 
-function persist(): void {
-  if (storage === null) return;
-  try {
-    storage.setItem(STORAGE_KEY, JSON.stringify(items));
-  } catch (error) {
-    warnFailure('persist failed', error);
-  }
-}
-
-// The adapter's optional preFailures marks keys whose preload read failed; for
-// those, getItem returning null is NOT proof of an empty list. StorageLike-only
-// callers (no preFailures) are trusted as-is.
-function preloadFailed(source: StorageLike): boolean {
-  return (source as AppStorage).preFailures?.(STORAGE_KEY) === true;
-}
-
-function newestFirst(records: HistoryRecord[]): HistoryRecord[] {
-  return records
-    .slice()
-    .sort((a, b) => b.watchedAt - a.watchedAt)
-    .slice(0, HISTORY_LIMIT);
-}
-
-// Merge the saved list with the deltas made while the store was unhydrated:
-// a pending clear wipes the saved list, removals drop keys, adds replace same
-// keys and the result is newest first (capped).
-function applyHydrated(raw: string | null): void {
-  let records = parseStored(raw);
-  if (pendingClear) records = [];
-  for (const key of pendingRemovals) {
-    records = records.filter((item) => item.key !== key);
-  }
-  for (const record of pendingAdds) {
-    records = records.filter((item) => item.key !== record.key);
-    records.push({ ...record });
-  }
-  items = newestFirst(records);
-  loaded = true;
-  pendingAdds.length = 0;
-  pendingRemovals.clear();
-  pendingClear = false;
-  persist();
-  notifyListeners();
-}
-
-// Lazy re-read of a failed preload: hydrate on the next access once the read
-// is trusted again; while it fails the store stays unhydrated and persistence
-// stays deferred.
-function hydrateIfTrusted(): void {
-  if (loaded || storage === null) return;
-  if (preloadFailed(storage)) {
-    const source = storage;
-    const retryRead = (source as AppStorage).retryRead;
-    if (!retryRead || retryInFlight) return;
-    retryInFlight = true;
-    void retryRead(STORAGE_KEY)
-      .then((raw) => {
-        // Still failed or no longer the active store: ignore this result.
-        if (loaded || storage !== source || preloadFailed(source)) return;
-        applyHydrated(raw);
-      })
-      .catch((error) => {
-        warnFailure('retry load failed', error);
-      })
-      .finally(() => {
-        retryInFlight = false;
-      });
+async function refreshFromStore(): Promise<void> {
+  if (store === null) {
+    items = [];
     return;
   }
   try {
-    applyHydrated(storage.getItem(STORAGE_KEY));
+    const records = await listLocalHistory(store, HISTORY_LIMIT);
+    items = records.map((record) => ({ ...record }));
   } catch (error) {
-    warnFailure('lazy load failed', error);
-  }
-}
-
-export async function initHistory(source: StorageLike): Promise<void> {
-  storage = source;
-  retryInFlight = false;
-  let raw: string | null = null;
-  try {
-    raw = source.getItem(STORAGE_KEY);
-  } catch (error) {
-    loaded = false;
     warnFailure('load failed', error);
+  }
+}
+
+function enqueueMutation(
+  task: (activeStore: UserDataStore) => Promise<void>,
+): void {
+  const activeStore = store;
+  opQueue = opQueue
+    .then(async () => {
+      if (activeStore === null || store !== activeStore) return;
+      await task(activeStore);
+    })
+    .catch((error) => {
+      warnFailure('mutation failed', error);
+      return refreshFromStore().then(notifyListeners);
+    });
+}
+
+function migrationOptions(
+  activeStore: UserDataStore,
+  activeStorage: StorageLike,
+): MigrateLegacyHistoryOptions {
+  return {
+    store: activeStore,
+    storage: activeStorage,
+    ...(deviceName !== undefined ? { deviceName } : {}),
+    ...(deleteLegacyKey !== undefined ? { deleteLegacyKey } : {}),
+    now: clock,
+  };
+}
+
+async function completeMigration(): Promise<void> {
+  migrationPending = false;
+  const version = stateVersion;
+  const clear = pendingMigrationClear;
+  const removals = [...pendingMigrationRemovals];
+  pendingMigrationClear = false;
+  pendingMigrationRemovals.clear();
+  // Earlier optimistic mutations go first; the pending legacy edits then
+  // apply over the freshly imported rows.
+  await opQueue.catch(() => undefined);
+  if (store !== null && (clear || removals.length > 0)) {
+    try {
+      if (clear) {
+        await clearLocalHistory(store);
+      } else {
+        for (const key of removals) {
+          await removeLocalHistory(store, key);
+        }
+      }
+    } catch (error) {
+      warnFailure('pending edits failed', error);
+    }
+  }
+  if (stateVersion === version) {
+    await refreshFromStore();
+    if (stateVersion === version) {
+      notifyListeners();
+      return;
+    }
+  }
+  // A newer optimistic action landed while completion was awaiting SQLite.
+  // Refresh after its queued write so imported rows are not dropped from UI.
+  opQueue = opQueue
+    .then(async () => {
+      await refreshFromStore();
+      notifyListeners();
+    })
+    .catch((error) => {
+      warnFailure('completion refresh failed', error);
+    });
+}
+
+function maybeRetryMigration(): void {
+  if (
+    !migrationPending ||
+    retryInFlight ||
+    store === null ||
+    storage === null
+  ) {
     return;
   }
-  if (preloadFailed(source)) {
-    loaded = false;
+  const appStorage = storage as AppStorage;
+  if (
+    appStorage.preFailures !== undefined &&
+    appStorage.preFailures(STORAGE_KEY) !== true
+  ) {
+    return; // a non-read migration failure is retried on the next start
+  }
+  const retryRead = appStorage.retryRead;
+  if (!retryRead) return;
+  retryInFlight = true;
+  let readPromise: Promise<string | null>;
+  try {
+    readPromise = Promise.resolve(retryRead(STORAGE_KEY));
+  } catch (error) {
+    warnFailure('retry failed', error);
+    retryInFlight = false;
     return;
   }
-  items = parseStored(raw);
-  loaded = true;
+  const task = readPromise
+    .then(async () => {
+      if (store === null || storage === null) return;
+      if (appStorage.preFailures?.(STORAGE_KEY) === true) {
+        return; // read failed again: the saved list is still untouched
+      }
+      const result = await migrateLegacyHistory(migrationOptions(store, storage));
+      if (result.status === 'pending') return;
+      await completeMigration();
+    })
+    .catch((error) => {
+      warnFailure('retry failed', error);
+    })
+    .finally(() => {
+      retryInFlight = false;
+      if (retryTask === task) retryTask = undefined;
+    });
+  retryTask = task;
+}
+
+export async function initHistory(options: HistoryInitOptions): Promise<void> {
+  storage = options.storage;
+  store = options.store;
+  deviceName = options.deviceName;
+  deleteLegacyKey = options.deleteLegacyKey;
+  clock = options.now ?? (() => Date.now());
+  retryInFlight = false;
+  retryTask = undefined;
+  migrationPending = false;
+  pendingMigrationClear = false;
+  pendingMigrationRemovals.clear();
+  opQueue = Promise.resolve();
+  stateVersion = 0;
+  items = [];
+  try {
+    const result = await migrateLegacyHistory(migrationOptions(store, storage));
+    migrationPending = result.status === 'pending';
+  } catch (error) {
+    warnFailure('init failed', error);
+    migrationPending = true;
+  }
+  await refreshFromStore();
+  notifyListeners();
 }
 
 export function getHistory(): HistoryRecord[] {
-  hydrateIfTrusted();
+  maybeRetryMigration();
   return items.slice();
 }
 
-/** Record a successful handoff: newest first, one entry per key, capped. */
+/** Record a successful handoff: newest first, one card per key, capped. */
 export function recordWatched(record: HistoryInput): void {
-  hydrateIfTrusted();
-  const watchedAt = Date.now();
+  const watchedAt = clock();
   const nextRecord: HistoryRecord = { ...record, watchedAt };
-  items = [nextRecord, ...items.filter((item) => item.key !== record.key)].slice(0, HISTORY_LIMIT);
-  if (!loaded) {
-    const addIndex = pendingAdds.findIndex((item) => item.key === record.key);
-    if (addIndex !== -1) pendingAdds.splice(addIndex, 1);
-    pendingAdds.push(nextRecord);
-    pendingRemovals.delete(record.key);
-  }
-  // Defer persistence while a failed preload is unresolved: never write a
-  // memory-only list over the saved one.
-  if (loaded) persist();
+  stateVersion += 1;
+  items = [
+    nextRecord,
+    ...items.filter((item) => item.key !== record.key),
+  ].slice(0, HISTORY_LIMIT);
   notifyListeners();
+  enqueueMutation((activeStore) =>
+    recordLocalHistory(activeStore, {
+      mediaType: record.kind,
+      tmdbId: record.id,
+      title: record.title,
+      poster: record.poster,
+      year: record.year,
+      rating: record.rating,
+      watchedAt,
+    }),
+  );
 }
 
-/** Remove one record («×» on a «Продолжить» card). Unknown keys are a no-op. */
+/** Remove one card («×» on «Продолжить»). Unknown keys are a no-op. */
 export function removeHistory(key: string): void {
-  hydrateIfTrusted();
-  const index = items.findIndex((item) => item.key === key);
-  if (!loaded) {
-    const addIndex = pendingAdds.findIndex((item) => item.key === key);
-    if (addIndex !== -1) pendingAdds.splice(addIndex, 1);
-    pendingRemovals.add(key);
-  }
-  if (index === -1) return;
+  if (migrationPending) pendingMigrationRemovals.add(key);
+  const exists = items.some((item) => item.key === key);
+  if (!exists) return;
+  stateVersion += 1;
   items = items.filter((item) => item.key !== key);
-  if (loaded) persist();
   notifyListeners();
+  enqueueMutation((activeStore) => removeLocalHistory(activeStore, key));
 }
 
 /** Clear the whole watch history («Очистить» + confirmation in «Моё»). */
 export function clearHistory(): void {
-  hydrateIfTrusted();
-  if (!loaded) {
-    pendingClear = true;
-    pendingAdds.length = 0;
-    pendingRemovals.clear();
+  if (migrationPending) {
+    pendingMigrationClear = true;
+    pendingMigrationRemovals.clear();
   }
   if (items.length === 0) return;
+  stateVersion += 1;
   items = [];
-  if (loaded) persist();
   notifyListeners();
+  enqueueMutation((activeStore) => clearLocalHistory(activeStore));
 }
 
 export function subscribeHistory(callback: () => void): () => void {
@@ -270,4 +297,13 @@ export function subscribeHistory(callback: () => void): () => void {
   return () => {
     listeners.delete(callback);
   };
+}
+
+/** Test seam: waits for a pending legacy retry and queued SQLite writes. */
+export async function flushHistory(): Promise<void> {
+  const pendingRetry = retryTask;
+  if (pendingRetry !== undefined) {
+    await pendingRetry.catch(() => undefined);
+  }
+  await opQueue.catch(() => undefined);
 }

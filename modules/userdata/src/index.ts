@@ -5,6 +5,7 @@ export * from './migrations.js';
 export * from './database.js';
 export * from './store.js';
 export * from './profiles.js';
+export * from './localHistory.js';
 export * from './dedupe.js';
 export * from './torrents.js';
 export * from './mediaLinks.js';

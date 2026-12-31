@@ -323,6 +323,19 @@ export interface Profile {
 
 export type WatchlistStatus = 'added' | 'watching' | 'watched';
 
+/**
+ * Device-local display cache (schema v3, mobile): title/poster/year/rating
+ * for «Моё» and history offline rendering. Never synced or exported.
+ */
+export interface MediaMeta {
+  mediaType: MediaType;
+  tmdbId: number;
+  title: string;
+  poster: string | null;
+  year: string | number | null;
+  rating: string | number | null;
+}
+
 /** Watchlist entry; key (profileId, mediaType, tmdbId). */
 export interface WatchlistItem {
   profileId: string;

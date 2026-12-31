@@ -82,6 +82,12 @@ export interface MobileUserDataServices {
   start(reason: SyncTriggerReason): void;
   /** Opens the local container without restoring credentials (after logout). */
   startLocal(reason: SyncTriggerReason): void;
+  /**
+   * WP5: returns the device-local container store used by the SQLite history
+   * facade. Reuses the active local store when local mode is open; in account
+   * mode opens `omp-userdata-local` once without touching the account sync.
+   */
+  getLocalHistoryStore(): Promise<UserDataStore>;
   handleLogout(): Promise<LogoutOutcome>;
   getSyncError(): Error | null;
   /**
@@ -216,6 +222,9 @@ export function createMobileUserData(
   const retryMaxMs = options.startRetryMaxMs ?? DEFAULT_START_RETRY_MAX_MS;
 
   let storeRef: StoreSeam | undefined;
+  let localStoreRef: StoreSeam | undefined;
+  let localStorePromise: Promise<StoreSeam> | undefined;
+  let localDeviceEnsured = false;
   let engineRef: EngineSeam | undefined;
   let engineBinding: SessionBinding | undefined;
   let activeContainer: ActiveContainer | undefined;
@@ -284,12 +293,17 @@ export function createMobileUserData(
     }
     engineBinding = undefined;
     if (storeRef !== undefined) {
-      try {
-        storeRef.close();
-      } catch {
-        // best-effort close
-      }
+      const active = storeRef;
       storeRef = undefined;
+      // The local store stays open: the history facade may hold it and it is
+      // reused when the service returns to local mode. dispose() closes it.
+      if (active !== localStoreRef) {
+        try {
+          active.close();
+        } catch {
+          // best-effort close
+        }
+      }
     }
     activeContainer = undefined;
   }
@@ -321,6 +335,29 @@ export function createMobileUserData(
     );
   }
 
+  async function acquireLocalStore(): Promise<StoreSeam> {
+    if (localStoreRef !== undefined) return localStoreRef;
+    if (disposed) throw new Error('userData: disposed');
+    if (localStorePromise !== undefined) return localStorePromise;
+    const promise = (async () => {
+      const store = await seams.openStore(LOCAL_ACCOUNT_ID);
+      if (disposed) {
+        store.close();
+        throw new Error('userData: disposed');
+      }
+      if (localStoreRef === undefined) {
+        localStoreRef = store;
+        return store;
+      }
+      store.close();
+      return localStoreRef;
+    })().finally(() => {
+      if (localStorePromise === promise) localStorePromise = undefined;
+    });
+    localStorePromise = promise;
+    return promise;
+  }
+
   async function openLocal(generation: number): Promise<void> {
     if (
       activeContainer?.kind === 'local' &&
@@ -332,24 +369,21 @@ export function createMobileUserData(
     stopRuntime();
     if (isStale(generation)) return;
     setSyncError(null);
-    const store = await seams.openStore(LOCAL_ACCOUNT_ID);
-    if (isStale(generation)) {
-      store.close();
-      return;
-    }
-    // Device-local device id in the local container meta (used by the
-    // history import in WP5); fail-safe: the local container stays usable.
-    try {
-      await store.ensureDeviceId();
-    } catch (error) {
-      if (!isStale(generation)) {
-        setSyncError(toError(error, 'userData: local device id failed'));
+    const store = await acquireLocalStore();
+    if (isStale(generation)) return;
+    if (!localDeviceEnsured) {
+      localDeviceEnsured = true;
+      // Device-local device id in the local container meta (used by the
+      // history import in WP5); fail-safe: the local container stays usable.
+      try {
+        await store.ensureDeviceId();
+      } catch (error) {
+        if (!isStale(generation)) {
+          setSyncError(toError(error, 'userData: local device id failed'));
+        }
       }
     }
-    if (isStale(generation)) {
-      store.close();
-      return;
-    }
+    if (isStale(generation)) return;
     storeRef = store;
     activeContainer = { kind: 'local', accountId: LOCAL_ACCOUNT_ID };
   }
@@ -645,6 +679,17 @@ export function createMobileUserData(
       }
     }
     stopRuntime();
+    if (localStoreRef !== undefined) {
+      const local = localStoreRef;
+      localStoreRef = undefined;
+      localStorePromise = undefined;
+      localDeviceEnsured = false;
+      try {
+        local.close();
+      } catch {
+        // best-effort close of the local container
+      }
+    }
     try {
       options.randomSource.close?.();
     } catch {
@@ -659,6 +704,9 @@ export function createMobileUserData(
   return {
     start,
     startLocal,
+    async getLocalHistoryStore() {
+      return (await acquireLocalStore()) as unknown as UserDataStore;
+    },
     handleLogout,
     getSyncError(): Error | null {
       return syncError;

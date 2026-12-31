@@ -25,6 +25,8 @@ export interface StorageLike {
   preFailures?: (key: string) => boolean;
   /** Optional awaited durable write (used for the logout safety marker). */
   setItemAsync?: (key: string, value: string) => Promise<void>;
+  /** Optional awaited durable delete (used after the WP5 history import). */
+  removeItemAsync?: (key: string) => Promise<void>;
 }
 
 export interface Session {
