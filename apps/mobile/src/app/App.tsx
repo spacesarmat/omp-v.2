@@ -30,6 +30,7 @@ import { BackHandler, Platform, Pressable, Text, View } from 'react-native';
 import type { SecretStore } from '@omp/torrserver';
 import { createUserDataTransport } from '@omp/userdata-transport';
 import { AuthModal } from '../ui/AuthModal';
+import { LocalTransferModal } from '../ui/LocalTransferModal';
 import { HomeScreen } from '../ui/HomeScreen';
 import { SplashScreen } from '../ui/SplashScreen';
 import { TorrServerScreen } from '../ui/TorrServerScreen';
@@ -39,6 +40,9 @@ import { createFetchPort } from '../services/userData/fetchPort';
 import { recoverAfterFailedLogout } from '../services/userData/logoutRecovery';
 import { createSessionBoundTransport } from '../services/userData/sessionTransport';
 import type { MobileUserDataServices } from '../services/userData/userData';
+import type {
+  LocalTransferPrompt,
+} from '../services/localTransfer';
 import { getCurrentSsid, watchSsid, type SsidWatcher } from '../platform/wifi';
 import type { StorageLike } from '../services/backendAuth';
 import {
@@ -110,6 +114,9 @@ export function App() {
   const [deviceAccountConflict, setDeviceAccountConflict] = useState(false);
   // Greptile PR #106: unsubscribe handle for the conflict state listener.
   const conflictUnsubRef = useRef<(() => void) | undefined>(undefined);
+  // WP6: local-to-account transfer prompt and its service subscription.
+  const [transferPrompt, setTransferPrompt] = useState<LocalTransferPrompt | null>(null);
+  const transferUnsubRef = useRef<(() => void) | undefined>(undefined);
   // Dev-only smoke row is hidden by default; long-press on the Home header
   // logo reveals it (owner design request: no debug text over the header).
   const [devToolsVisible, setDevToolsVisible] = useState(false);
@@ -419,6 +426,13 @@ export function App() {
             setDeviceAccountConflict,
           );
         setDeviceAccountConflict(wired.userData.hasDeviceAccountConflict());
+        // WP6: transfer prompt updates arrive after a successful account
+        // bootstrap/pull, profile creation, reconciliation or cleanup.
+        transferUnsubRef.current?.();
+        transferUnsubRef.current = wired.userData.onLocalTransferPromptChange(
+          setTransferPrompt,
+        );
+        setTransferPrompt(wired.userData.getLocalTransferPrompt());
         // App-start trigger: restores the session (auth.init) and opens the
         // local container or the account container with SyncEngine.
         wired.userData.start('app-start');
@@ -445,6 +459,8 @@ export function App() {
       cancelled = true;
       conflictUnsubRef.current?.();
       conflictUnsubRef.current = undefined;
+      transferUnsubRef.current?.();
+      transferUnsubRef.current = undefined;
       // Greptile PR #85 F13: teardown safety net - the wired discovery service
       // must not keep providers browsing after unmount (the windowed refresh
       // already stops them at window end; this covers a mid-window unmount).
@@ -649,6 +665,48 @@ export function App() {
     };
   }, [engine, ensureStorage, ensureWiring]);
 
+  async function onTransferProfile(profileId: string): Promise<boolean> {
+    try {
+      const wired = await ensureWiring();
+      const result = await wired.userData.resolveLocalTransfer(profileId, {
+        deleteLegacyHistory: async () => {
+          if (wired.storage.removeItemAsync === undefined) {
+            throw new Error('removeItemAsync unavailable');
+          }
+          await wired.storage.removeItemAsync(HISTORY_STORAGE_KEY);
+        },
+      });
+      return result.status === 'transferred';
+    } catch (error) {
+      console.warn('[omp] local transfer failed:', errorTag(error));
+      return false;
+    }
+  }
+
+  async function onCreateTransferProfile(): Promise<boolean> {
+    try {
+      const wired = await ensureWiring();
+      await wired.userData.createTransferProfile();
+      return true;
+    } catch (error) {
+      console.warn('[omp] transfer profile create failed:', errorTag(error));
+      return false;
+    }
+  }
+
+  async function onResolveTransferReconciliation(
+    decision: Parameters<MobileUserDataServices['resolveTransferReconciliation']>[0],
+  ): Promise<boolean> {
+    try {
+      const wired = await ensureWiring();
+      const result = await wired.userData.resolveTransferReconciliation(decision);
+      return result.status === 'resolved';
+    } catch (error) {
+      console.warn('[omp] transfer profile reconcile failed:', errorTag(error));
+      return false;
+    }
+  }
+
   if (screen === 'splash') return <SplashScreen />;
 
   return (
@@ -743,6 +801,18 @@ export function App() {
             // CodeRabbit PR #85: cancel supersedes the pending submit attempt.
             authGenRef.current += 1;
             setAuthTarget(null);
+          }}
+        />
+      ) : null}
+
+      {transferPrompt !== null ? (
+        <LocalTransferModal
+          prompt={transferPrompt}
+          onTransfer={onTransferProfile}
+          onCreateProfile={onCreateTransferProfile}
+          onResolveReconciliation={onResolveTransferReconciliation}
+          onDecline={() => {
+            wiring?.userData.declineLocalTransfer();
           }}
         />
       ) : null}

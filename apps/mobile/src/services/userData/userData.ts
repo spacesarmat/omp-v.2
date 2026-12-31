@@ -21,13 +21,25 @@ import {
   SyncEngine,
   createUuid4,
   createUuid7,
+  ensureFirstProfile,
+  resolveReconciliation,
   type DeviceApi,
+  type ReconciliationDecision,
+  type ReconciliationResult,
   type SqliteDriver,
   type SyncApi,
   type SyncTriggerReason,
   type UuidRandomSource,
   UserDataStore,
 } from '@omp/userdata';
+import { flushHistory } from '../history';
+import { errorTag } from '../errorTag';
+import {
+  executeLocalTransfer,
+  inspectLocalTransfer,
+  type ExecuteLocalTransferResult,
+  type LocalTransferPrompt,
+} from '../localTransfer';
 import type { BackendAuth } from '../backendAuth';
 import { createDeviceIdStore, type DeviceIdStore } from './deviceId';
 import type { SessionBinding } from './sessionTransport';
@@ -41,6 +53,8 @@ export type LogoutOutcome =
 export interface SyncResultLike {
   ok: boolean;
   error: string | null;
+  /** Pull outcome of the round; present on a real SyncEngine result. */
+  pull?: { cursor: number } | null;
 }
 
 /** Structural view of UserDataStore the service drives. */
@@ -88,6 +102,34 @@ export interface MobileUserDataServices {
    * mode opens `omp-userdata-local` once without touching the account sync.
    */
   getLocalHistoryStore(): Promise<UserDataStore>;
+  /**
+   * WP6: current local-to-account transfer prompt (null when nothing waits,
+   * the account is not synced yet, or the user declined this session).
+   */
+  getLocalTransferPrompt(): LocalTransferPrompt | null;
+  /** Subscribes to transfer prompt changes (login/logout/ready/cleanup). */
+  onLocalTransferPromptChange(
+    listener: (prompt: LocalTransferPrompt | null) => void,
+  ): () => void;
+  /** Defers the transfer until the next sign-in; local data stays intact. */
+  declineLocalTransfer(): void;
+  /**
+   * Runs the transfer after explicit user confirmation and a successful
+   * bootstrap/pull. Returns deferred when the account is not ready.
+   */
+  resolveLocalTransfer(
+    targetProfileId: string,
+    options?: { deleteLegacyHistory?: () => Promise<void> },
+  ): Promise<
+    | ExecuteLocalTransferResult
+    | { status: 'deferred'; reason: 'not-ready' }
+  >;
+  /** Creates the default personal profile in the account container. */
+  createTransferProfile(): Promise<void>;
+  /** Resolves a pending profile reconciliation (map/rename) before transfer. */
+  resolveTransferReconciliation(
+    decision: ReconciliationDecision,
+  ): Promise<ReconciliationResult>;
   handleLogout(): Promise<LogoutOutcome>;
   getSyncError(): Error | null;
   /**
@@ -237,6 +279,19 @@ export function createMobileUserData(
   let retryDelayMs = retryBaseMs;
   const conflictListeners = new Set<(conflict: boolean) => void>();
   let conflictState = false;
+  let accountSyncReady = false;
+  let transferInFlight:
+    | Promise<
+        | ExecuteLocalTransferResult
+        | { status: 'deferred'; reason: 'not-ready' }
+      >
+    | undefined;
+  let transferPrompt: LocalTransferPrompt | null = null;
+  let transferEvaluation = 0;
+  let declinedAccountId: string | undefined;
+  const transferListeners = new Set<
+    (prompt: LocalTransferPrompt | null) => void
+  >();
 
   function setSyncError(next: Error | null): void {
     syncError = next;
@@ -246,6 +301,18 @@ export function createMobileUserData(
     for (const listener of conflictListeners) {
       try {
         listener(conflict);
+      } catch {
+        // listener errors must not break the service
+      }
+    }
+  }
+
+  function setTransferPrompt(next: LocalTransferPrompt | null): void {
+    if (transferPrompt === next) return;
+    transferPrompt = next;
+    for (const listener of transferListeners) {
+      try {
+        listener(next);
       } catch {
         // listener errors must not break the service
       }
@@ -306,6 +373,9 @@ export function createMobileUserData(
       }
     }
     activeContainer = undefined;
+    accountSyncReady = false;
+    transferEvaluation += 1;
+    setTransferPrompt(null);
   }
 
   function isStale(generation: number): boolean {
@@ -324,6 +394,14 @@ export function createMobileUserData(
           setSyncError(
             result.ok ? null : new Error(result.error ?? 'userData: sync failed'),
           );
+          if (
+            result.error === null &&
+            result.pull !== undefined &&
+            result.pull !== null
+          ) {
+            accountSyncReady = true;
+            void refreshTransferPrompt();
+          }
         }
         return result;
       },
@@ -356,6 +434,103 @@ export function createMobileUserData(
     });
     localStorePromise = promise;
     return promise;
+  }
+
+  async function cleanupLocalContainer(): Promise<boolean> {
+    const local = localStoreRef;
+    localStoreRef = undefined;
+    localStorePromise = undefined;
+    localDeviceEnsured = false;
+    if (local !== undefined) {
+      try {
+        local.close();
+      } catch {
+        // best-effort close before delete
+      }
+    }
+    try {
+      await seams.deleteDatabase(LOCAL_ACCOUNT_ID);
+      return true;
+    } catch (error) {
+      setSyncError(toError(error, 'userData: local database delete failed'));
+      return false;
+    }
+  }
+
+  function readyAccountStore():
+    | { accountId: string; accountStore: StoreSeam }
+    | undefined {
+    const container = activeContainer;
+    const accountStore = storeRef;
+    if (
+      disposed ||
+      container?.kind !== 'account' ||
+      accountStore === undefined ||
+      !accountSyncReady
+    ) {
+      return undefined;
+    }
+    return { accountId: container.accountId, accountStore };
+  }
+
+  async function runManualSync(
+    engine: EngineSeam | undefined,
+    rounds: number,
+  ): Promise<void> {
+    if (engine === undefined || engineRef !== engine) return;
+    for (let i = 0; i < rounds; i += 1) {
+      if (engineRef !== engine) return;
+      await trackSync(engine, 'manual');
+    }
+  }
+
+  async function refreshTransferPrompt(): Promise<void> {
+    const evaluation = ++transferEvaluation;
+    const generation = startGeneration;
+    const ready = readyAccountStore();
+    if (ready === undefined) {
+      setTransferPrompt(null);
+      return;
+    }
+    const { accountId, accountStore } = ready;
+    if (declinedAccountId === accountId) {
+      setTransferPrompt(null);
+      return;
+    }
+    try {
+      const localStore = await acquireLocalStore();
+      if (
+        disposed ||
+        evaluation !== transferEvaluation ||
+        startGeneration !== generation ||
+        activeContainer?.kind !== 'account' ||
+        activeContainer.accountId !== accountId ||
+        storeRef !== accountStore ||
+        !accountSyncReady
+      ) {
+        return;
+      }
+      const state = await inspectLocalTransfer({
+        localStore: localStore as unknown as UserDataStore,
+        accountStore: accountStore as unknown as UserDataStore,
+        accountId,
+      });
+      if (evaluation !== transferEvaluation) return;
+      if (state.kind === 'already') {
+        await cleanupLocalContainer();
+        setTransferPrompt(null);
+        return;
+      }
+      if (state.kind === 'prompt' && declinedAccountId !== accountId) {
+        setTransferPrompt(state.prompt);
+      } else {
+        setTransferPrompt(null);
+      }
+    } catch (error) {
+      if (evaluation === transferEvaluation) {
+        console.warn('[omp] local transfer check failed:', errorTag(error));
+      }
+    }
   }
 
   async function openLocal(generation: number): Promise<void> {
@@ -587,6 +762,9 @@ export function createMobileUserData(
     if (disposed) return;
     // A logout callback must never restore a retained token via auth.init().
     startGeneration += 1;
+    declinedAccountId = undefined;
+    transferEvaluation += 1;
+    setTransferPrompt(null);
     resetRetry();
     pendingStart = { reason, localOnly: true };
     ensureStartChain();
@@ -605,6 +783,9 @@ export function createMobileUserData(
   async function handleLogout(): Promise<LogoutOutcome> {
     startGeneration += 1;
     pendingStart = undefined;
+    declinedAccountId = undefined;
+    transferEvaluation += 1;
+    setTransferPrompt(null);
     resetRetry();
     const inFlight = startPromise;
     if (inFlight !== undefined) {
@@ -630,6 +811,9 @@ export function createMobileUserData(
         engine.stop();
         await engine.awaitIdle();
         await trackSync(engine, 'manual');
+        accountSyncReady = false;
+        transferEvaluation += 1;
+        setTransferPrompt(null);
       }
       const count = await store.countOutbox();
       store.close();
@@ -690,6 +874,8 @@ export function createMobileUserData(
         // best-effort close of the local container
       }
     }
+    setTransferPrompt(null);
+    transferListeners.clear();
     try {
       options.randomSource.close?.();
     } catch {
@@ -701,12 +887,129 @@ export function createMobileUserData(
     return startPromise ?? Promise.resolve();
   }
 
+  async function runLocalTransfer(
+    targetProfileId: string,
+    options: { deleteLegacyHistory?: () => Promise<void> },
+  ): Promise<
+    | ExecuteLocalTransferResult
+    | { status: 'deferred'; reason: 'not-ready' }
+  > {
+    const ready = readyAccountStore();
+    if (ready === undefined) {
+      return { status: 'deferred', reason: 'not-ready' };
+    }
+    const { accountId, accountStore } = ready;
+    try {
+      await flushHistory();
+    } catch (error) {
+      console.warn('[omp] history flush before transfer failed:', errorTag(error));
+    }
+    const localStore = await acquireLocalStore();
+    // A logout or account switch during the awaits supersedes this transfer.
+    if (readyAccountStore()?.accountStore !== accountStore) {
+      return { status: 'deferred', reason: 'not-ready' };
+    }
+    const result = await executeLocalTransfer({
+      localStore: localStore as unknown as UserDataStore,
+      accountStore: accountStore as unknown as UserDataStore,
+      accountId,
+      targetProfileId,
+      deleteLocalDatabase: () => seams.deleteDatabase(LOCAL_ACCOUNT_ID),
+      closeLocalStore: () => {
+        if (localStoreRef === localStore) {
+          localStoreRef = undefined;
+          localStorePromise = undefined;
+          localDeviceEnsured = false;
+        }
+        try {
+          localStore.close();
+        } catch {
+          // best-effort close before delete
+        }
+      },
+      ...(options.deleteLegacyHistory !== undefined
+        ? { deleteLegacyHistory: options.deleteLegacyHistory }
+        : {}),
+    });
+    setTransferPrompt(null);
+    if (result.status === 'blocked') return result;
+    void runManualSync(engineRef, 2).catch((error) => {
+      console.warn('[omp] local transfer sync failed:', errorTag(error));
+    });
+    return result;
+  }
+
+  function resolveLocalTransfer(
+    targetProfileId: string,
+    options: { deleteLegacyHistory?: () => Promise<void> } = {},
+  ): Promise<
+    | ExecuteLocalTransferResult
+    | { status: 'deferred'; reason: 'not-ready' }
+  > {
+    // A second tap while a transfer is running joins the same run, so the
+    // account commit and local cleanup happen only once.
+    if (transferInFlight !== undefined) return transferInFlight;
+    const promise = runLocalTransfer(targetProfileId, options).finally(() => {
+      if (transferInFlight === promise) transferInFlight = undefined;
+    });
+    transferInFlight = promise;
+    return promise;
+  }
+
+  async function createTransferProfile(): Promise<void> {
+    const ready = readyAccountStore();
+    if (ready === undefined) {
+      throw new Error('userData: account is not ready');
+    }
+    await ensureFirstProfile(ready.accountStore as unknown as UserDataStore);
+    await runManualSync(engineRef, 2);
+    await refreshTransferPrompt();
+  }
+
+  async function resolveTransferReconciliation(
+    decision: ReconciliationDecision,
+  ): Promise<ReconciliationResult> {
+    const ready = readyAccountStore();
+    if (ready === undefined) {
+      throw new Error('userData: account is not ready');
+    }
+    const result = await resolveReconciliation(
+      ready.accountStore as unknown as UserDataStore,
+      decision,
+    );
+    if (result.status === 'resolved') {
+      await runManualSync(engineRef, 1);
+    }
+    await refreshTransferPrompt();
+    return result;
+  }
+
   return {
     start,
     startLocal,
     async getLocalHistoryStore() {
       return (await acquireLocalStore()) as unknown as UserDataStore;
     },
+    getLocalTransferPrompt(): LocalTransferPrompt | null {
+      return transferPrompt;
+    },
+    onLocalTransferPromptChange(listener) {
+      transferListeners.add(listener);
+      return () => {
+        transferListeners.delete(listener);
+      };
+    },
+    declineLocalTransfer() {
+      const container = activeContainer;
+      if (container?.kind === 'account') {
+        declinedAccountId = container.accountId;
+      }
+      transferEvaluation += 1;
+      setTransferPrompt(null);
+    },
+    resolveLocalTransfer,
+    createTransferProfile,
+    resolveTransferReconciliation,
     handleLogout,
     getSyncError(): Error | null {
       return syncError;
