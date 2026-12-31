@@ -73,16 +73,32 @@ const pendingMigrationRemovals = new Set<string>();
 const pendingMigrationWatches = new Map<string, HistoryRecord>();
 let pendingBeforeInit: HistoryRecord[] = [];
 let stateVersion = 0;
-type QueuedMutation =
+type QueuedMutation = (
   | { kind: 'record'; record: HistoryRecord; reload: false }
   | { kind: 'remove'; key: string; reload: true }
-  | { kind: 'clear'; reload: false };
+  | { kind: 'clear'; reload: false }
+) & { scope?: string };
 let queue: QueuedMutation[] = [];
 let queuePaused = false;
+let queueBlocked = false;
 let draining: Promise<void> | undefined;
 let needsReload = false;
 const transferPauseTokens = new Set<HistoryPauseToken>();
-let failedMutations: QueuedMutation[] = [];
+
+function currentScope(): string {
+  return accountProfileId !== undefined
+    ? `account:${accountProfileId}`
+    : 'local';
+}
+
+function isPermanentMutationError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'INVALID_INPUT'
+  );
+}
 const listeners = new Set<() => void>();
 
 export type HistoryPauseToken = symbol;
@@ -122,7 +138,7 @@ function scheduleDrain(): void {
   if (queuePaused || draining !== undefined) return;
   draining = drainQueue().finally(() => {
     draining = undefined;
-    if (queue.length > 0) scheduleDrain();
+    if (queue.length > 0 && !queuePaused && !queueBlocked) scheduleDrain();
   });
 }
 
@@ -162,8 +178,10 @@ async function applyAccountMutation(
       ...(deviceName !== undefined ? { deviceName } : {}),
       deleted: false,
     };
-    await activeStore.addHistory(event);
+    // Display data first: if this write fails, no history event was committed
+    // and the retried action creates the event only once.
     await putLocalMediaMeta(activeStore, toLocalHistoryInput(record));
+    await activeStore.addHistory(event);
     return;
   }
   if (action.kind === 'remove') {
@@ -210,24 +228,29 @@ async function applyMutation(
 
 async function drainQueue(): Promise<void> {
   for (;;) {
-    while (!queuePaused && queue.length > 0) {
-      const action = queue.shift() as QueuedMutation;
+    while (!queuePaused && !queueBlocked && queue.length > 0) {
+      const action = queue[0] as QueuedMutation;
       const activeStore = store;
       if (activeStore === null) {
         // Keep the mutation for the next bind/resume instead of dropping it.
-        failedMutations.push(action);
+        queueBlocked = true;
         needsReload = true;
-        continue;
+        break;
       }
       try {
         await applyMutation(activeStore, action);
+        queue.shift();
         if (action.reload) needsReload = true;
       } catch (error) {
         warnFailure('mutation failed', error);
-        // Retain failed writes for a retry after rebind/resume; later actions
-        // still drain so one bad record does not block the whole queue.
-        failedMutations.push(action);
         needsReload = true;
+        if (isPermanentMutationError(error)) {
+          queue.shift();
+          continue;
+        }
+        // Preserve queue order: newer actions must not commit before this one.
+        queueBlocked = true;
+        break;
       }
     }
     if (queuePaused) return;
@@ -236,15 +259,9 @@ async function drainQueue(): Promise<void> {
     const result = await refreshFromStore();
     if (result === 'updated') notifyListeners();
     else if (result === 'skipped') needsReload = true;
+    if (queueBlocked) return;
     if (queue.length === 0 && !needsReload) return;
   }
-}
-
-function requeueFailedMutations(): boolean {
-  if (failedMutations.length === 0) return false;
-  queue = [...failedMutations, ...queue];
-  failedMutations = [];
-  return true;
 }
 
 async function waitForQueue(): Promise<void> {
@@ -253,7 +270,7 @@ async function waitForQueue(): Promise<void> {
       await draining.catch(() => undefined);
       continue;
     }
-    if (queuePaused) return;
+    if (queuePaused || queueBlocked) return;
     if (queue.length > 0) {
       scheduleDrain();
       continue;
@@ -287,6 +304,7 @@ function toLocalHistoryInput(record: HistoryRecord) {
 }
 
 function enqueueMutation(action: QueuedMutation): void {
+  action.scope = currentScope();
   queue.push(action);
   scheduleDrain();
 }
@@ -383,15 +401,20 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
   // the App effect calls initHistory (restart after cleanup). Keep that target
   // and any writes already queued against it instead of switching back to a
   // local handle that may already be gone.
-  const keepAccountBinding = !initialized && accountProfileId !== undefined;
+  const keepAccountBinding =
+    !initialized &&
+    accountProfileId !== undefined &&
+    store === options.store;
   if (keepAccountBinding) {
     const preInit = pendingBeforeInit;
     pendingBeforeInit = [];
+    const scope = currentScope();
     if (preInit.length > 0) {
       const actions: QueuedMutation[] = preInit.map((record) => ({
         kind: 'record',
         record,
         reload: false,
+        scope,
       }));
       queue = [...actions, ...queue];
       const preInitKeys = new Set(preInit.map((item) => item.key));
@@ -402,14 +425,32 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
       stateVersion += 1;
       needsReload = true;
     }
-    migrationPending = false;
     pendingMigrationClear = false;
     pendingMigrationRemovals.clear();
     pendingMigrationWatches.clear();
     initialized = true;
+    // A transfer without the legacy-cleanup callback can bind history before
+    // initHistory. Still import the unread legacy key into that bound store so
+    // a later cleanup cannot delete records that were never copied.
+    migrationPending = true;
+    queuePaused = true;
+    queueBlocked = false;
+    try {
+      const result = await migrateLegacyHistory(
+        migrationOptions(store as UserDataStore, storage),
+      );
+      migrationPending = result.status === 'pending';
+    } catch (error) {
+      warnFailure('init failed', error);
+      migrationPending = true;
+    }
     queuePaused = transferPauseTokens.size > 0;
     if (queue.length > 0) scheduleDrain();
-    await reconcile();
+    if (migrationPending) {
+      await reconcile();
+    } else {
+      await completeMigration();
+    }
     return;
   }
   const preInit = pendingBeforeInit;
@@ -420,14 +461,14 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
   pendingMigrationWatches.clear();
   queue = [];
   queuePaused = true;
-  failedMutations = [];
+  queueBlocked = false;
   needsReload = false;
   stateVersion = 0;
   items = preInit.map((record) => ({ ...record }));
   // Buffered watches go first so removals/clears made during init stay later
   // in the queue. The queue is paused until the migration transaction ends.
   for (const record of preInit) {
-    queue.push({ kind: 'record', record, reload: false });
+    queue.push({ kind: 'record', record, reload: false, scope: 'local' });
   }
   store = options.store;
   accountProfileId = undefined;
@@ -562,17 +603,34 @@ export async function pauseHistoryForTransfer(): Promise<HistoryPauseToken> {
   }
 }
 
-function setHistoryBinding(nextStore: UserDataStore, profileId?: string): void {
+function setHistoryBinding(
+  nextStore: UserDataStore,
+  profileId?: string,
+  moveLocalFailures = false,
+): void {
+  const previousScope = currentScope();
   store = nextStore;
   accountProfileId = profileId;
+  const targetScope = currentScope();
   stateVersion += 1;
   migrationPending = false;
   pendingMigrationClear = false;
   pendingMigrationRemovals.clear();
   pendingMigrationWatches.clear();
-  const requeued = requeueFailedMutations();
-  needsReload = requeued;
-  if (!queuePaused && queue.length > 0) scheduleDrain();
+  const nextQueue = queue.filter((action) => {
+    const scope = action.scope ?? previousScope;
+    return (
+      scope === targetScope ||
+      (moveLocalFailures &&
+        scope === 'local' &&
+        targetScope.startsWith('account:'))
+    );
+  });
+  const dropped = nextQueue.length !== queue.length;
+  queue = nextQueue;
+  queueBlocked = false;
+  if (dropped || previousScope !== targetScope) needsReload = true;
+  if (!queuePaused && (queue.length > 0 || needsReload)) scheduleDrain();
 }
 
 /** Swaps the persistence target while the queue is paused; items stay shown. */
@@ -584,8 +642,9 @@ export function bindHistoryToLocal(nextStore: UserDataStore): void {
 export function bindHistoryToAccount(
   nextStore: UserDataStore,
   profileId: string,
+  options: { moveLocalFailures?: boolean } = {},
 ): void {
-  setHistoryBinding(nextStore, profileId);
+  setHistoryBinding(nextStore, profileId, options.moveLocalFailures === true);
 }
 
 export type HistoryMode = 'none' | 'local' | 'account';
@@ -621,7 +680,7 @@ export async function refreshHistory(): Promise<void> {
 export function resumeHistoryAfterTransfer(token: HistoryPauseToken): void {
   if (!transferPauseTokens.delete(token)) return;
   if (transferPauseTokens.size > 0) return;
-  if (requeueFailedMutations()) needsReload = true;
+  queueBlocked = false;
   queuePaused = false;
-  if (queue.length > 0) scheduleDrain();
+  if (queue.length > 0 || needsReload) scheduleDrain();
 }

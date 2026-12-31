@@ -3,7 +3,11 @@
 // source of truth is the local SQLite container (real node:sqlite driver).
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { HistoryEvent, Progress } from '@omp/userdata';
+import {
+  getActiveProfileId,
+  type HistoryEvent,
+  type Progress,
+} from '@omp/userdata';
 import type { StorageLike } from './backendAuth';
 import {
   createMemoryStorage,
@@ -630,6 +634,94 @@ describe('history facade (SQLite)', () => {
     history = (await store.exportAll()).stores['history'] as HistoryEvent[];
     expect(history.filter((row) => row.tmdbId === 42)).toHaveLength(1);
     expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:42']);
+  });
+
+  it('keeps an older failed clear ahead of a newer watch and retries in order', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let failHistorySql = false;
+    const driver = createNodeSqliteDriver({
+      shouldFail: (sql) => failHistorySql && sql.includes('history'),
+    });
+    const store = await openLocalStore(driver);
+    const storage = createMemoryStorage();
+    const mod = await freshHistory();
+    await mod.initHistory({
+      storage,
+      store,
+      now: () => 1000,
+    });
+    mod.recordWatched(
+      record({ key: 'movie:50', id: 50, watchedAt: 1000, title: 'Old' }),
+    );
+    await mod.flushHistory();
+    failHistorySql = true;
+    mod.clearHistory();
+    mod.recordWatched(
+      record({ key: 'movie:51', id: 51, watchedAt: 5000, title: 'New' }),
+    );
+    await mod.flushHistory();
+    failHistorySql = false;
+    const pause = await mod.pauseHistoryForTransfer();
+    mod.resumeHistoryAfterTransfer(pause);
+    await mod.flushHistory();
+    const history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history.filter((row) => row.tmdbId === 50 && row.deleted !== true)).toHaveLength(0);
+    expect(history.filter((row) => row.tmdbId === 51 && row.deleted !== true)).toHaveLength(1);
+    expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:51']);
+  });
+
+  it('drops failed account writes when history returns to local', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let failHistorySql = false;
+    const driver = createNodeSqliteDriver({
+      shouldFail: (sql) => failHistorySql && sql.includes('history'),
+    });
+    const store = await openLocalStore(driver);
+    const mod = await freshHistory();
+    await mod.initHistory({ storage: createMemoryStorage(), store });
+    mod.bindHistoryToAccount(store, 'account-profile');
+    failHistorySql = true;
+    mod.recordWatched(
+      record({ key: 'movie:52', id: 52, watchedAt: 5000, title: 'Private' }),
+    );
+    await mod.flushHistory();
+    failHistorySql = false;
+    const pause = await mod.pauseHistoryForTransfer();
+    mod.bindHistoryToLocal(store);
+    mod.resumeHistoryAfterTransfer(pause);
+    await mod.flushHistory();
+    const history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history.filter((row) => row.tmdbId === 52)).toHaveLength(0);
+  });
+
+  it('retries a failed account record without committing it twice', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let failMetaSql = false;
+    const driver = createNodeSqliteDriver({
+      shouldFail: (sql) => failMetaSql && sql.includes('mediaMeta'),
+    });
+    const store = await openLocalStore(driver);
+    const mod = await freshHistory();
+    await mod.initHistory({ storage: createMemoryStorage(), store, now: () => 1000 });
+    mod.recordWatched(
+      record({ key: 'movie:53', id: 53, watchedAt: 1000, title: 'Once' }),
+    );
+    await mod.flushHistory();
+    const profileId = await getActiveProfileId(store);
+    expect(profileId).toBeDefined();
+    mod.bindHistoryToAccount(store, profileId as string);
+    failMetaSql = true;
+    mod.recordWatched(
+      record({ key: 'movie:54', id: 54, watchedAt: 2000, title: 'Retry once' }),
+    );
+    await mod.flushHistory();
+    failMetaSql = false;
+    const pause = await mod.pauseHistoryForTransfer();
+    mod.bindHistoryToAccount(store, profileId as string);
+    mod.resumeHistoryAfterTransfer(pause);
+    await mod.flushHistory();
+    const history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history.filter((row) => row.tmdbId === 54 && row.deleted !== true)).toHaveLength(1);
   });
 
   it('keeps the queue paused until every overlapping pause releases', async () => {

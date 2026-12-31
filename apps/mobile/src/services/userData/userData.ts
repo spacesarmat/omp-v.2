@@ -282,10 +282,14 @@ export function createMobileUserData(
   const retryMaxMs = options.startRetryMaxMs ?? DEFAULT_START_RETRY_MAX_MS;
 
   let storeRef: StoreSeam | undefined;
+  let accountOpenPromise:
+    | { accountId: string; promise: Promise<StoreSeam> }
+    | undefined;
   let localStoreRef: StoreSeam | undefined;
   let localStorePromise: Promise<StoreSeam> | undefined;
   let localDeviceEnsured = false;
   let localCleanupDone = false;
+  let accountHistoryBoundThisRuntime = false;
   let transferLock: Promise<void> = Promise.resolve();
   let keepStoreOnStartFailure = false;
   let engineRef: EngineSeam | undefined;
@@ -448,6 +452,41 @@ export function createMobileUserData(
     );
   }
 
+  async function acquireAccountStore(accountId: string): Promise<StoreSeam> {
+    if (
+      activeContainer?.kind === 'account' &&
+      activeContainer.accountId === accountId &&
+      storeRef !== undefined
+    ) {
+      return storeRef;
+    }
+    if (accountOpenPromise?.accountId === accountId) {
+      return accountOpenPromise.promise;
+    }
+    const promise = (async () => {
+      const opened = await seams.openStore(accountId);
+      if (disposed) {
+        opened.close();
+        throw new Error('userData: disposed');
+      }
+      if (
+        activeContainer?.kind === 'account' &&
+        activeContainer.accountId === accountId &&
+        storeRef !== undefined
+      ) {
+        if (storeRef !== opened) opened.close();
+        return storeRef;
+      }
+      storeRef = opened;
+      activeContainer = { kind: 'account', accountId };
+      return opened;
+    })().finally(() => {
+      if (accountOpenPromise?.promise === promise) accountOpenPromise = undefined;
+    });
+    accountOpenPromise = { accountId, promise };
+    return promise;
+  }
+
   async function acquireLocalStore(): Promise<StoreSeam> {
     // An explicit local-store request (history facade or local mode) cancels
     // the skip that prevents refreshTransferPrompt from recreating a deleted
@@ -478,8 +517,12 @@ export function createMobileUserData(
   function bindAccountHistory(
     accountStore: StoreSeam,
     profileId: string,
+    moveLocalFailures = false,
   ): void {
-    bindHistoryToAccount(accountStore as unknown as UserDataStore, profileId);
+    accountHistoryBoundThisRuntime = true;
+    bindHistoryToAccount(accountStore as unknown as UserDataStore, profileId, {
+      moveLocalFailures,
+    });
   }
 
   /**
@@ -505,6 +548,18 @@ export function createMobileUserData(
     } else if (getHistoryMode() === 'account') {
       try {
         profileId = await getActiveProfileId(accountStore);
+        if (
+          (profileId === undefined || profileId === '') &&
+          accountHistoryBoundThisRuntime
+        ) {
+          // Empty-outbox failed logout can delete the account DB together with
+          // the marker. Recreate the default profile so history stays bound to
+          // the replacement store instead of the closed one.
+          const profile = await ensureFirstProfile(
+            accountStore as unknown as UserDataStore,
+          );
+          profileId = profile.profileId;
+        }
       } catch {
         profileId = undefined;
       }
@@ -581,7 +636,7 @@ export function createMobileUserData(
       localCleanupDone = false;
       setSyncError(toError(deleteError, 'userData: local database delete failed'));
     }
-    bindAccountHistory(switchTo.accountStore, switchTo.profileId);
+    bindAccountHistory(switchTo.accountStore, switchTo.profileId, true);
     let resumed = false;
     if (pauseToken !== undefined) {
       resumeHistoryAfterTransfer(pauseToken);
@@ -742,6 +797,7 @@ export function createMobileUserData(
     storeRef = store;
     activeContainer = { kind: 'local', accountId: LOCAL_ACCOUNT_ID };
     if (getHistoryMode() === 'account') {
+      accountHistoryBoundThisRuntime = false;
       bindHistoryToLocal(store as unknown as UserDataStore);
       await refreshHistory();
     }
@@ -790,13 +846,16 @@ export function createMobileUserData(
     if (isStale(generation) || !sessionMatches()) return;
     let store = offlineAccountStore;
     if (store === undefined) {
-      store = await seams.openStore(accountId);
+      const reused =
+        activeContainer?.kind === 'account' &&
+        activeContainer.accountId === accountId
+          ? storeRef
+          : undefined;
+      store = reused ?? (await acquireAccountStore(accountId));
       if (isStale(generation) || !sessionMatches()) {
-        store.close();
+        if (reused === undefined && storeRef === store) stopRuntime();
         return;
       }
-      storeRef = store;
-      activeContainer = { kind: 'account', accountId };
     }
     // Restore saved account history before the network gates. A completed
     // transfer marker is device-local and already in this database, so the
@@ -1188,7 +1247,7 @@ export function createMobileUserData(
           // The local container is retired: the UI facade now reads and writes
           // the transferred account profile, never the old local handle. This
           // also pre-binds the facade when cleanup runs before initHistory.
-          bindAccountHistory(accountStore, targetProfileId);
+          bindAccountHistory(accountStore, targetProfileId, true);
           // Set before the refresh/sync tasks below: a concurrent prompt
           // refresh must not reopen the local container that cleanup retired.
           localCleanupDone = result.localDeleted;
@@ -1279,10 +1338,18 @@ export function createMobileUserData(
       ) {
         return binding.store;
       }
-      // Cold restart: restore the signed-in account's persisted transfer
-      // binding for local reads before registration/pull. Network sync stays
-      // behind the registration gate in openAccount; offline history works.
-      if (!disposed && activeContainer === undefined) {
+      const active = activeContainer;
+      if (!disposed && active?.kind === 'account' && storeRef !== undefined) {
+        const activeStore = storeRef;
+        const restored = await bindAccountHistoryFromMarker(
+          active.accountId,
+          activeStore,
+        );
+        if (restored) return activeStore as unknown as UserDataStore;
+      } else if (!disposed && activeContainer === undefined) {
+        // Cold restart: restore the signed-in account's persisted transfer
+        // binding for local reads before registration/pull. Network sync stays
+        // behind the registration gate in openAccount; offline history works.
         try {
           if (auth.getSession() === null) await auth.init();
         } catch (error) {
@@ -1295,17 +1362,16 @@ export function createMobileUserData(
             : '';
         if (accountId !== '') {
           try {
-            const accountStore = await seams.openStore(accountId);
+            // Share the account-store open with startup so only one handle is
+            // published and logout cannot leave an untracked connection open.
+            const accountStore = await acquireAccountStore(accountId);
             const restored = await bindAccountHistoryFromMarker(
               accountId,
               accountStore,
             );
             if (restored) {
-              storeRef = accountStore;
-              activeContainer = { kind: 'account', accountId };
               return accountStore as unknown as UserDataStore;
             }
-            accountStore.close();
           } catch (error) {
             console.warn('[omp] account history restore failed:', errorTag(error));
           }

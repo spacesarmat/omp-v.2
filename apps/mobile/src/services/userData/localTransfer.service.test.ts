@@ -1360,6 +1360,133 @@ describe('WP6 local transfer service', () => {
     }
   });
 
+  it('imports the legacy key when initHistory keeps an early account binding', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const firstAuth = createFakeAuth({
+      token: 'token-1',
+      accountId: 'acc1',
+    });
+    const first = createService({ driver, server, auth: firstAuth.auth });
+    try {
+      first.start('app-start');
+      await first.flush();
+      const prompt = await waitFor(() => first.getLocalTransferPrompt());
+      const result = await first.resolveLocalTransfer(
+        prompt.profiles[0]!.profileId,
+      );
+      expect(result).toMatchObject({ status: 'transferred', localDeleted: true });
+    } finally {
+      await first.dispose();
+    }
+
+    vi.resetModules();
+    const freshHistory = await import('../history');
+    const freshUserData = await import('./userData');
+    const fakeAuth = createFakeAuth({ token: 'token-2', accountId: 'acc1' });
+    const service = freshUserData.createMobileUserData(
+      createServiceOptions({ driver, server, auth: fakeAuth.auth }),
+    );
+    try {
+      const store = await service.getLocalHistoryStore();
+      let legacyDeletes = 0;
+      const storage = createMemoryStorage({
+        'omp.history.v1': JSON.stringify([
+          {
+            key: 'movie:909',
+            kind: 'movie',
+            id: 909,
+            title: 'Legacy after bind',
+            poster: null,
+            year: '2019',
+            rating: '7.5',
+            watchedAt: 5000,
+          },
+        ]),
+      });
+      await freshHistory.initHistory({
+        storage,
+        store,
+        deleteLegacyKey: async () => {
+          legacyDeletes += 1;
+          await storage.removeItemAsync?.('omp.history.v1');
+        },
+      });
+      expect(legacyDeletes).toBe(1);
+      expect(storage.dump().has('omp.history.v1')).toBe(false);
+      await waitFor(() =>
+        rawCount(driver, 'omp-userdata-acc1', 'history') === 3
+          ? true
+          : undefined,
+      );
+      expect(freshHistory.getHistory().map((item) => item.key)).toContain(
+        'movie:909',
+      );
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('rebinds history to a fresh account store after an empty-outbox logout', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const service = createService({ driver, server, auth: fakeAuth.auth });
+    try {
+      service.start('app-start');
+      await service.flush();
+      const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      const result = await service.resolveLocalTransfer(
+        prompt.profiles[0]!.profileId,
+      );
+      expect(result).toMatchObject({ status: 'transferred', localDeleted: true });
+      await waitFor(() =>
+        rawCount(driver, 'omp-userdata-acc1', 'outbox') === 0
+          ? true
+          : undefined,
+      );
+      const previousStore = getHistoryBinding()?.store;
+      expect(previousStore).toBeDefined();
+
+      const outcome = await service.handleLogout();
+      expect(outcome).toEqual({ state: 'cleared' });
+      expect(driver.db('omp-userdata-acc1')).toBeUndefined();
+
+      service.start('account-login');
+      await service.flush();
+      await waitFor(() => {
+        const binding = getHistoryBinding();
+        return binding !== null &&
+          binding.store !== previousStore &&
+          getHistoryMode() === 'account'
+          ? binding
+          : undefined;
+      });
+      expect(getHistoryMode()).toBe('account');
+
+      recordWatched({
+        key: 'movie:779',
+        kind: 'movie',
+        id: 779,
+        title: 'After empty logout',
+        poster: null,
+        year: '2022',
+        rating: '7.4',
+      });
+      await flushHistory();
+      await waitFor(() =>
+        rawCount(driver, 'omp-userdata-acc1', 'history') >= 1
+          ? true
+          : undefined,
+      );
+      expect(getHistory().map((item) => item.key)).toContain('movie:779');
+    } finally {
+      await service.dispose();
+    }
+  });
+
   it('restores saved account history on an offline cold launch before registration', async () => {
     const driver = createNodeSqliteDriver();
     await seedLocal(driver);
