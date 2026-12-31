@@ -78,6 +78,8 @@ export interface MobileUserDataSeams {
 
 export interface MobileUserDataServices {
   start(reason: SyncTriggerReason): void;
+  /** Opens the local container without restoring credentials (after logout). */
+  startLocal(reason: SyncTriggerReason): void;
   handleLogout(): Promise<LogoutOutcome>;
   getSyncError(): Error | null;
   dispose(): Promise<void>;
@@ -99,7 +101,19 @@ export interface CreateMobileUserDataOptions {
   clientVersion?: string;
   /** Test seam for the persisted device id (defaults to SecretStore-backed). */
   deviceIdStore?: DeviceIdStore;
+  /** Base delay for retrying a failed startup; default 5000 ms. */
+  startRetryBaseMs?: number;
+  /** Maximum delay for retrying a failed startup; default 60000 ms. */
+  startRetryMaxMs?: number;
   seams?: MobileUserDataSeams;
+}
+
+export const DEFAULT_START_RETRY_BASE_MS = 5_000;
+export const DEFAULT_START_RETRY_MAX_MS = 60_000;
+
+interface PendingStart {
+  reason: SyncTriggerReason;
+  localOnly: boolean;
 }
 
 type ActiveContainer =
@@ -166,14 +180,43 @@ export function createMobileUserData(
       : undefined;
   const registrationName = displayName ?? `OMP ${platform}`;
 
+  const retryBaseMs =
+    options.startRetryBaseMs ?? DEFAULT_START_RETRY_BASE_MS;
+  const retryMaxMs = options.startRetryMaxMs ?? DEFAULT_START_RETRY_MAX_MS;
+
   let storeRef: StoreSeam | undefined;
   let engineRef: EngineSeam | undefined;
   let activeContainer: ActiveContainer | undefined;
   let startPromise: Promise<void> | undefined;
-  let pendingReason: SyncTriggerReason | undefined;
+  let pendingStart: PendingStart | undefined;
   let startGeneration = 0;
   let syncError: Error | null = null;
   let disposed = false;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryDelayMs = retryBaseMs;
+
+  function clearRetry(): void {
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
+  }
+
+  function resetRetry(): void {
+    clearRetry();
+    retryDelayMs = retryBaseMs;
+  }
+
+  function scheduleRetry(): void {
+    if (disposed || retryTimer !== undefined) return;
+    const delay = retryDelayMs;
+    retryDelayMs = Math.min(delay * 2, retryMaxMs);
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      if (disposed) return;
+      start('retry');
+    }, delay);
+  }
 
   function stopRuntime(): void {
     if (engineRef !== undefined) {
@@ -312,6 +355,7 @@ export function createMobileUserData(
       const session = auth.getSession();
       if (session === null) {
         await openLocal(generation);
+        if (!isStale(generation)) resetRetry();
         return;
       }
       const accountId = session.accountId;
@@ -321,24 +365,41 @@ export function createMobileUserData(
         return;
       }
       await openAccount(accountId, reason, generation);
+      if (!isStale(generation)) resetRetry();
     } catch (error) {
       if (isStale(generation)) return;
       syncError = toError(error, 'userData: start failed');
       stopRuntime();
+      // Offline launch / transient registration failure: retry startup with
+      // backoff so sync starts when the network returns. Sync stays behind
+      // successful registration because openAccount always registers first.
+      scheduleRetry();
     }
   }
 
-  function start(reason: SyncTriggerReason): void {
-    if (disposed) return;
-    pendingReason = reason;
+  async function startLocalOnce(generation: number): Promise<void> {
+    try {
+      await openLocal(generation);
+    } catch (error) {
+      if (isStale(generation)) return;
+      syncError = toError(error, 'userData: local start failed');
+      stopRuntime();
+    }
+  }
+
+  function ensureStartChain(): void {
     if (startPromise !== undefined) return;
     const chain = (async () => {
       while (!disposed) {
-        const next = pendingReason;
+        const next = pendingStart;
         if (next === undefined) break;
-        pendingReason = undefined;
+        pendingStart = undefined;
         const generation = startGeneration;
-        await startOnce(next, generation);
+        if (next.localOnly) {
+          await startLocalOnce(generation);
+        } else {
+          await startOnce(next.reason, generation);
+        }
       }
     })().catch((error: unknown) => {
       syncError = toError(error, 'userData: start chain failed');
@@ -354,6 +415,21 @@ export function createMobileUserData(
     );
   }
 
+  function start(reason: SyncTriggerReason): void {
+    if (disposed) return;
+    pendingStart = { reason, localOnly: false };
+    ensureStartChain();
+  }
+
+  function startLocal(reason: SyncTriggerReason): void {
+    if (disposed) return;
+    // A logout callback must never restore a retained token via auth.init().
+    startGeneration += 1;
+    resetRetry();
+    pendingStart = { reason, localOnly: true };
+    ensureStartChain();
+  }
+
   function clearRuntimeRefs(
     container: ActiveContainer,
     store: StoreSeam,
@@ -366,7 +442,8 @@ export function createMobileUserData(
 
   async function handleLogout(): Promise<LogoutOutcome> {
     startGeneration += 1;
-    pendingReason = undefined;
+    pendingStart = undefined;
+    resetRetry();
     const inFlight = startPromise;
     if (inFlight !== undefined) {
       try {
@@ -429,7 +506,8 @@ export function createMobileUserData(
     if (disposed) return;
     disposed = true;
     startGeneration += 1;
-    pendingReason = undefined;
+    pendingStart = undefined;
+    resetRetry();
     const inFlight = startPromise;
     if (inFlight !== undefined) {
       try {
@@ -452,6 +530,7 @@ export function createMobileUserData(
 
   return {
     start,
+    startLocal,
     handleLogout,
     getSyncError(): Error | null {
       return syncError;

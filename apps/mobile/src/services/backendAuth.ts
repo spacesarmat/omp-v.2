@@ -239,6 +239,9 @@ export function createBackendAuth(
   // logout deletes) so a stale cleanup can never interleave its get+delete
   // with a newer verify's put and delete the newer token.
   let secretOps: Promise<unknown> = Promise.resolve();
+  // Bumped on every committed session change (verify publish, logout) so an
+  // init() restore queued earlier cannot overwrite a newer session.
+  let sessionEpoch = 0;
   function runSecretOp<T>(op: () => Promise<T>): Promise<T> {
     const run = secretOps.then(op, op);
     secretOps = run.then(
@@ -378,9 +381,12 @@ export function createBackendAuth(
         await secrets.put(SESSION_SECRET_REF, session.token);
         // Account id is persisted next to the token so init() restores the
         // full session after restart (WP4: account container selection and
-        // sync need it). It is an opaque id, never sent to logs.
+        // sync need it). It is an opaque id, never sent to logs. A token
+        // without an account id must not inherit a previous session's id.
         if (session.accountId !== undefined) {
           await secrets.put(ACCOUNT_ID_SECRET_REF, session.accountId);
+        } else {
+          await secrets.delete(ACCOUNT_ID_SECRET_REF);
         }
         if (generation !== baseUrlGeneration) {
           // The URL changed while the token was persisting: drop it ONLY if it
@@ -391,9 +397,7 @@ export function createBackendAuth(
               const current = await secrets.get(SESSION_SECRET_REF);
               if (current === session.token) {
                 await secrets.delete(SESSION_SECRET_REF);
-                if (session.accountId !== undefined) {
-                  await secrets.delete(ACCOUNT_ID_SECRET_REF);
-                }
+                await secrets.delete(ACCOUNT_ID_SECRET_REF);
               }
               break;
             } catch (error) {
@@ -407,6 +411,7 @@ export function createBackendAuth(
           }
           throw stale();
         }
+        sessionEpoch += 1;
         memorySession = session;
         return session;
       });
@@ -418,29 +423,37 @@ export function createBackendAuth(
       // read resolves, this backend's token must not become the session for a
       // different URL.
       const baseUrl = getBaseUrl();
-      let raw: string | undefined;
-      let rawAccountId: string | undefined;
-      try {
-        raw = await secrets.get(SESSION_SECRET_REF);
-      } catch (error) {
-        void error;
-        raw = undefined;
-      }
-      try {
-        rawAccountId = await secrets.get(ACCOUNT_ID_SECRET_REF);
-      } catch (error) {
-        void error;
-        rawAccountId = undefined;
-      }
-      if (baseUrl !== null && baseUrl !== getBaseUrl()) return;
-      if (raw === undefined || raw === '') {
-        memorySession = null;
-        return;
-      }
-      memorySession =
-        rawAccountId !== undefined && rawAccountId !== ''
-          ? { token: raw, accountId: rawAccountId }
-          : { token: raw };
+      // Greptile PR #106: read token + account id in the same serialized
+      // secret-op as verification/logout, and skip publishing if a newer
+      // session change landed since this restore began. Otherwise a restore
+      // overlapping verify could pair one account's token with another's id.
+      const restoreEpoch = sessionEpoch;
+      await runSecretOp(async () => {
+        let raw: string | undefined;
+        let rawAccountId: string | undefined;
+        try {
+          raw = await secrets.get(SESSION_SECRET_REF);
+        } catch (error) {
+          void error;
+          raw = undefined;
+        }
+        try {
+          rawAccountId = await secrets.get(ACCOUNT_ID_SECRET_REF);
+        } catch (error) {
+          void error;
+          rawAccountId = undefined;
+        }
+        if (baseUrl !== null && baseUrl !== getBaseUrl()) return;
+        if (restoreEpoch !== sessionEpoch) return;
+        if (raw === undefined || raw === '') {
+          memorySession = null;
+          return;
+        }
+        memorySession =
+          rawAccountId !== undefined && rawAccountId !== ''
+            ? { token: raw, accountId: rawAccountId }
+            : { token: raw };
+      });
     },
 
     getSession(): Session | null {
@@ -448,12 +461,15 @@ export function createBackendAuth(
     },
 
     async logout(): Promise<void> {
+      sessionEpoch += 1;
       memorySession = null;
-      // Serialized with verify persists/cleanups (CodeRabbit PR #85
-      // follow-up): a delete can never interleave with a newer put.
+      // Serialized with verify persists/cleanups and init restores (CodeRabbit
+      // PR #85 follow-up, Greptile PR #106): a delete can never interleave with
+      // a newer put, and an older queued restore cannot publish after logout.
       await runSecretOp(async () => {
         await secrets.delete(SESSION_SECRET_REF);
         await secrets.delete(ACCOUNT_ID_SECRET_REF);
+        memorySession = null;
       });
     },
   };

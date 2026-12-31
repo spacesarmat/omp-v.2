@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { SecretStore } from '@omp/torrserver';
 import type {
   RegisterDeviceRequest,
@@ -191,7 +191,12 @@ function createService(
   auth: BackendAuth,
   transport: TransportSeam,
   seams: MobileUserDataSeams,
-  extra: { deviceName?: string; randomSource?: (dest: Uint8Array) => void } = {},
+  extra: {
+    deviceName?: string;
+    randomSource?: (dest: Uint8Array) => void;
+    startRetryBaseMs?: number;
+    startRetryMaxMs?: number;
+  } = {},
 ) {
   const secrets = createMemorySecrets();
   const service = createMobileUserData({
@@ -202,6 +207,12 @@ function createService(
     randomSource: extra.randomSource ?? deterministicRandomSource(),
     platform: 'android',
     ...(extra.deviceName !== undefined ? { deviceName: extra.deviceName } : {}),
+    ...(extra.startRetryBaseMs !== undefined
+      ? { startRetryBaseMs: extra.startRetryBaseMs }
+      : {}),
+    ...(extra.startRetryMaxMs !== undefined
+      ? { startRetryMaxMs: extra.startRetryMaxMs }
+      : {}),
     clientVersion: '1.2.3',
     seams,
   });
@@ -315,6 +326,73 @@ describe('createMobileUserData', () => {
     expect(seams.openedStores).toEqual(['acc-a']);
     expect(seams.engines).toHaveLength(1);
     expect(seams.engines[0]?.syncReasons).toEqual(['account-login']);
+    expect(service.getSyncError()).toBeNull();
+  });
+
+  it('retries failed startup with backoff and opens the account after recovery', async () => {
+    vi.useFakeTimers();
+    try {
+      const { auth } = createFakeAuth(SESSION_A);
+      let fail = true;
+      const { transport, registerCalls } = createFakeTransport({
+        register: async (req) => {
+          if (fail) throw new Error('network down');
+          return { status: 'registered', deviceId: req.deviceId };
+        },
+      });
+      const seams = createFakeSeams();
+      const { service } = createService(auth, transport, seams.seams, {
+        startRetryBaseMs: 100,
+        startRetryMaxMs: 200,
+      });
+
+      service.start('app-start');
+      await service.flush();
+      expect(registerCalls).toHaveLength(1);
+      expect(seams.openedStores).toEqual([]);
+      expect(seams.engines).toHaveLength(0);
+      expect(service.getSyncError()).not.toBeNull();
+
+      fail = false;
+      await vi.advanceTimersByTimeAsync(100);
+      await service.flush();
+
+      expect(registerCalls).toHaveLength(2);
+      expect(seams.openedStores).toEqual(['acc-a']);
+      expect(seams.engines).toHaveLength(1);
+      expect(seams.engines[0]?.syncReasons).toEqual(['retry']);
+      expect(service.getSyncError()).toBeNull();
+      await service.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('startLocal opens local mode without restoring credentials after logout', async () => {
+    let initCalls = 0;
+    const { auth } = createFakeAuth(SESSION_A, {
+      init: async () => {
+        initCalls += 1;
+      },
+    });
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    expect(initCalls).toBe(1);
+    await service.handleLogout();
+
+    // Simulate auth.logout() failing to delete the stored credentials: the
+    // session is still present in memory and in the SecretStore.
+    service.startLocal('app-start');
+    await service.flush();
+
+    expect(initCalls).toBe(1);
+    expect(seams.openedStores).toEqual(['acc-a', LOCAL_ACCOUNT_ID]);
+    expect(seams.engines).toHaveLength(1);
+    expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.closed).toBe(false);
     expect(service.getSyncError()).toBeNull();
   });
 

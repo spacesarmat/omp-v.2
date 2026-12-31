@@ -409,12 +409,16 @@ describe('createBackendAuth', () => {
       }
     };
     const realDelete = secrets.delete.bind(secrets);
+    let deleteCount = 0;
     const deleteReleases: Array<() => void> = [];
     secrets.delete = async (ref: string) => {
-      // Hold the FIRST (stale cleanup) delete open until the test releases it.
-      await new Promise<void>((resolve) => {
-        deleteReleases.push(resolve);
-      });
+      deleteCount += 1;
+      if (deleteCount === 1) {
+        // Hold the FIRST (stale cleanup) delete open until the test releases it.
+        await new Promise<void>((resolve) => {
+          deleteReleases.push(resolve);
+        });
+      }
       await realDelete(ref);
     };
     const { fetchFn } = createFetchSpy([
@@ -441,5 +445,104 @@ describe('createBackendAuth', () => {
     expect((await fresh).token).toBe('tok-new');
     expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
     expect(auth.getSession()).toEqual({ token: 'tok-new' });
+  });
+
+  it('verify without accountId clears a previous account id', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    await secrets.put(SESSION_SECRET_REF, 'tok-old');
+    await secrets.put(ACCOUNT_ID_SECRET_REF, 'acc-old');
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-new' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    const session = await auth.verifyEmailCode('user@example.com', '123456');
+
+    expect(session).toEqual({ token: 'tok-new' });
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
+    expect(secrets.dump().has(ACCOUNT_ID_SECRET_REF)).toBe(false);
+    expect(auth.getSession()).toEqual({ token: 'tok-new' });
+  });
+
+  // Greptile PR #106: init() must not read a token from one verify and an
+  // account id from another; both slots are restored on the serialized chain.
+  it('init() waits for an in-flight verify and publishes the complete new session', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    await secrets.put(SESSION_SECRET_REF, 'tok-old');
+    await secrets.put(ACCOUNT_ID_SECRET_REF, 'acc-old');
+    const realPut = secrets.put.bind(secrets);
+    let tokenPuts = 0;
+    const putReleases: Array<() => void> = [];
+    secrets.put = async (ref: string, secret: string) => {
+      await realPut(ref, secret);
+      if (ref === SESSION_SECRET_REF) {
+        tokenPuts += 1;
+        if (tokenPuts === 1) {
+          // Hold the verify between the token put and the account id put.
+          await new Promise<void>((resolve) => {
+            putReleases.push(resolve);
+          });
+        }
+      }
+    };
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-new', accountId: 'acc-new' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    const verify = auth.verifyEmailCode('user@example.com', '123456');
+    await waitFor(() => putReleases.length === 1);
+    const init = auth.init();
+    // Give init a chance to run if it were not serialized behind verify.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(auth.getSession()).toBeNull();
+
+    putReleases[0]?.();
+    expect(await verify).toEqual({ token: 'tok-new', accountId: 'acc-new' });
+    await init;
+    expect(auth.getSession()).toEqual({
+      token: 'tok-new',
+      accountId: 'acc-new',
+    });
+    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
+    expect(secrets.dump().get(ACCOUNT_ID_SECRET_REF)).toBe('acc-new');
+  });
+
+  // Greptile PR #106: an older restore must not publish over a logout.
+  it('init() restore cannot publish a session after logout starts', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    await secrets.put(SESSION_SECRET_REF, 'tok-old');
+    await secrets.put(ACCOUNT_ID_SECRET_REF, 'acc-old');
+    const realGet = secrets.get.bind(secrets);
+    let held = false;
+    const getReleases: Array<() => void> = [];
+    secrets.get = async (ref: string) => {
+      const value = await realGet(ref);
+      if (!held && ref === SESSION_SECRET_REF) {
+        held = true;
+        await new Promise<void>((resolve) => {
+          getReleases.push(resolve);
+        });
+      }
+      return value;
+    };
+    const auth = createBackendAuth(storage, secrets);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    const init = auth.init();
+    await waitFor(() => getReleases.length === 1);
+    const logout = auth.logout();
+    getReleases[0]?.();
+    await init;
+    await logout;
+
+    expect(auth.getSession()).toBeNull();
+    expect(secrets.dump().size).toBe(0);
   });
 });

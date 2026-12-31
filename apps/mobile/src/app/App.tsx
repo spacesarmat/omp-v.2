@@ -589,8 +589,10 @@ export function App() {
               })
           }
           onSignedOut={() => {
+            // Greptile PR #106: after logout open local mode without auth.init(),
+            // so a failed credential delete cannot restore the old session.
             void ensureWiring()
-              .then((wired) => wired.userData.start('app-start'))
+              .then((wired) => wired.userData.startLocal('app-start'))
               .catch((error) => {
                 console.warn('[omp] userdata start failed:', errorTag(error));
               });
