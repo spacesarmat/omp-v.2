@@ -398,6 +398,33 @@ describe('WP6 local transfer service', () => {
     }
   });
 
+  it('defers cleanup and keeps the legacy key before history initialization', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const service = createService({ driver, server, auth: fakeAuth.auth });
+    try {
+      service.start('app-start');
+      await service.flush();
+      const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      let legacyDeletes = 0;
+      const result = await service.resolveLocalTransfer(
+        prompt.profiles[0]!.profileId,
+        {
+          deleteLegacyHistory: async () => {
+            legacyDeletes += 1;
+          },
+        },
+      );
+      expect(result).toEqual({ status: 'deferred', reason: 'not-ready' });
+      expect(legacyDeletes).toBe(0);
+      expect(rawCount(driver, 'omp-userdata-local', 'history')).toBe(2);
+    } finally {
+      await service.dispose();
+    }
+  });
+
   it('recovers transfer readiness from an automatic engine retry without a manual start', async () => {
     const driver = createNodeSqliteDriver();
     await seedLocal(driver);
@@ -471,6 +498,8 @@ describe('WP6 local transfer service', () => {
     const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
     const service = createService({ driver, server, auth: fakeAuth.auth });
     try {
+      const store = await service.getLocalHistoryStore();
+      await initHistory({ storage: createMemoryStorage(), store });
       service.start('app-start');
       await service.flush();
       const prompt = await waitFor(() => service.getLocalTransferPrompt());
@@ -727,6 +756,8 @@ describe('WP6 local transfer service', () => {
     const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
     const service = createService({ driver, server, auth: fakeAuth.auth });
     try {
+      const store = await service.getLocalHistoryStore();
+      await initHistory({ storage: createMemoryStorage(), store });
       service.start('app-start');
       await service.flush();
       const prompt = await waitFor(() => service.getLocalTransferPrompt());

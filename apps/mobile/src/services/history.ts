@@ -538,6 +538,11 @@ export function isHistoryMigrationPending(): boolean {
   return migrationPending;
 }
 
+/** True once initHistory confirmed the target store and started migration. */
+export function isHistoryInitialized(): boolean {
+  return initialized;
+}
+
 
 /**
  * Stops the write drain before the local container is retired so accepted

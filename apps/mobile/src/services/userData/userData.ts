@@ -40,6 +40,7 @@ import {
   flushHistory,
   getHistoryBinding,
   getHistoryMode,
+  isHistoryInitialized,
   isHistoryMigrationPending,
   pauseHistoryForTransfer,
   refreshHistory,
@@ -1123,9 +1124,14 @@ export function createMobileUserData(
           errorTag(error),
         );
       }
-      // A pending legacy preload has not been imported into SQLite yet: copying
-      // now and deleting the old key would lose those older records.
-      if (isHistoryMigrationPending()) {
+      // A pending legacy preload has not been imported into SQLite yet, or
+      // history was never initialized (initial local-store open failed):
+      // copying now and deleting the old key would lose older records.
+      if (
+        isHistoryMigrationPending() ||
+        (options.deleteLegacyHistory !== undefined &&
+          !isHistoryInitialized())
+      ) {
         return { status: 'deferred', reason: 'not-ready' };
       }
       const historyOnLocal = getHistoryMode() === 'local';
