@@ -456,6 +456,11 @@ export function createMobileUserData(
 
   function start(reason: SyncTriggerReason): void {
     if (disposed) return;
+    // Greptile PR #106: an account start supersedes a pending local-only
+    // retry. Otherwise the timer could queue localOnly after account startup
+    // and switch the runtime back to the local container, stopping account
+    // sync until the next account start or app restart.
+    clearRetry();
     pendingStart = { reason, localOnly: false };
     ensureStartChain();
   }

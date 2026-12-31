@@ -66,13 +66,12 @@ function encodeStoredSession(session: Session, baseUrl: string): string {
 
 interface DecodedSession {
   session: Session;
-  /** Issuing base URL; null only for the legacy unbound token pair. */
-  baseUrl: string | null;
+  /** Issuing base URL of the session. */
+  baseUrl: string;
 }
 
 function decodeStoredSession(
   raw: string | undefined,
-  legacyAccountId: string | undefined,
 ): DecodedSession | null {
   if (raw === undefined || raw === '') return null;
   if (raw.startsWith(SESSION_RECORD_PREFIX)) {
@@ -99,13 +98,11 @@ function decodeStoredSession(
       baseUrl: parsed.baseUrl,
     };
   }
-  // Legacy plain-token record (pre single-record sessions): only a pair with
-  // the legacy account-id slot is complete; token-only is not restorable.
-  if (legacyAccountId === undefined || legacyAccountId === '') return null;
-  return {
-    session: { token: raw, accountId: legacyAccountId },
-    baseUrl: null,
-  };
+  // CodeRabbit PR #106: a legacy plain-token record (pre single-record
+  // sessions) has no issuing URL, so it cannot be bound to a backend. Fail
+  // closed: init() clears it instead of restoring it against whatever URL is
+  // saved now.
+  return null;
 }
 
 export type AuthErrorCode =
@@ -426,6 +423,21 @@ export function createBackendAuth(
       sessionEpoch += 1;
       memorySession = null;
       memoryBaseUrl = null;
+      // CodeRabbit PR #106: also clear the persisted record of the old backend
+      // on the serialized secret chain (only when a previous backend URL
+      // existed). Not awaited: setBaseUrl must not block behind an in-flight
+      // verify/restore. A failed delete is harmless - bound records are refused
+      // at another URL anyway.
+      if (previous !== null) {
+        void runSecretOp(async () => {
+          try {
+            await secrets.delete(SESSION_SECRET_REF);
+            await secrets.delete(ACCOUNT_ID_SECRET_REF);
+          } catch (error) {
+            void error;
+          }
+        });
+      }
     },
 
     async requestEmailCode(email: string): Promise<void> {
@@ -577,18 +589,11 @@ export function createBackendAuth(
           return;
         }
         let raw: string | undefined;
-        let rawAccountId: string | undefined;
         try {
           raw = await secrets.get(SESSION_SECRET_REF);
         } catch (error) {
           void error;
           raw = undefined;
-        }
-        try {
-          rawAccountId = await secrets.get(ACCOUNT_ID_SECRET_REF);
-        } catch (error) {
-          void error;
-          rawAccountId = undefined;
         }
         const currentBaseUrl = getBaseUrl();
         if (baseUrl !== null && baseUrl !== currentBaseUrl) {
@@ -606,13 +611,11 @@ export function createBackendAuth(
           return;
         }
         if (restoreEpoch !== sessionEpoch) return;
-        const decoded = decodeStoredSession(raw, rawAccountId);
-        // CodeRabbit PR #106: a record issued by another backend URL is not
-        // restorable here; fail closed and clear it like a corrupt record.
-        if (
-          decoded === null ||
-          (decoded.baseUrl !== null && decoded.baseUrl !== currentBaseUrl)
-        ) {
+        const decoded = decodeStoredSession(raw);
+        // CodeRabbit PR #106: a record issued by another backend URL (or a
+        // legacy unbound record) is not restorable here; fail closed and clear
+        // it like a corrupt record.
+        if (decoded === null || decoded.baseUrl !== currentBaseUrl) {
           memorySession = null;
           memoryBaseUrl = null;
           if (raw !== undefined && raw !== '') {

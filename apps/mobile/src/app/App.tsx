@@ -270,7 +270,13 @@ export function App() {
           ? constants.Model.trim()
           : undefined;
       const userDataTransport = createUserDataTransport({
-        port: createFetchPort({ getBaseUrl: () => auth.getBaseUrl() }),
+        // CodeRabbit PR #106: the port re-checks the token synchronously with
+        // the URL read, so a token resolved before a URL change never travels
+        // to the new backend.
+        port: createFetchPort({
+          getBaseUrl: () => auth.getBaseUrl(),
+          getToken: () => auth.getSession()?.token ?? null,
+        }),
         getToken: () => auth.getSession()?.token ?? null,
       });
       const userData = createMobileUserData({

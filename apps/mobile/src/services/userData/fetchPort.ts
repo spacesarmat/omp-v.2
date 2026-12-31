@@ -18,6 +18,14 @@ export interface CreateFetchPortOptions {
   timeoutMs?: number;
   /** Current backend base URL ('' or null = no backend configured). */
   getBaseUrl?: () => string | null;
+  /**
+   * CodeRabbit PR #106: current session token. When set, a request whose
+   * Authorization header still carries a different (old) token is rejected
+   * before fetch. The check reads the current token and base URL in the same
+   * synchronous turn, so a token resolved just before a backend URL change
+   * cannot travel to the new URL with old outbox data.
+   */
+  getToken?: () => string | null;
 }
 
 function toHeaders(res: Response): Record<string, string> {
@@ -40,6 +48,24 @@ export function createFetchPort(
       const base = getBaseUrl();
       if (base === null) {
         throw new Error('userdata fetch port: no backend base URL');
+      }
+      if (options.getToken !== undefined && req.headers !== undefined) {
+        let authHeader: string | undefined;
+        for (const key of Object.keys(req.headers)) {
+          if (key.toLowerCase() === 'authorization') {
+            authHeader = req.headers[key];
+          }
+        }
+        if (authHeader !== undefined) {
+          const liveToken = options.getToken();
+          if (
+            liveToken === null ||
+            liveToken === '' ||
+            authHeader !== 'Bearer ' + liveToken
+          ) {
+            throw new Error('userdata fetch port: session token changed');
+          }
+        }
       }
       const controller =
         typeof AbortController !== 'undefined' ? new AbortController() : undefined;

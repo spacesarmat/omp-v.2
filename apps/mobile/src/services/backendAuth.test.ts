@@ -146,16 +146,16 @@ describe('createBackendAuth', () => {
     expect(auth.getSession()).toBeNull();
     expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
 
-    // Legacy token + account id pair restores the full session after restart.
+    // CodeRabbit PR #106: a legacy token + account id pair has no issuing
+    // URL, so it is not restorable and is cleared fail-closed.
     const secretsWithAccount = createMemorySecretStore();
     await secretsWithAccount.put(SESSION_SECRET_REF, 'tok-restored');
     await secretsWithAccount.put(ACCOUNT_ID_SECRET_REF, 'acc-restored');
     const restored = createBackendAuth(storage, secretsWithAccount);
     await restored.init();
-    expect(restored.getSession()).toEqual({
-      token: 'tok-restored',
-      accountId: 'acc-restored',
-    });
+    expect(restored.getSession()).toBeNull();
+    expect(secretsWithAccount.dump().has(SESSION_SECRET_REF)).toBe(false);
+    expect(secretsWithAccount.dump().has(ACCOUNT_ID_SECRET_REF)).toBe(false);
   });
 
   it('init() restores the combined session record written by verify', async () => {
@@ -563,9 +563,17 @@ describe('createBackendAuth', () => {
 
   it('failed verify persistence keeps the previous complete session', async () => {
     const storage = createMemoryStorage();
+    storage.setItem(BACKEND_BASE_URL_KEY, 'https://backend.example.com');
     const secrets = createMemorySecretStore();
-    await secrets.put(SESSION_SECRET_REF, 'tok-old');
-    await secrets.put(ACCOUNT_ID_SECRET_REF, 'acc-old');
+    await secrets.put(
+      SESSION_SECRET_REF,
+      SESSION_PREFIX +
+        JSON.stringify({
+          token: 'tok-old',
+          accountId: 'acc-old',
+          baseUrl: 'https://backend.example.com',
+        }),
+    );
     const realPut = secrets.put.bind(secrets);
     secrets.put = async (ref: string, secret: string) => {
       if (ref === SESSION_SECRET_REF) throw new Error('keystore write failed');
@@ -597,9 +605,17 @@ describe('createBackendAuth', () => {
       if (key === SESSION_RESET_KEY) throw new Error('marker write failed');
       storage.setItem(key, value);
     };
+    storage.setItem(BACKEND_BASE_URL_KEY, 'https://backend.example.com');
     const secrets = createMemorySecretStore();
-    await secrets.put(SESSION_SECRET_REF, 'tok-old');
-    await secrets.put(ACCOUNT_ID_SECRET_REF, 'acc-old');
+    await secrets.put(
+      SESSION_SECRET_REF,
+      SESSION_PREFIX +
+        JSON.stringify({
+          token: 'tok-old',
+          accountId: 'acc-old',
+          baseUrl: 'https://backend.example.com',
+        }),
+    );
     const auth = createBackendAuth(storage, secrets);
     await auth.init();
     expect(auth.getSession()).toEqual({
@@ -800,18 +816,26 @@ describe('createBackendAuth', () => {
     expect(secrets.dump().size).toBe(0);
   });
 
+  it('setBaseUrl clears the persisted session record of the old backend', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-old', accountId: 'acc-old' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+    await auth.verifyEmailCode('user@example.com', '123456');
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(true);
+
+    await auth.setBaseUrl('https://new.example.com');
+    await waitFor(() => !secrets.dump().has(SESSION_SECRET_REF));
+    expect(auth.getSession()).toBeNull();
+    expect(secrets.dump().has(ACCOUNT_ID_SECRET_REF)).toBe(false);
+  });
+
   it('setBaseUrl during a pending restore publishes nothing and sends no old token to the new URL', async () => {
     const storage = createMemoryStorage();
     const secrets = createMemorySecretStore();
-    await secrets.put(
-      SESSION_SECRET_REF,
-      SESSION_PREFIX +
-        JSON.stringify({
-          token: 'tok-old',
-          accountId: 'acc-old',
-          baseUrl: 'https://old.example.com',
-        }),
-    );
     const realGet = secrets.get.bind(secrets);
     const getReleases: Array<() => void> = [];
     let held = false;
@@ -830,6 +854,15 @@ describe('createBackendAuth', () => {
     ]);
     const auth = createBackendAuth(storage, secrets, fetchFn);
     await auth.setBaseUrl('https://old.example.com');
+    await secrets.put(
+      SESSION_SECRET_REF,
+      SESSION_PREFIX +
+        JSON.stringify({
+          token: 'tok-old',
+          accountId: 'acc-old',
+          baseUrl: 'https://old.example.com',
+        }),
+    );
 
     const init = auth.init();
     await waitFor(() => getReleases.length === 1);

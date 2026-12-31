@@ -744,4 +744,54 @@ describe('createMobileUserData', () => {
     expect(recoverAfterFailedLogout(auth, { start })).toBe(false);
     expect(start).not.toHaveBeenCalled();
   });
+
+  // Greptile PR #106: an account start must cancel a pending local-only retry
+  // so it cannot switch the runtime back to the local container.
+  it('cancels a pending local-only retry when account startup begins', async () => {
+    vi.useFakeTimers();
+    try {
+      let releaseRegister: (() => void) | undefined;
+      const registerGate = new Promise<void>((resolve) => {
+        releaseRegister = resolve;
+      });
+      const { auth } = createFakeAuth(SESSION_A);
+      let registerCalls = 0;
+      const { transport } = createFakeTransport({
+        register: async (req) => {
+          registerCalls += 1;
+          if (registerCalls === 1) await registerGate;
+          return { status: 'registered', deviceId: req.deviceId };
+        },
+      });
+      const seams = createFakeSeams();
+      seams.setOpenStoreFailures(1);
+      const { service } = createService(auth, transport, seams.seams, {
+        startRetryBaseMs: 100,
+        startRetryMaxMs: 200,
+      });
+
+      service.startLocal('app-start');
+      await service.flush();
+      expect(seams.openedStores).toEqual([LOCAL_ACCOUNT_ID]);
+      expect(service.getSyncError()).not.toBeNull();
+
+      service.start('account-login');
+      // The local retry delay passes while registration is still held.
+      await vi.advanceTimersByTimeAsync(100);
+      releaseRegister?.();
+      await service.flush();
+      await Promise.resolve();
+
+      expect(registerCalls).toBe(1);
+      expect(seams.openedStores).toEqual([LOCAL_ACCOUNT_ID, 'acc-a']);
+      expect(seams.stores.get(LOCAL_ACCOUNT_ID)).toBeUndefined();
+      expect(seams.engines).toHaveLength(1);
+      expect(seams.engines[0]?.started).toBe(true);
+      expect(seams.engines[0]?.stopped).toBe(false);
+      expect(service.getSyncError()).toBeNull();
+      await service.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
