@@ -8,8 +8,11 @@
 // SQLite commit removes `omp.history.v1`. Logs are tag-only (no titles, ids or
 // other personal data).
 
-import type { HistoryEvent, UserDataStore } from '@omp/userdata';
-import { importLocalHistory, putLocalMediaMeta } from '@omp/userdata';
+import type { UserDataStore } from '@omp/userdata';
+import {
+  importLocalHistory,
+  importLocalHistoryForAccount,
+} from '@omp/userdata';
 import type { AppStorage } from '../data/app-storage';
 import type { StorageLike } from './backendAuth';
 import { errorTag } from './errorTag';
@@ -143,64 +146,22 @@ export async function importLegacyHistoryForAccount(
     return { status: 'pending', count: 0 };
   }
   const records = parseLegacyHistory(trusted.raw);
-  let count = 0;
-  if (records.length > 0) {
-    const deviceId = await options.store.ensureDeviceId();
-    const existingPage = await options.store.listHistory(
-      0,
-      Number.MAX_SAFE_INTEGER,
-      { profileId: options.profileId },
-    );
-    const existing = existingPage.events.filter((row) => row.deleted !== true);
-    for (const record of records) {
-      const already = existing.some(
-        (row) =>
-          row.mediaType === record.kind &&
-          row.tmdbId === record.id &&
-          row.startedAt === record.watchedAt,
-      );
-      if (!already) {
-        const event: HistoryEvent = {
-          eventId: options.store.nextEntityId(),
-          profileId: options.profileId,
-          mediaType: record.kind,
-          tmdbId: record.id,
-          season: 0,
-          episode: 0,
-          positionMs: 0,
-          durationMs: 0,
-          completed: false,
-          startedAt: record.watchedAt,
-          endedAt: record.watchedAt,
-          deviceId,
-          ...(options.deviceName !== undefined
-            ? { deviceName: options.deviceName }
-            : {}),
-          deleted: false,
-        };
-        await options.store.addHistory(event);
-        existing.push(event);
-        count += 1;
-      }
-      const hasNewer = existing.some(
-        (row) =>
-          row.mediaType === record.kind &&
-          row.tmdbId === record.id &&
-          row.startedAt > record.watchedAt,
-      );
-      if (!hasNewer) {
-        await putLocalMediaMeta(options.store, {
-          mediaType: record.kind,
-          tmdbId: record.id,
-          title: record.title,
-          poster: record.poster,
-          year: record.year,
-          rating: record.rating,
-          watchedAt: record.watchedAt,
-        });
-      }
-    }
-  }
+  const result = await importLocalHistoryForAccount(options.store, {
+    profileId: options.profileId,
+    records: records.map((record) => ({
+      mediaType: record.kind,
+      tmdbId: record.id,
+      title: record.title,
+      poster: record.poster,
+      year: record.year,
+      rating: record.rating,
+      watchedAt: record.watchedAt,
+    })),
+    ...(options.deviceName !== undefined
+      ? { deviceName: options.deviceName }
+      : {}),
+    now: options.now !== undefined ? options.now() : Date.now(),
+  });
   const removeItemAsync = options.storage.removeItemAsync;
   const deleteLegacyKey =
     options.deleteLegacyKey ??
@@ -214,7 +175,10 @@ export async function importLegacyHistoryForAccount(
       warnFailure('delete legacy key failed', error);
     }
   }
-  return { status: count > 0 ? 'migrated' : 'already', count };
+  return {
+    status: result.migrated ? 'migrated' : 'already',
+    count: result.count,
+  };
 }
 
 export async function migrateLegacyHistory(

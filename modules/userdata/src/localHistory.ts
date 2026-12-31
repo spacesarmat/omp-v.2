@@ -29,18 +29,21 @@ import {
 } from './profiles.js';
 import { storageOf } from './storage/context.js';
 import type { StorageKey, StorageTransaction } from './storage/types.js';
-import { DEFAULT_PROFILE_META_KEY } from './storage/txHelpers.js';
+import { DEFAULT_PROFILE_META_KEY, stampQueueOrders } from './storage/txHelpers.js';
 import type { UserDataStore } from './store.js';
 import {
   type HistoryEvent,
   type MediaMeta,
   type MediaType,
+  type OutboxOp,
   type Profile,
   type Progress,
   type WatchlistItem,
 } from './types.js';
 
 export const LOCAL_HISTORY_MIGRATION_META_KEY = 'localHistoryMigrationV1';
+export const ACCOUNT_HISTORY_MIGRATION_META_PREFIX =
+  'localHistoryAccountMigrationV1:';
 const DEVICE_ID_META_KEY = 'deviceId';
 export const LOCAL_HISTORY_VIEW_LIMIT = 30;
 
@@ -235,6 +238,124 @@ async function putWatchingIfAbsent(
     deleted: false,
   };
   await tx.put('watchlist', watchlist);
+}
+
+/**
+ * Imports legacy `omp.history.v1` records into one account profile in ONE
+ * transaction: creates synced history events with outbox upload operations,
+ * leaves existing progress untouched, updates mediaMeta only when no newer
+ * event exists, and records a durable per-profile marker so a failed legacy
+ * key delete can never re-import watches that were cleared later.
+ */
+export async function importLocalHistoryForAccount(
+  store: UserDataStore,
+  input: LocalHistoryImportInput & { profileId: string },
+): Promise<LocalHistoryImportResult> {
+  const storage = storageOf(store);
+  const now = input.now ?? Date.now();
+  const deviceName = normalizeDeviceName(input.deviceName);
+  const markerKey = ACCOUNT_HISTORY_MIGRATION_META_PREFIX + input.profileId;
+  for (const record of input.records) validateRecord(record);
+
+  return storage.transaction(
+    [
+      'profiles',
+      'history',
+      'outbox',
+      'watchlist',
+      'mediaMeta',
+      'meta',
+    ],
+    'readwrite',
+    async (tx) => {
+      const marker = await tx.get<{ key: string; value?: unknown }>(
+        'meta',
+        markerKey,
+      );
+      if (marker !== undefined) {
+        const value = marker.value as { count?: unknown } | undefined;
+        return {
+          migrated: false,
+          count:
+            typeof value?.count === 'number' && Number.isFinite(value.count)
+              ? value.count
+              : 0,
+        };
+      }
+      const profile = await tx.get<Profile>('profiles', input.profileId);
+      if (profile === undefined || profile.deleted === true) {
+        throw new UserDataError(
+          'INVALID_INPUT',
+          'account history profile is missing',
+        );
+      }
+      const deviceId = await ensureDeviceIdInTx(tx, store);
+      const existingLive = (
+        await tx.getAllByIndex<HistoryEvent>(
+          'history',
+          'byProfile',
+          input.profileId,
+        )
+      ).filter((row) => row.deleted !== true);
+      const newestAt = new Map<string, number>();
+      for (const row of existingLive) {
+        const mediaKey = `${row.mediaType}:${String(row.tmdbId)}`;
+        const previous = newestAt.get(mediaKey);
+        if (previous === undefined || row.startedAt > previous) {
+          newestAt.set(mediaKey, row.startedAt);
+        }
+      }
+      const epoch =
+        typeof profile.dataEpoch === 'string' ? profile.dataEpoch : undefined;
+      const ops: OutboxOp[] = [];
+      for (const record of input.records) {
+        const live: HistoryEvent = {
+          eventId: store.nextEntityId(),
+          profileId: input.profileId,
+          mediaType: record.mediaType,
+          tmdbId: record.tmdbId,
+          season: 0,
+          episode: 0,
+          positionMs: 0,
+          durationMs: 0,
+          completed: false,
+          startedAt: record.watchedAt,
+          endedAt: record.watchedAt,
+          deviceId,
+          ...(deviceName !== undefined ? { deviceName } : {}),
+          deleted: false,
+        };
+        const stamped: HistoryEvent =
+          epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
+        await tx.put('history', stamped);
+        ops.push({
+          opId: store.nextEntityId(),
+          entity: 'history',
+          entityKey: live.eventId,
+          fields: { ...stamped },
+          ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
+          createdAt: now,
+        });
+        const mediaKey = `${record.mediaType}:${String(record.tmdbId)}`;
+        const previous = newestAt.get(mediaKey);
+        if (previous === undefined || previous < record.watchedAt) {
+          newestAt.set(mediaKey, record.watchedAt);
+          await tx.put('mediaMeta', toMediaMeta(record));
+        }
+      }
+      await stampQueueOrders(tx, ops);
+      await tx.put('meta', {
+        key: markerKey,
+        value: {
+          version: 1,
+          profileId: input.profileId,
+          migratedAt: now,
+          count: input.records.length,
+        },
+      });
+      return { migrated: true, count: input.records.length };
+    },
+  );
 }
 
 /**

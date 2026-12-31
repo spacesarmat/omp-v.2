@@ -114,6 +114,9 @@ function scheduleMutationRetry(): void {
     mutationRetryTimer = undefined;
     if (!queueBlocked || queuePaused) return;
     queueBlocked = false;
+    // A retried record/clear has reload=false; reload the visible list once the
+    // retried head and the actions behind it have committed.
+    needsReload = true;
     scheduleDrain();
   }, 1000);
   const timer = mutationRetryTimer as { unref?: () => void };

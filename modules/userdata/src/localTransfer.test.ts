@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { importLocalHistory } from './localHistory.js';
+import {
+  importLocalHistory,
+  importLocalHistoryForAccount,
+} from './localHistory.js';
 import {
   LOCAL_TRANSFER_ACCOUNT_META_KEY,
   LOCAL_TRANSFERRED_TO_ACCOUNT_META_KEY,
@@ -706,5 +709,45 @@ describe('localTransfer', () => {
     expect(await readLocalTransferAccountId(local)).toBeUndefined();
     expect(await readLocalTransferAccountMarker(account)).toBeUndefined();
     expect(await account.pendingOps(20)).toHaveLength(0);
+  });
+});
+
+describe('account legacy history import', () => {
+  it('writes synced events once and does not re-import cleared watches', async () => {
+    const driver = new FakeSqliteDriver();
+    const account = await seedAccount(driver);
+    const profileId = '01900000-0000-7000-8000-0000000000aa';
+    const records = [
+      {
+        mediaType: 'movie' as const,
+        tmdbId: 550,
+        title: 'Film',
+        poster: null,
+        year: '1999',
+        rating: '8.4',
+        watchedAt: 2000,
+      },
+    ];
+    const first = await importLocalHistoryForAccount(account, {
+      profileId,
+      records,
+      now: 5000,
+    });
+    expect(first).toEqual({ migrated: true, count: 1 });
+    const history = await readRows<HistoryEvent>(account, 'history');
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ profileId, tmdbId: 550, dataEpoch: 'E1' });
+    const pending = await account.pendingOps(20);
+    expect(pending.filter((op) => op.entity === 'history')).toHaveLength(1);
+
+    await account.clearHistory(profileId);
+    const second = await importLocalHistoryForAccount(account, {
+      profileId,
+      records,
+      now: 6000,
+    });
+    expect(second).toEqual({ migrated: false, count: 1 });
+    const afterClear = await readRows<HistoryEvent>(account, 'history');
+    expect(afterClear.filter((row) => row.deleted !== true)).toHaveLength(0);
   });
 });
