@@ -37,6 +37,7 @@ import { colors } from '../ui/tokens';
 import { createAppStorage } from '../data/app-storage';
 import { createFetchPort } from '../services/userData/fetchPort';
 import { recoverAfterFailedLogout } from '../services/userData/logoutRecovery';
+import { createSessionBoundTransport } from '../services/userData/sessionTransport';
 import type { MobileUserDataServices } from '../services/userData/userData';
 import { getCurrentSsid, watchSsid, type SsidWatcher } from '../platform/wifi';
 import type { StorageLike } from '../services/backendAuth';
@@ -282,6 +283,9 @@ export function App() {
       const userData = createMobileUserData({
         auth,
         transport: userDataTransport,
+        // CodeRabbit PR #106: each SyncEngine gets a transport bound to the
+        // session and backend URL it was created for.
+        createTransport: (binding) => createSessionBoundTransport(auth, binding),
         driver: createOpSqliteDriver(),
         secrets,
         randomSource,

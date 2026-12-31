@@ -30,6 +30,7 @@ import {
 } from '@omp/userdata';
 import type { BackendAuth } from '../backendAuth';
 import { createDeviceIdStore, type DeviceIdStore } from './deviceId';
+import type { SessionBinding } from './sessionTransport';
 
 export const LOCAL_ACCOUNT_ID = 'local';
 
@@ -91,6 +92,13 @@ export interface MobileUserDataServices {
 export interface CreateMobileUserDataOptions {
   auth: BackendAuth;
   transport: TransportSeam;
+  /**
+   * Builds the transport used by one account engine, bound to the session
+   * and backend URL at engine creation (CodeRabbit PR #106). An old engine's
+   * in-flight round then fails NO_TOKEN instead of sending old outbox data
+   * with a newer session token to a newer backend. Defaults to `transport`.
+   */
+  createTransport?: (binding: SessionBinding) => TransportSeam;
   driver: SqliteDriver;
   secrets: SecretStore;
   randomSource: UuidRandomSource & { close?: () => void };
@@ -187,6 +195,7 @@ export function createMobileUserData(
 
   let storeRef: StoreSeam | undefined;
   let engineRef: EngineSeam | undefined;
+  let engineBinding: SessionBinding | undefined;
   let activeContainer: ActiveContainer | undefined;
   let startPromise: Promise<void> | undefined;
   let pendingStart: PendingStart | undefined;
@@ -235,6 +244,7 @@ export function createMobileUserData(
       }
       engineRef = undefined;
     }
+    engineBinding = undefined;
     if (storeRef !== undefined) {
       try {
         storeRef.close();
@@ -305,12 +315,25 @@ export function createMobileUserData(
     accountId: string,
     reason: SyncTriggerReason,
     generation: number,
+    binding: SessionBinding,
   ): Promise<void> {
+    const sessionMatches = (): boolean => {
+      const live = auth.getSession();
+      return (
+        live !== null &&
+        live.token === binding.token &&
+        live.accountId === accountId &&
+        auth.getBaseUrl() === binding.baseUrl
+      );
+    };
     if (
       activeContainer?.kind === 'account' &&
       activeContainer.accountId === accountId &&
       storeRef !== undefined &&
-      engineRef !== undefined
+      engineRef !== undefined &&
+      engineBinding !== undefined &&
+      engineBinding.token === binding.token &&
+      engineBinding.baseUrl === binding.baseUrl
     ) {
       void trackSync(engineRef, reason);
       return;
@@ -319,7 +342,7 @@ export function createMobileUserData(
     if (isStale(generation)) return;
     syncError = null;
     const deviceId = await deviceIdStore.get();
-    if (isStale(generation)) return;
+    if (isStale(generation) || !sessionMatches()) return;
     // Registration gate (ADR-030 D5.2): no sync rounds before the device is
     // registered. A failure is recorded and retried on the next start/login.
     await transport.registerDevice({
@@ -327,9 +350,9 @@ export function createMobileUserData(
       name: registrationName,
       platform,
     });
-    if (isStale(generation)) return;
+    if (isStale(generation) || !sessionMatches()) return;
     const store = await seams.openStore(accountId);
-    if (isStale(generation)) {
+    if (isStale(generation) || !sessionMatches()) {
       store.close();
       return;
     }
@@ -337,17 +360,23 @@ export function createMobileUserData(
     try {
       await store.releaseDeviceHolds();
     } catch (error) {
-      if (!isStale(generation)) {
+      if (!isStale(generation) && sessionMatches()) {
         syncError = toError(error, 'userData: device hold release failed');
       }
     }
-    if (isStale(generation)) {
+    if (isStale(generation) || !sessionMatches()) {
       store.close();
       return;
     }
     let engine: EngineSeam;
     try {
-      engine = seams.createEngine(store, transport, {
+      // CodeRabbit PR #106: bind each engine's transport to the session and
+      // backend URL captured when the engine is created.
+      const api =
+        options.createTransport !== undefined
+          ? options.createTransport(binding)
+          : transport;
+      engine = seams.createEngine(store, api, {
         deviceId,
         ...(options.clientVersion !== undefined
           ? { clientVersion: options.clientVersion }
@@ -359,6 +388,7 @@ export function createMobileUserData(
     }
     storeRef = store;
     engineRef = engine;
+    engineBinding = binding;
     activeContainer = { kind: 'account', accountId };
     engine.start();
     void trackSync(engine, reason);
@@ -390,7 +420,17 @@ export function createMobileUserData(
         stopRuntime();
         return;
       }
-      await openAccount(accountId, reason, generation);
+      const baseUrl = auth.getBaseUrl();
+      if (baseUrl === null) {
+        syncError = new Error('userData: session has no backend base URL');
+        stopRuntime();
+        return;
+      }
+      await openAccount(accountId, reason, generation, {
+        token: session.token,
+        accountId,
+        baseUrl,
+      });
       if (!isStale(generation)) resetRetry();
     } catch (error) {
       if (isStale(generation)) return;

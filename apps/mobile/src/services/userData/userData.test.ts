@@ -21,9 +21,11 @@ import {
   recoverAfterFailedLogout,
   shouldRestartAccountUserData,
 } from './logoutRecovery';
+import { createSessionBoundTransport } from './sessionTransport';
 import {
   LOCAL_ACCOUNT_ID,
   createMobileUserData,
+  type CreateMobileUserDataOptions,
   type EngineOptsSeam,
   type EngineSeam,
   type MobileUserDataSeams,
@@ -60,12 +62,15 @@ function deterministicRandomSource(): (dest: Uint8Array) => void {
 
 function createFakeAuth(
   initial: Session | null = null,
-  options: { init?: () => Promise<void> } = {},
+  options: { init?: () => Promise<void>; baseUrl?: string } = {},
 ) {
   let session = initial;
+  let baseUrl = options.baseUrl ?? 'https://backend.example.com';
   const auth: BackendAuth = {
-    getBaseUrl: () => 'https://backend.example.com',
-    setBaseUrl: async () => undefined,
+    getBaseUrl: () => baseUrl,
+    setBaseUrl: async (url: string) => {
+      baseUrl = url;
+    },
     requestEmailCode: async () => undefined,
     verifyEmailCode: async () => {
       throw new Error('unused');
@@ -80,6 +85,9 @@ function createFakeAuth(
     auth,
     setSession(next: Session | null) {
       session = next;
+    },
+    setBaseUrl(url: string) {
+      baseUrl = url;
     },
   };
 }
@@ -110,6 +118,7 @@ interface FakeStore extends StoreSeam {
 
 interface FakeEngine extends EngineSeam {
   store: StoreSeam;
+  api: TransportSeam;
   opts: EngineOptsSeam;
   started: boolean;
   stopped: boolean;
@@ -117,7 +126,14 @@ interface FakeEngine extends EngineSeam {
   syncReasons: Array<SyncTriggerReason | undefined>;
 }
 
-function createFakeSeams() {
+function createFakeSeams(
+  options: {
+    onSync?: (
+      api: TransportSeam,
+      reason: SyncTriggerReason | undefined,
+    ) => Promise<SyncResultLike>;
+  } = {},
+) {
   const openedStores: string[] = [];
   const stores = new Map<string, FakeStore>();
   const engines: FakeEngine[] = [];
@@ -160,9 +176,10 @@ function createFakeSeams() {
       stores.set(accountId, store);
       return store;
     },
-    createEngine(store, _api, opts) {
+    createEngine(store, api, opts) {
       const engine: FakeEngine = {
         store,
+        api,
         opts,
         started: false,
         stopped: false,
@@ -176,6 +193,7 @@ function createFakeSeams() {
         },
         async syncOnce(reason) {
           engine.syncReasons.push(reason);
+          if (options.onSync !== undefined) return options.onSync(api, reason);
           return { ...syncResult };
         },
         async awaitIdle() {
@@ -221,12 +239,16 @@ function createService(
     randomSource?: (dest: Uint8Array) => void;
     startRetryBaseMs?: number;
     startRetryMaxMs?: number;
+    createTransport?: CreateMobileUserDataOptions['createTransport'];
   } = {},
 ) {
   const secrets = createMemorySecrets();
   const service = createMobileUserData({
     auth,
     transport,
+    ...(extra.createTransport !== undefined
+      ? { createTransport: extra.createTransport }
+      : {}),
     driver: {} as SqliteDriver,
     secrets,
     randomSource: extra.randomSource ?? deterministicRandomSource(),
@@ -743,6 +765,101 @@ describe('createMobileUserData', () => {
     expect(shouldRestartAccountUserData(null)).toBe(false);
     expect(recoverAfterFailedLogout(auth, { start })).toBe(false);
     expect(start).not.toHaveBeenCalled();
+  });
+
+  // CodeRabbit PR #106: an old engine's in-flight sync round must not send old
+  // outbox data to a new session's backend after a backend URL change.
+  it('binds a sync round with a non-empty outbox to its backend and session', async () => {
+    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        headers: (init?.headers ?? {}) as Record<string, string>,
+      });
+      const body = url.includes('/v1/sync/push')
+        ? '{"results":[],"cursor":0,"generation":0}'
+        : '{"changes":[],"nextCursor":0,"hasMore":false,"generation":0}';
+      return {
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => body,
+      } as Response;
+    }) as unknown as typeof fetch;
+
+    const { auth, setSession, setBaseUrl } = createFakeAuth(SESSION_A, {
+      baseUrl: 'https://old.example.com',
+    });
+    const { transport } = createFakeTransport();
+    let releaseRound: (() => void) | undefined;
+    const roundGate = new Promise<void>((resolve) => {
+      releaseRound = resolve;
+    });
+    let resolveFirstRound: (() => void) | undefined;
+    const firstRoundDone = new Promise<void>((resolve) => {
+      resolveFirstRound = resolve;
+    });
+    let roundCount = 0;
+    let firstRoundError: string | undefined;
+    const seams = createFakeSeams({
+      onSync: async (api) => {
+        roundCount += 1;
+        const isFirst = roundCount === 1;
+        if (isFirst) await roundGate;
+        try {
+          await api.push({
+            deviceId: 'device-1',
+            cursor: 0,
+            generation: 0,
+            ops: [{ opId: 'op-a' }],
+          } as unknown as Parameters<TransportSeam['push']>[0]);
+          await api.pull(0, 100, 0);
+          return { ok: true, error: null };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'sync failed';
+          if (isFirst) firstRoundError = message;
+          return { ok: false, error: message };
+        } finally {
+          if (isFirst) resolveFirstRound?.();
+        }
+      },
+    });
+    const { service } = createService(auth, transport, seams.seams, {
+      createTransport: (binding) =>
+        createSessionBoundTransport(auth, binding, { fetchFn: fakeFetch }),
+    });
+    const waitFor = async (cond: () => boolean): Promise<void> => {
+      for (let i = 0; i < 50 && !cond(); i += 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    };
+
+    service.start('app-start');
+    await service.flush();
+    expect(seams.engines).toHaveLength(1);
+
+    // The old engine's round is in flight when the backend URL changes and a
+    // new session is issued at the new URL.
+    setBaseUrl('https://new.example.com');
+    setSession(SESSION_B);
+    service.start('account-login');
+    await service.flush();
+    expect(seams.engines).toHaveLength(2);
+    await waitFor(() => calls.length === 2);
+
+    releaseRound?.();
+    await firstRoundDone;
+    await waitFor(() => firstRoundError !== undefined);
+
+    // The old engine's round fails NO_TOKEN; the new engine syncs the new
+    // account against the new backend with the new token only.
+    expect(firstRoundError).toMatch(/no auth token available/);
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call.url.startsWith('https://new.example.com/')).toBe(true);
+      expect(call.headers.Authorization).toBe('Bearer tok-b');
+    }
+    await service.dispose();
   });
 
   // Greptile PR #106: an account start must cancel a pending local-only retry
