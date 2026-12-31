@@ -119,9 +119,9 @@ ADR-030 и Final Amendment 2 (proposed, awaiting approval), ADR-039
 - Клиентский контракт ADR-039 в `modules/userdata` реализован и смержен
   (PR #101, merge `099a262`): типы, правила `watchlist`/`history`/`progress`,
   delete-op, канонический `deviceName`, фильтрация tombstone и тесты.
-- В `schema.ts` по-прежнему версия 2; stores `mediaMeta` и `releaseState` из
-  ТЗ mobile в общей схеме отсутствуют. Для offline-показа истории нужен
-  `mediaMeta`.
+- В `schema.ts` версия 3, store `mediaMeta` добавлен (коммит `2487d02`);
+  `releaseState` из ТЗ mobile в общей схеме отсутствует (отложен до
+  уведомлений, решение владельца 2026-12-31).
 - `apps/mobile/src/services/history.ts` хранит `HistoryRecord[]` в AsyncStorage
   под `omp.history.v1`: `key`, `kind`, `id`, `title`, `poster`, `year`,
   `rating`, `watchedAt`; лимит 30, новых сверху; `HistoryRecord` не содержит
@@ -161,31 +161,34 @@ ADR-030 и Final Amendment 2 (proposed, awaiting approval), ADR-039
 
 ## WP0 - Предусловия и решения владельца
 
-**Статус: открыт, пункты ниже не закрыты.** Осталось: утвердить Final
-Amendment 2 ADR-030, закрыть iOS build spike или принять Android-first gate,
-проверить Android build spike и размер APK, утвердить/отклонить контракт
-событий ADR-038, зафиксировать решение по `mediaMeta`/`releaseState`.
+**Статус: частично закрыт (решения владельца 2026-12-31).** Утверждены:
+Final Amendment 2 ADR-030 как есть; `mediaMeta` в общей схеме `@omp/userdata`,
+schema v3; Android-first с отдельным iOS gate. Осталось: проверить Android
+build spike и размер APK, утвердить/отклонить контракт событий ADR-038.
 
-- [ ] Утвердить Final Amendment 2 ADR-030: вопросы 1-4 закрыты в финальной
-      редакции; после решения владельца зафиксировать статус approved.
-- [ ] Закрыть iOS build spike `@op-engineering/op-sqlite@19.1.1` на macOS или
-      явно принять Android-first с отдельным iOS gate. Проверить сборку,
-      транзакции, `PRAGMA user_version`, `executeBatch`, `integrity_check`,
-      удаление БД и поведение New Architecture/Hermes в реальном `apps/mobile`.
+- [x] Утвердить Final Amendment 2 ADR-030: вопросы 1-4 закрыты в финальной
+      редакции; решение владельца 2026-12-31 - утвердить как есть (статус
+      approved в ADR-030 дописать отдельно, файл имеет незакоммиченные правки
+      другой задачи).
+- [x] Закрыть iOS build spike `@op-engineering/op-sqlite@19.1.1` на macOS или
+      явно принять Android-first с отдельным iOS gate. Решение владельца
+      2026-12-31: Android-first, отдельный iOS gate (сборка, транзакции,
+      `PRAGMA user_version`, `executeBatch`, `integrity_check`, удаление БД,
+      New Architecture/Hermes) - после появления macOS.
 - [ ] Проверить в реальном `apps/mobile` Android build spike и размер APK;
       зафиксировать exact-версию `19.1.1` без `^` и не обновлять другие
       зависимости.
 - [ ] Утвердить или отклонить минимальный контракт событий ADR-038 для записи
       `progress`/`history`; если он не утверждён, Player API вынести в
       отдельный срез, а в этом плане ограничиться store/импортом/переносом.
-- [ ] Зафиксировать решение по `mediaMeta` и `releaseState`: добавить в общую
-      схему stores (рекомендуется `mediaMeta` в этом плане; `releaseState` -
-      только когда появятся уведомления) или держать только в mobile.
+- [x] Зафиксировать решение по `mediaMeta` и `releaseState`: решение владельца
+      2026-12-31 - `mediaMeta` в общей схеме `@omp/userdata`, schema v3;
+      `releaseState` отложен до появления уведомлений.
 
 ## WP1 - Клиентский контракт ADR-039 в `@omp/userdata`
 
-**Статус: выполнен и смержен в PR #101 (merge `099a262`), кроме `schema.ts` v3
-и `mediaMeta`.**
+**Статус: выполнен и смержен: контракт ADR-039 в PR #101 (merge `099a262`),
+`schema.ts` v3 и `mediaMeta` в `2487d02`.**
 
 **Файлы:**
 - `modules/userdata/src/types.ts`
@@ -215,11 +218,13 @@ Amendment 2 ADR-030, закрыть iOS build spike или принять Androi
     `DEVICE_NAME_INVALID` согласованы с backend.
 - [x] Добавить в store операции-обёртки для delete-op `history`/`progress` и
       очистки истории профиля, чтобы UI не собирал поля вручную.
-- [ ] Обновить `schema.ts` до версии 3: добавить `mediaMeta` (device-local,
+- [x] Обновить `schema.ts` до версии 3: добавить `mediaMeta` (device-local,
       key `[mediaType, tmdbId]` или `key` по решению дизайна) и индексы,
       нужные для выборок истории/прогресса/`watchlist`; новые поля
       `watchlist`/`history`/`progress` не требуют переписывания IDB-записей,
-      но SQLite-схема создаёт их сразу. **Осталось в WP1: не сделано.**
+      но SQLite-схема создаёт их сразу. **Схема v3 и `mediaMeta` сделаны в
+      `2487d02`.** Поля и индексы SQLite-схемы заданы отдельно в
+      `modules/userdata/src/storage/sqliteSchema.ts`.
 - [x] Проверить `listContinueWatching`, `listHistory`, `family.ts`: строки с
       `deleted=true` не показываются; нулевые `progress`-маркеры не попадают в
       «Продолжить» (см. Final Amendment 2 ADR-030).
@@ -510,12 +515,13 @@ WP2 и WP3 можно вести параллельно только после 
 без живой строки и tombstone; `omp.history.v1` удаляется после успешного
 коммита без read-only backup; `omp.favorites.v1` не переносится.
 
-1. Добавлять ли `mediaMeta` в общую схему `@omp/userdata` (рекомендуется) или
-   держать только в mobile SQLite?
-2. Кто и когда показывает UI подтверждения переноса: onboarding после входа,
+Вопрос про `mediaMeta` закрыт в WP0 (решение владельца 2026-12-31): store
+входит в общую схему `@omp/userdata`, schema v3.
+
+1. Кто и когда показывает UI подтверждения переноса: onboarding после входа,
    экран «Моё» или настройки? Нужен минимальный экран с выбором профиля и
    отказом.
-3. Какой лимит/представление истории после перехода на append-only: фасад
+2. Какой лимит/представление истории после перехода на append-only: фасад
    показывает последнее событие на материал (30 записей) или UI показывает
    все события? Предложение: сначала фасад последнего события на материал,
    затем отдельный UX multi-event истории.
