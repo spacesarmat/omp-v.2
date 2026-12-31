@@ -175,6 +175,32 @@ decimal-строк epoch'ов outbox без BigInt; из `index.ts` не реэ�
   integration на устройстве и composition root - остаток WP4. Секреты в БД
   не хранятся, логи не содержат payload.
 
+## Local History (WP5)
+
+- `localHistory.ts` (`@omp/userdata`): публичные helpers локального контейнера
+  `omp-userdata-local` - `importLocalHistory`, `recordLocalHistory`,
+  `removeLocalHistory`, `clearLocalHistory`, `listLocalHistory`; типы
+  `LocalHistoryRecord`, `MediaMeta`, константы `LOCAL_HISTORY_MIGRATION_META_KEY` и
+  `LOCAL_HISTORY_VIEW_LIMIT` (30). Записи локального контейнера не создают outbox.
+- Импорт одной транзакцией: `profiles` (локальный личный профиль), `history`
+  (событие на запись, `season`/`episode` 0, нулевые `positionMs`/`durationMs`,
+  `deviceId`, необязательный `deviceName`, `deleted=false`), `progress` (нулевой
+  маркер), `watchlist` (`watching` только если нет живой строки и tombstone),
+  `mediaMeta` (`title`/`poster`/`year`/`rating`), маркер
+  `meta.localHistoryMigrationV1` `{version:1,migratedAt,count}`.
+- Mobile migration `apps/mobile/src/services/historyMigration.ts` сохраняет разбор
+  `omp.history.v1`: повреждённые записи пропускаются, дубли по `key` схлопываются
+  в первую запись, лимит 30, trusted preload через `AppStorage.preFailures` и
+  `retryRead`; старый ключ удаляется только после успешного коммита SQLite.
+- Фасад `apps/mobile/src/services/history.ts` синхронный и оптимистичный поверх
+  SQLite; экраны «Продолжить» и «Моё» читают последнее живое событие на материал с
+  `mediaMeta`, лимит 30. «×» ставит tombstone на все живые события материала;
+  «Очистить историю» - на все `history` и живые `progress` профиля. Нулевые
+  `progress`-маркеры в «Продолжить» не показываются.
+- Проверка на Android S21 (2026-12-31): импорт, повторный запуск без дублей,
+  «×» и «Очистить историю» подтверждены осмотром SQLite и UI (см. план
+  `2026-12-30-mobile-userdata-sqlite.md`, WP5).
+
 ## Dependencies
 
 - Ноль runtime-зависимостей (policy пакета); dev: `fake-indexeddb` (тесты).

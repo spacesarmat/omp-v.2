@@ -96,6 +96,8 @@ interface Wiring {
   discovery: MobileDiscovery;
   billing: BillingClient;
   userData: MobileUserDataServices;
+  storage: StorageLike;
+  deviceName?: string;
 }
 
 export function App() {
@@ -311,7 +313,15 @@ export function App() {
         // and the service stops the providers when the window ends.
         announcementWindowMs: 2000,
       });
-      const wired: Wiring = { auth, bindings, discovery, billing, userData };
+      const wired: Wiring = {
+        auth,
+        bindings,
+        discovery,
+        billing,
+        userData,
+        storage,
+        ...(deviceName !== undefined ? { deviceName } : {}),
+      };
       wiringRef.current = wired;
       return wired;
     })().finally(() => {
@@ -323,20 +333,68 @@ export function App() {
 
   // Plan 2026-12-29 (Task 5 senior scope carry): seed the favorites store
   // from the App storage seam (Task 1 initFavorites) so heart seeding and
-  // the «Моё» tab are live from app start. Owner 2026-12-30: the watch
-  // history store is seeded the same way. Fire-and-forget with a tag-only
+  // the «Моё» tab are live from app start. Fire-and-forget with a tag-only
   // catch (ADR-023); the once-ref keeps StrictMode/re-renders from re-seeding
-  // mid-session (both inits are idempotent).
+  // mid-session. History (WP5) lives in SQLite and is seeded below after the
+  // wiring resolves.
   const favoritesInitRef = useRef(false);
   useEffect(() => {
     if (favoritesInitRef.current) return;
     favoritesInitRef.current = true;
     void ensureStorage()
-      .then((storage) => Promise.all([initFavorites(storage), initHistory(storage)]))
+      .then((storage) => initFavorites(storage))
       .catch((error) => {
         console.warn('[omp] favorites init failed:', errorTag(error));
       });
   }, [ensureStorage]);
+
+  // WP5: import omp.history.v1 into the local SQLite container and seed the
+  // history facade from it. Runs once; the migration is idempotent and
+  // retries a failed legacy preload through AppStorage.retryRead.
+  const historyInitRef = useRef(false);
+  useEffect(() => {
+    if (historyInitRef.current) return;
+    historyInitRef.current = true;
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryDelayMs = 1000;
+    const startHistoryInit = (): void => {
+      void ensureWiring()
+        .then(async (wired) => {
+          if (cancelled) return;
+          const store = await wired.userData.getLocalHistoryStore();
+          if (cancelled) return;
+          const removeLegacyKey = async (): Promise<void> => {
+            if (wired.storage.removeItemAsync === undefined) {
+              throw new Error('removeItemAsync unavailable');
+            }
+            await wired.storage.removeItemAsync(HISTORY_STORAGE_KEY);
+          };
+          await initHistory({
+            storage: wired.storage,
+            store,
+            ...(wired.deviceName !== undefined
+              ? { deviceName: wired.deviceName }
+              : {}),
+            deleteLegacyKey: removeLegacyKey,
+          });
+        })
+        .catch((error) => {
+          console.warn('[omp] history init failed:', errorTag(error));
+          if (cancelled) return;
+          retryTimer = setTimeout(() => {
+            retryDelayMs = Math.min(retryDelayMs * 2, 30000);
+            startHistoryInit();
+          }, retryDelayMs);
+        });
+    };
+    startHistoryInit();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+      historyInitRef.current = false;
+    };
+  }, [ensureWiring]);
 
   // Preload the wiring so the screen sections activate; a failure (e.g. the
   // platform secure store is unavailable) leaves the screen inert - the
