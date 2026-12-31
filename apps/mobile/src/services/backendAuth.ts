@@ -460,6 +460,28 @@ export function createBackendAuth(
       // persist + stale-cleanup section runs on the serialized secret-op chain
       // (CodeRabbit PR #85 follow-up): a newer verify's put can never land
       // between this cleanup's get and delete.
+      const dropStaleSession = async (encoded: string): Promise<void> => {
+        // Drop the session ONLY if it is still ours (a newer verify may have
+        // replaced the slot), then fail closed - the old endpoint's token
+        // must not become the session.
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            const current = await secrets.get(SESSION_SECRET_REF);
+            if (current === encoded) {
+              await secrets.delete(SESSION_SECRET_REF);
+              await secrets.delete(ACCOUNT_ID_SECRET_REF);
+            }
+            break;
+          } catch (error) {
+            void error;
+            // Best-effort cleanup with one retry; the stale throw below is
+            // the authoritative outcome either way. A persistent storage
+            // failure can leave the stale token until the next successful
+            // write/delete of the slot.
+            if (attempt >= 1) break;
+          }
+        }
+      };
       if (generation !== baseUrlGeneration) throw stale();
       return runSecretOp(async () => {
         // Persist token + accountId as one atomic record. If the put rejects,
@@ -475,29 +497,16 @@ export function createBackendAuth(
           // retries its deletion.
         }
         if (generation !== baseUrlGeneration) {
-          // The URL changed while the session was persisting: drop it ONLY if
-          // it is still ours (a newer verify may have replaced the slot), then
-          // fail closed - the old endpoint's token must not become the session.
-          for (let attempt = 0; ; attempt += 1) {
-            try {
-              const current = await secrets.get(SESSION_SECRET_REF);
-              if (current === encoded) {
-                await secrets.delete(SESSION_SECRET_REF);
-                await secrets.delete(ACCOUNT_ID_SECRET_REF);
-              }
-              break;
-            } catch (error) {
-              void error;
-              // Best-effort cleanup with one retry; the stale throw below is
-              // the authoritative outcome either way. A persistent storage
-              // failure can leave the stale token until the next successful
-              // write/delete of the slot.
-              if (attempt >= 1) break;
-            }
-          }
+          await dropStaleSession(encoded);
           throw stale();
         }
         await clearSessionResetMarker();
+        // Greptile PR #106 P1: the awaited marker clear can overlap a backend
+        // URL change; do not publish the old backend's session.
+        if (generation !== baseUrlGeneration) {
+          await dropStaleSession(encoded);
+          throw stale();
+        }
         sessionEpoch += 1;
         memorySession = session;
         return session;
@@ -515,9 +524,11 @@ export function createBackendAuth(
       // session change landed since this restore began. Otherwise a restore
       // overlapping verify could pair one account's token with another's id.
       const restoreEpoch = sessionEpoch;
-      const resetPending = isSessionResetPending();
       await runSecretOp(async () => {
         if (restoreEpoch !== sessionEpoch) return;
+        // Read the marker inside the queue so a queued logout/verify marker
+        // update is observed before restoring.
+        const resetPending = isSessionResetPending();
         if (resetPending) {
           // A previous logout failed to erase credentials: never restore it.
           // Retry the deletion; keep the marker until both deletes succeed.
@@ -576,15 +587,17 @@ export function createBackendAuth(
     },
 
     async logout(): Promise<void> {
-      // Durable marker first: even if secret deletion fails, later init()
-      // must not restore the retained credentials until deletion succeeds.
-      await markSessionReset();
-      sessionEpoch += 1;
-      memorySession = null;
       // Serialized with verify persists/cleanups and init restores (CodeRabbit
       // PR #85 follow-up, Greptile PR #106): a delete can never interleave with
       // a newer put, and an older queued restore cannot publish after logout.
       await runSecretOp(async () => {
+        // Durable marker inside the queue: even if secret deletion fails,
+        // later init() must not restore retained credentials until deletion
+        // succeeds, and an in-flight verify cannot clear this marker after it
+        // is written. A marker write failure aborts before any state change.
+        await markSessionReset();
+        sessionEpoch += 1;
+        memorySession = null;
         try {
           await secrets.delete(SESSION_SECRET_REF);
           await secrets.delete(ACCOUNT_ID_SECRET_REF);

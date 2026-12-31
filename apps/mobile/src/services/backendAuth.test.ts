@@ -659,6 +659,82 @@ describe('createBackendAuth', () => {
     expect(storage.dump().get(SESSION_RESET_KEY) ?? '').toBe('');
   });
 
+  it('setBaseUrl during awaited marker clear drops the stale saved session', async () => {
+    const baseStorage = createMemoryStorage();
+    baseStorage.setItem(SESSION_RESET_KEY, '1');
+    const clearReleases: Array<() => void> = [];
+    const storage: StorageLike & { dump(): Map<string, string> } = {
+      ...baseStorage,
+      setItemAsync: async (key: string, value: string) => {
+        if (key === SESSION_RESET_KEY && value === '') {
+          await new Promise<void>((resolve) => {
+            clearReleases.push(resolve);
+          });
+        }
+        baseStorage.setItem(key, value);
+      },
+    };
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-old', accountId: 'acc-old' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+    const verify = auth.verifyEmailCode('user@example.com', '123456');
+    await waitFor(() => clearReleases.length === 1);
+
+    await auth.setBaseUrl('https://new.example.com');
+    clearReleases[0]?.();
+
+    await expect(verify).rejects.toThrow('stale_verification');
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
+    expect(auth.getSession()).toBeNull();
+  });
+
+  it('in-flight verify cannot clear the reset marker of a failing logout', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const realPut = secrets.put.bind(secrets);
+    let putCount = 0;
+    const putReleases: Array<() => void> = [];
+    secrets.put = async (ref: string, secret: string) => {
+      await realPut(ref, secret);
+      putCount += 1;
+      if (putCount === 1) {
+        await new Promise<void>((resolve) => {
+          putReleases.push(resolve);
+        });
+      }
+    };
+    let failDelete = false;
+    const realDelete = secrets.delete.bind(secrets);
+    secrets.delete = async (ref: string) => {
+      if (failDelete && ref === SESSION_SECRET_REF) {
+        throw new Error('delete failed');
+      }
+      await realDelete(ref);
+    };
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-new', accountId: 'acc-new' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    const verify = auth.verifyEmailCode('user@example.com', '123456');
+    await waitFor(() => putReleases.length === 1);
+    failDelete = true;
+    const logout = auth.logout();
+    putReleases[0]?.();
+
+    await expect(verify).resolves.toEqual({ token: 'tok-new', accountId: 'acc-new' });
+    await expect(logout).rejects.toThrow('delete failed');
+    expect(storage.dump().get(SESSION_RESET_KEY)).toBe('1');
+
+    const fresh = createBackendAuth(storage, secrets);
+    await fresh.init();
+    expect(fresh.getSession()).toBeNull();
+  });
+
   // Greptile PR #106: an older restore must not publish over a logout.
   it('init() restore cannot publish a session after logout starts', async () => {
     const storage = createMemoryStorage();
