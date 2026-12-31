@@ -31,6 +31,7 @@ import {
   type TombstoneCandidateIdentity,
 } from './storage/syncMeta.js';
 import type {
+  StorageBackend,
   StorageDatabase,
   StorageKey,
   StorageTransaction,
@@ -320,7 +321,13 @@ function normalizeHistoryDeviceName(
 
 export interface UserDataStoreOptions {
   /** Platform IDBFactory (injected; tests use fake-indexeddb). */
-  factory: IDBFactory;
+  factory?: IDBFactory;
+  /**
+   * Non-IDB storage backend (mobile SQLite in WP4). Pass either `factory` or
+   * `storageBackend`, not both. Existing IDB callers keep using `factory`
+   * unchanged.
+   */
+  storageBackend?: StorageBackend;
   /** Epoch-ms clock; injectable for deterministic tests. */
   now?: () => number;
   /** Op id generator; injectable for deterministic tests. */
@@ -340,19 +347,40 @@ export interface UserDataStoreOptions {
 }
 
 export class UserDataStore {
-  readonly #factory: IDBFactory;
+  readonly #factory?: IDBFactory;
+  readonly #storageBackend?: StorageBackend;
   readonly #now: () => number;
   readonly #randomId: () => string;
   readonly #uuidProvider: () => string;
   readonly #historyMaxEvents: number;
   #database?: UserDataDatabase;
   #storage?: StorageDatabase;
+  #initGeneration = 0;
+  #pendingInit?: { readonly accountId: string; readonly promise: Promise<void> };
 
   constructor(opts: UserDataStoreOptions) {
-    if (opts?.factory === null || opts?.factory === undefined) {
-      throw new UserDataError('INVALID_INPUT', 'an IDBFactory is required');
+    const hasFactory = opts?.factory !== undefined && opts?.factory !== null;
+    const hasBackend = opts?.storageBackend !== undefined;
+    if (hasFactory && hasBackend) {
+      throw new UserDataError(
+        'INVALID_INPUT',
+        'pass either factory or storageBackend, not both',
+      );
     }
-    this.#factory = opts.factory;
+    if (!hasFactory && !hasBackend) {
+      throw new UserDataError(
+        'INVALID_INPUT',
+        'an IDBFactory or storageBackend is required',
+      );
+    }
+    if (hasBackend && opts?.database !== undefined) {
+      throw new UserDataError(
+        'INVALID_INPUT',
+        'a pre-opened IDB database cannot be combined with storageBackend',
+      );
+    }
+    this.#factory = hasFactory ? opts.factory : undefined;
+    this.#storageBackend = opts?.storageBackend;
     this.#database = opts.database;
     this.#storage =
       opts.database !== undefined ? wrapIdbDatabase(opts.database) : undefined;
@@ -409,19 +437,56 @@ export class UserDataStore {
 
   /** Opens (or re-opens for the same account) the per-account database. */
   async init(accountId: string): Promise<void> {
-    if (this.#database !== undefined) {
-      if (this.#database.accountId === accountId) {
+    if (this.#pendingInit !== undefined) {
+      if (this.#pendingInit.accountId === accountId) {
+        return this.#pendingInit.promise;
+      }
+      // Account switch supersedes the pending open; its connection must not be
+      // published once it resolves.
+      this.close();
+    }
+    if (this.#storage !== undefined) {
+      if (this.#storage.accountId === accountId) {
         return; // idempotent
       }
       this.close();
     }
-    const database = await openUserDataDatabase({
-      factory: this.#factory,
-      accountId,
-    });
+    const generation = ++this.#initGeneration;
+    const promise = this.#openStorage(accountId, generation);
+    const pendingInit = { accountId, promise };
+    this.#pendingInit = pendingInit;
+    try {
+      await promise;
+    } finally {
+      if (this.#pendingInit === pendingInit) {
+        this.#pendingInit = undefined;
+      }
+    }
+  }
+
+  async #openStorage(accountId: string, generation: number): Promise<void> {
+    let storage: StorageDatabase;
+    let database: UserDataDatabase | undefined;
+    if (this.#storageBackend !== undefined) {
+      storage = await this.#storageBackend.open(accountId);
+    } else {
+      if (this.#factory === undefined) {
+        throw new UserDataError('INVALID_INPUT', 'an IDBFactory is required');
+      }
+      database = await openUserDataDatabase({
+        factory: this.#factory,
+        accountId,
+      });
+      storage = wrapIdbDatabase(database);
+    }
+    if (generation !== this.#initGeneration) {
+      // close() or an account switch superseded this open.
+      storage.close();
+      return;
+    }
     this.#database = database;
-    this.#storage = wrapIdbDatabase(database);
-    bindStoreStorage(this, this.#storage);
+    this.#storage = storage;
+    bindStoreStorage(this, storage);
   }
 
   #storageDatabase(): StorageDatabase {
@@ -436,6 +501,12 @@ export class UserDataStore {
 
   get database(): UserDataDatabase {
     if (this.#database === undefined) {
+      if (this.#storage !== undefined) {
+        throw new UserDataError(
+          'INVALID_INPUT',
+          'the database getter is only available for IndexedDB stores',
+        );
+      }
       throw new UserDataError(
         'INVALID_INPUT',
         'store is not initialized; call init(accountId) first',
@@ -445,6 +516,8 @@ export class UserDataStore {
   }
 
   close(): void {
+    this.#initGeneration += 1;
+    this.#pendingInit = undefined;
     this.#storage?.close();
     this.#database?.close();
     this.#database = undefined;

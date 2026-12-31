@@ -76,6 +76,7 @@ describe('catalogs', () => {
       'omp.backend.error.bad_response',
       'omp.backend.error.http',
       'omp.backend.error.unknown',
+      'omp.backend.sync.device_conflict',
       // Task 13 credential + fingerprint confirmation keys.
       'auth.title',
       'auth.login.placeholder',

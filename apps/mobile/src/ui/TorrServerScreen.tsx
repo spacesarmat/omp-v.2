@@ -40,6 +40,7 @@ import type { SecretStore } from '@omp/torrserver';
 import { colors, fontSize, fontWeight, radius } from './tokens';
 import { OmpButton, OmpInput } from './components';
 import type { LocalEngineControl } from '../app/engine';
+import { shouldRestartAccountUserData } from '../services/userData/logoutRecovery';
 import {
   fetchLatestTorrServerRelease,
   isNewerRelease,
@@ -138,6 +139,23 @@ interface Props {
    * the sticky generation in-flight catalog handoffs compare against.
    */
   selectionRef: HandoffSelectionRef;
+  /** Userdata lifecycle hooks (WP4): called after email-code sign-in. */
+  onSignedIn?: () => void;
+  /** Called before auth.logout() while the session token is still alive. */
+  onBeforeLogout?: () => Promise<void>;
+  /** Called after auth.logout() completed (session cleared). */
+  onSignedOut?: () => void;
+  /**
+   * Called when auth.logout() failed while the session is still in memory
+   * (the userdata runtime was already stopped by onBeforeLogout).
+   */
+  onLogoutFailed?: () => void;
+  /**
+   * CodeRabbit PR #106: a permanent device_account_conflict (this device ID
+   * belongs to another account) pauses sync; the screen shows the notice
+   * while the user stays signed in.
+   */
+  deviceAccountConflict?: boolean;
 }
 
 const t = createTranslator(DEFAULT_LANGUAGE);
@@ -250,6 +268,11 @@ export function TorrServerScreen({
   currentSsid,
   localEngine,
   selectionRef,
+  onSignedIn,
+  onBeforeLogout,
+  onSignedOut,
+  onLogoutFailed,
+  deviceAccountConflict = false,
 }: Props) {
   const [rows, setRows] = useState<TorrServerRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -402,7 +425,9 @@ export function TorrServerScreen({
   const [code, setCode] = useState('');
   const [authed, setAuthed] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
+  const [logoutBusy, setLogoutBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const logoutBusyRef = useRef(false);
 
   // Task 14 «Привязка к сети»: persisted SSID -> source bindings (task 2);
   // the list reloads after every bind/unbind so the section mirrors storage.
@@ -553,6 +578,7 @@ export function TorrServerScreen({
         await auth.verifyEmailCode(mail, verifyCode);
         setCode('');
         setAuthed(true);
+        onSignedIn?.();
       } catch (error) {
         setAuthError(authErrorKey(error));
       } finally {
@@ -562,18 +588,36 @@ export function TorrServerScreen({
   }
 
   function onLogout() {
-    if (auth === undefined) return;
+    if (auth === undefined || logoutBusyRef.current) return;
+    logoutBusyRef.current = true;
+    setLogoutBusy(true);
     void (async () => {
+      // Userdata drain runs BEFORE auth.logout() while the token is alive.
+      try {
+        await onBeforeLogout?.();
+      } catch {
+        // fail-safe: logout continues even if the drain throws
+      }
       try {
         await auth.logout();
-      } catch {
-        // Memory is cleared before the ref delete; still show the logged-out
-        // state (baseUrl survives logout).
+      } catch (error) {
+        // CodeRabbit PR #106: a failed credential delete must not show the
+        // logged-out state or start local userdata over a retained session.
+        setAuthError(authErrorKey(error));
+        // CodeRabbit PR #106: onBeforeLogout already stopped the userdata
+        // runtime. If the session is still in memory (the reset-marker write
+        // failed before any state change), restart account userdata.
+        if (shouldRestartAccountUserData(auth.getSession())) onLogoutFailed?.();
+        return;
       }
       setAuthed(false);
       setCode('');
       setAuthError(null);
-    })();
+      onSignedOut?.();
+    })().finally(() => {
+      logoutBusyRef.current = false;
+      setLogoutBusy(false);
+    });
   }
 
   // Refresh = restart providers (backend endpoint re-fetched) + re-probe
@@ -1652,6 +1696,8 @@ export function TorrServerScreen({
             label={t('omp.backend.logout')}
             variant="ghost"
             onPress={onLogout}
+            disabled={logoutBusy}
+            loading={logoutBusy}
           />
         </View>
       ) : (
@@ -1694,6 +1740,11 @@ export function TorrServerScreen({
       )}
       {authError !== null ? (
         <Text style={styles.errorText}>{t(authError)}</Text>
+      ) : null}
+      {deviceAccountConflict ? (
+        <Text style={styles.errorText}>
+          {t('omp.backend.sync.device_conflict')}
+        </Text>
       ) : null}
 
       <OmpButton

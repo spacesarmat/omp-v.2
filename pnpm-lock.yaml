@@ -253,6 +253,15 @@ importers:
       '@omp/torrserver':
         specifier: workspace:*
         version: link:../../modules/torrserver
+      '@omp/userdata':
+        specifier: workspace:*
+        version: link:../../modules/userdata
+      '@omp/userdata-transport':
+        specifier: workspace:*
+        version: link:../../modules/userdata-transport
+      '@op-engineering/op-sqlite':
+        specifier: 19.1.1
+        version: 19.1.1(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)
       '@react-native-async-storage/async-storage':
         specifier: ^3.2.1
         version: 3.2.1(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)
@@ -1144,6 +1153,16 @@ packages:
   '@nodelib/fs.walk@1.2.8':
     resolution: {integrity: sha512-oGB+UxlgWcgQkgwo8GcEGwemoTFt3FIO9ababBmaGwXIoBKZ+GTy0pP185beGg7Llih/NSHSV2XAs1lnznocSg==}
     engines: {node: '>= 8'}
+
+  '@op-engineering/op-sqlite@19.1.1':
+    resolution: {integrity: sha512-C+P7QmWTgjFRgZTGni5zkKmrEiWgYEZ8Rr2up+aQi6B5eTivG/b/uvaotW1Z93FMKoYi+fLEcngUjUR/NT0Ebw==}
+    peerDependencies:
+      '@sqlite.org/sqlite-wasm': '*'
+      react: '*'
+      react-native: '*'
+    peerDependenciesMeta:
+      '@sqlite.org/sqlite-wasm':
+        optional: true
 
   '@oxc-project/types@0.161.0':
     resolution: {integrity: sha512-9vJdwWhmlmA/bqykS4fdREI7aDvCjoYucXAB8ARsIZWFLx/1NeNXhTPgQab6ZuDp99exJXBlY1mY/oJf7rXYqg==}
@@ -4345,6 +4364,11 @@ snapshots:
     dependencies:
       '@nodelib/fs.scandir': 2.1.5
       fastq: 1.20.3
+
+  '@op-engineering/op-sqlite@19.1.1(react-native@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0))(react@19.3.0)':
+    dependencies:
+      react: 19.3.0
+      react-native: 0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(@react-native-community/cli@21.1.2(supports-color@7.2.0)(typescript@5.9.3))(@react-native/metro-config@0.89.0(@babel/core@7.29.17(supports-color@7.2.0))(supports-color@7.2.0))(@types/react@19.3.3)(react@19.3.0)(supports-color@7.2.0)
 
   '@oxc-project/types@0.161.0': {}
 

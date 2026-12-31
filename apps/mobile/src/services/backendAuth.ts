@@ -21,6 +21,10 @@ import type { SecretStore } from '@omp/torrserver';
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  /** Optional adapter signal that a preload read failed for this key. */
+  preFailures?: (key: string) => boolean;
+  /** Optional awaited durable write (used for the logout safety marker). */
+  setItemAsync?: (key: string, value: string) => Promise<void>;
 }
 
 export interface Session {
@@ -42,6 +46,64 @@ export interface BackendAuth {
 
 export const BACKEND_BASE_URL_KEY = 'omp.backend.baseUrl.v1';
 export const SESSION_SECRET_REF = 'omp.backend.session';
+/** Legacy separate account-id slot; read for migration, cleared on writes. */
+export const ACCOUNT_ID_SECRET_REF = 'omp.backend.accountId.v1';
+/** Non-secret marker: credentials must be erased before any restore. */
+export const SESSION_RESET_KEY = 'omp.backend.sessionReset.v1';
+
+const SESSION_RECORD_PREFIX = 'omp-session-v1:';
+
+// One atomic SecretStore record for token + accountId bound to its issuing
+// base URL (CodeRabbit PR #106): a single put either replaces the whole
+// session or leaves the old record intact, so a failed write cannot leave a
+// restorable mixed/partial session, and a session issued by one backend can
+// never be restored or sent against another backend URL.
+function encodeStoredSession(session: Session, baseUrl: string): string {
+  return (
+    SESSION_RECORD_PREFIX + JSON.stringify({ ...session, baseUrl })
+  );
+}
+
+interface DecodedSession {
+  session: Session;
+  /** Issuing base URL of the session. */
+  baseUrl: string;
+}
+
+function decodeStoredSession(
+  raw: string | undefined,
+): DecodedSession | null {
+  if (raw === undefined || raw === '') return null;
+  if (raw.startsWith(SESSION_RECORD_PREFIX)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.slice(SESSION_RECORD_PREFIX.length));
+    } catch (error) {
+      void error;
+      return null;
+    }
+    if (
+      !isPlainObject(parsed) ||
+      typeof parsed.token !== 'string' ||
+      parsed.token === '' ||
+      typeof parsed.accountId !== 'string' ||
+      parsed.accountId === '' ||
+      typeof parsed.baseUrl !== 'string' ||
+      parsed.baseUrl === ''
+    ) {
+      return null;
+    }
+    return {
+      session: { token: parsed.token, accountId: parsed.accountId },
+      baseUrl: parsed.baseUrl,
+    };
+  }
+  // CodeRabbit PR #106: a legacy plain-token record (pre single-record
+  // sessions) has no issuing URL, so it cannot be bound to a backend. Fail
+  // closed: init() clears it instead of restoring it against whatever URL is
+  // saved now.
+  return null;
+}
 
 export type AuthErrorCode =
   | 'invalid_email'
@@ -229,6 +291,9 @@ export function createBackendAuth(
   fetchFn: typeof fetch = globalThis.fetch,
 ): BackendAuth {
   let memorySession: Session | null = null;
+  // CodeRabbit PR #106: the base URL that issued memorySession. A session is
+  // valid only while the current base URL is still that URL.
+  let memoryBaseUrl: string | null = null;
   // CodeRabbit PR #85: base-URL generation - every accepted setBaseUrl bumps
   // it, so a verifyEmailCode started against an older URL can never persist a
   // token issued by that (old) URL after the user switched endpoints.
@@ -238,6 +303,9 @@ export function createBackendAuth(
   // logout deletes) so a stale cleanup can never interleave its get+delete
   // with a newer verify's put and delete the newer token.
   let secretOps: Promise<unknown> = Promise.resolve();
+  // Bumped on every committed session change (verify publish, logout) so an
+  // init() restore queued earlier cannot overwrite a newer session.
+  let sessionEpoch = 0;
   function runSecretOp<T>(op: () => Promise<T>): Promise<T> {
     const run = secretOps.then(op, op);
     secretOps = run.then(
@@ -245,6 +313,44 @@ export function createBackendAuth(
       () => undefined,
     );
     return run;
+  }
+
+  let sessionResetCleared = false;
+
+  function isSessionResetPending(): boolean {
+    if (sessionResetCleared) return false;
+    try {
+      // Greptile PR #106 P1: a failed preload read is not "marker absent".
+      if (storage.preFailures?.(SESSION_RESET_KEY) === true) return true;
+      return storage.getItem(SESSION_RESET_KEY) === '1';
+    } catch (error) {
+      void error;
+      // Fail closed when the marker cannot be read.
+      return true;
+    }
+  }
+
+  async function markSessionReset(): Promise<void> {
+    if (storage.setItemAsync !== undefined) {
+      await storage.setItemAsync(SESSION_RESET_KEY, '1');
+    } else {
+      storage.setItem(SESSION_RESET_KEY, '1');
+    }
+    sessionResetCleared = false;
+  }
+
+  async function clearSessionResetMarker(): Promise<void> {
+    if (sessionResetCleared) return;
+    if (!isSessionResetPending()) {
+      sessionResetCleared = true;
+      return;
+    }
+    if (storage.setItemAsync !== undefined) {
+      await storage.setItemAsync(SESSION_RESET_KEY, '');
+    } else {
+      storage.setItem(SESSION_RESET_KEY, '');
+    }
+    sessionResetCleared = true;
   }
 
   function getBaseUrl(): string | null {
@@ -308,7 +414,30 @@ export function createBackendAuth(
       // CodeRabbit PR #85 EX38/EfXw: advance the generation only when the
       // saved address actually changed. Saving the same address during a
       // pending verification must not fail it with stale_verification.
-      if (previous !== normalized) baseUrlGeneration += 1;
+      if (previous === normalized) return;
+      baseUrlGeneration += 1;
+      // CodeRabbit PR #106: a session issued by the old backend must never be
+      // sent to the new one. Drop the in-memory session of the old backend now;
+      // persisted records carry their issuing URL, so a later init() refuses a
+      // mismatch and clears the stale record.
+      sessionEpoch += 1;
+      memorySession = null;
+      memoryBaseUrl = null;
+      // CodeRabbit PR #106: also clear the persisted record of the old backend
+      // on the serialized secret chain (only when a previous backend URL
+      // existed). Not awaited: setBaseUrl must not block behind an in-flight
+      // verify/restore. A failed delete is harmless - bound records are refused
+      // at another URL anyway.
+      if (previous !== null) {
+        void runSecretOp(async () => {
+          try {
+            await secrets.delete(SESSION_SECRET_REF);
+            await secrets.delete(ACCOUNT_ID_SECRET_REF);
+          } catch (error) {
+            void error;
+          }
+        });
+      }
     },
 
     async requestEmailCode(email: string): Promise<void> {
@@ -325,6 +454,8 @@ export function createBackendAuth(
       // every await point re-checks it, so a setBaseUrl landing mid-verify
       // supersedes this run (the token would belong to the old endpoint).
       const generation = baseUrlGeneration;
+      // CodeRabbit PR #106: the session is bound to the URL that issued it.
+      const issuingBaseUrl = getBaseUrl();
       const stale = () => new Error('stale_verification');
       const res = await post('/v1/auth/email/verify', { email, code });
       if (generation !== baseUrlGeneration) throw stale();
@@ -372,32 +503,57 @@ export function createBackendAuth(
       // persist + stale-cleanup section runs on the serialized secret-op chain
       // (CodeRabbit PR #85 follow-up): a newer verify's put can never land
       // between this cleanup's get and delete.
-      if (generation !== baseUrlGeneration) throw stale();
-      return runSecretOp(async () => {
-        await secrets.put(SESSION_SECRET_REF, session.token);
-        if (generation !== baseUrlGeneration) {
-          // The URL changed while the token was persisting: drop it ONLY if it
-          // is still ours (a newer verify may have replaced the slot), then
-          // fail closed - the old endpoint's token must not become the session.
-          for (let attempt = 0; ; attempt += 1) {
-            try {
-              const current = await secrets.get(SESSION_SECRET_REF);
-              if (current === session.token) {
-                await secrets.delete(SESSION_SECRET_REF);
-              }
-              break;
-            } catch (error) {
-              void error;
-              // Best-effort cleanup with one retry; the stale throw below is
-              // the authoritative outcome either way. A persistent storage
-              // failure can leave the stale token until the next successful
-              // write/delete of the slot.
-              if (attempt >= 1) break;
+      const dropStaleSession = async (encoded: string): Promise<void> => {
+        // Drop the session ONLY if it is still ours (a newer verify may have
+        // replaced the slot), then fail closed - the old endpoint's token
+        // must not become the session.
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            const current = await secrets.get(SESSION_SECRET_REF);
+            if (current === encoded) {
+              await secrets.delete(SESSION_SECRET_REF);
+              await secrets.delete(ACCOUNT_ID_SECRET_REF);
             }
+            break;
+          } catch (error) {
+            void error;
+            // Best-effort cleanup with one retry; the stale throw below is
+            // the authoritative outcome either way. A persistent storage
+            // failure can leave the stale token until the next successful
+            // write/delete of the slot.
+            if (attempt >= 1) break;
           }
+        }
+      };
+      if (generation !== baseUrlGeneration || issuingBaseUrl === null) throw stale();
+      return runSecretOp(async () => {
+        // Persist token + accountId + issuing URL as one atomic record. If the
+        // put rejects, the previous record (if any) stays intact; no
+        // partial/mixed pair is written. The old separate account-id slot is
+        // no longer authoritative.
+        const encoded = encodeStoredSession(session, issuingBaseUrl);
+        await secrets.put(SESSION_SECRET_REF, encoded);
+        try {
+          await secrets.delete(ACCOUNT_ID_SECRET_REF);
+        } catch (error) {
+          void error;
+          // Legacy slot is ignored once the combined record exists; logout
+          // retries its deletion.
+        }
+        if (generation !== baseUrlGeneration) {
+          await dropStaleSession(encoded);
           throw stale();
         }
+        await clearSessionResetMarker();
+        // Greptile PR #106 P1: the awaited marker clear can overlap a backend
+        // URL change; do not publish the old backend's session.
+        if (generation !== baseUrlGeneration) {
+          await dropStaleSession(encoded);
+          throw stale();
+        }
+        sessionEpoch += 1;
         memorySession = session;
+        memoryBaseUrl = issuingBaseUrl;
         return session;
       });
     },
@@ -408,27 +564,113 @@ export function createBackendAuth(
       // read resolves, this backend's token must not become the session for a
       // different URL.
       const baseUrl = getBaseUrl();
-      let raw: string | undefined;
-      try {
-        raw = await secrets.get(SESSION_SECRET_REF);
-      } catch (error) {
-        void error;
-        raw = undefined;
-      }
-      if (baseUrl !== null && baseUrl !== getBaseUrl()) return;
-      memorySession = raw !== undefined && raw !== '' ? { token: raw } : null;
+      // Greptile PR #106: read token + account id in the same serialized
+      // secret-op as verification/logout, and skip publishing if a newer
+      // session change landed since this restore began. Otherwise a restore
+      // overlapping verify could pair one account's token with another's id.
+      const restoreEpoch = sessionEpoch;
+      await runSecretOp(async () => {
+        if (restoreEpoch !== sessionEpoch) return;
+        // Read the marker inside the queue so a queued logout/verify marker
+        // update is observed before restoring.
+        const resetPending = isSessionResetPending();
+        if (resetPending) {
+          // A previous logout failed to erase credentials: never restore it.
+          // Retry the deletion; keep the marker until both deletes succeed.
+          memorySession = null;
+          memoryBaseUrl = null;
+          try {
+            await secrets.delete(SESSION_SECRET_REF);
+            await secrets.delete(ACCOUNT_ID_SECRET_REF);
+            await clearSessionResetMarker();
+          } catch (error) {
+            void error;
+          }
+          return;
+        }
+        let raw: string | undefined;
+        try {
+          raw = await secrets.get(SESSION_SECRET_REF);
+        } catch (error) {
+          void error;
+          raw = undefined;
+        }
+        const currentBaseUrl = getBaseUrl();
+        if (baseUrl !== null && baseUrl !== currentBaseUrl) {
+          // CodeRabbit PR #106: the base URL changed while the restore was
+          // pending; the stored session belongs to the old URL. Fail closed
+          // and clear it so it cannot be restored against another backend.
+          memorySession = null;
+          memoryBaseUrl = null;
+          try {
+            await secrets.delete(SESSION_SECRET_REF);
+            await secrets.delete(ACCOUNT_ID_SECRET_REF);
+          } catch (error) {
+            void error;
+          }
+          return;
+        }
+        if (restoreEpoch !== sessionEpoch) return;
+        const decoded = decodeStoredSession(raw);
+        // CodeRabbit PR #106: a record issued by another backend URL (or a
+        // legacy unbound record) is not restorable here; fail closed and clear
+        // it like a corrupt record.
+        if (decoded === null || decoded.baseUrl !== currentBaseUrl) {
+          memorySession = null;
+          memoryBaseUrl = null;
+          if (raw !== undefined && raw !== '') {
+            // Incomplete/corrupt stored session (e.g. legacy token-only):
+            // clear it so the next launch / screen starts signed out.
+            try {
+              await secrets.delete(SESSION_SECRET_REF);
+              await secrets.delete(ACCOUNT_ID_SECRET_REF);
+            } catch (error) {
+              void error;
+              try {
+                await markSessionReset();
+              } catch (markError) {
+                void markError;
+              }
+            }
+          }
+          return;
+        }
+        memorySession = decoded.session;
+        memoryBaseUrl = currentBaseUrl;
+      });
     },
 
     getSession(): Session | null {
+      // CodeRabbit PR #106: a session is valid only for its issuing URL.
+      if (memorySession !== null && memoryBaseUrl !== getBaseUrl()) return null;
       return memorySession;
     },
 
     async logout(): Promise<void> {
-      memorySession = null;
-      // Serialized with verify persists/cleanups (CodeRabbit PR #85
-      // follow-up): a delete can never interleave with a newer put.
+      // Serialized with verify persists/cleanups and init restores (CodeRabbit
+      // PR #85 follow-up, Greptile PR #106): a delete can never interleave with
+      // a newer put, and an older queued restore cannot publish after logout.
       await runSecretOp(async () => {
-        await secrets.delete(SESSION_SECRET_REF);
+        // Durable marker inside the queue: even if secret deletion fails,
+        // later init() must not restore retained credentials until deletion
+        // succeeds, and an in-flight verify cannot clear this marker after it
+        // is written. A marker write failure aborts before any state change.
+        await markSessionReset();
+        sessionEpoch += 1;
+        memorySession = null;
+        memoryBaseUrl = null;
+        try {
+          await secrets.delete(SESSION_SECRET_REF);
+          await secrets.delete(ACCOUNT_ID_SECRET_REF);
+          await clearSessionResetMarker();
+          memorySession = null;
+          memoryBaseUrl = null;
+        } catch (error) {
+          memorySession = null;
+          memoryBaseUrl = null;
+          // Marker stays set; the caller must not treat logout as completed.
+          throw error;
+        }
       });
     },
   };

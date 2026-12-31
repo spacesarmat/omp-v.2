@@ -100,6 +100,21 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * Browser `window` fallback for the `online` trigger. React Native also
+ * defines a `window` global, but it has no EventTarget methods; subscribing
+ * there would throw on start(). Accept the global only when the DOM event
+ * methods exist (ADR-022 mobile compatibility).
+ */
+function defaultEventTarget(): EventTarget | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const candidate = window as unknown as Partial<EventTarget>;
+  return typeof candidate.addEventListener === 'function' &&
+    typeof candidate.removeEventListener === 'function'
+    ? (candidate as EventTarget)
+    : undefined;
+}
+
 export class SyncEngine {
   #store: UserDataStore;
   #api: SyncApi;
@@ -128,9 +143,7 @@ export class SyncEngine {
     this.#intervalMs = opts.intervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
     this.#now = opts.now ?? Date.now;
     this.#clientVersion = opts.clientVersion;
-    this.#eventTarget =
-      opts.eventTarget ??
-      (typeof window !== 'undefined' ? (window as unknown as EventTarget) : undefined);
+    this.#eventTarget = opts.eventTarget ?? defaultEventTarget();
   }
 
   /**
