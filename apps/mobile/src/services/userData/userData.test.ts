@@ -111,6 +111,7 @@ function createFakeSeams() {
   const deleted: string[] = [];
   let countOutbox = 0;
   let deleteError: Error | undefined;
+  let syncResult: SyncResultLike = { ok: true, error: null };
 
   const seams: MobileUserDataSeams = {
     openStore: async (accountId) => {
@@ -157,7 +158,7 @@ function createFakeSeams() {
         },
         async syncOnce(reason) {
           engine.syncReasons.push(reason);
-          return { ok: true, error: null } as SyncResultLike;
+          return { ...syncResult };
         },
         async awaitIdle() {
           engine.awaited += 1;
@@ -183,6 +184,9 @@ function createFakeSeams() {
     },
     setDeleteError(error: Error | undefined) {
       deleteError = error;
+    },
+    setSyncResult(result: SyncResultLike) {
+      syncResult = result;
     },
   };
 }
@@ -366,6 +370,27 @@ describe('createMobileUserData', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('records failed sync results in syncError and clears it after a successful round', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    const { service } = createService(auth, transport, seams.seams);
+    seams.setSyncResult({ ok: false, error: 'network down' });
+
+    service.start('app-start');
+    await service.flush();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(service.getSyncError()).not.toBeNull();
+
+    seams.setSyncResult({ ok: true, error: null });
+    service.start('manual');
+    await service.flush();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(service.getSyncError()).toBeNull();
   });
 
   it('startLocal opens local mode without restoring credentials after logout', async () => {

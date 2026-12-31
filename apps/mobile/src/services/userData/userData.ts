@@ -242,6 +242,24 @@ export function createMobileUserData(
     return disposed || generation !== startGeneration;
   }
 
+  function trackSync(
+    engine: EngineSeam,
+    reason: SyncTriggerReason,
+  ): Promise<SyncResultLike> {
+    return engine.syncOnce(reason).then(
+      (result) => {
+        syncError = result.ok
+          ? null
+          : new Error(result.error ?? 'userData: sync failed');
+        return result;
+      },
+      (error: unknown) => {
+        syncError = toError(error, 'userData: sync failed');
+        return { ok: false, error: syncError.message };
+      },
+    );
+  }
+
   async function openLocal(generation: number): Promise<void> {
     if (
       activeContainer?.kind === 'local' &&
@@ -286,7 +304,7 @@ export function createMobileUserData(
       storeRef !== undefined &&
       engineRef !== undefined
     ) {
-      void engineRef.syncOnce(reason);
+      void trackSync(engineRef, reason);
       return;
     }
     stopRuntime();
@@ -335,7 +353,7 @@ export function createMobileUserData(
     engineRef = engine;
     activeContainer = { kind: 'account', accountId };
     engine.start();
-    void engine.syncOnce(reason);
+    void trackSync(engine, reason);
   }
 
   async function startOnce(
@@ -467,7 +485,7 @@ export function createMobileUserData(
       if (engine !== undefined) {
         engine.stop();
         await engine.awaitIdle();
-        await engine.syncOnce('manual');
+        await trackSync(engine, 'manual');
       }
       const count = await store.countOutbox();
       store.close();

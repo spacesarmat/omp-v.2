@@ -4,11 +4,28 @@ import type { SecretStore } from '@omp/torrserver';
 import {
   ACCOUNT_ID_SECRET_REF,
   BACKEND_BASE_URL_KEY,
+  SESSION_RESET_KEY,
   SESSION_SECRET_REF,
   AuthError,
   createBackendAuth,
   type StorageLike,
 } from './backendAuth';
+
+const SESSION_PREFIX = 'omp-session-v1:';
+
+function readStoredSession(secrets: { dump(): Map<string, string> }): {
+  token: string;
+  accountId?: string;
+} {
+  const raw = secrets.dump().get(SESSION_SECRET_REF) ?? '';
+  if (!raw.startsWith(SESSION_PREFIX)) {
+    throw new Error('not a stored session record');
+  }
+  return JSON.parse(raw.slice(SESSION_PREFIX.length)) as {
+    token: string;
+    accountId?: string;
+  };
+}
 
 // In-memory fakes (same pattern as networkBindings.test.ts): tests assert
 // real persisted state in the fakes, no mocks of the unit under test.
@@ -94,9 +111,9 @@ describe('createBackendAuth', () => {
       code: '123456',
     });
 
-    // Token and account id ONLY in SecretStore + in memory.
-    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-123');
-    expect(secrets.dump().get(ACCOUNT_ID_SECRET_REF)).toBe('acc-1');
+    // Token and account id ONLY in SecretStore + in memory, as one record.
+    expect(readStoredSession(secrets)).toEqual({ token: 'tok-123', accountId: 'acc-1' });
+    expect(secrets.dump().has(ACCOUNT_ID_SECRET_REF)).toBe(false);
     expect(auth.getSession()).toEqual({ token: 'tok-123', accountId: 'acc-1' });
 
     // Token NEVER in StorageLike: storage holds only the baseUrl key.
@@ -107,20 +124,22 @@ describe('createBackendAuth', () => {
     }
   });
 
-  it('init() loads the session from SecretStore into memory; empty store -> null', async () => {
+  it('init() restores only a complete session and clears token-only legacy data', async () => {
     const storage = createMemoryStorage();
 
     const empty = createBackendAuth(storage, createMemorySecretStore());
     await empty.init();
     expect(empty.getSession()).toBeNull();
 
+    // Pre-WP4 token-only row is incomplete: not signed in, and cleared.
     const secrets = createMemorySecretStore();
-    await secrets.put(SESSION_SECRET_REF, 'tok-restored');
+    await secrets.put(SESSION_SECRET_REF, 'tok-only');
     const auth = createBackendAuth(storage, secrets);
     await auth.init();
-    expect(auth.getSession()).toEqual({ token: 'tok-restored' });
+    expect(auth.getSession()).toBeNull();
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
 
-    // A persisted account id restores the full session after restart.
+    // Legacy token + account id pair restores the full session after restart.
     const secretsWithAccount = createMemorySecretStore();
     await secretsWithAccount.put(SESSION_SECRET_REF, 'tok-restored');
     await secretsWithAccount.put(ACCOUNT_ID_SECRET_REF, 'acc-restored');
@@ -129,6 +148,24 @@ describe('createBackendAuth', () => {
     expect(restored.getSession()).toEqual({
       token: 'tok-restored',
       accountId: 'acc-restored',
+    });
+  });
+
+  it('init() restores the combined session record written by verify', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-new', accountId: 'acc-new' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+    await auth.verifyEmailCode('user@example.com', '123456');
+
+    const restored = createBackendAuth(storage, secrets);
+    await restored.init();
+    expect(restored.getSession()).toEqual({
+      token: 'tok-new',
+      accountId: 'acc-new',
     });
   });
 
@@ -298,6 +335,7 @@ describe('createBackendAuth', () => {
     expect(auth.getSession()).toBeNull();
     expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
     expect(secrets.dump().has(ACCOUNT_ID_SECRET_REF)).toBe(false);
+    expect(storage.dump().get(SESSION_RESET_KEY) ?? '').toBe('');
     // baseUrl (non-secret) survives logout.
     expect(auth.getBaseUrl()).toBe('https://backend.example.com');
   });
@@ -369,7 +407,7 @@ describe('createBackendAuth', () => {
     // Wait until the stale verify is inside the held secrets.put (bounded;
     // a fixed microtask count is timing-fragile on slow CI runners).
     await waitFor(() => putReleases.length === 1);
-    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-old');
+    expect(readStoredSession(secrets)).toEqual({ token: 'tok-old' });
 
     // User switches endpoint; a NEW verify is started while the stale persist
     // is still held - its put is queued behind the stale task (the serialized
@@ -383,7 +421,7 @@ describe('createBackendAuth', () => {
     putReleases[0]?.();
     await expect(staleVerify).rejects.toThrow('stale_verification');
     expect((await fresh).token).toBe('tok-new');
-    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
+    expect(readStoredSession(secrets)).toEqual({ token: 'tok-new' });
     expect(auth.getSession()).toEqual({ token: 'tok-new' });
   });
 
@@ -434,7 +472,7 @@ describe('createBackendAuth', () => {
     // The stale cleanup reaches its held delete; the slot still holds the
     // stale token (the fresh put is queued behind the stale task).
     await waitFor(() => deleteReleases.length === 1);
-    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-old');
+    expect(readStoredSession(secrets)).toEqual({ token: 'tok-old' });
 
     // Start the NEW verify while the cleanup's delete is held: without
     // serialization its put would land here and the delete would clobber it.
@@ -443,7 +481,7 @@ describe('createBackendAuth', () => {
 
     await expect(staleVerify).rejects.toThrow('stale_verification');
     expect((await fresh).token).toBe('tok-new');
-    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
+    expect(readStoredSession(secrets)).toEqual({ token: 'tok-new' });
     expect(auth.getSession()).toEqual({ token: 'tok-new' });
   });
 
@@ -461,7 +499,7 @@ describe('createBackendAuth', () => {
     const session = await auth.verifyEmailCode('user@example.com', '123456');
 
     expect(session).toEqual({ token: 'tok-new' });
-    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
+    expect(readStoredSession(secrets)).toEqual({ token: 'tok-new' });
     expect(secrets.dump().has(ACCOUNT_ID_SECRET_REF)).toBe(false);
     expect(auth.getSession()).toEqual({ token: 'tok-new' });
   });
@@ -509,8 +547,75 @@ describe('createBackendAuth', () => {
       token: 'tok-new',
       accountId: 'acc-new',
     });
-    expect(secrets.dump().get(SESSION_SECRET_REF)).toBe('tok-new');
-    expect(secrets.dump().get(ACCOUNT_ID_SECRET_REF)).toBe('acc-new');
+    expect(readStoredSession(secrets)).toEqual({
+      token: 'tok-new',
+      accountId: 'acc-new',
+    });
+    expect(secrets.dump().has(ACCOUNT_ID_SECRET_REF)).toBe(false);
+  });
+
+  it('failed verify persistence keeps the previous complete session', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    await secrets.put(SESSION_SECRET_REF, 'tok-old');
+    await secrets.put(ACCOUNT_ID_SECRET_REF, 'acc-old');
+    const realPut = secrets.put.bind(secrets);
+    secrets.put = async (ref: string, secret: string) => {
+      if (ref === SESSION_SECRET_REF) throw new Error('keystore write failed');
+      await realPut(ref, secret);
+    };
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-new', accountId: 'acc-new' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    await expect(auth.verifyEmailCode('user@example.com', '123456')).rejects.toThrow(
+      'keystore write failed',
+    );
+    expect(auth.getSession()).toBeNull();
+
+    // The previous record is intact and still restores as one account pair.
+    const restored = createBackendAuth(storage, secrets);
+    await restored.init();
+    expect(restored.getSession()).toEqual({
+      token: 'tok-old',
+      accountId: 'acc-old',
+    });
+  });
+
+  it('failed logout blocks restore across instances until deletion succeeds', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    await secrets.put(SESSION_SECRET_REF, 'tok-old');
+    await secrets.put(ACCOUNT_ID_SECRET_REF, 'acc-old');
+    const realDelete = secrets.delete.bind(secrets);
+    let failDelete = true;
+    secrets.delete = async (ref: string) => {
+      if (failDelete && ref === SESSION_SECRET_REF) {
+        throw new Error('delete failed');
+      }
+      await realDelete(ref);
+    };
+    const auth = createBackendAuth(storage, secrets);
+    await auth.setBaseUrl('https://backend.example.com');
+
+    await expect(auth.logout()).rejects.toThrow('delete failed');
+    expect(auth.getSession()).toBeNull();
+    expect(storage.dump().get(SESSION_RESET_KEY)).toBe('1');
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(true);
+
+    // A later launch must not restore the retained token while the marker is set.
+    const fresh = createBackendAuth(storage, secrets);
+    await fresh.init();
+    expect(fresh.getSession()).toBeNull();
+    expect(storage.dump().get(SESSION_RESET_KEY)).toBe('1');
+
+    failDelete = false;
+    await fresh.init();
+    expect(fresh.getSession()).toBeNull();
+    expect(secrets.dump().size).toBe(0);
+    expect(storage.dump().get(SESSION_RESET_KEY) ?? '').toBe('');
   });
 
   // Greptile PR #106: an older restore must not publish over a logout.

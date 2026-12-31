@@ -42,7 +42,49 @@ export interface BackendAuth {
 
 export const BACKEND_BASE_URL_KEY = 'omp.backend.baseUrl.v1';
 export const SESSION_SECRET_REF = 'omp.backend.session';
+/** Legacy separate account-id slot; read for migration, cleared on writes. */
 export const ACCOUNT_ID_SECRET_REF = 'omp.backend.accountId.v1';
+/** Non-secret marker: credentials must be erased before any restore. */
+export const SESSION_RESET_KEY = 'omp.backend.sessionReset.v1';
+
+const SESSION_RECORD_PREFIX = 'omp-session-v1:';
+
+// One atomic SecretStore record for token + accountId (CodeRabbit PR #106):
+// a single put either replaces the whole session or leaves the old record
+// intact, so a failed write cannot leave a restorable mixed/partial session.
+function encodeStoredSession(session: Session): string {
+  return SESSION_RECORD_PREFIX + JSON.stringify(session);
+}
+
+function decodeStoredSession(
+  raw: string | undefined,
+  legacyAccountId: string | undefined,
+): Session | null {
+  if (raw === undefined || raw === '') return null;
+  if (raw.startsWith(SESSION_RECORD_PREFIX)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.slice(SESSION_RECORD_PREFIX.length));
+    } catch (error) {
+      void error;
+      return null;
+    }
+    if (
+      !isPlainObject(parsed) ||
+      typeof parsed.token !== 'string' ||
+      parsed.token === '' ||
+      typeof parsed.accountId !== 'string' ||
+      parsed.accountId === ''
+    ) {
+      return null;
+    }
+    return { token: parsed.token, accountId: parsed.accountId };
+  }
+  // Legacy plain-token record (pre single-record sessions): only a pair with
+  // the legacy account-id slot is complete; token-only is not restorable.
+  if (legacyAccountId === undefined || legacyAccountId === '') return null;
+  return { token: raw, accountId: legacyAccountId };
+}
 
 export type AuthErrorCode =
   | 'invalid_email'
@@ -251,6 +293,26 @@ export function createBackendAuth(
     return run;
   }
 
+  function isSessionResetPending(): boolean {
+    try {
+      return storage.getItem(SESSION_RESET_KEY) === '1';
+    } catch (error) {
+      void error;
+      // Fail closed when the marker cannot be read.
+      return true;
+    }
+  }
+
+  function markSessionReset(): void {
+    storage.setItem(SESSION_RESET_KEY, '1');
+  }
+
+  function clearSessionResetMarker(): void {
+    const current = storage.getItem(SESSION_RESET_KEY);
+    if (current === null || current === '') return;
+    storage.setItem(SESSION_RESET_KEY, '');
+  }
+
   function getBaseUrl(): string | null {
     let raw: string | null;
     try {
@@ -378,24 +440,26 @@ export function createBackendAuth(
       // between this cleanup's get and delete.
       if (generation !== baseUrlGeneration) throw stale();
       return runSecretOp(async () => {
-        await secrets.put(SESSION_SECRET_REF, session.token);
-        // Account id is persisted next to the token so init() restores the
-        // full session after restart (WP4: account container selection and
-        // sync need it). It is an opaque id, never sent to logs. A token
-        // without an account id must not inherit a previous session's id.
-        if (session.accountId !== undefined) {
-          await secrets.put(ACCOUNT_ID_SECRET_REF, session.accountId);
-        } else {
+        // Persist token + accountId as one atomic record. If the put rejects,
+        // the previous record (if any) stays intact; no partial/mixed pair is
+        // written. The old separate account-id slot is no longer authoritative.
+        const encoded = encodeStoredSession(session);
+        await secrets.put(SESSION_SECRET_REF, encoded);
+        try {
           await secrets.delete(ACCOUNT_ID_SECRET_REF);
+        } catch (error) {
+          void error;
+          // Legacy slot is ignored once the combined record exists; logout
+          // retries its deletion.
         }
         if (generation !== baseUrlGeneration) {
-          // The URL changed while the token was persisting: drop it ONLY if it
-          // is still ours (a newer verify may have replaced the slot), then
+          // The URL changed while the session was persisting: drop it ONLY if
+          // it is still ours (a newer verify may have replaced the slot), then
           // fail closed - the old endpoint's token must not become the session.
           for (let attempt = 0; ; attempt += 1) {
             try {
               const current = await secrets.get(SESSION_SECRET_REF);
-              if (current === session.token) {
+              if (current === encoded) {
                 await secrets.delete(SESSION_SECRET_REF);
                 await secrets.delete(ACCOUNT_ID_SECRET_REF);
               }
@@ -411,6 +475,7 @@ export function createBackendAuth(
           }
           throw stale();
         }
+        clearSessionResetMarker();
         sessionEpoch += 1;
         memorySession = session;
         return session;
@@ -428,7 +493,22 @@ export function createBackendAuth(
       // session change landed since this restore began. Otherwise a restore
       // overlapping verify could pair one account's token with another's id.
       const restoreEpoch = sessionEpoch;
+      const resetPending = isSessionResetPending();
       await runSecretOp(async () => {
+        if (restoreEpoch !== sessionEpoch) return;
+        if (resetPending) {
+          // A previous logout failed to erase credentials: never restore it.
+          // Retry the deletion; keep the marker until both deletes succeed.
+          memorySession = null;
+          try {
+            await secrets.delete(SESSION_SECRET_REF);
+            await secrets.delete(ACCOUNT_ID_SECRET_REF);
+            clearSessionResetMarker();
+          } catch (error) {
+            void error;
+          }
+          return;
+        }
         let raw: string | undefined;
         let rawAccountId: string | undefined;
         try {
@@ -445,14 +525,27 @@ export function createBackendAuth(
         }
         if (baseUrl !== null && baseUrl !== getBaseUrl()) return;
         if (restoreEpoch !== sessionEpoch) return;
-        if (raw === undefined || raw === '') {
+        const session = decodeStoredSession(raw, rawAccountId);
+        if (session === null) {
           memorySession = null;
+          if (raw !== undefined && raw !== '') {
+            // Incomplete/corrupt stored session (e.g. legacy token-only):
+            // clear it so the next launch / screen starts signed out.
+            try {
+              await secrets.delete(SESSION_SECRET_REF);
+              await secrets.delete(ACCOUNT_ID_SECRET_REF);
+            } catch (error) {
+              void error;
+              try {
+                markSessionReset();
+              } catch (markError) {
+                void markError;
+              }
+            }
+          }
           return;
         }
-        memorySession =
-          rawAccountId !== undefined && rawAccountId !== ''
-            ? { token: raw, accountId: rawAccountId }
-            : { token: raw };
+        memorySession = session;
       });
     },
 
@@ -461,15 +554,25 @@ export function createBackendAuth(
     },
 
     async logout(): Promise<void> {
+      // Durable marker first: even if secret deletion fails, later init()
+      // must not restore the retained credentials until deletion succeeds.
+      markSessionReset();
       sessionEpoch += 1;
       memorySession = null;
       // Serialized with verify persists/cleanups and init restores (CodeRabbit
       // PR #85 follow-up, Greptile PR #106): a delete can never interleave with
       // a newer put, and an older queued restore cannot publish after logout.
       await runSecretOp(async () => {
-        await secrets.delete(SESSION_SECRET_REF);
-        await secrets.delete(ACCOUNT_ID_SECRET_REF);
-        memorySession = null;
+        try {
+          await secrets.delete(SESSION_SECRET_REF);
+          await secrets.delete(ACCOUNT_ID_SECRET_REF);
+          clearSessionResetMarker();
+          memorySession = null;
+        } catch (error) {
+          memorySession = null;
+          // Marker stays set; the caller must not treat logout as completed.
+          throw error;
+        }
       });
     },
   };

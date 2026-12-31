@@ -321,7 +321,14 @@ export function App() {
     let cancelled = false;
     void ensureWiring()
       .then(async (wired) => {
-        if (!cancelled) setWiring(wired);
+        if (cancelled) {
+          // CodeRabbit PR #106: wiring resolved after unmount - do not start
+          // timers/DB handles; dispose the completed service instead.
+          wired.discovery.service.stop();
+          void wired.userData.dispose();
+          return;
+        }
+        setWiring(wired);
         // App-start trigger: restores the session (auth.init) and opens the
         // local container or the account container with SyncEngine.
         wired.userData.start('app-start');

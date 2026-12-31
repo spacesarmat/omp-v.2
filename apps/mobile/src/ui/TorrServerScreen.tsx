@@ -411,7 +411,9 @@ export function TorrServerScreen({
   const [code, setCode] = useState('');
   const [authed, setAuthed] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
+  const [logoutBusy, setLogoutBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const logoutBusyRef = useRef(false);
 
   // Task 14 «Привязка к сети»: persisted SSID -> source bindings (task 2);
   // the list reloads after every bind/unbind so the section mirrors storage.
@@ -572,7 +574,9 @@ export function TorrServerScreen({
   }
 
   function onLogout() {
-    if (auth === undefined) return;
+    if (auth === undefined || logoutBusyRef.current) return;
+    logoutBusyRef.current = true;
+    setLogoutBusy(true);
     void (async () => {
       // Userdata drain runs BEFORE auth.logout() while the token is alive.
       try {
@@ -582,15 +586,20 @@ export function TorrServerScreen({
       }
       try {
         await auth.logout();
-      } catch {
-        // Memory is cleared before the ref delete; still show the logged-out
-        // state (baseUrl survives logout).
+      } catch (error) {
+        // CodeRabbit PR #106: a failed credential delete must not show the
+        // logged-out state or start local userdata over a retained session.
+        setAuthError(authErrorKey(error));
+        return;
       }
       setAuthed(false);
       setCode('');
       setAuthError(null);
       onSignedOut?.();
-    })();
+    })().finally(() => {
+      logoutBusyRef.current = false;
+      setLogoutBusy(false);
+    });
   }
 
   // Refresh = restart providers (backend endpoint re-fetched) + re-probe
@@ -1669,6 +1678,8 @@ export function TorrServerScreen({
             label={t('omp.backend.logout')}
             variant="ghost"
             onPress={onLogout}
+            disabled={logoutBusy}
+            loading={logoutBusy}
           />
         </View>
       ) : (
