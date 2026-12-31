@@ -84,6 +84,12 @@ export interface MobileUserDataServices {
   startLocal(reason: SyncTriggerReason): void;
   handleLogout(): Promise<LogoutOutcome>;
   getSyncError(): Error | null;
+  /**
+   * CodeRabbit PR #106: true when the last start failed permanently because
+   * this device ID already belongs to another account
+   * (device_account_conflict). The UI shows this instead of a silent pause.
+   */
+  hasDeviceAccountConflict(): boolean;
   dispose(): Promise<void>;
   /** Test/introspection seam: reason the last start could not complete. */
   flush(): Promise<void>;
@@ -131,6 +137,14 @@ type ActiveContainer =
 
 function toError(error: unknown, fallback: string): Error {
   return error instanceof Error ? error : new Error(fallback);
+}
+
+/** True for the permanent device_account_conflict registration rejection. */
+export function isDeviceAccountConflict(error: unknown): boolean {
+  return (
+    error instanceof DeviceRegistrationError &&
+    error.code === 'device_account_conflict'
+  );
 }
 
 function defaultSeams(
@@ -266,14 +280,19 @@ export function createMobileUserData(
   ): Promise<SyncResultLike> {
     return engine.syncOnce(reason).then(
       (result) => {
-        syncError = result.ok
-          ? null
-          : new Error(result.error ?? 'userData: sync failed');
+        // CodeRabbit PR #106: a round from a replaced engine must not
+        // overwrite the current engine's sync status.
+        if (engineRef === engine) {
+          syncError = result.ok
+            ? null
+            : new Error(result.error ?? 'userData: sync failed');
+        }
         return result;
       },
       (error: unknown) => {
-        syncError = toError(error, 'userData: sync failed');
-        return { ok: false, error: syncError.message };
+        const tracked = toError(error, 'userData: sync failed');
+        if (engineRef === engine) syncError = tracked;
+        return { ok: false, error: tracked.message };
       },
     );
   }
@@ -439,10 +458,7 @@ export function createMobileUserData(
       // CodeRabbit PR #106: device_account_conflict is permanent - the server
       // rejects this device for another account on every attempt. Keep the
       // error and do not schedule a registration loop.
-      if (
-        error instanceof DeviceRegistrationError &&
-        error.code === 'device_account_conflict'
-      ) {
+      if (isDeviceAccountConflict(error)) {
         return;
       }
       // Offline launch / transient registration failure: retry startup with
@@ -461,8 +477,12 @@ export function createMobileUserData(
       syncError = toError(error, 'userData: local start failed');
       stopRuntime();
       // CodeRabbit PR #106: retry a failed local-only start (e.g. a transient
-      // SQLite open failure) without restoring credentials.
-      scheduleRetry(true);
+      // SQLite open failure) without restoring credentials. A queued account
+      // start supersedes the local-only retry, otherwise the timer could
+      // switch the runtime back to local mode and stop account sync.
+      if (pendingStart === undefined || pendingStart.localOnly) {
+        scheduleRetry(true);
+      }
     }
   }
 
@@ -618,6 +638,9 @@ export function createMobileUserData(
     handleLogout,
     getSyncError(): Error | null {
       return syncError;
+    },
+    hasDeviceAccountConflict(): boolean {
+      return isDeviceAccountConflict(syncError);
     },
     dispose,
     flush,

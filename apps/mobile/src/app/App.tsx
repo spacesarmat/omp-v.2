@@ -103,6 +103,9 @@ export function App() {
   const [authTarget, setAuthTarget] = useState<AuthTarget | null>(null);
   const [report, setReport] = useState<SmokeReport | null>(null);
   const [smokeRunning, setSmokeRunning] = useState(false);
+  // CodeRabbit PR #106: permanent device_account_conflict pauses sync; the
+  // TorrServer screen shows the notice while the user stays signed in.
+  const [deviceAccountConflict, setDeviceAccountConflict] = useState(false);
   // Dev-only smoke row is hidden by default; long-press on the Home header
   // logo reveals it (owner design request: no debug text over the header).
   const [devToolsVisible, setDevToolsVisible] = useState(false);
@@ -316,6 +319,17 @@ export function App() {
     return promise;
   }, [ensureStorage, ensureSecrets]);
 
+  // CodeRabbit PR #106: publish the permanent device-account conflict after
+  // the queued userdata start settles so the TorrServer screen can show it.
+  const checkDeviceConflict = useCallback((wired: Wiring) => {
+    void wired.userData
+      .flush()
+      .then(() => {
+        setDeviceAccountConflict(wired.userData.hasDeviceAccountConflict());
+      })
+      .catch(() => undefined);
+  }, []);
+
   // Plan 2026-12-29 (Task 5 senior scope carry): seed the favorites store
   // from the App storage seam (Task 1 initFavorites) so heart seeding and
   // the «Моё» tab are live from app start. Owner 2026-12-30: the watch
@@ -351,6 +365,7 @@ export function App() {
         // App-start trigger: restores the session (auth.init) and opens the
         // local container or the account container with SyncEngine.
         wired.userData.start('app-start');
+        checkDeviceConflict(wired);
         // Parsers+billing spec §5.4: one-shot open registry preload through
         // the billing client. No parsers UI section here (parser search =
         // separate ТЗ, owner decision) - the preload only proves the connect
@@ -378,7 +393,7 @@ export function App() {
       wiringRef.current?.discovery.service.stop();
       void wiringRef.current?.userData.dispose();
     };
-  }, [ensureWiring]);
+  }, [ensureWiring, checkDeviceConflict]);
 
   // Task 16 carry (task 14 review (2)): overlapping resolver runs (a second
   // SSID change landing while the first resolveNetworkSwitch cycle is still
@@ -600,8 +615,12 @@ export function App() {
           localEngine={localEngine}
           selectionRef={selectionRef}
           onSignedIn={() => {
+            setDeviceAccountConflict(false);
             void ensureWiring()
-              .then((wired) => wired.userData.start('account-login'))
+              .then((wired) => {
+                wired.userData.start('account-login');
+                checkDeviceConflict(wired);
+              })
               .catch((error) => {
                 console.warn('[omp] userdata start failed:', errorTag(error));
               });
@@ -614,19 +633,23 @@ export function App() {
                 console.warn('[omp] userdata logout drain failed:', errorTag(error));
               })
           }
+          deviceAccountConflict={deviceAccountConflict}
           onLogoutFailed={() => {
             // CodeRabbit PR #106: logout failed before clearing the session;
             // onBeforeLogout already stopped account userdata - restart it so
             // pending operations keep syncing under the retained session.
             void ensureWiring()
               .then((wired) => {
-                recoverAfterFailedLogout(wired.auth, wired.userData);
+                if (recoverAfterFailedLogout(wired.auth, wired.userData)) {
+                  checkDeviceConflict(wired);
+                }
               })
               .catch((error) => {
                 console.warn('[omp] userdata restart failed:', errorTag(error));
               });
           }}
           onSignedOut={() => {
+            setDeviceAccountConflict(false);
             // Greptile PR #106: after logout open local mode without auth.init(),
             // so a failed credential delete cannot restore the old session.
             void ensureWiring()

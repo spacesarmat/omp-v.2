@@ -150,6 +150,12 @@ interface Props {
    * (the userdata runtime was already stopped by onBeforeLogout).
    */
   onLogoutFailed?: () => void;
+  /**
+   * CodeRabbit PR #106: a permanent device_account_conflict (this device ID
+   * belongs to another account) pauses sync; the screen shows the notice
+   * while the user stays signed in.
+   */
+  deviceAccountConflict?: boolean;
 }
 
 const t = createTranslator(DEFAULT_LANGUAGE);
@@ -266,6 +272,7 @@ export function TorrServerScreen({
   onBeforeLogout,
   onSignedOut,
   onLogoutFailed,
+  deviceAccountConflict = false,
 }: Props) {
   const [rows, setRows] = useState<TorrServerRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -1733,6 +1740,11 @@ export function TorrServerScreen({
       )}
       {authError !== null ? (
         <Text style={styles.errorText}>{t(authError)}</Text>
+      ) : null}
+      {deviceAccountConflict ? (
+        <Text style={styles.errorText}>
+          {t('omp.backend.sync.device_conflict')}
+        </Text>
       ) : null}
 
       <OmpButton

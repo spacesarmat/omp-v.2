@@ -62,6 +62,8 @@ export const catalogs: Record<Language, Catalog> = {
     'omp.backend.error.bad_response': 'Некорректный ответ сервера',
     'omp.backend.error.http': 'Ошибка сервера',
     'omp.backend.error.unknown': 'Не удалось выполнить вход',
+    'omp.backend.sync.device_conflict':
+      'Синхронизация не идёт: устройство уже привязано к другому аккаунту',
     // Task 13: AuthModal credential flow (ADR-018: explicit submit only) and
     // the self_signed fingerprint confirmation («Доверять» is the only
     // trust-writing action).
@@ -186,6 +188,8 @@ export const catalogs: Record<Language, Catalog> = {
     'omp.backend.error.bad_response': 'Invalid server response',
     'omp.backend.error.http': 'Server error',
     'omp.backend.error.unknown': 'Sign-in failed',
+    'omp.backend.sync.device_conflict':
+      'Sync is paused: this device already belongs to another account',
     // Task 13: AuthModal credential flow (ADR-018: explicit submit only) and
     // the self_signed fingerprint confirmation (explicit Trust tap only).
     'auth.title': 'Sign-in required',

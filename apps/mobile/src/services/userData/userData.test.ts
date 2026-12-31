@@ -191,10 +191,12 @@ function createFakeSeams(
   let deleteError: Error | undefined;
   let syncResult: SyncResultLike = { ok: true, error: null };
   let openStoreFailures = 0;
+  let openStoreOverride: ((accountId: string) => Promise<void>) | undefined;
 
   const seams: MobileUserDataSeams = {
     openStore: async (accountId) => {
       openedStores.push(accountId);
+      if (openStoreOverride !== undefined) await openStoreOverride(accountId);
       if (openStoreFailures > 0) {
         openStoreFailures -= 1;
         throw new Error('open store failed');
@@ -275,6 +277,9 @@ function createFakeSeams(
     },
     setOpenStoreFailures(count: number) {
       openStoreFailures = count;
+    },
+    setOpenStoreOverride(fn: ((accountId: string) => Promise<void>) | undefined) {
+      openStoreOverride = fn;
     },
   };
 }
@@ -706,6 +711,7 @@ describe('createMobileUserData', () => {
       expect(seams.openedStores).toEqual([]);
       expect(seams.engines).toHaveLength(0);
       expect(service.getSyncError()).not.toBeNull();
+      expect(service.hasDeviceAccountConflict()).toBe(true);
       await service.dispose();
     } finally {
       vi.useRealTimers();
@@ -1075,5 +1081,99 @@ describe('createMobileUserData', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // CodeRabbit PR #106: a local open that fails after an account start was
+  // queued must not schedule a local-only retry that stops account sync.
+  it('skips a local-only retry when an account start is already queued', async () => {
+    vi.useFakeTimers();
+    try {
+      const { auth } = createFakeAuth(SESSION_A);
+      let releaseRegister: (() => void) | undefined;
+      const registerGate = new Promise<void>((resolve) => {
+        releaseRegister = resolve;
+      });
+      let releaseLocalOpen: (() => void) | undefined;
+      const localOpenGate = new Promise<void>((resolve) => {
+        releaseLocalOpen = resolve;
+      });
+      const { transport } = createFakeTransport({
+        register: async (req) => {
+          await registerGate;
+          return { status: 'registered', deviceId: req.deviceId };
+        },
+      });
+      const seams = createFakeSeams();
+      seams.setOpenStoreOverride(async (accountId) => {
+        if (accountId === LOCAL_ACCOUNT_ID) {
+          await localOpenGate;
+          throw new Error('local open failed');
+        }
+      });
+      const { service } = createService(auth, transport, seams.seams, {
+        startRetryBaseMs: 100,
+        startRetryMaxMs: 200,
+      });
+
+      service.startLocal('app-start');
+      // The local open is still pending when the account start is queued.
+      service.start('account-login');
+      releaseLocalOpen?.();
+      // Registration stays pending past the local retry delay.
+      await vi.advanceTimersByTimeAsync(500);
+      releaseRegister?.();
+      await service.flush();
+      await Promise.resolve();
+
+      expect(seams.openedStores).toEqual([LOCAL_ACCOUNT_ID, 'acc-a']);
+      expect(seams.engines).toHaveLength(1);
+      expect(seams.engines[0]?.started).toBe(true);
+      expect(seams.engines[0]?.stopped).toBe(false);
+      expect(service.getSyncError()).toBeNull();
+      expect(service.hasDeviceAccountConflict()).toBe(false);
+      await service.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // CodeRabbit PR #106: a sync result from a replaced engine must not
+  // overwrite the current engine's sync error.
+  it('ignores sync results from a replaced engine', async () => {
+    const { auth, setSession, setBaseUrl } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    let releaseOld: (() => void) | undefined;
+    const oldGate = new Promise<void>((resolve) => {
+      releaseOld = resolve;
+    });
+    let calls = 0;
+    const seams = createFakeSeams({
+      onSync: async () => {
+        calls += 1;
+        if (calls === 1) {
+          await oldGate;
+          return { ok: false, error: 'old engine failed' };
+        }
+        return { ok: true, error: null };
+      },
+    });
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    await service.flush();
+    expect(seams.engines).toHaveLength(1);
+
+    setBaseUrl('https://new.example.com');
+    setSession(SESSION_B);
+    service.start('account-login');
+    await service.flush();
+    expect(seams.engines).toHaveLength(2);
+    expect(service.getSyncError()).toBeNull();
+
+    releaseOld?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(service.getSyncError()).toBeNull();
+    await service.dispose();
   });
 });
