@@ -27,6 +27,7 @@ import { errorTag } from './errorTag';
 import {
   LEGACY_HISTORY_KEY,
   LEGACY_HISTORY_LIMIT,
+  importLegacyHistoryForAccount,
   migrateLegacyHistory,
   type MigrateLegacyHistoryOptions,
 } from './historyMigration';
@@ -81,6 +82,7 @@ type QueuedMutation = (
 let queue: QueuedMutation[] = [];
 let queuePaused = false;
 let queueBlocked = false;
+let mutationRetryTimer: ReturnType<typeof setTimeout> | undefined;
 let draining: Promise<void> | undefined;
 let needsReload = false;
 const transferPauseTokens = new Set<HistoryPauseToken>();
@@ -98,6 +100,24 @@ function isPermanentMutationError(error: unknown): boolean {
     'code' in error &&
     (error as { code?: unknown }).code === 'INVALID_INPUT'
   );
+}
+
+function clearMutationRetry(): void {
+  if (mutationRetryTimer === undefined) return;
+  clearTimeout(mutationRetryTimer);
+  mutationRetryTimer = undefined;
+}
+
+function scheduleMutationRetry(): void {
+  if (mutationRetryTimer !== undefined) return;
+  mutationRetryTimer = setTimeout(() => {
+    mutationRetryTimer = undefined;
+    if (!queueBlocked || queuePaused) return;
+    queueBlocked = false;
+    scheduleDrain();
+  }, 1000);
+  const timer = mutationRetryTimer as { unref?: () => void };
+  if (typeof timer.unref === 'function') timer.unref();
 }
 const listeners = new Set<() => void>();
 
@@ -250,6 +270,7 @@ async function drainQueue(): Promise<void> {
         }
         // Preserve queue order: newer actions must not commit before this one.
         queueBlocked = true;
+        scheduleMutationRetry();
         break;
       }
     }
@@ -435,10 +456,16 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
     migrationPending = true;
     queuePaused = true;
     queueBlocked = false;
+    clearMutationRetry();
     try {
-      const result = await migrateLegacyHistory(
-        migrationOptions(store as UserDataStore, storage),
-      );
+      const result = await importLegacyHistoryForAccount({
+        store: store as UserDataStore,
+        profileId: accountProfileId as string,
+        storage,
+        ...(deviceName !== undefined ? { deviceName } : {}),
+        ...(deleteLegacyKey !== undefined ? { deleteLegacyKey } : {}),
+        now: clock,
+      });
       migrationPending = result.status === 'pending';
     } catch (error) {
       warnFailure('init failed', error);
@@ -462,6 +489,7 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
   queue = [];
   queuePaused = true;
   queueBlocked = false;
+  clearMutationRetry();
   needsReload = false;
   stateVersion = 0;
   items = preInit.map((record) => ({ ...record }));
@@ -629,6 +657,7 @@ function setHistoryBinding(
   const dropped = nextQueue.length !== queue.length;
   queue = nextQueue;
   queueBlocked = false;
+  clearMutationRetry();
   if (dropped || previousScope !== targetScope) needsReload = true;
   if (!queuePaused && (queue.length > 0 || needsReload)) scheduleDrain();
 }
@@ -670,6 +699,11 @@ export function getHistoryBinding(): {
 /** Re-reads the visible history from the current store and notifies the UI. */
 export async function refreshHistory(): Promise<void> {
   if (queuePaused) return;
+  if (queueBlocked) {
+    clearMutationRetry();
+    queueBlocked = false;
+  }
+  if (queue.length > 0) scheduleDrain();
   await waitForQueue();
   if (queuePaused) return;
   const result = await refreshFromStore();
@@ -681,6 +715,7 @@ export function resumeHistoryAfterTransfer(token: HistoryPauseToken): void {
   if (!transferPauseTokens.delete(token)) return;
   if (transferPauseTokens.size > 0) return;
   queueBlocked = false;
+  clearMutationRetry();
   queuePaused = false;
   if (queue.length > 0 || needsReload) scheduleDrain();
 }

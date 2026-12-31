@@ -8,8 +8,8 @@
 // SQLite commit removes `omp.history.v1`. Logs are tag-only (no titles, ids or
 // other personal data).
 
-import type { UserDataStore } from '@omp/userdata';
-import { importLocalHistory } from '@omp/userdata';
+import type { HistoryEvent, UserDataStore } from '@omp/userdata';
+import { importLocalHistory, putLocalMediaMeta } from '@omp/userdata';
 import type { AppStorage } from '../data/app-storage';
 import type { StorageLike } from './backendAuth';
 import { errorTag } from './errorTag';
@@ -120,6 +120,103 @@ function readTrustedRaw(
  * Returns `pending` when the old key cannot be read safely; the old key stays
  * in place in every case until the SQLite commit succeeded.
  */
+export interface AccountLegacyHistoryOptions {
+  store: UserDataStore;
+  profileId: string;
+  storage: StorageLike;
+  deviceName?: string;
+  deleteLegacyKey?: () => Promise<void>;
+  now?: () => number;
+}
+
+/**
+ * Imports the legacy key into an account profile: creates synced history events
+ * with outbox uploads, leaves existing progress untouched, and only deletes
+ * the old key after all events committed. Re-running after a failed key delete
+ * skips events that were already imported.
+ */
+export async function importLegacyHistoryForAccount(
+  options: AccountLegacyHistoryOptions,
+): Promise<MigrateLegacyHistoryResult> {
+  const trusted = readTrustedRaw(options.storage);
+  if (!trusted.trusted) {
+    return { status: 'pending', count: 0 };
+  }
+  const records = parseLegacyHistory(trusted.raw);
+  let count = 0;
+  if (records.length > 0) {
+    const deviceId = await options.store.ensureDeviceId();
+    const existingPage = await options.store.listHistory(
+      0,
+      Number.MAX_SAFE_INTEGER,
+      { profileId: options.profileId },
+    );
+    const existing = existingPage.events.filter((row) => row.deleted !== true);
+    for (const record of records) {
+      const already = existing.some(
+        (row) =>
+          row.mediaType === record.kind &&
+          row.tmdbId === record.id &&
+          row.startedAt === record.watchedAt,
+      );
+      if (!already) {
+        const event: HistoryEvent = {
+          eventId: options.store.nextEntityId(),
+          profileId: options.profileId,
+          mediaType: record.kind,
+          tmdbId: record.id,
+          season: 0,
+          episode: 0,
+          positionMs: 0,
+          durationMs: 0,
+          completed: false,
+          startedAt: record.watchedAt,
+          endedAt: record.watchedAt,
+          deviceId,
+          ...(options.deviceName !== undefined
+            ? { deviceName: options.deviceName }
+            : {}),
+          deleted: false,
+        };
+        await options.store.addHistory(event);
+        existing.push(event);
+        count += 1;
+      }
+      const hasNewer = existing.some(
+        (row) =>
+          row.mediaType === record.kind &&
+          row.tmdbId === record.id &&
+          row.startedAt > record.watchedAt,
+      );
+      if (!hasNewer) {
+        await putLocalMediaMeta(options.store, {
+          mediaType: record.kind,
+          tmdbId: record.id,
+          title: record.title,
+          poster: record.poster,
+          year: record.year,
+          rating: record.rating,
+          watchedAt: record.watchedAt,
+        });
+      }
+    }
+  }
+  const removeItemAsync = options.storage.removeItemAsync;
+  const deleteLegacyKey =
+    options.deleteLegacyKey ??
+    (removeItemAsync !== undefined
+      ? () => removeItemAsync.call(options.storage, LEGACY_HISTORY_KEY)
+      : undefined);
+  if (trusted.raw !== null && deleteLegacyKey !== undefined) {
+    try {
+      await deleteLegacyKey();
+    } catch (error) {
+      warnFailure('delete legacy key failed', error);
+    }
+  }
+  return { status: count > 0 ? 'migrated' : 'already', count };
+}
+
 export async function migrateLegacyHistory(
   options: MigrateLegacyHistoryOptions,
 ): Promise<MigrateLegacyHistoryResult> {

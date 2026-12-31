@@ -1360,10 +1360,16 @@ describe('WP6 local transfer service', () => {
     }
   });
 
-  it('imports the legacy key when initHistory keeps an early account binding', async () => {
+  it('imports the legacy key into the bound account profile with outbox ops', async () => {
     const driver = createNodeSqliteDriver();
     await seedLocal(driver);
-    const server = new FakeTransferServer([targetProfile()]);
+    const secondProfile = targetProfile({
+      profileId: '01900000-0000-7000-8000-0000000000bb',
+      name: 'Second',
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    const server = new FakeTransferServer([targetProfile(), secondProfile]);
     const firstAuth = createFakeAuth({
       token: 'token-1',
       accountId: 'acc1',
@@ -1373,8 +1379,9 @@ describe('WP6 local transfer service', () => {
       first.start('app-start');
       await first.flush();
       const prompt = await waitFor(() => first.getLocalTransferPrompt());
+      expect(prompt.profiles).toHaveLength(2);
       const result = await first.resolveLocalTransfer(
-        prompt.profiles[0]!.profileId,
+        '01900000-0000-7000-8000-0000000000aa',
       );
       expect(result).toMatchObject({ status: 'transferred', localDeleted: true });
     } finally {
@@ -1420,6 +1427,17 @@ describe('WP6 local transfer service', () => {
           ? true
           : undefined,
       );
+      const rows = driver
+        .db('omp-userdata-acc1')
+        ?.prepare('SELECT profile_id, data FROM history')
+        .all() as Array<{ profile_id?: string; data?: string }> | undefined;
+      const legacyRow = rows?.find(
+        (item) =>
+          (JSON.parse(item.data ?? '{}') as { tmdbId?: number }).tmdbId ===
+          909,
+      );
+      expect(legacyRow?.profile_id).toBe('01900000-0000-7000-8000-0000000000aa');
+      expect(rawCount(driver, 'omp-userdata-acc1', 'outbox')).toBeGreaterThan(0);
       expect(freshHistory.getHistory().map((item) => item.key)).toContain(
         'movie:909',
       );
@@ -1465,6 +1483,7 @@ describe('WP6 local transfer service', () => {
           : undefined;
       });
       expect(getHistoryMode()).toBe('account');
+      expect(rawCount(driver, 'omp-userdata-acc1', 'profiles')).toBe(1);
 
       recordWatched({
         key: 'movie:779',

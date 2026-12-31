@@ -661,8 +661,8 @@ describe('history facade (SQLite)', () => {
     );
     await mod.flushHistory();
     failHistorySql = false;
-    const pause = await mod.pauseHistoryForTransfer();
-    mod.resumeHistoryAfterTransfer(pause);
+    // A normal sync refresh retries the blocked head before any newer action.
+    await mod.refreshHistory();
     await mod.flushHistory();
     const history = (await store.exportAll()).stores['history'] as HistoryEvent[];
     expect(history.filter((row) => row.tmdbId === 50 && row.deleted !== true)).toHaveLength(0);

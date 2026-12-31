@@ -419,6 +419,7 @@ export function createMobileUserData(
       accountSyncReady = true;
       const store = storeRef;
       const binding = getHistoryBinding();
+      const container = activeContainer;
       if (
         store !== undefined &&
         binding !== null &&
@@ -428,8 +429,28 @@ export function createMobileUserData(
         void refreshHistory().catch((error) => {
           console.warn('[omp] account history refresh failed:', errorTag(error));
         });
+        void refreshTransferPrompt();
+      } else if (
+        store !== undefined &&
+        container?.kind === 'account' &&
+        accountHistoryBoundThisRuntime
+      ) {
+        // The first pull/bootstrap restored the account profiles; bind history
+        // to the confirmed profile now instead of creating an unconfirmed one
+        // before the pull.
+        void bindAccountHistoryFromMarker(container.accountId, store, true)
+          .catch((error) => {
+            console.warn(
+              '[omp] account history rebind failed:',
+              errorTag(error),
+            );
+          })
+          .finally(() => {
+            void refreshTransferPrompt();
+          });
+      } else {
+        void refreshTransferPrompt();
       }
-      void refreshTransferPrompt();
     }
   }
 
@@ -533,6 +554,7 @@ export function createMobileUserData(
   async function bindAccountHistoryFromMarker(
     accountId: string,
     accountStore: StoreSeam,
+    allowProfileCreation = false,
   ): Promise<boolean> {
     if (!(accountStore instanceof UserDataStore)) return false;
     let marker;
@@ -550,11 +572,12 @@ export function createMobileUserData(
         profileId = await getActiveProfileId(accountStore);
         if (
           (profileId === undefined || profileId === '') &&
-          accountHistoryBoundThisRuntime
+          accountHistoryBoundThisRuntime &&
+          allowProfileCreation
         ) {
           // Empty-outbox failed logout can delete the account DB together with
-          // the marker. Recreate the default profile so history stays bound to
-          // the replacement store instead of the closed one.
+          // the marker. Only choose/create a profile after the pull restored
+          // the account profiles, so no unconfirmed default is created.
           const profile = await ensureFirstProfile(
             accountStore as unknown as UserDataStore,
           );
