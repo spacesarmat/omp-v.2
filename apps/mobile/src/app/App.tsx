@@ -106,6 +106,8 @@ export function App() {
   // CodeRabbit PR #106: permanent device_account_conflict pauses sync; the
   // TorrServer screen shows the notice while the user stays signed in.
   const [deviceAccountConflict, setDeviceAccountConflict] = useState(false);
+  // Greptile PR #106: unsubscribe handle for the conflict state listener.
+  const conflictUnsubRef = useRef<(() => void) | undefined>(undefined);
   // Dev-only smoke row is hidden by default; long-press on the Home header
   // logo reveals it (owner design request: no debug text over the header).
   const [devToolsVisible, setDevToolsVisible] = useState(false);
@@ -319,17 +321,6 @@ export function App() {
     return promise;
   }, [ensureStorage, ensureSecrets]);
 
-  // CodeRabbit PR #106: publish the permanent device-account conflict after
-  // the queued userdata start settles so the TorrServer screen can show it.
-  const checkDeviceConflict = useCallback((wired: Wiring) => {
-    void wired.userData
-      .flush()
-      .then(() => {
-        setDeviceAccountConflict(wired.userData.hasDeviceAccountConflict());
-      })
-      .catch(() => undefined);
-  }, []);
-
   // Plan 2026-12-29 (Task 5 senior scope carry): seed the favorites store
   // from the App storage seam (Task 1 initFavorites) so heart seeding and
   // the «Моё» tab are live from app start. Owner 2026-12-30: the watch
@@ -362,10 +353,17 @@ export function App() {
           return;
         }
         setWiring(wired);
+        // Greptile PR #106: follow the service's conflict state so a conflict
+        // from an automatic retry also reaches the TorrServer notice.
+        conflictUnsubRef.current?.();
+        conflictUnsubRef.current =
+          wired.userData.onDeviceAccountConflictChange(
+            setDeviceAccountConflict,
+          );
+        setDeviceAccountConflict(wired.userData.hasDeviceAccountConflict());
         // App-start trigger: restores the session (auth.init) and opens the
         // local container or the account container with SyncEngine.
         wired.userData.start('app-start');
-        checkDeviceConflict(wired);
         // Parsers+billing spec §5.4: one-shot open registry preload through
         // the billing client. No parsers UI section here (parser search =
         // separate ТЗ, owner decision) - the preload only proves the connect
@@ -387,13 +385,15 @@ export function App() {
       });
     return () => {
       cancelled = true;
+      conflictUnsubRef.current?.();
+      conflictUnsubRef.current = undefined;
       // Greptile PR #85 F13: teardown safety net - the wired discovery service
       // must not keep providers browsing after unmount (the windowed refresh
       // already stops them at window end; this covers a mid-window unmount).
       wiringRef.current?.discovery.service.stop();
       void wiringRef.current?.userData.dispose();
     };
-  }, [ensureWiring, checkDeviceConflict]);
+  }, [ensureWiring]);
 
   // Task 16 carry (task 14 review (2)): overlapping resolver runs (a second
   // SSID change landing while the first resolveNetworkSwitch cycle is still
@@ -619,7 +619,6 @@ export function App() {
             void ensureWiring()
               .then((wired) => {
                 wired.userData.start('account-login');
-                checkDeviceConflict(wired);
               })
               .catch((error) => {
                 console.warn('[omp] userdata start failed:', errorTag(error));
@@ -640,9 +639,7 @@ export function App() {
             // pending operations keep syncing under the retained session.
             void ensureWiring()
               .then((wired) => {
-                if (recoverAfterFailedLogout(wired.auth, wired.userData)) {
-                  checkDeviceConflict(wired);
-                }
+                recoverAfterFailedLogout(wired.auth, wired.userData);
               })
               .catch((error) => {
                 console.warn('[omp] userdata restart failed:', errorTag(error));

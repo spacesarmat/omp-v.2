@@ -90,6 +90,14 @@ export interface MobileUserDataServices {
    * (device_account_conflict). The UI shows this instead of a silent pause.
    */
   hasDeviceAccountConflict(): boolean;
+  /**
+   * Greptile PR #106: subscribes to device-account conflict state changes so
+   * the UI notices a conflict that arrives from an automatic retry. Returns
+   * the unsubscribe function.
+   */
+  onDeviceAccountConflictChange(
+    listener: (conflict: boolean) => void,
+  ): () => void;
   dispose(): Promise<void>;
   /** Test/introspection seam: reason the last start could not complete. */
   flush(): Promise<void>;
@@ -218,6 +226,22 @@ export function createMobileUserData(
   let disposed = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryDelayMs = retryBaseMs;
+  const conflictListeners = new Set<(conflict: boolean) => void>();
+  let conflictState = false;
+
+  function setSyncError(next: Error | null): void {
+    syncError = next;
+    const conflict = isDeviceAccountConflict(next);
+    if (conflict === conflictState) return;
+    conflictState = conflict;
+    for (const listener of conflictListeners) {
+      try {
+        listener(conflict);
+      } catch {
+        // listener errors must not break the service
+      }
+    }
+  }
 
   function clearRetry(): void {
     if (retryTimer !== undefined) {
@@ -283,15 +307,15 @@ export function createMobileUserData(
         // CodeRabbit PR #106: a round from a replaced engine must not
         // overwrite the current engine's sync status.
         if (engineRef === engine) {
-          syncError = result.ok
-            ? null
-            : new Error(result.error ?? 'userData: sync failed');
+          setSyncError(
+            result.ok ? null : new Error(result.error ?? 'userData: sync failed'),
+          );
         }
         return result;
       },
       (error: unknown) => {
         const tracked = toError(error, 'userData: sync failed');
-        if (engineRef === engine) syncError = tracked;
+        if (engineRef === engine) setSyncError(tracked);
         return { ok: false, error: tracked.message };
       },
     );
@@ -307,7 +331,7 @@ export function createMobileUserData(
     }
     stopRuntime();
     if (isStale(generation)) return;
-    syncError = null;
+    setSyncError(null);
     const store = await seams.openStore(LOCAL_ACCOUNT_ID);
     if (isStale(generation)) {
       store.close();
@@ -319,7 +343,7 @@ export function createMobileUserData(
       await store.ensureDeviceId();
     } catch (error) {
       if (!isStale(generation)) {
-        syncError = toError(error, 'userData: local device id failed');
+        setSyncError(toError(error, 'userData: local device id failed'));
       }
     }
     if (isStale(generation)) {
@@ -359,7 +383,7 @@ export function createMobileUserData(
     }
     stopRuntime();
     if (isStale(generation)) return;
-    syncError = null;
+    setSyncError(null);
     const deviceId = await deviceIdStore.get();
     if (isStale(generation) || !sessionMatches()) return;
     // Registration gate (ADR-030 D5.2): no sync rounds before the device is
@@ -380,7 +404,7 @@ export function createMobileUserData(
       await store.releaseDeviceHolds();
     } catch (error) {
       if (!isStale(generation) && sessionMatches()) {
-        syncError = toError(error, 'userData: device hold release failed');
+        setSyncError(toError(error, 'userData: device hold release failed'));
       }
     }
     if (isStale(generation) || !sessionMatches()) {
@@ -423,7 +447,7 @@ export function createMobileUserData(
       } catch (error) {
         // Fail-safe: keep the current in-memory session and continue.
         if (!isStale(generation)) {
-          syncError = toError(error, 'userData: auth init failed');
+          setSyncError(toError(error, 'userData: auth init failed'));
         }
       }
       if (isStale(generation)) return;
@@ -435,13 +459,13 @@ export function createMobileUserData(
       }
       const accountId = session.accountId;
       if (typeof accountId !== 'string' || accountId === '') {
-        syncError = new Error('userData: session has no accountId');
+        setSyncError(new Error('userData: session has no accountId'));
         stopRuntime();
         return;
       }
       const baseUrl = auth.getBaseUrl();
       if (baseUrl === null) {
-        syncError = new Error('userData: session has no backend base URL');
+        setSyncError(new Error('userData: session has no backend base URL'));
         stopRuntime();
         return;
       }
@@ -453,7 +477,7 @@ export function createMobileUserData(
       if (!isStale(generation)) resetRetry();
     } catch (error) {
       if (isStale(generation)) return;
-      syncError = toError(error, 'userData: start failed');
+      setSyncError(toError(error, 'userData: start failed'));
       stopRuntime();
       // CodeRabbit PR #106: device_account_conflict is permanent - the server
       // rejects this device for another account on every attempt. Keep the
@@ -474,7 +498,7 @@ export function createMobileUserData(
       if (!isStale(generation)) resetRetry();
     } catch (error) {
       if (isStale(generation)) return;
-      syncError = toError(error, 'userData: local start failed');
+      setSyncError(toError(error, 'userData: local start failed'));
       stopRuntime();
       // CodeRabbit PR #106: retry a failed local-only start (e.g. a transient
       // SQLite open failure) without restoring credentials. A queued account
@@ -501,7 +525,7 @@ export function createMobileUserData(
         }
       }
     })().catch((error: unknown) => {
-      syncError = toError(error, 'userData: start chain failed');
+      setSyncError(toError(error, 'userData: start chain failed'));
     });
     startPromise = chain;
     void chain.then(
@@ -584,11 +608,11 @@ export function createMobileUserData(
         await seams.deleteDatabase(container.accountId);
         return { state: 'cleared' };
       } catch (error) {
-        syncError = toError(error, 'userData: database delete failed');
+        setSyncError(toError(error, 'userData: database delete failed'));
         return { state: 'unpushed' };
       }
     } catch (error) {
-      syncError = toError(error, 'userData: logout drain failed');
+      setSyncError(toError(error, 'userData: logout drain failed'));
       if (engine !== undefined) {
         try {
           engine.stop();
@@ -640,7 +664,13 @@ export function createMobileUserData(
       return syncError;
     },
     hasDeviceAccountConflict(): boolean {
-      return isDeviceAccountConflict(syncError);
+      return conflictState;
+    },
+    onDeviceAccountConflictChange(listener) {
+      conflictListeners.add(listener);
+      return () => {
+        conflictListeners.delete(listener);
+      };
     },
     dispose,
     flush,

@@ -718,6 +718,49 @@ describe('createMobileUserData', () => {
     }
   });
 
+  // Greptile PR #106: a conflict from an automatic retry must notify the UI.
+  it('notifies conflict listeners when a retry hits device_account_conflict', async () => {
+    vi.useFakeTimers();
+    try {
+      const { auth } = createFakeAuth(SESSION_A);
+      let registerCalls = 0;
+      const { transport } = createFakeTransport({
+        register: async () => {
+          registerCalls += 1;
+          if (registerCalls === 1) throw new Error('network down');
+          throw new DeviceRegistrationError(
+            'device_account_conflict',
+            'uuid belongs to another account',
+          );
+        },
+      });
+      const seams = createFakeSeams();
+      const { service } = createService(auth, transport, seams.seams, {
+        startRetryBaseMs: 100,
+        startRetryMaxMs: 200,
+      });
+      const states: boolean[] = [];
+      const unsubscribe = service.onDeviceAccountConflictChange((conflict) => {
+        states.push(conflict);
+      });
+
+      service.start('app-start');
+      await service.flush();
+      expect(states).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(100);
+      await service.flush();
+
+      expect(registerCalls).toBe(2);
+      expect(states).toEqual([true]);
+      expect(service.hasDeviceAccountConflict()).toBe(true);
+      unsubscribe();
+      await service.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // CodeRabbit PR #106: a failed local-only start retries without auth.init().
   it('retries a failed local-only start without restoring credentials', async () => {
     vi.useFakeTimers();
