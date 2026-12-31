@@ -1,6 +1,16 @@
+/// <reference types="node" />
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import type { SecretStore } from '@omp/torrserver';
-import { DeviceRegistrationError } from '@omp/userdata';
+import {
+  DeviceRegistrationError,
+  SqliteStorageBackend,
+  SyncEngine,
+  UserDataStore,
+  createUuid4,
+  createUuid7,
+} from '@omp/userdata';
+import type { SqliteConnection, SqliteValue } from '@omp/userdata';
 import type {
   RegisterDeviceRequest,
   RegisterDeviceResponse,
@@ -17,6 +27,45 @@ import {
   type StorageLike,
 } from '../backendAuth';
 import { DEVICE_ID_SECRET_REF } from './deviceId';
+
+/** Minimal real SQLite driver over node:sqlite for the SyncEngine tests. */
+function createNodeSqliteDriver(): SqliteDriver {
+  const databases = new Map<string, DatabaseSync>();
+  return {
+    async open(name: string): Promise<SqliteConnection> {
+      const db = new DatabaseSync(':memory:');
+      databases.set(name, db);
+      return {
+        async execute(sql: string, params?: readonly SqliteValue[]): Promise<void> {
+          if (params === undefined) {
+            db.exec(sql);
+          } else {
+            db.prepare(sql).run(...params);
+          }
+        },
+        async query<T extends Record<string, unknown>>(
+          sql: string,
+          params?: readonly SqliteValue[],
+        ): Promise<T[]> {
+          const statement = db.prepare(sql);
+          const rows =
+            params === undefined ? statement.all() : statement.all(...params);
+          return rows as T[];
+        },
+        close(): void {
+          db.close();
+        },
+      };
+    },
+    async deleteDatabase(name: string): Promise<void> {
+      const db = databases.get(name);
+      if (db !== undefined) {
+        db.close();
+        databases.delete(name);
+      }
+    },
+  };
+}
 import {
   recoverAfterFailedLogout,
   shouldRestartAccountUserData,
@@ -770,12 +819,13 @@ describe('createMobileUserData', () => {
   // CodeRabbit PR #106: an old engine's in-flight sync round must not send old
   // outbox data to a new session's backend after a backend URL change.
   it('binds a sync round with a non-empty outbox to its backend and session', async () => {
-    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const calls: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
     const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       calls.push({
         url,
         headers: (init?.headers ?? {}) as Record<string, string>,
+        body: typeof init?.body === 'string' ? init.body : '',
       });
       const body = url.includes('/v1/sync/push')
         ? '{"results":[],"cursor":0,"generation":0}'
@@ -811,7 +861,7 @@ describe('createMobileUserData', () => {
             deviceId: 'device-1',
             cursor: 0,
             generation: 0,
-            ops: [{ opId: 'op-a' }],
+            ops: [{ opId: isFirst ? 'op-a-old' : 'op-b-new' }],
           } as unknown as Parameters<TransportSeam['push']>[0]);
           await api.pull(0, 100, 0);
           return { ok: true, error: null };
@@ -855,11 +905,126 @@ describe('createMobileUserData', () => {
     // account against the new backend with the new token only.
     expect(firstRoundError).toMatch(/no auth token available/);
     expect(calls).toHaveLength(2);
+    const newBodies = calls.map((call) => call.body).join('\n');
+    expect(newBodies).toContain('op-b-new');
+    expect(newBodies).not.toContain('op-a-old');
     for (const call of calls) {
       expect(call.url.startsWith('https://new.example.com/')).toBe(true);
       expect(call.headers.Authorization).toBe('Bearer tok-b');
     }
     await service.dispose();
+  });
+
+  // CodeRabbit PR #106: real SyncEngine + real UserDataStore over SQLite with
+  // a non-empty old outbox and distinct ops per account. Capture request
+  // bodies and assert the old operation never reaches the new backend.
+  it('real SyncEngine never sends old outbox ops to the new backend', async () => {
+    const driver = createNodeSqliteDriver();
+    const randomSource = deterministicRandomSource();
+    const openStore = async (accountId: string): Promise<UserDataStore> => {
+      const backend = new SqliteStorageBackend({ driver });
+      const store = new UserDataStore({
+        storageBackend: backend,
+        randomId: createUuid4({ randomSource }),
+        uuidProvider: createUuid7({ randomSource }),
+      });
+      await store.init(accountId);
+      return store;
+    };
+    const storeA = await openStore('acc-a');
+    const storeB = await openStore('acc-b');
+    await storeA.enqueue({
+      opId: 'op-old-a',
+      entity: 'watchlist',
+      entityKey: '["p1","movie",111]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 111, addedAt: 10 },
+    });
+    await storeB.enqueue({
+      opId: 'op-new-b',
+      entity: 'watchlist',
+      entityKey: '["p1","movie",222]',
+      fields: { profileId: 'p1', mediaType: 'movie', tmdbId: 222, addedAt: 20 },
+    });
+
+    const requests: Array<{
+      url: string;
+      authorization: string | undefined;
+      body: string;
+      opIds: string[];
+    }> = [];
+    const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const bodyText = typeof init?.body === 'string' ? init.body : '';
+      let opIds: string[] = [];
+      if (url.includes('/v1/sync/push')) {
+        const parsed = JSON.parse(bodyText) as { ops?: Array<{ opId: string }> };
+        opIds = (parsed.ops ?? []).map((op) => op.opId);
+      }
+      requests.push({
+        url,
+        authorization: headers.Authorization,
+        body: bodyText,
+        opIds,
+      });
+      const responseBody = url.includes('/v1/sync/push')
+        ? JSON.stringify({
+            results: opIds.map((opId) => ({ opId, status: 'applied', seq: 1 })),
+            cursor: 1,
+            generation: 0,
+          })
+        : '{"changes":[],"nextCursor":0,"hasMore":false,"generation":0}';
+      return {
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => responseBody,
+      } as Response;
+    }) as unknown as typeof fetch;
+
+    const { auth, setSession, setBaseUrl } = createFakeAuth(SESSION_A, {
+      baseUrl: 'https://old.example.com',
+    });
+    const transportA = createSessionBoundTransport(
+      auth,
+      { token: 'tok-a', accountId: 'acc-a', baseUrl: 'https://old.example.com' },
+      { fetchFn },
+    );
+    const transportB = createSessionBoundTransport(
+      auth,
+      { token: 'tok-b', accountId: 'acc-b', baseUrl: 'https://new.example.com' },
+      { fetchFn },
+    );
+    const engineA = new SyncEngine(storeA, transportA, { deviceId: 'device-1' });
+    const engineB = new SyncEngine(storeB, transportB, { deviceId: 'device-1' });
+
+    // The old engine's round starts with its non-empty outbox, then the URL
+    // and session switch before its push request resolves.
+    const oldRound = engineA.syncOnce('manual');
+    setBaseUrl('https://new.example.com');
+    setSession(SESSION_B);
+    const newResult = await engineB.syncOnce('manual');
+    const oldResult = await oldRound;
+
+    expect(newResult.ok).toBe(true);
+    expect(oldResult.ok).toBe(false);
+    const newRequests = requests.filter((req) =>
+      req.url.startsWith('https://new.example.com/'),
+    );
+    expect(newRequests.length).toBeGreaterThan(0);
+    const newPushOpIds = newRequests.flatMap((req) => req.opIds);
+    expect(newPushOpIds).toEqual(['op-new-b']);
+    for (const req of newRequests) {
+      expect(req.authorization).toBe('Bearer tok-b');
+      expect(req.body).not.toContain('op-old-a');
+      expect(req.body).not.toContain('"tmdbId":111');
+    }
+    expect(requests.some((req) => req.url.startsWith('https://old.example.com/'))).toBe(
+      false,
+    );
+    expect(await storeA.countOutbox()).toBe(1);
+    expect(await storeB.countOutbox()).toBe(0);
+    storeA.close();
+    storeB.close();
   });
 
   // Greptile PR #106: an account start must cancel a pending local-only retry
