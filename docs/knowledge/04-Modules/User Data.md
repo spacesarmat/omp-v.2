@@ -203,13 +203,16 @@ decimal-строк epoch'ов outbox без BigInt; из `index.ts` не реэ�
 
 ## Local-to-Account Transfer (WP6)
 
-- `localTransfer.ts` (`@omp/userdata`): `inspectLocalTransfer` сравнивает локальный
+- `apps/mobile/src/services/localTransfer.ts` (мобильный orchestration-слой, не
+  экспортируется из `@omp/userdata`): `inspectLocalTransfer` сравнивает локальный
   контейнер `omp-userdata-local` с аккаунтом; `executeLocalTransfer` одной
   операцией переносит профили, историю, прогресс, watchlist и mediaMeta в
   выбранный профиль аккаунта с epoch-ops в outbox, ставит маркер переноса и
   удаляет локальную БД. Повторный запуск после сбоя удаления продолжает cleanup
   без дублей. Пустой свежий локальный контейнер при наличии маркера считается уже
   перенесённым; свежие локальные записи предлагаются к переносу, а не удаляются.
+  Ядро `@omp/userdata` (`modules/userdata/src/localTransfer.ts`) предоставляет
+  `readLocalTransferSnapshot` и `transferLocalContainerToAccount`.
 - `apps/mobile/src/services/userData/userData.ts`: prompt переноса появляется
   только после bootstrap/pull и регистрации устройства; отказ сохраняется на
   сессию. Подтверждение блокирует очередь истории, переносит данные, переключает

@@ -400,6 +400,38 @@ describe('WP6 local transfer service', () => {
     }
   });
 
+  it('suppresses equivalent prompt refreshes after a sync round', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([
+      targetProfile(),
+      targetProfile({
+        profileId: '01900000-0000-7000-8000-0000000000bb',
+        name: 'Second',
+      }),
+    ]);
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const service = createService({ driver, server, auth: fakeAuth.auth });
+    try {
+      service.start('app-start');
+      await service.flush();
+      const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      expect(prompt.profiles).toHaveLength(2);
+      let changes = 0;
+      const off = service.onLocalTransferPromptChange(() => {
+        changes += 1;
+      });
+      service.start('manual');
+      await service.flush();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(service.getLocalTransferPrompt()).toBe(prompt);
+      expect(changes).toBe(0);
+      off();
+    } finally {
+      await service.dispose();
+    }
+  });
+
   it('defers cleanup and keeps the legacy key before history initialization', async () => {
     const driver = createNodeSqliteDriver();
     await seedLocal(driver);

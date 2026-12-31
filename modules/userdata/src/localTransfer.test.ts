@@ -791,7 +791,48 @@ describe('account legacy history import', () => {
     expect(result).toEqual({ migrated: true, count: 0 });
     const history = await readRows<HistoryEvent>(account, 'history');
     expect(history).toHaveLength(1);
+    const mediaMeta = await readRows<MediaMeta>(account, 'mediaMeta');
+    expect(mediaMeta).toHaveLength(1);
+    expect(mediaMeta[0]).toMatchObject({
+      mediaType: 'movie',
+      tmdbId: 550,
+      title: 'Film',
+    });
     const pending = await account.pendingOps(20);
     expect(pending.filter((op) => op.entity === 'history')).toHaveLength(0);
+  });
+
+  it('does not re-import legacy watches after transferring a container with the local import marker', async () => {
+    const driver = new FakeSqliteDriver();
+    const local = await seedLocal(driver);
+    const account = await seedAccount(driver);
+    const profileId = '01900000-0000-7000-8000-0000000000aa';
+    const result = await transferLocalContainerToAccount({
+      localStore: local,
+      accountStore: account,
+      accountId: 'acc1',
+      targetProfileId: profileId,
+      now: 12_000,
+    });
+    expect(result.status).toBe('transferred');
+    await account.clearHistory(profileId);
+    const again = await importLocalHistoryForAccount(account, {
+      profileId,
+      records: [
+        {
+          mediaType: 'movie' as const,
+          tmdbId: 550,
+          title: 'Film',
+          poster: '/film.jpg',
+          year: '1999',
+          rating: '8.4',
+          watchedAt: 2000,
+        },
+      ],
+      now: 13_000,
+    });
+    expect(again.migrated).toBe(false);
+    const history = await readRows<HistoryEvent>(account, 'history');
+    expect(history.filter((row) => row.deleted !== true)).toHaveLength(0);
   });
 });

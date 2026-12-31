@@ -694,6 +694,34 @@ describe('history facade (SQLite)', () => {
     expect(history.filter((row) => row.tmdbId === 52)).toHaveLength(0);
   });
 
+  it('keeps a paused local watch with the account after an account bind and rebind', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let failHistorySql = false;
+    const driver = createNodeSqliteDriver({
+      shouldFail: (sql) => failHistorySql && sql.includes('history'),
+    });
+    const store = await openLocalStore(driver);
+    const mod = await freshHistory();
+    await mod.initHistory({ storage: createMemoryStorage(), store });
+    const profileId = await getActiveProfileId(store);
+    expect(profileId).toBeDefined();
+    const pause = await mod.pauseHistoryForTransfer();
+    mod.recordWatched(
+      record({ key: 'movie:56', id: 56, watchedAt: 2000, title: 'During transfer' }),
+    );
+    mod.bindHistoryToAccount(store, profileId as string, { moveLocalFailures: true });
+    failHistorySql = true;
+    mod.resumeHistoryAfterTransfer(pause);
+    await mod.flushHistory();
+    failHistorySql = false;
+    const rebind = await mod.pauseHistoryForTransfer();
+    mod.bindHistoryToAccount(store, profileId as string);
+    mod.resumeHistoryAfterTransfer(rebind);
+    await mod.flushHistory();
+    const history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history.filter((row) => row.tmdbId === 56 && row.deleted !== true)).toHaveLength(1);
+  });
+
   it('retries a failed account record without committing it twice', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     let failMetaSql = false;

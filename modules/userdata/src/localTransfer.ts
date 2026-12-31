@@ -16,6 +16,10 @@
  */
 
 import { UserDataError } from './errors.js';
+import {
+  ACCOUNT_HISTORY_MIGRATION_META_PREFIX,
+  LOCAL_HISTORY_MIGRATION_META_KEY,
+} from './localHistory.js';
 import { storageOf } from './storage/context.js';
 import type {
   StorageKey,
@@ -369,6 +373,10 @@ export async function transferLocalContainerToAccount(
   };
   const snapshotFingerprint = localTransferSnapshotFingerprint(snapshot);
   const hasLiveData = snapshotHasLiveData(snapshot);
+  const localLegacyImported =
+    (await storageOf(options.localStore).transaction('meta', 'readonly', (tx) =>
+      readMetaValue<unknown>(tx, LOCAL_HISTORY_MIGRATION_META_KEY),
+    )) !== undefined;
   const { accountStore } = options;
   const accountStorage = storageOf(options.accountStore);
   const now = options.now ?? Date.now();
@@ -516,6 +524,26 @@ export async function transferLocalContainerToAccount(
         if ((await tx.get<MediaMeta>('mediaMeta', key)) !== undefined) continue;
         await tx.put('mediaMeta', { ...meta });
         counts.mediaMeta += 1;
+      }
+
+      if (localLegacyImported) {
+        const accountLegacyKey =
+          ACCOUNT_HISTORY_MIGRATION_META_PREFIX + targetProfileId;
+        const existingLegacyMarker = await tx.get<{
+          key: string;
+          value?: unknown;
+        }>('meta', accountLegacyKey);
+        if (existingLegacyMarker === undefined) {
+          await tx.put('meta', {
+            key: accountLegacyKey,
+            value: {
+              version: 1,
+              profileId: targetProfileId,
+              migratedAt: now,
+              count: snapshot.history.length,
+            },
+          });
+        }
       }
 
       counts.outbox = ops.length;

@@ -335,8 +335,22 @@ export function createMobileUserData(
     }
   }
 
+  function sameTransferPrompt(
+    left: LocalTransferPrompt,
+    right: LocalTransferPrompt,
+  ): boolean {
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+
   function setTransferPrompt(next: LocalTransferPrompt | null): void {
     if (transferPrompt === next) return;
+    if (
+      transferPrompt !== null &&
+      next !== null &&
+      sameTransferPrompt(transferPrompt, next)
+    ) {
+      return;
+    }
     transferPrompt = next;
     for (const listener of transferListeners) {
       try {
@@ -855,8 +869,15 @@ export function createMobileUserData(
     if (isStale(generation)) return;
     storeRef = store;
     activeContainer = { kind: 'local', accountId: LOCAL_ACCOUNT_ID };
-    if (getHistoryMode() === 'account') {
-      accountHistoryBoundThisRuntime = false;
+    const historyMode = getHistoryMode();
+    const historyBinding = getHistoryBinding();
+    if (
+      historyMode === 'account' ||
+      (historyMode === 'local' &&
+        historyBinding !== null &&
+        historyBinding.store !== (store as unknown as UserDataStore))
+    ) {
+      if (historyMode === 'account') accountHistoryBoundThisRuntime = false;
       bindHistoryToLocal(store as unknown as UserDataStore);
       await refreshHistory();
     }

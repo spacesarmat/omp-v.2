@@ -349,8 +349,20 @@ export async function importLocalHistoryForAccount(
         }
         const mediaKey = `${record.mediaType}:${String(record.tmdbId)}`;
         const previous = newestAt.get(mediaKey);
-        if (previous === undefined || previous < record.watchedAt) {
-          newestAt.set(mediaKey, record.watchedAt);
+        const missingEqualMeta =
+          previous === record.watchedAt &&
+          (await tx.get<MediaMeta>('mediaMeta', [
+            record.mediaType,
+            record.tmdbId,
+          ])) === undefined;
+        if (
+          previous === undefined ||
+          previous < record.watchedAt ||
+          missingEqualMeta
+        ) {
+          if (previous === undefined || previous < record.watchedAt) {
+            newestAt.set(mediaKey, record.watchedAt);
+          }
           await tx.put('mediaMeta', toMediaMeta(record));
         }
       }

@@ -689,16 +689,17 @@ function setHistoryBinding(
   pendingMigrationRemovals.clear();
   pendingMigrationWatches.clear();
   const wasBlocked = queueBlocked;
-  const nextQueue = queue.filter((action) => {
+  const nextQueue: QueuedMutation[] = [];
+  for (const action of queue) {
     const scope = action.scope ?? previousScope;
-    return (
+    const keep =
       scope === targetScope ||
       (moveLocalFailures &&
         scope === 'local' &&
         action.kind === 'record' &&
-        targetScope.startsWith('account:'))
-    );
-  });
+        targetScope.startsWith('account:'));
+    if (keep) nextQueue.push({ ...action, scope: targetScope });
+  }
   const dropped = nextQueue.length !== queue.length;
   queue = nextQueue;
   queueBlocked = false;
