@@ -25,6 +25,7 @@ import type { BackendAuth, Session } from '../backendAuth';
 import {
   flushHistory,
   getHistory,
+  getHistoryBinding,
   getHistoryMode,
   initHistory,
   recordWatched,
@@ -84,6 +85,8 @@ function createFakeAuth(initial: Session | null): {
 class FakeTransferServer implements SyncApi, TransportSeam {
   profiles: Profile[];
   readonly pushRequests: PushRequest[] = [];
+  pullCalls = 0;
+  failPush = false;
   private changes: PullChange[] = [];
   private cursor = 0;
   private seq = 0;
@@ -102,6 +105,7 @@ class FakeTransferServer implements SyncApi, TransportSeam {
   }
 
   async push(req: PushRequest): Promise<PushResponse> {
+    if (this.failPush) throw new Error('offline');
     this.pushRequests.push(req);
     const results = req.ops.map((op) => {
       if (op.entity === 'profile') {
@@ -155,6 +159,7 @@ class FakeTransferServer implements SyncApi, TransportSeam {
     limit: number,
     generation: number,
   ): Promise<PullResponse> {
+    this.pullCalls += 1;
     void limit;
     void generation;
     if (!this.bootstrapped) {
@@ -187,6 +192,38 @@ class FakeTransferServer implements SyncApi, TransportSeam {
       };
     }
     return { changes: [], nextCursor: cursor, hasMore: false };
+  }
+
+  addRemoteHistory(
+    profileId: string,
+    tmdbId: number,
+    title: string,
+    eventId: string,
+  ): void {
+    const seq = (this.seq += 1);
+    this.cursor = seq;
+    this.changes.push({
+      entity: 'history',
+      entityKey: eventId,
+      fields: {
+        eventId,
+        profileId,
+        mediaType: 'movie',
+        tmdbId,
+        title,
+        season: 0,
+        episode: 0,
+        positionMs: 0,
+        durationMs: 0,
+        completed: false,
+        startedAt: 6000,
+        endedAt: 6000,
+        deviceId: 'remote-device',
+        deleted: false,
+      },
+      deleted: false,
+      seq,
+    });
   }
 
   async registerDevice(req: {
@@ -809,7 +846,7 @@ describe('WP6 local transfer service', () => {
     }
   });
 
-  it('writes a watch accepted during transfer into the account container', async () => {
+  it('queues watches across an overlapping sync refresh during an in-flight transfer', async () => {
     const driver = createNodeSqliteDriver();
     await seedLocal(driver);
     const server = new FakeTransferServer([targetProfile()]);
@@ -864,6 +901,12 @@ describe('WP6 local transfer service', () => {
         prompt.profiles[0]!.profileId,
       );
       await deleteStarted;
+      // A sync round finishes while the transfer is still inside cleanup; its
+      // prompt refresh must not resume the queue before the account rebind.
+      service.start('manual');
+      await waitFor(() =>
+        server.pullCalls >= 2 ? true : undefined,
+      );
       recordWatched({
         key: 'movie:999',
         kind: 'movie',
@@ -873,6 +916,15 @@ describe('WP6 local transfer service', () => {
         year: '2020',
         rating: '7.5',
       });
+      recordWatched({
+        key: 'movie:1000',
+        kind: 'movie',
+        id: 1000,
+        title: 'During refresh',
+        poster: null,
+        year: '2021',
+        rating: '7.9',
+      });
       releaseDelete?.();
       const result = await transferPromise;
       expect(result).toMatchObject({
@@ -881,8 +933,9 @@ describe('WP6 local transfer service', () => {
       });
       expect(getHistoryMode()).toBe('account');
       expect(driver.db('omp-userdata-local')).toBeUndefined();
-      expect(rawCount(driver, 'omp-userdata-acc1', 'history')).toBe(3);
+      expect(rawCount(driver, 'omp-userdata-acc1', 'history')).toBe(4);
       expect(getHistory().map((item) => item.key)).toEqual([
+        'movie:1000',
         'movie:999',
         'movie:550',
         'tv:1399',
@@ -1106,7 +1159,8 @@ describe('WP6 local transfer service', () => {
       await service.flush();
       await waitFor(() =>
         freshHistory.getHistoryMode() === 'account' &&
-        freshHistory.getHistory().length === 2
+        freshHistory.getHistory().length === 2 &&
+        driver.db('omp-userdata-local') === undefined
           ? true
           : undefined,
       );
@@ -1163,15 +1217,42 @@ describe('WP6 local transfer service', () => {
 
       const store = await service.getLocalHistoryStore();
       expect(store).toBe(freshHistory.getHistoryBinding()?.store);
+      // Watches recorded against the early account binding must survive init.
+      freshHistory.recordWatched({
+        key: 'movie:701',
+        kind: 'movie',
+        id: 701,
+        title: 'Before init 1',
+        poster: null,
+        year: '2020',
+        rating: '7.1',
+      });
+      freshHistory.recordWatched({
+        key: 'movie:702',
+        kind: 'movie',
+        id: 702,
+        title: 'Before init 2',
+        poster: null,
+        year: '2021',
+        rating: '7.2',
+      });
       await freshHistory.initHistory({
         storage: createMemoryStorage(),
         store,
       });
       expect(freshHistory.getHistoryMode()).toBe('account');
-      expect(freshHistory.getHistory().map((item) => item.key)).toEqual([
-        'movie:550',
-        'tv:1399',
-      ]);
+      await waitFor(() =>
+        rawCount(driver, 'omp-userdata-acc1', 'history') === 4 ? true : undefined,
+      );
+      expect(freshHistory.getHistory()).toHaveLength(4);
+      expect(freshHistory.getHistory().map((item) => item.key)).toEqual(
+        expect.arrayContaining([
+          'movie:702',
+          'movie:701',
+          'movie:550',
+          'tv:1399',
+        ]),
+      );
       expect(driver.db('omp-userdata-local')).toBeUndefined();
 
       freshHistory.recordWatched({
@@ -1185,9 +1266,165 @@ describe('WP6 local transfer service', () => {
       });
       await freshHistory.flushHistory();
       await waitFor(() =>
-        rawCount(driver, 'omp-userdata-acc1', 'history') === 3 ? true : undefined,
+        rawCount(driver, 'omp-userdata-acc1', 'history') === 5 ? true : undefined,
+      );
+      await waitFor(() =>
+        driver.db('omp-userdata-local') === undefined ? true : undefined,
       );
       expect(driver.db('omp-userdata-local')).toBeUndefined();
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('rebinds history to a reopened account store after a failed logout', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const service = createService({ driver, server, auth: fakeAuth.auth });
+    try {
+      service.start('app-start');
+      await service.flush();
+      const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      server.failPush = true;
+      const result = await service.resolveLocalTransfer(
+        prompt.profiles[0]!.profileId,
+      );
+      expect(result).toMatchObject({
+        status: 'transferred',
+        localDeleted: true,
+      });
+      const previousStore = getHistoryBinding()?.store;
+      expect(previousStore).toBeDefined();
+
+      const outcome = await service.handleLogout();
+      expect(outcome.state).toBe('unpushed');
+      service.start('account-login');
+      await service.flush();
+      await waitFor(() => {
+        const binding = getHistoryBinding();
+        return binding !== null && binding.store !== previousStore
+          ? binding
+          : undefined;
+      });
+      expect(getHistoryMode()).toBe('account');
+
+      recordWatched({
+        key: 'movie:777',
+        kind: 'movie',
+        id: 777,
+        title: 'After failed logout',
+        poster: null,
+        year: '2021',
+        rating: '7.2',
+      });
+      await flushHistory();
+      await waitFor(() =>
+        rawCount(driver, 'omp-userdata-acc1', 'history') === 3 ? true : undefined,
+      );
+      expect(getHistory()[0]?.key).toBe('movie:777');
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('restores saved account history on an offline cold launch before registration', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const firstAuth = createFakeAuth({
+      token: 'token-1',
+      accountId: 'acc1',
+    });
+    const first = createService({ driver, server, auth: firstAuth.auth });
+    try {
+      first.start('app-start');
+      await first.flush();
+      const prompt = await waitFor(() => first.getLocalTransferPrompt());
+      const result = await first.resolveLocalTransfer(
+        prompt.profiles[0]!.profileId,
+      );
+      expect(result).toMatchObject({ status: 'transferred', localDeleted: true });
+    } finally {
+      await first.dispose();
+    }
+
+    vi.resetModules();
+    const freshHistory = await import('../history');
+    const freshUserData = await import('./userData');
+    server.registerDevice = async () => {
+      throw new Error('offline');
+    };
+    const fakeAuth = createFakeAuth({ token: 'token-2', accountId: 'acc1' });
+    const service = freshUserData.createMobileUserData(
+      createServiceOptions({ driver, server, auth: fakeAuth.auth }),
+    );
+    try {
+      const store = await service.getLocalHistoryStore();
+      await freshHistory.initHistory({
+        storage: createMemoryStorage(),
+        store,
+      });
+      service.start('app-start');
+      await service.flush();
+      expect(service.getSyncError()).not.toBeNull();
+      await waitFor(() =>
+        freshHistory.getHistoryMode() === 'account' &&
+        freshHistory.getHistory().length === 2
+          ? true
+          : undefined,
+      );
+      expect(freshHistory.getHistory().map((item) => item.key)).toEqual([
+        'movie:550',
+        'tv:1399',
+      ]);
+      expect(service.getLocalTransferPrompt()).toBeNull();
+
+      freshHistory.recordWatched({
+        key: 'movie:778',
+        kind: 'movie',
+        id: 778,
+        title: 'Offline watch',
+        poster: null,
+        year: '2022',
+        rating: '7.3',
+      });
+      await freshHistory.flushHistory();
+      await waitFor(() =>
+        rawCount(driver, 'omp-userdata-acc1', 'history') === 3 ? true : undefined,
+      );
+      expect(freshHistory.getHistoryMode()).toBe('account');
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('refreshes account history after a pull from another device', async () => {
+    const driver = createNodeSqliteDriver();
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const service = createService({ driver, server, auth: fakeAuth.auth });
+    try {
+      service.start('app-start');
+      await service.flush();
+      const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      const targetId = prompt.profiles[0]!.profileId;
+      const result = await service.resolveLocalTransfer(targetId);
+      expect(result.status).toBe('transferred');
+      await waitFor(() =>
+        rawCount(driver, 'omp-userdata-acc1', 'outbox') === 0 ? true : undefined,
+      );
+
+      server.addRemoteHistory(targetId, 777, 'Remote Film', 'remote-event-1');
+      service.start('manual');
+      await waitFor(() =>
+        getHistory().some((item) => item.key === 'movie:777')
+          ? true
+          : undefined,
+      );
+      expect(getHistory().map((item) => item.key)).toContain('movie:777');
     } finally {
       await service.dispose();
     }

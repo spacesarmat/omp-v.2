@@ -401,7 +401,7 @@ describe('createMobileUserData', () => {
     expect(seams.engines[0]?.syncReasons).toEqual(['app-start', 'manual']);
   });
 
-  it('does not open the store or start sync when device registration fails', async () => {
+  it('closes the pre-opened store and does not start sync when device registration fails', async () => {
     const { auth } = createFakeAuth(SESSION_A);
     let fail = true;
     const { transport, registerCalls } = createFakeTransport({
@@ -417,7 +417,8 @@ describe('createMobileUserData', () => {
     await service.flush();
 
     expect(registerCalls).toHaveLength(1);
-    expect(seams.openedStores).toEqual([]);
+    expect(seams.openedStores).toEqual(['acc-a']);
+    expect(seams.stores.get('acc-a')?.closed).toBe(true);
     expect(seams.engines).toHaveLength(0);
     expect(service.getSyncError()).not.toBeNull();
 
@@ -425,7 +426,7 @@ describe('createMobileUserData', () => {
     service.start('account-login');
     await service.flush();
     expect(registerCalls).toHaveLength(2);
-    expect(seams.openedStores).toEqual(['acc-a']);
+    expect(seams.openedStores).toEqual(['acc-a', 'acc-a']);
     expect(seams.engines).toHaveLength(1);
     expect(seams.engines[0]?.syncReasons).toEqual(['account-login']);
     expect(service.getSyncError()).toBeNull();
@@ -451,7 +452,8 @@ describe('createMobileUserData', () => {
       service.start('app-start');
       await service.flush();
       expect(registerCalls).toHaveLength(1);
-      expect(seams.openedStores).toEqual([]);
+      expect(seams.openedStores).toEqual(['acc-a']);
+      expect(seams.stores.get('acc-a')?.closed).toBe(true);
       expect(seams.engines).toHaveLength(0);
       expect(service.getSyncError()).not.toBeNull();
 
@@ -460,7 +462,7 @@ describe('createMobileUserData', () => {
       await service.flush();
 
       expect(registerCalls).toHaveLength(2);
-      expect(seams.openedStores).toEqual(['acc-a']);
+      expect(seams.openedStores).toEqual(['acc-a', 'acc-a']);
       expect(seams.engines).toHaveLength(1);
       expect(seams.engines[0]?.syncReasons).toEqual(['retry']);
       expect(service.getSyncError()).toBeNull();
@@ -747,7 +749,8 @@ describe('createMobileUserData', () => {
       await service.flush();
 
       expect(registerCalls).toHaveLength(1);
-      expect(seams.openedStores).toEqual([]);
+      expect(seams.openedStores).toEqual(['acc-a']);
+      expect(seams.stores.get('acc-a')?.closed).toBe(true);
       expect(seams.engines).toHaveLength(0);
       expect(service.getSyncError()).not.toBeNull();
       expect(service.hasDeviceAccountConflict()).toBe(true);

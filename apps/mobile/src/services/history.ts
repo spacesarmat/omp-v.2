@@ -81,7 +81,11 @@ let queue: QueuedMutation[] = [];
 let queuePaused = false;
 let draining: Promise<void> | undefined;
 let needsReload = false;
+const transferPauseTokens = new Set<HistoryPauseToken>();
+let failedMutations: QueuedMutation[] = [];
 const listeners = new Set<() => void>();
+
+export type HistoryPauseToken = symbol;
 
 function warnFailure(context: string, error?: unknown): void {
   console.warn('[omp] history ' + context + ':', errorTag(error));
@@ -165,20 +169,22 @@ async function applyAccountMutation(
   if (action.kind === 'remove') {
     const parsed = parseHistoryKey(action.key);
     if (parsed === undefined) return;
-    let page = 0;
-    for (;;) {
-      const result = await activeStore.listHistory(page, 100, { profileId });
-      for (const event of result.events) {
-        if (
-          event.mediaType === parsed.mediaType &&
-          event.tmdbId === parsed.tmdbId
-        ) {
-          await activeStore.deleteHistory(event.eventId);
-        }
+    // Read the whole profile view once: the timestamp-only page cursor can
+    // skip events that share a boundary timestamp across pages.
+    const result = await activeStore.listHistory(
+      0,
+      Number.MAX_SAFE_INTEGER,
+      { profileId },
+    );
+    for (const event of result.events) {
+      if (
+        event.mediaType === parsed.mediaType &&
+        event.tmdbId === parsed.tmdbId
+      ) {
+        await activeStore.deleteHistory(event.eventId);
       }
-      if (result.nextCursor === null) return;
-      page = result.nextCursor;
     }
+    return;
   }
   await activeStore.clearHistory(profileId);
 }
@@ -208,6 +214,8 @@ async function drainQueue(): Promise<void> {
       const action = queue.shift() as QueuedMutation;
       const activeStore = store;
       if (activeStore === null) {
+        // Keep the mutation for the next bind/resume instead of dropping it.
+        failedMutations.push(action);
         needsReload = true;
         continue;
       }
@@ -216,6 +224,9 @@ async function drainQueue(): Promise<void> {
         if (action.reload) needsReload = true;
       } catch (error) {
         warnFailure('mutation failed', error);
+        // Retain failed writes for a retry after rebind/resume; later actions
+        // still drain so one bad record does not block the whole queue.
+        failedMutations.push(action);
         needsReload = true;
       }
     }
@@ -227,6 +238,13 @@ async function drainQueue(): Promise<void> {
     else if (result === 'skipped') needsReload = true;
     if (queue.length === 0 && !needsReload) return;
   }
+}
+
+function requeueFailedMutations(): boolean {
+  if (failedMutations.length === 0) return false;
+  queue = [...failedMutations, ...queue];
+  failedMutations = [];
+  return true;
 }
 
 async function waitForQueue(): Promise<void> {
@@ -355,20 +373,54 @@ function maybeRetryMigration(): void {
 }
 
 export async function initHistory(options: HistoryInitOptions): Promise<void> {
-  const preInit = pendingBeforeInit;
-  pendingBeforeInit = [];
   storage = options.storage;
   deviceName = options.deviceName;
   deleteLegacyKey = options.deleteLegacyKey;
   clock = options.now ?? (() => Date.now());
   retryInFlight = false;
   retryTask = undefined;
+  // A completed transfer can bind the facade to the account container before
+  // the App effect calls initHistory (restart after cleanup). Keep that target
+  // and any writes already queued against it instead of switching back to a
+  // local handle that may already be gone.
+  const keepAccountBinding = !initialized && accountProfileId !== undefined;
+  if (keepAccountBinding) {
+    const preInit = pendingBeforeInit;
+    pendingBeforeInit = [];
+    if (preInit.length > 0) {
+      const actions: QueuedMutation[] = preInit.map((record) => ({
+        kind: 'record',
+        record,
+        reload: false,
+      }));
+      queue = [...actions, ...queue];
+      const preInitKeys = new Set(preInit.map((item) => item.key));
+      items = [
+        ...preInit,
+        ...items.filter((item) => !preInitKeys.has(item.key)),
+      ].slice(0, HISTORY_LIMIT);
+      stateVersion += 1;
+      needsReload = true;
+    }
+    migrationPending = false;
+    pendingMigrationClear = false;
+    pendingMigrationRemovals.clear();
+    pendingMigrationWatches.clear();
+    initialized = true;
+    queuePaused = transferPauseTokens.size > 0;
+    if (queue.length > 0) scheduleDrain();
+    await reconcile();
+    return;
+  }
+  const preInit = pendingBeforeInit;
+  pendingBeforeInit = [];
   migrationPending = false;
   pendingMigrationClear = false;
   pendingMigrationRemovals.clear();
   pendingMigrationWatches.clear();
   queue = [];
   queuePaused = true;
+  failedMutations = [];
   needsReload = false;
   stateVersion = 0;
   items = preInit.map((record) => ({ ...record }));
@@ -377,21 +429,9 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
   for (const record of preInit) {
     queue.push({ kind: 'record', record, reload: false });
   }
-  // A completed transfer can bind the facade to the account container before
-  // the App effect calls initHistory (restart after cleanup). Keep that target
-  // instead of switching back to a local handle that may already be gone.
-  const keepAccountBinding = !initialized && accountProfileId !== undefined;
-  if (!keepAccountBinding) {
-    store = options.store;
-    accountProfileId = undefined;
-  }
+  store = options.store;
+  accountProfileId = undefined;
   initialized = true;
-  if (keepAccountBinding) {
-    queuePaused = false;
-    if (queue.length > 0) scheduleDrain();
-    await reconcile();
-    return;
-  }
   migrationPending = true;
   try {
     const result = await migrateLegacyHistory(
@@ -402,7 +442,7 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
     warnFailure('init failed', error);
     migrationPending = true;
   }
-  queuePaused = false;
+  queuePaused = transferPauseTokens.size > 0;
   if (queue.length > 0) scheduleDrain();
   if (migrationPending) {
     await reconcile();
@@ -502,13 +542,17 @@ export function isHistoryMigrationPending(): boolean {
 /**
  * Stops the write drain before the local container is retired so accepted
  * watches queue up instead of hitting a closed store. Waits for the action
- * already in flight (if any) to finish on the still-open old store.
+ * already in flight (if any) to finish on the still-open old store. Each
+ * caller owns its token, so an overlapping inspection can never resume a
+ * transfer's pause (or the other way around).
  */
-export async function pauseHistoryForTransfer(): Promise<void> {
+export async function pauseHistoryForTransfer(): Promise<HistoryPauseToken> {
+  const token: HistoryPauseToken = Symbol('history-pause');
+  transferPauseTokens.add(token);
   queuePaused = true;
   for (;;) {
     const active = draining;
-    if (active === undefined) return;
+    if (active === undefined) return token;
     await active.catch(() => undefined);
   }
 }
@@ -521,7 +565,9 @@ function setHistoryBinding(nextStore: UserDataStore, profileId?: string): void {
   pendingMigrationClear = false;
   pendingMigrationRemovals.clear();
   pendingMigrationWatches.clear();
-  needsReload = false;
+  const requeued = requeueFailedMutations();
+  needsReload = requeued;
+  if (!queuePaused && queue.length > 0) scheduleDrain();
 }
 
 /** Swaps the persistence target while the queue is paused; items stay shown. */
@@ -559,13 +605,18 @@ export function getHistoryBinding(): {
 
 /** Re-reads the visible history from the current store and notifies the UI. */
 export async function refreshHistory(): Promise<void> {
+  if (queuePaused) return;
+  await waitForQueue();
+  if (queuePaused) return;
   const result = await refreshFromStore();
   if (result === 'updated') notifyListeners();
 }
 
-/** Resumes the paused queue against the replacement store. */
-export function resumeHistoryAfterTransfer(): void {
-  if (!queuePaused) return;
+/** Resumes the caller's pause; the queue drains only after the last release. */
+export function resumeHistoryAfterTransfer(token: HistoryPauseToken): void {
+  if (!transferPauseTokens.delete(token)) return;
+  if (transferPauseTokens.size > 0) return;
+  if (requeueFailedMutations()) needsReload = true;
   queuePaused = false;
   if (queue.length > 0) scheduleDrain();
 }

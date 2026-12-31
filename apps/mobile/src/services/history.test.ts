@@ -597,6 +597,59 @@ describe('history facade (SQLite)', () => {
     expect(history.map((row) => row.tmdbId)).toEqual([2]);
   });
 
+  it('retains a failed write and retries it after rebinding', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let failHistorySql = false;
+    const driver = createNodeSqliteDriver({
+      shouldFail: (sql) => failHistorySql && sql.includes('history'),
+    });
+    const store = await openLocalStore(driver);
+    const storage = createMemoryStorage();
+    const mod = await freshHistory();
+    await mod.initHistory({
+      storage,
+      store,
+      now: () => 3000,
+      deleteLegacyKey: async () => {
+        await storage.removeItemAsync?.(mod.STORAGE_KEY);
+      },
+    });
+    failHistorySql = true;
+    mod.recordWatched(
+      record({ key: 'movie:42', id: 42, watchedAt: 3000, title: 'Retry' }),
+    );
+    await mod.flushHistory();
+    failHistorySql = false;
+    let history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history).toHaveLength(0);
+
+    const pause = await mod.pauseHistoryForTransfer();
+    mod.bindHistoryToLocal(store);
+    mod.resumeHistoryAfterTransfer(pause);
+    await mod.flushHistory();
+    history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history.filter((row) => row.tmdbId === 42)).toHaveLength(1);
+    expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:42']);
+  });
+
+  it('keeps the queue paused until every overlapping pause releases', async () => {
+    const { mod, store } = await setup({ now: () => 4000 });
+    const first = await mod.pauseHistoryForTransfer();
+    const second = await mod.pauseHistoryForTransfer();
+    mod.recordWatched(
+      record({ key: 'movie:43', id: 43, watchedAt: 4000, title: 'Paused' }),
+    );
+    mod.resumeHistoryAfterTransfer(first);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    let history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history).toHaveLength(0);
+
+    mod.resumeHistoryAfterTransfer(second);
+    await mod.flushHistory();
+    history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history.filter((row) => row.tmdbId === 43)).toHaveLength(1);
+  });
+
   it('refills the capped view after removing a card', async () => {
     let clock = 0;
     const { mod } = await setup({ now: () => (clock += 1) });
