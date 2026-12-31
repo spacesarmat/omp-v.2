@@ -16,6 +16,7 @@
 
 import type { SecretStore } from '@omp/torrserver';
 import {
+  DeviceRegistrationError,
   SqliteStorageBackend,
   SyncEngine,
   createUuid4,
@@ -207,14 +208,21 @@ export function createMobileUserData(
     retryDelayMs = retryBaseMs;
   }
 
-  function scheduleRetry(): void {
+  function scheduleRetry(localOnly: boolean): void {
     if (disposed || retryTimer !== undefined) return;
     const delay = retryDelayMs;
     retryDelayMs = Math.min(delay * 2, retryMaxMs);
     retryTimer = setTimeout(() => {
       retryTimer = undefined;
       if (disposed) return;
-      start('retry');
+      if (localOnly) {
+        // CodeRabbit PR #106: a local-only retry must not call auth.init() and
+        // restore a retained credential after logout.
+        pendingStart = { reason: 'retry', localOnly: true };
+        ensureStartChain();
+      } else {
+        start('retry');
+      }
     }, delay);
   }
 
@@ -388,20 +396,33 @@ export function createMobileUserData(
       if (isStale(generation)) return;
       syncError = toError(error, 'userData: start failed');
       stopRuntime();
+      // CodeRabbit PR #106: device_account_conflict is permanent - the server
+      // rejects this device for another account on every attempt. Keep the
+      // error and do not schedule a registration loop.
+      if (
+        error instanceof DeviceRegistrationError &&
+        error.code === 'device_account_conflict'
+      ) {
+        return;
+      }
       // Offline launch / transient registration failure: retry startup with
       // backoff so sync starts when the network returns. Sync stays behind
       // successful registration because openAccount always registers first.
-      scheduleRetry();
+      scheduleRetry(false);
     }
   }
 
   async function startLocalOnce(generation: number): Promise<void> {
     try {
       await openLocal(generation);
+      if (!isStale(generation)) resetRetry();
     } catch (error) {
       if (isStale(generation)) return;
       syncError = toError(error, 'userData: local start failed');
       stopRuntime();
+      // CodeRabbit PR #106: retry a failed local-only start (e.g. a transient
+      // SQLite open failure) without restoring credentials.
+      scheduleRetry(true);
     }
   }
 

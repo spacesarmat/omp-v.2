@@ -10,6 +10,7 @@ import {
   createBackendAuth,
   type StorageLike,
 } from './backendAuth';
+import { createFetchPort } from './userData/fetchPort';
 
 const SESSION_PREFIX = 'omp-session-v1:';
 
@@ -21,9 +22,15 @@ function readStoredSession(secrets: { dump(): Map<string, string> }): {
   if (!raw.startsWith(SESSION_PREFIX)) {
     throw new Error('not a stored session record');
   }
-  return JSON.parse(raw.slice(SESSION_PREFIX.length)) as {
+  // Test view: hide the issuing baseUrl field added for URL binding.
+  const parsed = JSON.parse(raw.slice(SESSION_PREFIX.length)) as {
     token: string;
     accountId?: string;
+    baseUrl?: string;
+  };
+  return {
+    token: parsed.token,
+    ...(parsed.accountId !== undefined ? { accountId: parsed.accountId } : {}),
   };
 }
 
@@ -766,5 +773,91 @@ describe('createBackendAuth', () => {
 
     expect(auth.getSession()).toBeNull();
     expect(secrets.dump().size).toBe(0);
+  });
+
+  // CodeRabbit PR #106: a session issued by one backend must not be sent to
+  // another base URL.
+  it('setBaseUrl to another backend clears the restored session (memory + store)', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    const { fetchFn } = createFetchSpy([
+      jsonResponse(200, { token: 'tok-old', accountId: 'acc-old' }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+    await auth.verifyEmailCode('user@example.com', '123456');
+    expect(auth.getSession()).toEqual({ token: 'tok-old', accountId: 'acc-old' });
+
+    await auth.setBaseUrl('https://new.example.com');
+
+    // The in-memory session of the old backend is gone immediately.
+    expect(auth.getSession()).toBeNull();
+
+    // A later restore at the new URL refuses the old record and clears it.
+    const fresh = createBackendAuth(storage, secrets);
+    await fresh.init();
+    expect(fresh.getSession()).toBeNull();
+    expect(secrets.dump().size).toBe(0);
+  });
+
+  it('setBaseUrl during a pending restore publishes nothing and sends no old token to the new URL', async () => {
+    const storage = createMemoryStorage();
+    const secrets = createMemorySecretStore();
+    await secrets.put(
+      SESSION_SECRET_REF,
+      SESSION_PREFIX +
+        JSON.stringify({
+          token: 'tok-old',
+          accountId: 'acc-old',
+          baseUrl: 'https://old.example.com',
+        }),
+    );
+    const realGet = secrets.get.bind(secrets);
+    const getReleases: Array<() => void> = [];
+    let held = false;
+    secrets.get = async (ref: string) => {
+      const value = await realGet(ref);
+      if (!held && ref === SESSION_SECRET_REF) {
+        held = true;
+        await new Promise<void>((resolve) => {
+          getReleases.push(resolve);
+        });
+      }
+      return value;
+    };
+    const { calls, fetchFn } = createFetchSpy([
+      jsonResponse(200, { results: [], cursor: 0 }),
+    ]);
+    const auth = createBackendAuth(storage, secrets, fetchFn);
+    await auth.setBaseUrl('https://old.example.com');
+
+    const init = auth.init();
+    await waitFor(() => getReleases.length === 1);
+    const change = auth.setBaseUrl('https://new.example.com');
+    getReleases[0]?.();
+    await init;
+    await change;
+
+    expect(auth.getSession()).toBeNull();
+    expect(secrets.dump().size).toBe(0);
+    expect(storage.dump().get(SESSION_RESET_KEY) ?? '').toBe('');
+
+    // A sync-style request to the new URL carries no old Bearer token.
+    const token = auth.getSession()?.token ?? null;
+    const headers: Record<string, string> =
+      token === null ? {} : { Authorization: 'Bearer ' + token };
+    const port = createFetchPort({
+      fetchFn,
+      getBaseUrl: () => auth.getBaseUrl(),
+    });
+    await port.request({
+      method: 'POST',
+      path: '/v1/userdata/push',
+      headers,
+      body: { ops: [] },
+    });
+    expect(calls[0]?.url).toBe('https://new.example.com/v1/userdata/push');
+    expect(JSON.stringify(calls[0]?.init?.headers)).not.toContain('tok-old');
+    expect(headers.Authorization).toBeUndefined();
   });
 });

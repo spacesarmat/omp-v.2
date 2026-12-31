@@ -603,6 +603,20 @@ export function App() {
                 console.warn('[omp] userdata logout drain failed:', errorTag(error));
               })
           }
+          onLogoutFailed={() => {
+            // CodeRabbit PR #106: logout failed before clearing the session;
+            // onBeforeLogout already stopped account userdata - restart it so
+            // pending operations keep syncing under the retained session.
+            void ensureWiring()
+              .then((wired) => {
+                if (wired.auth.getSession() !== null) {
+                  wired.userData.start('account-login');
+                }
+              })
+              .catch((error) => {
+                console.warn('[omp] userdata restart failed:', errorTag(error));
+              });
+          }}
           onSignedOut={() => {
             // Greptile PR #106: after logout open local mode without auth.init(),
             // so a failed credential delete cannot restore the old session.

@@ -53,17 +53,27 @@ export const SESSION_RESET_KEY = 'omp.backend.sessionReset.v1';
 
 const SESSION_RECORD_PREFIX = 'omp-session-v1:';
 
-// One atomic SecretStore record for token + accountId (CodeRabbit PR #106):
-// a single put either replaces the whole session or leaves the old record
-// intact, so a failed write cannot leave a restorable mixed/partial session.
-function encodeStoredSession(session: Session): string {
-  return SESSION_RECORD_PREFIX + JSON.stringify(session);
+// One atomic SecretStore record for token + accountId bound to its issuing
+// base URL (CodeRabbit PR #106): a single put either replaces the whole
+// session or leaves the old record intact, so a failed write cannot leave a
+// restorable mixed/partial session, and a session issued by one backend can
+// never be restored or sent against another backend URL.
+function encodeStoredSession(session: Session, baseUrl: string): string {
+  return (
+    SESSION_RECORD_PREFIX + JSON.stringify({ ...session, baseUrl })
+  );
+}
+
+interface DecodedSession {
+  session: Session;
+  /** Issuing base URL; null only for the legacy unbound token pair. */
+  baseUrl: string | null;
 }
 
 function decodeStoredSession(
   raw: string | undefined,
   legacyAccountId: string | undefined,
-): Session | null {
+): DecodedSession | null {
   if (raw === undefined || raw === '') return null;
   if (raw.startsWith(SESSION_RECORD_PREFIX)) {
     let parsed: unknown;
@@ -78,16 +88,24 @@ function decodeStoredSession(
       typeof parsed.token !== 'string' ||
       parsed.token === '' ||
       typeof parsed.accountId !== 'string' ||
-      parsed.accountId === ''
+      parsed.accountId === '' ||
+      typeof parsed.baseUrl !== 'string' ||
+      parsed.baseUrl === ''
     ) {
       return null;
     }
-    return { token: parsed.token, accountId: parsed.accountId };
+    return {
+      session: { token: parsed.token, accountId: parsed.accountId },
+      baseUrl: parsed.baseUrl,
+    };
   }
   // Legacy plain-token record (pre single-record sessions): only a pair with
   // the legacy account-id slot is complete; token-only is not restorable.
   if (legacyAccountId === undefined || legacyAccountId === '') return null;
-  return { token: raw, accountId: legacyAccountId };
+  return {
+    session: { token: raw, accountId: legacyAccountId },
+    baseUrl: null,
+  };
 }
 
 export type AuthErrorCode =
@@ -276,6 +294,9 @@ export function createBackendAuth(
   fetchFn: typeof fetch = globalThis.fetch,
 ): BackendAuth {
   let memorySession: Session | null = null;
+  // CodeRabbit PR #106: the base URL that issued memorySession. A session is
+  // valid only while the current base URL is still that URL.
+  let memoryBaseUrl: string | null = null;
   // CodeRabbit PR #85: base-URL generation - every accepted setBaseUrl bumps
   // it, so a verifyEmailCode started against an older URL can never persist a
   // token issued by that (old) URL after the user switched endpoints.
@@ -396,7 +417,15 @@ export function createBackendAuth(
       // CodeRabbit PR #85 EX38/EfXw: advance the generation only when the
       // saved address actually changed. Saving the same address during a
       // pending verification must not fail it with stale_verification.
-      if (previous !== normalized) baseUrlGeneration += 1;
+      if (previous === normalized) return;
+      baseUrlGeneration += 1;
+      // CodeRabbit PR #106: a session issued by the old backend must never be
+      // sent to the new one. Drop the in-memory session of the old backend now;
+      // persisted records carry their issuing URL, so a later init() refuses a
+      // mismatch and clears the stale record.
+      sessionEpoch += 1;
+      memorySession = null;
+      memoryBaseUrl = null;
     },
 
     async requestEmailCode(email: string): Promise<void> {
@@ -413,6 +442,8 @@ export function createBackendAuth(
       // every await point re-checks it, so a setBaseUrl landing mid-verify
       // supersedes this run (the token would belong to the old endpoint).
       const generation = baseUrlGeneration;
+      // CodeRabbit PR #106: the session is bound to the URL that issued it.
+      const issuingBaseUrl = getBaseUrl();
       const stale = () => new Error('stale_verification');
       const res = await post('/v1/auth/email/verify', { email, code });
       if (generation !== baseUrlGeneration) throw stale();
@@ -482,12 +513,13 @@ export function createBackendAuth(
           }
         }
       };
-      if (generation !== baseUrlGeneration) throw stale();
+      if (generation !== baseUrlGeneration || issuingBaseUrl === null) throw stale();
       return runSecretOp(async () => {
-        // Persist token + accountId as one atomic record. If the put rejects,
-        // the previous record (if any) stays intact; no partial/mixed pair is
-        // written. The old separate account-id slot is no longer authoritative.
-        const encoded = encodeStoredSession(session);
+        // Persist token + accountId + issuing URL as one atomic record. If the
+        // put rejects, the previous record (if any) stays intact; no
+        // partial/mixed pair is written. The old separate account-id slot is
+        // no longer authoritative.
+        const encoded = encodeStoredSession(session, issuingBaseUrl);
         await secrets.put(SESSION_SECRET_REF, encoded);
         try {
           await secrets.delete(ACCOUNT_ID_SECRET_REF);
@@ -509,6 +541,7 @@ export function createBackendAuth(
         }
         sessionEpoch += 1;
         memorySession = session;
+        memoryBaseUrl = issuingBaseUrl;
         return session;
       });
     },
@@ -533,6 +566,7 @@ export function createBackendAuth(
           // A previous logout failed to erase credentials: never restore it.
           // Retry the deletion; keep the marker until both deletes succeed.
           memorySession = null;
+          memoryBaseUrl = null;
           try {
             await secrets.delete(SESSION_SECRET_REF);
             await secrets.delete(ACCOUNT_ID_SECRET_REF);
@@ -556,11 +590,31 @@ export function createBackendAuth(
           void error;
           rawAccountId = undefined;
         }
-        if (baseUrl !== null && baseUrl !== getBaseUrl()) return;
-        if (restoreEpoch !== sessionEpoch) return;
-        const session = decodeStoredSession(raw, rawAccountId);
-        if (session === null) {
+        const currentBaseUrl = getBaseUrl();
+        if (baseUrl !== null && baseUrl !== currentBaseUrl) {
+          // CodeRabbit PR #106: the base URL changed while the restore was
+          // pending; the stored session belongs to the old URL. Fail closed
+          // and clear it so it cannot be restored against another backend.
           memorySession = null;
+          memoryBaseUrl = null;
+          try {
+            await secrets.delete(SESSION_SECRET_REF);
+            await secrets.delete(ACCOUNT_ID_SECRET_REF);
+          } catch (error) {
+            void error;
+          }
+          return;
+        }
+        if (restoreEpoch !== sessionEpoch) return;
+        const decoded = decodeStoredSession(raw, rawAccountId);
+        // CodeRabbit PR #106: a record issued by another backend URL is not
+        // restorable here; fail closed and clear it like a corrupt record.
+        if (
+          decoded === null ||
+          (decoded.baseUrl !== null && decoded.baseUrl !== currentBaseUrl)
+        ) {
+          memorySession = null;
+          memoryBaseUrl = null;
           if (raw !== undefined && raw !== '') {
             // Incomplete/corrupt stored session (e.g. legacy token-only):
             // clear it so the next launch / screen starts signed out.
@@ -578,11 +632,14 @@ export function createBackendAuth(
           }
           return;
         }
-        memorySession = session;
+        memorySession = decoded.session;
+        memoryBaseUrl = currentBaseUrl;
       });
     },
 
     getSession(): Session | null {
+      // CodeRabbit PR #106: a session is valid only for its issuing URL.
+      if (memorySession !== null && memoryBaseUrl !== getBaseUrl()) return null;
       return memorySession;
     },
 
@@ -598,13 +655,16 @@ export function createBackendAuth(
         await markSessionReset();
         sessionEpoch += 1;
         memorySession = null;
+        memoryBaseUrl = null;
         try {
           await secrets.delete(SESSION_SECRET_REF);
           await secrets.delete(ACCOUNT_ID_SECRET_REF);
           await clearSessionResetMarker();
           memorySession = null;
+          memoryBaseUrl = null;
         } catch (error) {
           memorySession = null;
+          memoryBaseUrl = null;
           // Marker stays set; the caller must not treat logout as completed.
           throw error;
         }

@@ -144,6 +144,11 @@ interface Props {
   onBeforeLogout?: () => Promise<void>;
   /** Called after auth.logout() completed (session cleared). */
   onSignedOut?: () => void;
+  /**
+   * Called when auth.logout() failed while the session is still in memory
+   * (the userdata runtime was already stopped by onBeforeLogout).
+   */
+  onLogoutFailed?: () => void;
 }
 
 const t = createTranslator(DEFAULT_LANGUAGE);
@@ -259,6 +264,7 @@ export function TorrServerScreen({
   onSignedIn,
   onBeforeLogout,
   onSignedOut,
+  onLogoutFailed,
 }: Props) {
   const [rows, setRows] = useState<TorrServerRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -590,6 +596,10 @@ export function TorrServerScreen({
         // CodeRabbit PR #106: a failed credential delete must not show the
         // logged-out state or start local userdata over a retained session.
         setAuthError(authErrorKey(error));
+        // CodeRabbit PR #106: onBeforeLogout already stopped the userdata
+        // runtime. If the session is still in memory (the reset-marker write
+        // failed before any state change), restart account userdata.
+        if (auth.getSession() !== null) onLogoutFailed?.();
         return;
       }
       setAuthed(false);

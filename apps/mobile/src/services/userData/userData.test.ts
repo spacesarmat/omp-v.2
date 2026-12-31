@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { SecretStore } from '@omp/torrserver';
+import { DeviceRegistrationError } from '@omp/userdata';
 import type {
   RegisterDeviceRequest,
   RegisterDeviceResponse,
@@ -112,10 +113,15 @@ function createFakeSeams() {
   let countOutbox = 0;
   let deleteError: Error | undefined;
   let syncResult: SyncResultLike = { ok: true, error: null };
+  let openStoreFailures = 0;
 
   const seams: MobileUserDataSeams = {
     openStore: async (accountId) => {
       openedStores.push(accountId);
+      if (openStoreFailures > 0) {
+        openStoreFailures -= 1;
+        throw new Error('open store failed');
+      }
       const store: FakeStore = {
         closed: false,
         ensureDeviceIdCalls: 0,
@@ -187,6 +193,9 @@ function createFakeSeams() {
     },
     setSyncResult(result: SyncResultLike) {
       syncResult = result;
+    },
+    setOpenStoreFailures(count: number) {
+      openStoreFailures = count;
     },
   };
 }
@@ -581,5 +590,79 @@ describe('createMobileUserData', () => {
     service.start('manual');
     await service.flush();
     expect(seams.openedStores).toEqual(['acc-a']); // disposed: no restart
+  });
+
+  // CodeRabbit PR #106: device_account_conflict is permanent - no retry loop.
+  it('does not retry a permanent device_account_conflict', async () => {
+    vi.useFakeTimers();
+    try {
+      const { auth } = createFakeAuth(SESSION_A);
+      const { transport, registerCalls } = createFakeTransport({
+        register: async () => {
+          throw new DeviceRegistrationError(
+            'device_account_conflict',
+            'uuid belongs to another account',
+          );
+        },
+      });
+      const seams = createFakeSeams();
+      const { service } = createService(auth, transport, seams.seams, {
+        startRetryBaseMs: 100,
+        startRetryMaxMs: 200,
+      });
+
+      service.start('app-start');
+      await service.flush();
+      expect(registerCalls).toHaveLength(1);
+      expect(service.getSyncError()).not.toBeNull();
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      await service.flush();
+
+      expect(registerCalls).toHaveLength(1);
+      expect(seams.openedStores).toEqual([]);
+      expect(seams.engines).toHaveLength(0);
+      expect(service.getSyncError()).not.toBeNull();
+      await service.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // CodeRabbit PR #106: a failed local-only start retries without auth.init().
+  it('retries a failed local-only start without restoring credentials', async () => {
+    vi.useFakeTimers();
+    try {
+      let initCalls = 0;
+      const { auth } = createFakeAuth(SESSION_A, {
+        init: async () => {
+          initCalls += 1;
+        },
+      });
+      const { transport } = createFakeTransport();
+      const seams = createFakeSeams();
+      seams.setOpenStoreFailures(1);
+      const { service } = createService(auth, transport, seams.seams, {
+        startRetryBaseMs: 100,
+        startRetryMaxMs: 200,
+      });
+
+      service.startLocal('app-start');
+      await service.flush();
+      expect(seams.stores.get(LOCAL_ACCOUNT_ID)).toBeUndefined();
+      expect(seams.openedStores).toEqual([LOCAL_ACCOUNT_ID]);
+      expect(service.getSyncError()).not.toBeNull();
+
+      await vi.advanceTimersByTimeAsync(100);
+      await service.flush();
+
+      expect(initCalls).toBe(0);
+      expect(seams.openedStores).toEqual([LOCAL_ACCOUNT_ID, LOCAL_ACCOUNT_ID]);
+      expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.closed).toBe(false);
+      expect(service.getSyncError()).toBeNull();
+      await service.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
