@@ -23,12 +23,14 @@ import {
 } from '@omp/userdata';
 import type { BackendAuth, Session } from '../backendAuth';
 import {
+  clearHistory,
   flushHistory,
   getHistory,
   getHistoryBinding,
   getHistoryMode,
   initHistory,
   recordWatched,
+  refreshHistory,
   removeHistory,
 } from '../history';
 import {
@@ -561,6 +563,37 @@ describe('WP6 local transfer service', () => {
           rawCount(driver, 'omp-userdata-acc1', 'outbox') === 0 || undefined,
       );
     } finally {
+      await service.dispose();
+    }
+  });
+
+  it('defers transfer while a local destructive history retry is still blocked', async () => {
+    let failHistorySql = false;
+    const driver = createNodeSqliteDriver({
+      shouldFail: (sql) => failHistorySql && sql.includes('history'),
+    });
+    await seedLocal(driver);
+    const server = new FakeTransferServer([targetProfile()]);
+    const fakeAuth = createFakeAuth({ token: 'token-1', accountId: 'acc1' });
+    const service = createService({ driver, server, auth: fakeAuth.auth });
+    try {
+      service.start('app-start');
+      await service.flush();
+      const prompt = await waitFor(() => service.getLocalTransferPrompt());
+      const store = await service.getLocalHistoryStore();
+      await initHistory({ storage: createMemoryStorage(), store });
+      failHistorySql = true;
+      clearHistory();
+      await flushHistory();
+      const result = await service.resolveLocalTransfer(
+        prompt.profiles[0]!.profileId,
+      );
+      expect(result).toEqual({ status: 'deferred', reason: 'not-ready' });
+      expect(driver.db('omp-userdata-local')).toBeDefined();
+    } finally {
+      failHistorySql = false;
+      await refreshHistory();
+      await flushHistory();
       await service.dispose();
     }
   });
@@ -1381,7 +1414,7 @@ describe('WP6 local transfer service', () => {
       const prompt = await waitFor(() => first.getLocalTransferPrompt());
       expect(prompt.profiles).toHaveLength(2);
       const result = await first.resolveLocalTransfer(
-        '01900000-0000-7000-8000-0000000000aa',
+        '01900000-0000-7000-8000-0000000000bb',
       );
       expect(result).toMatchObject({ status: 'transferred', localDeleted: true });
     } finally {
@@ -1451,8 +1484,15 @@ describe('WP6 local transfer service', () => {
           (JSON.parse(item.data ?? '{}') as { tmdbId?: number }).tmdbId ===
           909,
       );
-      expect(legacyRow?.profile_id).toBe('01900000-0000-7000-8000-0000000000aa');
-      expect(rawCount(driver, 'omp-userdata-acc1', 'outbox')).toBeGreaterThan(0);
+      expect(legacyRow?.profile_id).toBe('01900000-0000-7000-8000-0000000000bb');
+      const pending = await store.pendingOps(20);
+      const importedOp = pending.find(
+        (op) =>
+          op.entity === 'history' &&
+          (op.fields as { tmdbId?: number }).tmdbId === 909,
+      );
+      expect(importedOp).toBeDefined();
+      expect(importedOp?.profileDataEpoch).toBe('E1');
       expect(freshHistory.getHistory().map((item) => item.key)).toContain(
         'movie:909',
       );

@@ -41,6 +41,7 @@ import {
   flushHistory,
   getHistoryBinding,
   getHistoryMode,
+  hasPendingLocalDestructiveHistory,
   isHistoryInitialized,
   isHistoryMigrationPending,
   pauseHistoryForTransfer,
@@ -1252,6 +1253,11 @@ export function createMobileUserData(
         // destructive actions apply to local rows before the snapshot. They are
         // never replayed against the whole account profile after the switch.
         await refreshHistory();
+        // A still-blocked local deletion must not be discarded by a transfer
+        // that would copy the rows the user asked to clear or remove.
+        if (hasPendingLocalDestructiveHistory()) {
+          return { status: 'deferred', reason: 'not-ready' };
+        }
       } catch (error) {
         console.warn(
           '[omp] history flush before transfer failed:',

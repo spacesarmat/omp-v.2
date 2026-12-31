@@ -645,6 +645,16 @@ export function isHistoryInitialized(): boolean {
   return initialized;
 }
 
+/** True while a local clear/remove is still waiting to commit before transfer. */
+export function hasPendingLocalDestructiveHistory(): boolean {
+  const scope = currentScope();
+  return queue.some(
+    (action) =>
+      (action.scope ?? scope) === 'local' &&
+      (action.kind === 'clear' || action.kind === 'remove'),
+  );
+}
+
 
 /**
  * Stops the write drain before the local container is retired so accepted
