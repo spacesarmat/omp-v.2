@@ -21,6 +21,10 @@ import type { SecretStore } from '@omp/torrserver';
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  /** Optional adapter signal that a preload read failed for this key. */
+  preFailures?: (key: string) => boolean;
+  /** Optional awaited durable write (used for the logout safety marker). */
+  setItemAsync?: (key: string, value: string) => Promise<void>;
 }
 
 export interface Session {
@@ -293,8 +297,13 @@ export function createBackendAuth(
     return run;
   }
 
+  let sessionResetCleared = false;
+
   function isSessionResetPending(): boolean {
+    if (sessionResetCleared) return false;
     try {
+      // Greptile PR #106 P1: a failed preload read is not "marker absent".
+      if (storage.preFailures?.(SESSION_RESET_KEY) === true) return true;
       return storage.getItem(SESSION_RESET_KEY) === '1';
     } catch (error) {
       void error;
@@ -303,14 +312,27 @@ export function createBackendAuth(
     }
   }
 
-  function markSessionReset(): void {
-    storage.setItem(SESSION_RESET_KEY, '1');
+  async function markSessionReset(): Promise<void> {
+    if (storage.setItemAsync !== undefined) {
+      await storage.setItemAsync(SESSION_RESET_KEY, '1');
+    } else {
+      storage.setItem(SESSION_RESET_KEY, '1');
+    }
+    sessionResetCleared = false;
   }
 
-  function clearSessionResetMarker(): void {
-    const current = storage.getItem(SESSION_RESET_KEY);
-    if (current === null || current === '') return;
-    storage.setItem(SESSION_RESET_KEY, '');
+  async function clearSessionResetMarker(): Promise<void> {
+    if (sessionResetCleared) return;
+    if (!isSessionResetPending()) {
+      sessionResetCleared = true;
+      return;
+    }
+    if (storage.setItemAsync !== undefined) {
+      await storage.setItemAsync(SESSION_RESET_KEY, '');
+    } else {
+      storage.setItem(SESSION_RESET_KEY, '');
+    }
+    sessionResetCleared = true;
   }
 
   function getBaseUrl(): string | null {
@@ -475,7 +497,7 @@ export function createBackendAuth(
           }
           throw stale();
         }
-        clearSessionResetMarker();
+        await clearSessionResetMarker();
         sessionEpoch += 1;
         memorySession = session;
         return session;
@@ -503,7 +525,7 @@ export function createBackendAuth(
           try {
             await secrets.delete(SESSION_SECRET_REF);
             await secrets.delete(ACCOUNT_ID_SECRET_REF);
-            clearSessionResetMarker();
+            await clearSessionResetMarker();
           } catch (error) {
             void error;
           }
@@ -537,7 +559,7 @@ export function createBackendAuth(
             } catch (error) {
               void error;
               try {
-                markSessionReset();
+                await markSessionReset();
               } catch (markError) {
                 void markError;
               }
@@ -556,7 +578,7 @@ export function createBackendAuth(
     async logout(): Promise<void> {
       // Durable marker first: even if secret deletion fails, later init()
       // must not restore the retained credentials until deletion succeeds.
-      markSessionReset();
+      await markSessionReset();
       sessionEpoch += 1;
       memorySession = null;
       // Serialized with verify persists/cleanups and init restores (CodeRabbit
@@ -566,7 +588,7 @@ export function createBackendAuth(
         try {
           await secrets.delete(SESSION_SECRET_REF);
           await secrets.delete(ACCOUNT_ID_SECRET_REF);
-          clearSessionResetMarker();
+          await clearSessionResetMarker();
           memorySession = null;
         } catch (error) {
           memorySession = null;

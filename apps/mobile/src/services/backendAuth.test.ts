@@ -584,6 +584,47 @@ describe('createBackendAuth', () => {
     });
   });
 
+  it('failed durable reset-marker write aborts logout before deleting credentials', async () => {
+    const storage = createMemoryStorage();
+    storage.setItemAsync = async (key: string, value: string) => {
+      if (key === SESSION_RESET_KEY) throw new Error('marker write failed');
+      storage.setItem(key, value);
+    };
+    const secrets = createMemorySecretStore();
+    await secrets.put(SESSION_SECRET_REF, 'tok-old');
+    await secrets.put(ACCOUNT_ID_SECRET_REF, 'acc-old');
+    const auth = createBackendAuth(storage, secrets);
+    await auth.init();
+    expect(auth.getSession()).toEqual({
+      token: 'tok-old',
+      accountId: 'acc-old',
+    });
+
+    await expect(auth.logout()).rejects.toThrow('marker write failed');
+    expect(auth.getSession()).toEqual({
+      token: 'tok-old',
+      accountId: 'acc-old',
+    });
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(true);
+  });
+
+  it('failed reset-marker preload read is treated as unsafe', async () => {
+    const base = createMemoryStorage();
+    const storage: StorageLike & { dump(): Map<string, string> } = {
+      ...base,
+      preFailures: (key: string) => key === SESSION_RESET_KEY,
+    };
+    const secrets = createMemorySecretStore();
+    await secrets.put(SESSION_SECRET_REF, 'tok-old');
+    await secrets.put(ACCOUNT_ID_SECRET_REF, 'acc-old');
+    const auth = createBackendAuth(storage, secrets);
+
+    await auth.init();
+
+    expect(auth.getSession()).toBeNull();
+    expect(secrets.dump().has(SESSION_SECRET_REF)).toBe(false);
+  });
+
   it('failed logout blocks restore across instances until deletion succeeds', async () => {
     const storage = createMemoryStorage();
     const secrets = createMemorySecretStore();

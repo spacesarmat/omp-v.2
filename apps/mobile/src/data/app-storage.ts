@@ -57,6 +57,11 @@ export async function createAppStorage(keys: string[]): Promise<AppStorage> {
       memory.set(key, value);
       void AsyncStorage.setItem(key, value).catch(() => undefined);
     },
+    setItemAsync: async (key: string, value: string) => {
+      await AsyncStorage.setItem(key, value);
+      memory.set(key, value);
+      failedKeys.delete(key);
+    },
     preFailures: (key: string) => failedKeys.has(key),
     retryRead: async (key: string) => {
       try {

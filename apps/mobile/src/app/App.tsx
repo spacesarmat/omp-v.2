@@ -39,7 +39,12 @@ import { createFetchPort } from '../services/userData/fetchPort';
 import type { MobileUserDataServices } from '../services/userData/userData';
 import { getCurrentSsid, watchSsid, type SsidWatcher } from '../platform/wifi';
 import type { StorageLike } from '../services/backendAuth';
-import { BACKEND_BASE_URL_KEY, createBackendAuth, type BackendAuth } from '../services/backendAuth';
+import {
+  BACKEND_BASE_URL_KEY,
+  SESSION_RESET_KEY,
+  createBackendAuth,
+  type BackendAuth,
+} from '../services/backendAuth';
 import { createBillingClient, type BillingClient } from '../services/billing';
 import { errorTag } from '../services/errorTag';
 import { initFavorites, STORAGE_KEY as FAVORITES_STORAGE_KEY } from '../services/favorites';
@@ -187,6 +192,9 @@ export function App() {
       // synchronous adapter reads it as "nothing stored" on first access and
       // the auth flow loses a previously saved URL.
       BACKEND_BASE_URL_KEY,
+      // Greptile PR #106 P1: the session reset marker must survive a restart
+      // so a failed logout delete blocks credential restoration.
+      SESSION_RESET_KEY,
       // Device smoke: preload favorites so initFavorites finds the persisted
       // list on restart (getItem is memory-only; writes DO reach AsyncStorage).
       FAVORITES_STORAGE_KEY,
