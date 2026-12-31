@@ -67,8 +67,16 @@ let retryInFlight = false;
 let retryTask: Promise<void> | undefined;
 let pendingMigrationClear = false;
 const pendingMigrationRemovals = new Set<string>();
-let opQueue: Promise<void> = Promise.resolve();
+const pendingMigrationWatches = new Map<string, HistoryRecord>();
+let pendingBeforeInit: HistoryRecord[] = [];
 let stateVersion = 0;
+interface QueuedMutation {
+  task: (activeStore: UserDataStore) => Promise<void>;
+  reload: boolean;
+}
+let queue: QueuedMutation[] = [];
+let draining: Promise<void> | undefined;
+let needsReload = false;
 const listeners = new Set<() => void>();
 
 function warnFailure(context: string, error?: unknown): void {
@@ -85,32 +93,99 @@ function notifyListeners(): void {
   }
 }
 
-async function refreshFromStore(): Promise<void> {
-  if (store === null) {
-    items = [];
-    return;
-  }
+async function refreshFromStore(): Promise<'updated' | 'skipped' | 'failed'> {
+  const activeStore = store;
+  if (activeStore === null) return 'failed';
+  const version = stateVersion;
   try {
-    const records = await listLocalHistory(store, HISTORY_LIMIT);
+    const records = await listLocalHistory(activeStore, HISTORY_LIMIT);
+    if (stateVersion !== version || store !== activeStore) return 'skipped';
     items = records.map((record) => ({ ...record }));
+    return 'updated';
   } catch (error) {
     warnFailure('load failed', error);
+    return 'failed';
   }
+}
+
+function scheduleDrain(): void {
+  if (draining !== undefined) return;
+  draining = drainQueue().finally(() => {
+    draining = undefined;
+    if (queue.length > 0) scheduleDrain();
+  });
+}
+
+async function drainQueue(): Promise<void> {
+  for (;;) {
+    while (queue.length > 0) {
+      const action = queue.shift() as QueuedMutation;
+      const activeStore = store;
+      if (activeStore === null) {
+        needsReload = true;
+        continue;
+      }
+      try {
+        await action.task(activeStore);
+        if (action.reload) needsReload = true;
+      } catch (error) {
+        warnFailure('mutation failed', error);
+        needsReload = true;
+      }
+    }
+    if (!needsReload) return;
+    needsReload = false;
+    const result = await refreshFromStore();
+    if (result === 'updated') notifyListeners();
+    else if (result === 'skipped') needsReload = true;
+    if (queue.length === 0 && !needsReload) return;
+  }
+}
+
+async function waitForQueue(): Promise<void> {
+  for (;;) {
+    if (draining !== undefined) {
+      await draining.catch(() => undefined);
+      continue;
+    }
+    if (queue.length > 0) {
+      scheduleDrain();
+      continue;
+    }
+    return;
+  }
+}
+
+async function reconcile(): Promise<void> {
+  for (;;) {
+    await waitForQueue();
+    const result = await refreshFromStore();
+    if (result === 'updated') {
+      notifyListeners();
+      return;
+    }
+    if (result === 'failed') return;
+  }
+}
+
+function toLocalHistoryInput(record: HistoryRecord) {
+  return {
+    mediaType: record.kind,
+    tmdbId: record.id,
+    title: record.title,
+    poster: record.poster,
+    year: record.year,
+    rating: record.rating,
+    watchedAt: record.watchedAt,
+  };
 }
 
 function enqueueMutation(
   task: (activeStore: UserDataStore) => Promise<void>,
+  reload = false,
 ): void {
-  const activeStore = store;
-  opQueue = opQueue
-    .then(async () => {
-      if (activeStore === null || store !== activeStore) return;
-      await task(activeStore);
-    })
-    .catch((error) => {
-      warnFailure('mutation failed', error);
-      return refreshFromStore().then(notifyListeners);
-    });
+  queue.push({ task, reload });
+  scheduleDrain();
 }
 
 function migrationOptions(
@@ -128,44 +203,27 @@ function migrationOptions(
 
 async function completeMigration(): Promise<void> {
   migrationPending = false;
-  const version = stateVersion;
   const clear = pendingMigrationClear;
   const removals = [...pendingMigrationRemovals];
+  const replays = [...pendingMigrationWatches.values()];
   pendingMigrationClear = false;
   pendingMigrationRemovals.clear();
-  // Earlier optimistic mutations go first; the pending legacy edits then
-  // apply over the freshly imported rows.
-  await opQueue.catch(() => undefined);
-  if (store !== null && (clear || removals.length > 0)) {
-    try {
+  pendingMigrationWatches.clear();
+  if (clear || removals.length > 0 || replays.length > 0) {
+    enqueueMutation(async (activeStore) => {
       if (clear) {
-        await clearLocalHistory(store);
+        await clearLocalHistory(activeStore);
       } else {
         for (const key of removals) {
-          await removeLocalHistory(store, key);
+          await removeLocalHistory(activeStore, key);
         }
       }
-    } catch (error) {
-      warnFailure('pending edits failed', error);
-    }
-  }
-  if (stateVersion === version) {
-    await refreshFromStore();
-    if (stateVersion === version) {
-      notifyListeners();
-      return;
-    }
-  }
-  // A newer optimistic action landed while completion was awaiting SQLite.
-  // Refresh after its queued write so imported rows are not dropped from UI.
-  opQueue = opQueue
-    .then(async () => {
-      await refreshFromStore();
-      notifyListeners();
-    })
-    .catch((error) => {
-      warnFailure('completion refresh failed', error);
+      for (const replay of replays) {
+        await recordLocalHistory(activeStore, toLocalHistoryInput(replay));
+      }
     });
+  }
+  await reconcile();
 }
 
 function maybeRetryMigration(): void {
@@ -216,6 +274,8 @@ function maybeRetryMigration(): void {
 }
 
 export async function initHistory(options: HistoryInitOptions): Promise<void> {
+  const preInit = pendingBeforeInit;
+  pendingBeforeInit = [];
   storage = options.storage;
   store = options.store;
   deviceName = options.deviceName;
@@ -226,9 +286,11 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
   migrationPending = false;
   pendingMigrationClear = false;
   pendingMigrationRemovals.clear();
-  opQueue = Promise.resolve();
+  pendingMigrationWatches.clear();
+  queue = [];
+  needsReload = false;
   stateVersion = 0;
-  items = [];
+  items = preInit.map((record) => ({ ...record }));
   try {
     const result = await migrateLegacyHistory(migrationOptions(store, storage));
     migrationPending = result.status === 'pending';
@@ -236,8 +298,12 @@ export async function initHistory(options: HistoryInitOptions): Promise<void> {
     warnFailure('init failed', error);
     migrationPending = true;
   }
-  await refreshFromStore();
-  notifyListeners();
+  for (const record of preInit) {
+    enqueueMutation((activeStore) =>
+      recordLocalHistory(activeStore, toLocalHistoryInput(record)),
+    );
+  }
+  await reconcile();
 }
 
 export function getHistory(): HistoryRecord[] {
@@ -254,29 +320,39 @@ export function recordWatched(record: HistoryInput): void {
     nextRecord,
     ...items.filter((item) => item.key !== record.key),
   ].slice(0, HISTORY_LIMIT);
+  if (migrationPending) {
+    if (pendingMigrationClear || pendingMigrationRemovals.has(record.key)) {
+      pendingMigrationWatches.set(record.key, nextRecord);
+    }
+  }
+  if (store === null) {
+    pendingBeforeInit = items.slice();
+    notifyListeners();
+    return;
+  }
   notifyListeners();
   enqueueMutation((activeStore) =>
-    recordLocalHistory(activeStore, {
-      mediaType: record.kind,
-      tmdbId: record.id,
-      title: record.title,
-      poster: record.poster,
-      year: record.year,
-      rating: record.rating,
-      watchedAt,
-    }),
+    recordLocalHistory(activeStore, toLocalHistoryInput(nextRecord)),
   );
 }
 
 /** Remove one card («×» on «Продолжить»). Unknown keys are a no-op. */
 export function removeHistory(key: string): void {
-  if (migrationPending) pendingMigrationRemovals.add(key);
+  if (migrationPending) {
+    pendingMigrationRemovals.add(key);
+    pendingMigrationWatches.delete(key);
+  }
   const exists = items.some((item) => item.key === key);
   if (!exists) return;
   stateVersion += 1;
   items = items.filter((item) => item.key !== key);
+  if (store === null) {
+    pendingBeforeInit = items.slice();
+    notifyListeners();
+    return;
+  }
   notifyListeners();
-  enqueueMutation((activeStore) => removeLocalHistory(activeStore, key));
+  enqueueMutation((activeStore) => removeLocalHistory(activeStore, key), true);
 }
 
 /** Clear the whole watch history («Очистить» + confirmation in «Моё»). */
@@ -284,10 +360,16 @@ export function clearHistory(): void {
   if (migrationPending) {
     pendingMigrationClear = true;
     pendingMigrationRemovals.clear();
+    pendingMigrationWatches.clear();
   }
   if (items.length === 0) return;
   stateVersion += 1;
   items = [];
+  if (store === null) {
+    pendingBeforeInit = [];
+    notifyListeners();
+    return;
+  }
   notifyListeners();
   enqueueMutation((activeStore) => clearLocalHistory(activeStore));
 }
@@ -305,5 +387,5 @@ export async function flushHistory(): Promise<void> {
   if (pendingRetry !== undefined) {
     await pendingRetry.catch(() => undefined);
   }
-  await opQueue.catch(() => undefined);
+  await waitForQueue();
 }

@@ -355,27 +355,45 @@ export function App() {
   useEffect(() => {
     if (historyInitRef.current) return;
     historyInitRef.current = true;
-    void ensureWiring()
-      .then(async (wired) => {
-        const store = await wired.userData.getLocalHistoryStore();
-        const removeLegacyKey = async (): Promise<void> => {
-          if (wired.storage.removeItemAsync === undefined) {
-            throw new Error('removeItemAsync unavailable');
-          }
-          await wired.storage.removeItemAsync(HISTORY_STORAGE_KEY);
-        };
-        await initHistory({
-          storage: wired.storage,
-          store,
-          ...(wired.deviceName !== undefined
-            ? { deviceName: wired.deviceName }
-            : {}),
-          deleteLegacyKey: removeLegacyKey,
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryDelayMs = 1000;
+    const startHistoryInit = (): void => {
+      void ensureWiring()
+        .then(async (wired) => {
+          if (cancelled) return;
+          const store = await wired.userData.getLocalHistoryStore();
+          if (cancelled) return;
+          const removeLegacyKey = async (): Promise<void> => {
+            if (wired.storage.removeItemAsync === undefined) {
+              throw new Error('removeItemAsync unavailable');
+            }
+            await wired.storage.removeItemAsync(HISTORY_STORAGE_KEY);
+          };
+          await initHistory({
+            storage: wired.storage,
+            store,
+            ...(wired.deviceName !== undefined
+              ? { deviceName: wired.deviceName }
+              : {}),
+            deleteLegacyKey: removeLegacyKey,
+          });
+        })
+        .catch((error) => {
+          console.warn('[omp] history init failed:', errorTag(error));
+          if (cancelled) return;
+          retryTimer = setTimeout(() => {
+            retryDelayMs = Math.min(retryDelayMs * 2, 30000);
+            startHistoryInit();
+          }, retryDelayMs);
         });
-      })
-      .catch((error) => {
-        console.warn('[omp] history init failed:', errorTag(error));
-      });
+    };
+    startHistoryInit();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+      historyInitRef.current = false;
+    };
   }, [ensureWiring]);
 
   // Preload the wiring so the screen sections activate; a failure (e.g. the

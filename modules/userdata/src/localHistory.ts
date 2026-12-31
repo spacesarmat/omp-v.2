@@ -272,6 +272,17 @@ export async function importLocalHistory(
       }
       const profile = await ensureLocalProfileInTx(tx, store, now);
       const deviceId = await ensureDeviceIdInTx(tx, store);
+      const existingLive = (
+        await tx.getAllByIndex<HistoryEvent>('history', 'byProfile', profile.profileId)
+      ).filter((row) => row.deleted !== true);
+      const newestLocalAt = new Map<string, number>();
+      for (const row of existingLive) {
+        const mediaKey = `${row.mediaType}:${String(row.tmdbId)}`;
+        const previous = newestLocalAt.get(mediaKey);
+        if (previous === undefined || row.startedAt > previous) {
+          newestLocalAt.set(mediaKey, row.startedAt);
+        }
+      }
 
       for (const record of input.records) {
         const event: HistoryEvent = {
@@ -313,7 +324,11 @@ export async function importLocalHistory(
           record.tmdbId,
           record.watchedAt,
         );
-        await tx.put('mediaMeta', toMediaMeta(record));
+        const mediaKey = `${record.mediaType}:${String(record.tmdbId)}`;
+        const newerLocalAt = newestLocalAt.get(mediaKey);
+        if (newerLocalAt === undefined || newerLocalAt < record.watchedAt) {
+          await tx.put('mediaMeta', toMediaMeta(record));
+        }
       }
 
       await tx.put('meta', {

@@ -179,9 +179,10 @@ describe('history facade (SQLite)', () => {
     ).toEqual([2]);
     expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:2']);
 
-    // Unknown key is a no-op (no extra notification).
+    // The removal reload notifies once; an unknown key is a no-op.
+    expect(notified).toBe(2);
     mod.removeHistory('movie:999');
-    expect(notified).toBe(1);
+    expect(notified).toBe(2);
   });
 
   it('clearHistory tombstones history and live progress and is idempotent', async () => {
@@ -203,6 +204,7 @@ describe('history facade (SQLite)', () => {
     const history = bundle.stores['history'] as HistoryEvent[];
     const progress = bundle.stores['progress'] as Progress[];
     expect(history.every((row) => row.deleted === true)).toBe(true);
+    expect(progress).toHaveLength(2);
     expect(progress.every((row) => row.deleted === true)).toBe(true);
     expect(await store.countOutbox()).toBe(0);
     expect(await store.listHistory(0, 10)).toMatchObject({ events: [] });
@@ -364,7 +366,110 @@ describe('history facade (SQLite)', () => {
     const progress = bundle.stores['progress'] as Progress[];
     expect(history).toHaveLength(2);
     expect(history.every((row) => row.deleted === true)).toBe(true);
+    expect(progress).toHaveLength(2);
     expect(progress.every((row) => row.deleted === true)).toBe(true);
+  });
+
+  it('keeps a watch made after a pending clear on recovery', async () => {
+    const saved = JSON.stringify([
+      record({ key: 'movie:1', id: 1, watchedAt: 1000, title: 'Old' }),
+    ]);
+    let failed = true;
+    let raw: string | null = saved;
+    const storage: StorageLike & {
+      removeItemAsync: (key: string) => Promise<void>;
+      retryRead: (key: string) => Promise<string | null>;
+    } = {
+      getItem: () => (failed ? null : raw),
+      setItem: () => undefined,
+      preFailures: (key) => key === 'omp.history.v1' && failed,
+      removeItemAsync: async () => {
+        raw = null;
+      },
+      retryRead: async () => {
+        failed = false;
+        return raw;
+      },
+    };
+    const driver = createNodeSqliteDriver();
+    const store = await openLocalStore(driver);
+    const mod = await freshHistory();
+    await mod.initHistory({
+      storage,
+      store,
+      now: () => 3000,
+      deleteLegacyKey: async () => {
+        await storage.removeItemAsync('omp.history.v1');
+      },
+    });
+
+    mod.clearHistory();
+    mod.recordWatched(
+      record({ key: 'movie:3', id: 3, watchedAt: 3000, title: 'New' }),
+    );
+    expect(mod.getHistory().map((item) => item.key)).toEqual(['movie:3']);
+    await mod.flushHistory();
+    expect(mod.getHistory()).toMatchObject([
+      { key: 'movie:3', title: 'New', watchedAt: 3000 },
+    ]);
+    const history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history.find((row) => row.tmdbId === 1)?.deleted).toBe(true);
+    expect(
+      history.filter((row) => row.tmdbId === 3 && row.deleted !== true),
+    ).toHaveLength(1);
+  });
+
+  it('keeps a re-watch made after a pending removal on recovery', async () => {
+    const saved = JSON.stringify([
+      record({ key: 'movie:1', id: 1, watchedAt: 1000, title: 'Old' }),
+    ]);
+    let failed = true;
+    let raw: string | null = saved;
+    const storage: StorageLike & {
+      removeItemAsync: (key: string) => Promise<void>;
+      retryRead: (key: string) => Promise<string | null>;
+    } = {
+      getItem: () => (failed ? null : raw),
+      setItem: () => undefined,
+      preFailures: (key) => key === 'omp.history.v1' && failed,
+      removeItemAsync: async () => {
+        raw = null;
+      },
+      retryRead: async () => {
+        failed = false;
+        return raw;
+      },
+    };
+    const driver = createNodeSqliteDriver();
+    const store = await openLocalStore(driver);
+    const mod = await freshHistory();
+    await mod.initHistory({
+      storage,
+      store,
+      now: () => 3000,
+      deleteLegacyKey: async () => {
+        await storage.removeItemAsync('omp.history.v1');
+      },
+    });
+
+    mod.removeHistory('movie:1');
+    mod.recordWatched(
+      record({ key: 'movie:1', id: 1, watchedAt: 3000, title: 'New' }),
+    );
+    expect(mod.getHistory()).toMatchObject([
+      { key: 'movie:1', title: 'New', watchedAt: 3000 },
+    ]);
+    await mod.flushHistory();
+    expect(mod.getHistory()).toMatchObject([
+      { key: 'movie:1', title: 'New', watchedAt: 3000 },
+    ]);
+    const history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(
+      history.filter((row) => row.tmdbId === 1 && row.deleted !== true),
+    ).toHaveLength(1);
+    expect(
+      history.find((row) => row.tmdbId === 1 && row.startedAt === 1000)?.deleted,
+    ).toBe(true);
   });
 
   it('keeps real progress and revives a tombstoned progress marker', async () => {
@@ -447,4 +552,70 @@ describe('history facade (SQLite)', () => {
     expect(calls).toBe(1);
     await mod.flushHistory();
   });
+
+  it('keeps a watch made during initHistory in the list and SQLite', async () => {
+    const driver = createNodeSqliteDriver();
+    const store = await openLocalStore(driver);
+    const storage = createMemoryStorage();
+    const mod = await freshHistory();
+    const init = mod.initHistory({
+      storage,
+      store,
+      now: () => 8000,
+      deleteLegacyKey: async () => {
+        await storage.removeItemAsync?.(mod.STORAGE_KEY);
+      },
+    });
+    mod.recordWatched(
+      record({ key: 'movie:8', id: 8, watchedAt: 8000, title: 'During init' }),
+    );
+    await init;
+    await mod.flushHistory();
+    expect(mod.getHistory()).toMatchObject([
+      { key: 'movie:8', title: 'During init', watchedAt: 8000 },
+    ]);
+    const history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(
+      history.filter((row) => row.tmdbId === 8 && row.deleted !== true),
+    ).toHaveLength(1);
+  });
+
+  it('keeps a later successful write after an earlier failed write', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { mod, store } = await setup({ now: () => 2000 });
+    mod.recordWatched(
+      record({ key: 'movie:NaN', id: Number.NaN, watchedAt: 1000, title: 'Bad' }),
+    );
+    mod.recordWatched(
+      record({ key: 'movie:2', id: 2, watchedAt: 2000, title: 'Good' }),
+    );
+    await mod.flushHistory();
+    expect(mod.getHistory()).toMatchObject([
+      { key: 'movie:2', title: 'Good', watchedAt: 2000 },
+    ]);
+    const history = (await store.exportAll()).stores['history'] as HistoryEvent[];
+    expect(history.map((row) => row.tmdbId)).toEqual([2]);
+  });
+
+  it('refills the capped view after removing a card', async () => {
+    let clock = 0;
+    const { mod } = await setup({ now: () => (clock += 1) });
+    for (let i = 0; i < 35; i += 1) {
+      mod.recordWatched(
+        record({ key: `movie:${String(i)}`, id: i, title: `T${String(i)}` }),
+      );
+    }
+    await mod.flushHistory();
+    expect(mod.getHistory()).toHaveLength(30);
+
+    mod.removeHistory('movie:34');
+    expect(mod.getHistory().map((item) => item.key)).not.toContain('movie:34');
+    await mod.flushHistory();
+    const keys = mod.getHistory().map((item) => item.key);
+    expect(keys).toHaveLength(30);
+    expect(keys[0]).toBe('movie:33');
+    expect(keys).toContain('movie:4');
+    expect(keys).not.toContain('movie:34');
+  });
+
 });
