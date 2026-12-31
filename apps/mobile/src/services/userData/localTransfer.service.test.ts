@@ -1428,6 +1428,9 @@ describe('WP6 local transfer service', () => {
   it('imports the legacy key into the bound account profile with outbox ops', async () => {
     const driver = createNodeSqliteDriver();
     await seedLocal(driver);
+    // A local container that never imported the legacy key must not mark the
+    // account as migrated, so a later legacy import still runs.
+    driver.db('omp-userdata-local')?.prepare("DELETE FROM meta WHERE key = 'localHistoryMigrationV1'").run();
     const secondProfile = targetProfile({
       profileId: '01900000-0000-7000-8000-0000000000bb',
       name: 'Second',
