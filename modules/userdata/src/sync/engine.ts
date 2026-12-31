@@ -79,6 +79,11 @@ export interface SyncEngineOptions {
    * Default: `window` when available (browser); no subscription in Node.
    */
   eventTarget?: EventTarget;
+  /**
+   * Called after every completed round, including retry and interval rounds
+   * started by the engine itself. Listener errors are swallowed.
+   */
+  onResult?: (result: SyncResult) => void;
 }
 
 export interface SyncResult {
@@ -126,6 +131,7 @@ export class SyncEngine {
   #now: () => number;
   #clientVersion: string | undefined;
   #eventTarget: EventTarget | undefined;
+  #onResult: ((result: SyncResult) => void) | undefined;
 
   #inFlight: Promise<SyncResult> | undefined;
   #intervalTimer: ReturnType<typeof setInterval> | undefined;
@@ -144,6 +150,7 @@ export class SyncEngine {
     this.#now = opts.now ?? Date.now;
     this.#clientVersion = opts.clientVersion;
     this.#eventTarget = opts.eventTarget ?? defaultEventTarget();
+    this.#onResult = opts.onResult;
   }
 
   /**
@@ -269,7 +276,15 @@ export class SyncEngine {
     } else if (this.#started) {
       this.#scheduleRetry();
     }
-    return { reason, ok, push, pull, error, startedAt };
+    const result: SyncResult = { reason, ok, push, pull, error, startedAt };
+    if (this.#onResult !== undefined) {
+      try {
+        this.#onResult(result);
+      } catch {
+        // observer errors must not break the sync round
+      }
+    }
+    return result;
   }
 
   #scheduleRetry(): void {

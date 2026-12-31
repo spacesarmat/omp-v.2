@@ -366,7 +366,8 @@ describe('createMobileUserData', () => {
     expect(store?.releaseDeviceHoldsCalls).toBe(1);
     expect(seams.engines).toHaveLength(1);
     const engine = seams.engines[0];
-    expect(engine?.opts).toEqual({ deviceId, clientVersion: '1.2.3' });
+    expect(engine?.opts).toMatchObject({ deviceId, clientVersion: '1.2.3' });
+    expect(typeof engine?.opts.onResult).toBe('function');
     expect(engine?.started).toBe(true);
     expect(engine?.syncReasons).toEqual(['app-start']);
     expect(service.getSyncError()).toBeNull();
@@ -400,7 +401,7 @@ describe('createMobileUserData', () => {
     expect(seams.engines[0]?.syncReasons).toEqual(['app-start', 'manual']);
   });
 
-  it('does not open the store or start sync when device registration fails', async () => {
+  it('closes the pre-opened store and does not start sync when device registration fails', async () => {
     const { auth } = createFakeAuth(SESSION_A);
     let fail = true;
     const { transport, registerCalls } = createFakeTransport({
@@ -416,7 +417,8 @@ describe('createMobileUserData', () => {
     await service.flush();
 
     expect(registerCalls).toHaveLength(1);
-    expect(seams.openedStores).toEqual([]);
+    expect(seams.openedStores).toEqual(['acc-a']);
+    expect(seams.stores.get('acc-a')?.closed).toBe(true);
     expect(seams.engines).toHaveLength(0);
     expect(service.getSyncError()).not.toBeNull();
 
@@ -424,7 +426,7 @@ describe('createMobileUserData', () => {
     service.start('account-login');
     await service.flush();
     expect(registerCalls).toHaveLength(2);
-    expect(seams.openedStores).toEqual(['acc-a']);
+    expect(seams.openedStores).toEqual(['acc-a', 'acc-a']);
     expect(seams.engines).toHaveLength(1);
     expect(seams.engines[0]?.syncReasons).toEqual(['account-login']);
     expect(service.getSyncError()).toBeNull();
@@ -450,7 +452,8 @@ describe('createMobileUserData', () => {
       service.start('app-start');
       await service.flush();
       expect(registerCalls).toHaveLength(1);
-      expect(seams.openedStores).toEqual([]);
+      expect(seams.openedStores).toEqual(['acc-a']);
+      expect(seams.stores.get('acc-a')?.closed).toBe(true);
       expect(seams.engines).toHaveLength(0);
       expect(service.getSyncError()).not.toBeNull();
 
@@ -459,7 +462,7 @@ describe('createMobileUserData', () => {
       await service.flush();
 
       expect(registerCalls).toHaveLength(2);
-      expect(seams.openedStores).toEqual(['acc-a']);
+      expect(seams.openedStores).toEqual(['acc-a', 'acc-a']);
       expect(seams.engines).toHaveLength(1);
       expect(seams.engines[0]?.syncReasons).toEqual(['retry']);
       expect(service.getSyncError()).toBeNull();
@@ -554,6 +557,55 @@ describe('createMobileUserData', () => {
     expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.closed).toBe(false);
     await service.dispose();
     expect(seams.stores.get(LOCAL_ACCOUNT_ID)?.closed).toBe(true);
+  });
+
+  it('shares one account store open between startup and history initialization', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    let releaseOpen: (() => void) | undefined;
+    const openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    seams.setOpenStoreOverride(async (accountId) => {
+      if (accountId === 'acc-a') await openGate;
+    });
+    const { service } = createService(auth, transport, seams.seams);
+
+    service.start('app-start');
+    const historyStore = service.getLocalHistoryStore();
+    releaseOpen?.();
+    await Promise.all([historyStore, service.flush()]);
+
+    expect(seams.openedStores.filter((id) => id === 'acc-a')).toHaveLength(1);
+    expect(seams.stores.get('acc-a')?.closed).toBe(false);
+    await service.dispose();
+    expect(seams.stores.get('acc-a')?.closed).toBe(true);
+  });
+
+  it('closes superseded account opens started by getLocalHistoryStore', async () => {
+    const { auth } = createFakeAuth(SESSION_A);
+    const { transport } = createFakeTransport();
+    const seams = createFakeSeams();
+    let releaseOpen: (() => void) | undefined;
+    const openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    seams.setOpenStoreOverride(async (accountId) => {
+      if (accountId === 'acc-a') await openGate;
+    });
+    const { service } = createService(auth, transport, seams.seams);
+
+    const pendingStore = service.getLocalHistoryStore();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await service.handleLogout();
+    releaseOpen?.();
+    const store = await pendingStore;
+
+    expect(seams.stores.get('acc-a')?.closed).toBe(true);
+    expect(seams.openedStores.filter((id) => id === 'acc-a')).toHaveLength(1);
+    expect(store).toBe(seams.stores.get(LOCAL_ACCOUNT_ID));
+    await service.dispose();
   });
 
   it('records an error and stays stopped when the session has no accountId', async () => {
@@ -746,7 +798,8 @@ describe('createMobileUserData', () => {
       await service.flush();
 
       expect(registerCalls).toHaveLength(1);
-      expect(seams.openedStores).toEqual([]);
+      expect(seams.openedStores).toEqual(['acc-a']);
+      expect(seams.stores.get('acc-a')?.closed).toBe(true);
       expect(seams.engines).toHaveLength(0);
       expect(service.getSyncError()).not.toBeNull();
       expect(service.hasDeviceAccountConflict()).toBe(true);

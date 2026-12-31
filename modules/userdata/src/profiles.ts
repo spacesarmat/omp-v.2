@@ -27,7 +27,6 @@ import {
   listProfilesInStorage,
   setDefaultProfileIdInStorage,
 } from './storage/txHelpers.js';
-import { createUuid4, resolveCsprngSource } from './uuid.js';
 import {
   DEFAULT_PROFILE_META_KEY,
   putOpWithQueueOrder,
@@ -74,18 +73,6 @@ export interface LegacyRecord {
   durationMs: number;
   completed: boolean;
   updatedAt: number;
-}
-
-let cachedId: (() => string) | undefined;
-
-function randomId(): string {
-  // ADR-030 D4.1/F3: shared Chromium-53-safe CSPRNG generator; the platform
-  // UUID API is Chrome 92+ (absent on webOS 4.0 - live finding, ADR-033
-  // slice task 5). Fail-closed: no CSPRNG -> UserDataError('INVALID_INPUT').
-  if (cachedId === undefined) {
-    cachedId = createUuid4({ randomSource: resolveCsprngSource() });
-  }
-  return cachedId();
 }
 
 async function getAll<T>(
@@ -142,9 +129,14 @@ async function requireProfile(
   return profile;
 }
 
-function profileOp(profile: Profile, now: number, deleted: boolean): OutboxOp {
+function profileOp(
+  opId: string,
+  profile: Profile,
+  now: number,
+  deleted: boolean,
+): OutboxOp {
   return {
-    opId: randomId(),
+    opId,
     entity: 'profile',
     entityKey: profile.profileId,
     fields: { ...profile },
@@ -379,7 +371,7 @@ async function createProfileInternal(
     deleted: false,
     createdAt: now,
   };
-  const op = profileOp(profile, now, false);
+  const op = profileOp(store.nextOpId(), profile, now, false);
 
   await storage.transaction(
     ['profiles', 'outbox', 'meta'],
@@ -432,7 +424,7 @@ export async function renameProfile(
 
   const now = Date.now();
   const updated: Profile = { ...profile, name: trimmed, updatedAt: now };
-  const op = profileOp(updated, now, false);
+  const op = profileOp(store.nextOpId(), updated, now, false);
   await storage.transaction(
     ['profiles', 'outbox', 'meta'],
     'readwrite',
@@ -486,7 +478,7 @@ export async function deleteProfile(
 
   const now = Date.now();
   const tombstoned: Profile = { ...profile, deleted: true, updatedAt: now };
-  const op = profileOp(tombstoned, now, true);
+  const op = profileOp(store.nextOpId(), tombstoned, now, true);
 
   await storage.transaction(
     [
@@ -540,7 +532,7 @@ export async function setFamilyVisible(
     familyVisible: visible,
     updatedAt: now,
   };
-  const op = profileOp(updated, now, false);
+  const op = profileOp(store.nextOpId(), updated, now, false);
   await storage.transaction(
     ['profiles', 'outbox', 'meta'],
     'readwrite',

@@ -33,7 +33,7 @@
 > аккаунтный старт; уведомление о конфликте устройства приходит и после
 > автоматического повтора (подписка на состояние сервиса). Интеграция с реальным backend
 > и iOS остаются открытыми. WP5 выполнен в рабочей ветке с unit-тестами и
-> проверкой на S21; WP6-WP7 не начаты.
+> проверкой на S21; WP6 выполнен в рабочей ветке с unit-тестами и проверкой на S21; WP7 не начат.
 >
 > **Проверка на Android S21 (2026-12-31):** release APK из HEAD `5c55f9b`
 > (arm64-v8a) на Samsung SM-G998B (Android 15), локальный тестовый backend
@@ -95,6 +95,12 @@
 > проверки установлен release APK без hook-ов. Ограничения: локальный движок в
 > debug-сборке недоступен, поэтому вход в Home шёл через локальный mock TorrServer;
 > реальный backend, аккаунт/перенос (WP6) и iOS не проверялись.
+
+> **Проверка на Android S21 (2026-12-31, WP6 перенос локального контейнера в аккаунт, рабочая ветка):** debug APK с Metro (arm64-v8a) на Samsung SM-G998B (Android 15), временный локальный mock backend через `adb reverse`; временных hook-ов в коде нет. В `omp-userdata-local` импортированы 2 записи `omp.history.v1` (history 2, progress 2, watchlist 2 `watching`, mediaMeta 2). Вход в `acc-1`, bootstrap/pull, в аккаунте нет профиля: UI предложил перенос и создание «Мой профиль»; создание профиля отправило profile-op и получило `dataEpoch` `E-acc-1-1` (на S21 выявлен и исправлен баг: `profileOp` брал `opId` из глобального `crypto`, которого нет в React Native; теперь используется `store.nextOpId()`, добавлен регресс-тест). После явного подтверждения и выбора профиля одна транзакция перенесла 2 history (eventId сохранены), 2 progress, 2 watchlist и 2 mediaMeta в `omp-userdata-acc-1`; создано 6 outbox-ops (history/progress/watchlist, `intent: add`, `opId`, `profileDataEpoch: E-acc-1-1`), все применены mock backend; `meta.localHistoryTransferV1` записан, outbox пуст, `PRAGMA integrity_check` = ok. Локальная БД `omp-userdata-local` удалена, `omp.history.v1` удалён из AsyncStorage. Запрет второго аккаунта: после logout (`omp-userdata-acc-1` удалена, локальная БД не затронута) восстановлена локальная БД с `meta.transferredToAccountId=acc-1`, вход в `acc-2`: prompt не показан, push-ops для `acc-2` нет, в `omp-userdata-acc-2` 0 history/progress/watchlist/outbox, локальная БД с маркером сохранена. Отказ пользователя, отсутствие сети, cleanup failure и повтор очистки проверены unit-тестами; параллельные вызовы `resolveLocalTransfer` защищены in-flight блокировкой (второй вызов получает тот же промис и результат, юнит-тест). После этого release APK пересобран с текущими изменениями WP6 (`:app:createBundleReleaseJsAndAssets --rerun-tasks`, `assembleRelease`, 79 MB, sha256 `cab2ed2f09db213512b5435b2a4ad175a53d4452ea7767cc70c8a079154e765c`) и проверен на том же S21 без Metro с временным mock backend через `adb reverse`; временных hook-ов в коде нет. Отказ на release APK: после «Не сейчас» prompt закрыт, push-ops нет; после «Выйти» и повторного входа в `acc-1` prompt показан снова с теми же счётчиками. Перенос с двойным нажатием «Перенести» на release APK: mock получил одну пачку из 6 ops (2 history, 2 progress, 2 watchlist, `intent: add`, уникальные `opId`, `profileDataEpoch: E-acc-1-1`), дублей нет; в `omp-userdata-acc-1` history 2 (те же eventId), progress 2, watchlist 2 `watching`, mediaMeta 2, outbox 0, `syncCursor=7`, `meta.localHistoryTransferV1` записан, `PRAGMA integrity_check` = ok; `omp-userdata-local` удалена, `omp.history.v1` удалён из AsyncStorage. Запрет второго аккаунта на release APK: logout удалил только `omp-userdata-acc-1`; восстановлена `omp-userdata-local` с `meta.transferredToAccountId=acc-1`, вход в `acc-2`: prompt не показан, push-ops для `acc-2` нет, в `omp-userdata-acc-2` 0 history/progress/watchlist/mediaMeta/outbox, локальная БД с маркером и 2 записями цела. После проверки на устройстве оставлен release APK, данные приложения очищены, временный mock остановлен. Ограничения: проверка на mock backend, не на реальном сервере; seed локальных данных выполнен подменой файла AsyncStorage (release APK не debuggable); реальный backend и iOS не проверялись.
+
+> **Follow-up WP6 (2026-12-31):** после переноса UI-фасад истории переключается на аккаунтный контейнер: `getHistory`, «Продолжить» и «Моё» читают `omp-userdata-acc-1`, `recordWatched`/`removeHistory`/`clearHistory` пишут в него и в outbox, локальная БД не создаётся заново. Проверка на S21 (debug APK с Metro, mock backend): перенос 2 записей, затем «Моё» показало Film и Show; после перезапуска выявлен баг: приложение снова открывало пустой `omp-userdata-local`, и «Моё» было пустым; исправлено (`inspectLocalTransfer` считает пустой локальный контейнер при маркере аккаунта `already`, `refreshTransferPrompt` переключает фасад и удаляет локальный контейнер), добавлен регресс-тест `reports a fresh empty local container as already transferred`. После повторного перезапуска на S21: `omp-userdata-local` удалена, «Моё» показывает 2 записи из аккаунта; «×» поставил tombstone в `omp-userdata-acc-1` и delete-op в outbox, «Очистить» поставило tombstone на обе history и обе progress, watchlist не изменён, UI «Пока пусто», локальная БД не создана. Проверки: mobile 457 тестов, core build, typecheck, targeted eslint. release APK с follow-up собран (`assembleRelease`, sha256 `17ddf1d494b2239084a159f819479074225c8731bce3d3d221a61735c49e1d9f`) и установлен на S21, данные приложения очищены; полный сценарий на устройстве проверен на debug APK с Metro. Ограничения: mock backend; release APK с follow-up не прогонялся по полному сценарию.
+
+> **Свежий проход по follow-up WP6 (2026-12-31):** переключение фасада упрощено: вместо набора `hasHistoryStore`/`isHistoryAccountMode`/`replaceHistoryStore` используются один `getHistoryMode`/`getHistoryBinding` и явные `bindHistoryToLocal`/`bindHistoryToAccount`; `cleanupLocalContainer` и `runLocalTransfer` всегда привязывают фасад к целевому аккаунтному профилю, а не только при локальном режиме. Фасад может быть привязан к аккаунту до `initHistory`, и `initHistory` сохраняет эту привязку; `getLocalHistoryStore` возвращает уже привязанный аккаунтный store и не открывает локальную БД заново. Закрыты граничные случаи: холодный перезапуск после переноса в обоих порядках (инициализация истории до синка и очистка до инициализации), ошибка удаления локальной БД с последующим повтором очистки, возврат фасада на локальный контейнер после logout. Добавлены регресс-тесты в `localTransfer.service.test.ts`. Проверки: mobile 46 файлов / 461 тест, `@omp/mobile` typecheck, targeted eslint по изменённым файлам; на устройстве повторно не запускалось.
 
 **Goal:** Подключить mobile userdata на SQLite за существующей интерфейсной
 моделью `UserDataStore` (ADR-016/ADR-023), добавить локальный контейнер
@@ -426,11 +432,11 @@ backend-порт, атомарность и общий контрактный н
 - composition root `services/userData/`.
 
 **Задачи:**
-- [ ] Запускать перенос только после: явного согласия пользователя,
+- [x] Запускать перенос только после: явного согласия пользователя,
       успешного bootstrap/pull аккаунтной БД и выбора целевого личного
       профиля (ADR-020 §16: map/rename или явный выбор). До этого локальная
       база цела, placeholder-UUID не пушится.
-- [ ] Выполнить перенос одной транзакцией SQLite в `omp-userdata-<accountId>`:
+- [x] Выполнить перенос одной транзакцией SQLite в `omp-userdata-<accountId>`:
   - скопировать строки с целевым `profileId`;
   - `history`: `eventId` сохраняется; если eventId уже есть - пропустить;
     разные события одного материала разрешены;
@@ -446,18 +452,18 @@ backend-порт, атомарность и общий контрактный н
     ops не уходят на wire);
   - записать `meta.localHistoryTransferV1` с идентификатором локального
     контейнера.
-- [ ] После коммита пометить локальную базу
+- [x] После коммита пометить локальную базу
       `meta.transferredToAccountId=<accountId>` и удалить её. При сбое
       удаления повтор для того же аккаунта видит маркер и не дублирует данные.
-- [ ] Запретить перенос во второй аккаунт после пометки; logout аккаунта
+- [x] Запретить перенос во второй аккаунт после пометки; logout аккаунта
       удаляет только `omp-userdata-<accountId>`; `omp-userdata-local` не
       затрагивается.
-- [ ] После успешного коммита и подтверждения пользователем удалить
+- [x] После успешного коммита и подтверждения пользователем удалить
       `omp.history.v1` без read-only backup.
-- [ ] Обработать отказ пользователя, отсутствие сети, незавершённый
+- [x] Обработать отказ пользователя, отсутствие сети, незавершённый
       bootstrap/pull: перенос отложен, локальные данные целы, повторное
       предложение при следующем входе. В логах только счётчики и тег ошибки.
-- [ ] Тесты: успешный перенос, map/rename профиля, bootstrap gate, защита
+- [x] Тесты: успешный перенос, map/rename профиля, bootstrap gate, защита
       существующего `progress`/`watchlist`, skip дублей `history`,
       `profileDataEpoch`, повтор после сбоя, удаление локальной БД, запрет
       второго аккаунта, отказ/нет сети/logout, два аккаунта на устройстве.

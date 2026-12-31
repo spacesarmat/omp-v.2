@@ -9,7 +9,10 @@
 // other personal data).
 
 import type { UserDataStore } from '@omp/userdata';
-import { importLocalHistory } from '@omp/userdata';
+import {
+  importLocalHistory,
+  importLocalHistoryForAccount,
+} from '@omp/userdata';
 import type { AppStorage } from '../data/app-storage';
 import type { StorageLike } from './backendAuth';
 import { errorTag } from './errorTag';
@@ -120,6 +123,64 @@ function readTrustedRaw(
  * Returns `pending` when the old key cannot be read safely; the old key stays
  * in place in every case until the SQLite commit succeeded.
  */
+export interface AccountLegacyHistoryOptions {
+  store: UserDataStore;
+  profileId: string;
+  storage: StorageLike;
+  deviceName?: string;
+  deleteLegacyKey?: () => Promise<void>;
+  now?: () => number;
+}
+
+/**
+ * Imports the legacy key into an account profile: creates synced history events
+ * with outbox uploads, leaves existing progress untouched, and only deletes
+ * the old key after all events committed. Re-running after a failed key delete
+ * skips events that were already imported.
+ */
+export async function importLegacyHistoryForAccount(
+  options: AccountLegacyHistoryOptions,
+): Promise<MigrateLegacyHistoryResult> {
+  const trusted = readTrustedRaw(options.storage);
+  if (!trusted.trusted) {
+    return { status: 'pending', count: 0 };
+  }
+  const records = parseLegacyHistory(trusted.raw);
+  const result = await importLocalHistoryForAccount(options.store, {
+    profileId: options.profileId,
+    records: records.map((record) => ({
+      mediaType: record.kind,
+      tmdbId: record.id,
+      title: record.title,
+      poster: record.poster,
+      year: record.year,
+      rating: record.rating,
+      watchedAt: record.watchedAt,
+    })),
+    ...(options.deviceName !== undefined
+      ? { deviceName: options.deviceName }
+      : {}),
+    now: options.now !== undefined ? options.now() : Date.now(),
+  });
+  const removeItemAsync = options.storage.removeItemAsync;
+  const deleteLegacyKey =
+    options.deleteLegacyKey ??
+    (removeItemAsync !== undefined
+      ? () => removeItemAsync.call(options.storage, LEGACY_HISTORY_KEY)
+      : undefined);
+  if (trusted.raw !== null && deleteLegacyKey !== undefined) {
+    try {
+      await deleteLegacyKey();
+    } catch (error) {
+      warnFailure('delete legacy key failed', error);
+    }
+  }
+  return {
+    status: result.migrated ? 'migrated' : 'already',
+    count: result.count,
+  };
+}
+
 export async function migrateLegacyHistory(
   options: MigrateLegacyHistoryOptions,
 ): Promise<MigrateLegacyHistoryResult> {

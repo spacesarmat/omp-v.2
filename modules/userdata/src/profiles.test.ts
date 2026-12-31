@@ -89,6 +89,24 @@ describe('profiles (task 2.5: profiles and family screen)', () => {
 
   // ADR-030 D2.3 (Greptile/CodeRabbit P1/Major, PR #55): the default marker
   // is written in the SAME tx as the first profile and its creation op.
+  it('profile ops use the store-injected id sources, not global crypto', async () => {
+    let opSeq = 0;
+    let entitySeq = 0;
+    const injected = new UserDataStore({
+      factory,
+      randomId: () => `op-${String(++opSeq)}`,
+      uuidProvider: () => `entity-${String(++entitySeq)}`,
+    });
+    await injected.init('acc-injected');
+    const profile = await ensureFirstProfile(injected);
+    expect(profile.profileId).toBe('entity-1');
+    const created = await readAll<OutboxOp>(injected, 'outbox');
+    expect(created[0]?.opId).toBe('op-1');
+    await renameProfile(injected, profile.profileId, 'Renamed');
+    const renamed = await readAll<OutboxOp>(injected, 'outbox');
+    expect(renamed.map((op) => op.opId)).toEqual(['op-1', 'op-2']);
+  });
+
   it('stamps the default marker together with the first-profile creation', async () => {
     const first = await ensureFirstProfile(store);
     expect(await store.getDefaultProfileId()).toBe(first.profileId);
