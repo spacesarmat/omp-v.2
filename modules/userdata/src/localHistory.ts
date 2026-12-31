@@ -308,34 +308,45 @@ export async function importLocalHistoryForAccount(
       const epoch =
         typeof profile.dataEpoch === 'string' ? profile.dataEpoch : undefined;
       const ops: OutboxOp[] = [];
+      let count = 0;
       for (const record of input.records) {
-        const live: HistoryEvent = {
-          eventId: store.nextEntityId(),
-          profileId: input.profileId,
-          mediaType: record.mediaType,
-          tmdbId: record.tmdbId,
-          season: 0,
-          episode: 0,
-          positionMs: 0,
-          durationMs: 0,
-          completed: false,
-          startedAt: record.watchedAt,
-          endedAt: record.watchedAt,
-          deviceId,
-          ...(deviceName !== undefined ? { deviceName } : {}),
-          deleted: false,
-        };
-        const stamped: HistoryEvent =
-          epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
-        await tx.put('history', stamped);
-        ops.push({
-          opId: store.nextEntityId(),
-          entity: 'history',
-          entityKey: live.eventId,
-          fields: { ...stamped },
-          ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
-          createdAt: now,
-        });
+        const already = existingLive.some(
+          (row) =>
+            row.mediaType === record.mediaType &&
+            row.tmdbId === record.tmdbId &&
+            row.startedAt === record.watchedAt,
+        );
+        if (!already) {
+          const live: HistoryEvent = {
+            eventId: store.nextEntityId(),
+            profileId: input.profileId,
+            mediaType: record.mediaType,
+            tmdbId: record.tmdbId,
+            season: 0,
+            episode: 0,
+            positionMs: 0,
+            durationMs: 0,
+            completed: false,
+            startedAt: record.watchedAt,
+            endedAt: record.watchedAt,
+            deviceId,
+            ...(deviceName !== undefined ? { deviceName } : {}),
+            deleted: false,
+          };
+          const stamped: HistoryEvent =
+            epoch !== undefined ? { ...live, dataEpoch: epoch } : live;
+          await tx.put('history', stamped);
+          existingLive.push(stamped);
+          ops.push({
+            opId: store.nextEntityId(),
+            entity: 'history',
+            entityKey: live.eventId,
+            fields: { ...stamped },
+            ...(epoch !== undefined ? { profileDataEpoch: epoch } : {}),
+            createdAt: now,
+          });
+          count += 1;
+        }
         const mediaKey = `${record.mediaType}:${String(record.tmdbId)}`;
         const previous = newestAt.get(mediaKey);
         if (previous === undefined || previous < record.watchedAt) {
@@ -353,7 +364,7 @@ export async function importLocalHistoryForAccount(
           count: input.records.length,
         },
       });
-      return { migrated: true, count: input.records.length };
+      return { migrated: true, count };
     },
   );
 }

@@ -750,4 +750,48 @@ describe('account legacy history import', () => {
     const afterClear = await readRows<HistoryEvent>(account, 'history');
     expect(afterClear.filter((row) => row.deleted !== true)).toHaveLength(0);
   });
+
+  it('skips legacy watches already transferred into the account', async () => {
+    const driver = new FakeSqliteDriver();
+    const profileId = '01900000-0000-7000-8000-0000000000aa';
+    const account = await seedAccount(driver, {}, {
+      history: [
+        {
+          eventId: 'ev-transferred',
+          profileId,
+          mediaType: 'movie',
+          tmdbId: 550,
+          season: 0,
+          episode: 0,
+          positionMs: 0,
+          durationMs: 0,
+          completed: false,
+          startedAt: 2000,
+          endedAt: 2000,
+          deviceId: 'dev-1',
+          deleted: false,
+        },
+      ],
+    });
+    const result = await importLocalHistoryForAccount(account, {
+      profileId,
+      records: [
+        {
+          mediaType: 'movie' as const,
+          tmdbId: 550,
+          title: 'Film',
+          poster: null,
+          year: '1999',
+          rating: '8.4',
+          watchedAt: 2000,
+        },
+      ],
+      now: 7000,
+    });
+    expect(result).toEqual({ migrated: true, count: 0 });
+    const history = await readRows<HistoryEvent>(account, 'history');
+    expect(history).toHaveLength(1);
+    const pending = await account.pendingOps(20);
+    expect(pending.filter((op) => op.entity === 'history')).toHaveLength(0);
+  });
 });
