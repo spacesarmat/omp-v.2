@@ -180,10 +180,12 @@ async function runWatchScenario(
   source: PlayerSource,
   isCancelled: () => boolean,
   addTimer: (timer: ReturnType<typeof setInterval>) => void,
+  addCleanup: (cleanup: () => void) => void,
 ): Promise<void> {
   const unsub = player.onEvent((event) => {
     console.log('[omp-player-spike]', JSON.stringify({ phase: 'event', event }));
   });
+  let handedOff = false;
   try {
     const caps = await player.getCapabilities();
     console.log('[omp-player-spike]', JSON.stringify({ phase: 'watch', capabilities: caps }));
@@ -204,8 +206,11 @@ async function runWatchScenario(
         .catch(() => undefined);
     }, 2000);
     addTimer(timer);
+    // Keep logging events until the screen closes.
+    addCleanup(unsub);
+    handedOff = true;
   } finally {
-    unsub();
+    if (!handedOff) unsub();
   }
 }
 
@@ -215,6 +220,7 @@ export function PlayerSpikeScreen({ onClose }: { onClose?: () => void } = {}) {
   const cancelledRef = useRef(false);
   const playerRef = useRef<Player | null>(null);
   const timersRef = useRef<Set<ReturnType<typeof setInterval>>>(new Set());
+  const cleanupsRef = useRef<Array<() => void>>([]);
 
   const start = useCallback(async () => {
     const isCancelled = () => cancelledRef.current;
@@ -250,9 +256,17 @@ export function PlayerSpikeScreen({ onClose }: { onClose?: () => void } = {}) {
       playerRef.current = player;
       if (cfg.scenario === 'watch') {
         setStatus('watch running - check logcat [omp-player-spike]');
-        await runWatchScenario(player, source, isCancelled, (timer) => {
-          timersRef.current.add(timer);
-        });
+        await runWatchScenario(
+          player,
+          source,
+          isCancelled,
+          (timer) => {
+            timersRef.current.add(timer);
+          },
+          (cleanup) => {
+            cleanupsRef.current.push(cleanup);
+          },
+        );
         return;
       }
       setStatus('running scenario...');
@@ -282,6 +296,8 @@ export function PlayerSpikeScreen({ onClose }: { onClose?: () => void } = {}) {
       cancelledRef.current = true;
       for (const timer of timersRef.current) clearInterval(timer);
       timersRef.current.clear();
+      for (const cleanup of cleanupsRef.current) cleanup();
+      cleanupsRef.current = [];
       const player = playerRef.current;
       playerRef.current = null;
       player?.destroy();

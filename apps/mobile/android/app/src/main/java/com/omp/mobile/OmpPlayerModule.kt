@@ -425,6 +425,9 @@ object OmpPlayerViewHolder {
 
     fun attach(player: ExoPlayer?) {
         val old = this.player
+        if (old !== player) {
+            activeView?.post { activeView?.setCueText("") }
+        }
         if (old != null && old !== player) {
             cueListener?.let { old.removeListener(it) }
         }
