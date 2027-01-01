@@ -216,14 +216,12 @@ async function runWatchScenario(
 
 export function PlayerSpikeScreen({ onClose }: { onClose?: () => void } = {}) {
   const [status, setStatus] = useState('starting...');
-  const startedRef = useRef(false);
-  const cancelledRef = useRef(false);
+  const runTokenRef = useRef(0);
   const playerRef = useRef<Player | null>(null);
   const timersRef = useRef<Set<ReturnType<typeof setInterval>>>(new Set());
   const cleanupsRef = useRef<Array<() => void>>([]);
 
-  const start = useCallback(async () => {
-    const isCancelled = () => cancelledRef.current;
+  const start = useCallback(async (isCancelled: () => boolean) => {
     setStatus('loading config...');
     let player: Player | null = null;
     try {
@@ -288,12 +286,11 @@ export function PlayerSpikeScreen({ onClose }: { onClose?: () => void } = {}) {
   }, []);
 
   useEffect(() => {
-    cancelledRef.current = false;
-    if (startedRef.current) return;
-    startedRef.current = true;
-    void start();
+    const run = ++runTokenRef.current;
+    const isCancelled = () => run !== runTokenRef.current;
+    void start(isCancelled);
     return () => {
-      cancelledRef.current = true;
+      runTokenRef.current += 1;
       for (const timer of timersRef.current) clearInterval(timer);
       timersRef.current.clear();
       for (const cleanup of cleanupsRef.current) cleanup();

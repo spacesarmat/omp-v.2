@@ -44,8 +44,10 @@ export function createPlayer(): Player {
   const native = getNative();
   let sessionId = newSessionId();
   // Incremented for each source; a pending stop or snapshot of an older
-  // generation never touches the current run.
+  // generation never touches the current run. sourceRequest is bumped before
+  // the first await of setSource so a newer call can discard an older one.
   let generation = 0;
+  let sourceRequest = 0;
   const listeners = new Set<(event: PlayerEvent) => void>();
   let lastState: PlayerState = 'idle';
   let startedAt: number | null = null;
@@ -232,10 +234,11 @@ export function createPlayer(): Player {
 
     async setSource(source: PlayerSource): Promise<void> {
       if (destroyed) return;
+      const request = ++sourceRequest;
       // Finish the previous run before its state is reset.
       if (startedAt !== null && !terminalSent) {
         await refreshPosition(false).catch(() => undefined);
-        if (destroyed) return;
+        if (destroyed || request !== sourceRequest) return;
         emitTerminal('switch');
       }
       generation += 1;
@@ -251,7 +254,7 @@ export function createPlayer(): Player {
       lastDurationMs = null;
       // A pending stop of the previous source must run before the new one.
       await pending;
-      if (destroyed || gen !== generation) return;
+      if (destroyed || request !== sourceRequest || gen !== generation) return;
       await native.setSource(id, {
         url: source.url,
         ...(source.kind !== undefined ? { kind: source.kind } : {}),
@@ -262,7 +265,7 @@ export function createPlayer(): Player {
           : {}),
         ...(source.subtitles !== undefined ? { subtitles: source.subtitles } : {}),
       });
-      if (destroyed || gen !== generation) return;
+      if (destroyed || request !== sourceRequest || gen !== generation) return;
       startPollTimer();
     },
 
