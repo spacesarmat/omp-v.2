@@ -39,6 +39,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
     private var listener: Player.Listener? = null
     private var trackMap: MutableMap<String, Pair<Tracks.Group, Int>> = mutableMapOf()
     private var startedOnce = false
+    private var pauseRequested = false
 
     override fun invalidate() {
         super.invalidate()
@@ -108,6 +109,11 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                     .setDataSourceFactory(dataSourceFactory)
 
                 val kind = if (config.hasKey("kind")) config.getString("kind") else null
+                val startPositionMs = if (config.hasKey("startPositionMs")) {
+                    config.getDouble("startPositionMs")
+                } else {
+                    0.0
+                }
                 val itemBuilder = MediaItem.Builder().setUri(url)
                 if (kind == "hls") {
                     itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -144,7 +150,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                     .setHandleAudioBecomingNoisy(true)
                     .build()
                 this.sessionId = sessionId
-                startedOnce = false
+                startedOnce = true
                 val l = buildListener()
                 listener = l
                 exo.addListener(l)
@@ -152,7 +158,16 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                 OmpPlayerViewHolder.attach(exo)
                 trackMap.clear()
                 exo.setMediaItem(itemBuilder.build())
+                if (startPositionMs > 0.0) {
+                    exo.seekTo(startPositionMs.toLong().coerceAtLeast(0L))
+                }
                 exo.prepare()
+                if (pauseRequested) {
+                    pauseRequested = false
+                    exo.pause()
+                } else {
+                    exo.play()
+                }
                 promise.resolve(null)
             } catch (e: Exception) {
                 promise.reject("PLAYER_SET_SOURCE_FAILED", e.javaClass.simpleName)
@@ -171,13 +186,24 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
     override fun pause(reason: String) {
         reactContext.runOnUiQueueThread {
             pendingPauseReason = reason
-            player?.pause()
+            val exo = player
+            if (exo == null) {
+                pauseRequested = true
+            } else {
+                exo.pause()
+            }
         }
     }
 
     override fun seekTo(positionMs: Double) {
         reactContext.runOnUiQueueThread {
             player?.seekTo(positionMs.toLong().coerceAtLeast(0L))
+        }
+    }
+
+    override fun setVolume(volume: Double) {
+        reactContext.runOnUiQueueThread {
+            player?.volume = volume.coerceIn(0.0, 1.0).toFloat()
         }
     }
 
@@ -260,7 +286,10 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
     }
 
     override fun releasePlayer() {
-        reactContext.runOnUiQueueThread { releaseInternal() }
+        reactContext.runOnUiQueueThread {
+            pauseRequested = false
+            releaseInternal()
+        }
     }
 
     private fun releaseInternal() {
@@ -301,8 +330,23 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
             if (isPlaying) {
                 emitEvent("state", state = "playing")
             } else if (exo.playbackState == Player.STATE_READY) {
-                emitEvent("state", state = "paused", reason = pendingPauseReason)
+                val transientFocusLoss = exo.playbackSuppressionReason ==
+                    Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
+                if (transientFocusLoss) {
+                    pendingPauseReason = "audio-focus"
+                    exo.pause()
+                }
+                val reason = if (transientFocusLoss) "audio-focus" else pendingPauseReason
+                emitEvent("state", state = "paused", reason = reason)
             }
+        }
+
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            val transientFocusLoss = playbackSuppressionReason ==
+                Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
+            if (!transientFocusLoss) return
+            pendingPauseReason = "audio-focus"
+            player?.pause()
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {

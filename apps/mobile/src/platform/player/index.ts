@@ -135,11 +135,8 @@ function newSessionId(): string {
   return `player-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-type VolumeCapableNative = Spec & { setVolume?: (volume: number) => void };
-
 export function createPlayer(): Player {
   const native = getNative();
-  const volumeCapable = native as VolumeCapableNative;
   let sessionId = newSessionId();
   // Incremented for each source and stop; a pending call of an older request
   // never touches the current run. sourceRequest is bumped before the first
@@ -190,7 +187,7 @@ export function createPlayer(): Player {
   }
 
   function applyVolume(volume: number): void {
-    volumeCapable.setVolume?.(volume);
+    native.setVolume(volume);
   }
 
   async function refreshPosition(emitEvent: boolean, request = sourceRequest): Promise<boolean> {
@@ -210,12 +207,23 @@ export function createPlayer(): Player {
     return true;
   }
 
-  function applyPendingSeek(): void {
-    if (pendingSeekMs === null) return;
+  function applyPendingSeek(): boolean {
+    if (pendingSeekMs === null) return false;
     const target = clampPosition(pendingSeekMs, lastDurationMs);
     pendingSeekMs = null;
     native.seekTo(target);
     lastPositionMs = target;
+    return true;
+  }
+
+  function emitPosition(at: number): void {
+    emit({
+      type: 'position',
+      sessionId,
+      at,
+      positionMs: lastPositionMs,
+      durationMs: lastDurationMs,
+    });
   }
 
   function startPollTimer(): void {
@@ -243,10 +251,14 @@ export function createPlayer(): Player {
     const next = sanitizeState(payload.state);
     const previous = lastState;
     lastState = next;
-    if (next === 'ready' && !readySent) {
-      readySent = true;
-      applyPendingSeek();
-      emit({ type: 'ready', sessionId, at, durationMs: lastDurationMs });
+    if (next === 'ready') {
+      const appliedSeek = applyPendingSeek();
+      if (!readySent) {
+        readySent = true;
+        emit({ type: 'ready', sessionId, at, durationMs: lastDurationMs });
+      } else if (appliedSeek) {
+        emitPosition(at);
+      }
       return;
     }
     if (next === 'playing' && previous !== 'playing' && !terminalSent) {
@@ -260,6 +272,12 @@ export function createPlayer(): Player {
       return;
     }
     if (next === 'paused' && previous !== 'paused' && !terminalSent) {
+      const hadPendingSeek = applyPendingSeek();
+      if (!readySent) {
+        readySent = true;
+        emit({ type: 'ready', sessionId, at, durationMs: lastDurationMs });
+      }
+      if (hadPendingSeek) emitPosition(at);
       const reason =
         pendingPauseReason ??
         (payload.reason === 'audio-focus' || payload.reason === 'background'
@@ -270,7 +288,7 @@ export function createPlayer(): Player {
         type: 'paused',
         sessionId,
         at,
-        positionMs: payloadPosition,
+        positionMs: lastPositionMs,
         durationMs: lastDurationMs,
         reason,
       });
@@ -370,6 +388,7 @@ export function createPlayer(): Player {
 
       const invalidReason = validateSource(source);
       if (invalidReason !== null) {
+        native.releasePlayer();
         failWithError({ code: 'source_invalid', message: invalidReason });
         return;
       }
@@ -388,8 +407,13 @@ export function createPlayer(): Player {
         (kind === 'hls' && caps?.hls === false) ||
         (kind === 'progressive' && caps?.progressiveHttp === false)
       ) {
+        native.releasePlayer();
         failWithError({ code: 'unsupported_format', message: `${kind} is not supported` });
         return;
+      }
+      if (backgrounded && pendingPauseReason === null) {
+        pendingPauseReason = 'background';
+        native.pause('background');
       }
       const startPositionMs = clampStartPosition(source.startPositionMs);
       try {
@@ -407,10 +431,15 @@ export function createPlayer(): Player {
       } catch (caught) {
         if (destroyed || request !== sourceRequest) return;
         const err = caught as { code?: string; message?: string } | undefined;
+        native.releasePlayer();
         failWithError(mapNativeErrorCode(err?.code, err?.message, sourceTlsMode));
         return;
       }
       if (destroyed || request !== sourceRequest) return;
+      if (backgrounded || pendingPauseReason !== null) {
+        pendingPauseReason = pendingPauseReason ?? 'background';
+        native.pause(pendingPauseReason);
+      }
       // Volume belongs to the player and survives a source switch.
       applyVolume(playerVolume);
       startPollTimer();
@@ -425,6 +454,7 @@ export function createPlayer(): Player {
 
     pause(): void {
       if (destroyed) return;
+      if (lastState === 'idle' || lastState === 'ended' || lastState === 'error') return;
       pendingPauseReason = 'user';
       native.pause('user');
     },

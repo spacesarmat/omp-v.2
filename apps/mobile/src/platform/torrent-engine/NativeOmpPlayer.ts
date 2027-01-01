@@ -87,6 +87,7 @@ export interface Spec extends TurboModule {
   play(): void;
   pause(reason: string): void;
   seekTo(positionMs: number): void;
+  setVolume(volume: number): void;
   selectAudioTrack(trackId: string): void;
   selectTextTrack(trackId: string): void;
   getSnapshot(): Promise<PlayerNativeSnapshot>;

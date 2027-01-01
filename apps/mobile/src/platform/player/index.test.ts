@@ -31,6 +31,7 @@ const fake = vi.hoisted(() => {
       pauseReasons.push(reason);
     },
     seekTo: () => undefined,
+    setVolume: () => undefined,
     selectAudioTrack: () => undefined,
     selectTextTrack: () => undefined,
     releasePlayer: () => {

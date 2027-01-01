@@ -630,6 +630,47 @@ describe('Player API contract (spec section 12)', () => {
     player.destroy();
   });
 
+  it('applies a loading seek when the source opens paused', async () => {
+    const player = createPlayer();
+    const events = collect(player);
+    await player.setSource({ url: 'A' });
+    player.pause();
+    player.seekTo(1500);
+    fake.open(10000);
+    await flush();
+    expect(fake.state.seekCalls).toContain(1500);
+    expect(events.filter((event) => event.type === 'paused')).toMatchObject([
+      { reason: 'user', positionMs: 1500 },
+    ]);
+    expect(await player.getSnapshot()).toMatchObject({ state: 'paused', positionMs: 1500 });
+    player.destroy();
+  });
+
+  it('releases the engine when a switch fails before native setSource', async () => {
+    const player = createPlayer();
+    const events = collect(player);
+    await player.setSource({ url: 'A' });
+    fake.open(1000);
+    await player.setSource({ url: '' });
+    expect(fake.state.releaseCalls).toBe(1);
+
+    await player.setSource({ url: 'B' });
+    fake.open(1000);
+    fake.state.capabilities = { ...fake.state.capabilities, hls: false };
+    await player.setSource({ url: 'http://lan/master.m3u8', kind: 'hls' });
+    expect(fake.state.releaseCalls).toBe(2);
+    const stopped = events.filter(
+      (event): event is Extract<PlayerEvent, { type: 'stopped' }> => event.type === 'stopped',
+    );
+    expect(stopped).toMatchObject([
+      { reason: 'switch' },
+      { reason: 'error', error: { code: 'source_invalid' } },
+      { reason: 'switch' },
+      { reason: 'error', error: { code: 'unsupported_format' } },
+    ]);
+    player.destroy();
+  });
+
   it('keeps engine types out of the public player types', () => {
     const source = readFileSync(fileURLToPath(new URL('./types.ts', import.meta.url)), 'utf8');
     const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');

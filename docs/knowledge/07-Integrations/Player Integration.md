@@ -248,7 +248,7 @@ interface Player {
 ## 11. Связь с progress и history (ADR-039)
 
 - `progress`: обновляется на `started`, `position`, `paused`, `ended`, `stopped` по LWW. `completed = true` только при `ended`; при `stopped` - `completed = false`. При `ended` `durationMs` обязателен и больше 0.
-- `history`: append-only, одна запись на сеанс на терминальном событии `ended` или `stopped`: новый `eventId`, `startedAt = started.at`, `endedAt = terminal.at`, позиция, длительность, `completed` по правилу выше. `paused` и `position` обновляют только `progress` и не создают записей `history`.
+- `history`: append-only, одна запись на сеанс на терминальном событии `ended` или `stopped`: новый `eventId`, `startedAt = started.at` (если в сеансе не было событий `started` - сессия завершилась до старта воспроизведения, например ошибка открытия или `stop()` в `loading` - `startedAt = terminal.at`), `endedAt = terminal.at`, позиция, длительность, `completed` по правилу выше. `paused` и `position` обновляют только `progress` и не создают записей `history`.
 - При handoff без запуска плеера история создаётся по существующему правилу.
 
 ## 12. Проверки контракта
