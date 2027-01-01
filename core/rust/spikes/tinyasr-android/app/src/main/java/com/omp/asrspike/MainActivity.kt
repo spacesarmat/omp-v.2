@@ -69,7 +69,6 @@ class MainActivity : Activity() {
     private val cancelRequested = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
     private var pendingAudioActionId: String? = null
-    @Volatile private var baselinePssMb = 0
 
     /** Runs action now, or after RECORD_AUDIO permission is granted. */
     private fun withAudioPermission(actionId: String, action: () -> Unit) {
@@ -331,6 +330,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingAudioActionId = savedInstanceState?.getString(KEY_PENDING_AUDIO_ACTION)
+        savedInstanceState?.getString(KEY_LANGUAGE)?.let { language = it }
+        if (savedInstanceState != null && savedInstanceState.containsKey(KEY_SOURCE)) {
+            source = savedInstanceState.getInt(KEY_SOURCE)
+        }
 
         worker = sharedWorker()
 
@@ -354,8 +357,9 @@ class MainActivity : Activity() {
             }
         }
 
-        langButton = button("Lang: ru") { toggleLanguage() }
-        sourceButton = button("Source: VOICE_RECOGNITION") {
+        langButton = button("Lang: $language") { toggleLanguage() }
+        val sourceLabel = if (source == MediaRecorder.AudioSource.MIC) "Source: MIC" else "Source: VOICE_RECOGNITION"
+        sourceButton = button(sourceLabel) {
             source = if (source == MediaRecorder.AudioSource.VOICE_RECOGNITION) {
                 sourceButton.text = "Source: MIC"
                 MediaRecorder.AudioSource.MIC
@@ -378,7 +382,7 @@ class MainActivity : Activity() {
         root.addView(button("Mem loop (native)") { runNativeMemLoop() })
         root.addView(button("Auto TTS") { onTtsPressed() })
         // Duplicate Lang button below the fold: the top one sits behind the ActionBar.
-        langButton2 = button("Lang: ru") { toggleLanguage() }
+        langButton2 = button("Lang: $language") { toggleLanguage() }
         root.addView(langButton2)
         root.addView(button("Privacy check") { runPrivacyCheck() })
         root.addView(button("30s stress (silence/noise/speech)") { onStressPressed() })
@@ -483,6 +487,8 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(KEY_PENDING_AUDIO_ACTION, pendingAudioActionId)
+        outState.putString(KEY_LANGUAGE, language)
+        outState.putInt(KEY_SOURCE, source)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -808,6 +814,7 @@ class MainActivity : Activity() {
             record.startRecording()
             speakerThread.start()
             while (true) {
+                if (cancelRequested.get()) break
                 val n = record.read(chunk, 0, CHUNK)
                 val now = System.currentTimeMillis()
                 if (n > 0) {
@@ -831,6 +838,11 @@ class MainActivity : Activity() {
             try { speakerThread.join(1000) } catch (_: Exception) {}
         }
         val durationMs = System.currentTimeMillis() - tStart
+        if (cancelRequested.get()) {
+            speaker.stop()
+            AsrBridge.nativeFreeSession()
+            return PhraseResult("", "", durationMs, "cancelled")
+        }
         val finishEvents = AsrBridge.nativeFinishSession()
         AsrBridge.nativeFreeSession()
         val fileOut = if (pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen) else ""
@@ -851,10 +863,12 @@ class MainActivity : Activity() {
         cancelRequested.set(false)
         stopRequested.set(false)
         worker.post {
+            keepLog = true
             setStatus("tts: models...")
             val res = ModelStore.ensureModels(this)
             if (res.error != null) {
                 appendOut("TTS_ERROR unpack: ${res.error}")
+                keepLog = false
                 recording.set(false)
                 setStatus("tts error")
                 return@post
@@ -862,6 +876,7 @@ class MainActivity : Activity() {
             val loadErr = AsrBridge.nativeLoad(res.asrPath, res.vadPath)
             if (loadErr.isNotEmpty()) {
                 appendOut("TTS_ERROR load: $loadErr")
+                keepLog = false
                 recording.set(false)
                 setStatus("tts error")
                 return@post
@@ -871,6 +886,7 @@ class MainActivity : Activity() {
             if (!speaker.awaitReady(5000)) {
                 appendOut("TTS_ERROR engine not ready")
                 AsrBridge.nativeFreeModels()
+                keepLog = false
                 recording.set(false)
                 setStatus("tts error")
                 return@post
@@ -895,6 +911,10 @@ class MainActivity : Activity() {
                         break
                     }
                     val r = runTtsPhrase(speaker, locale, lang, ph)
+                    if (cancelRequested.get()) {
+                        appendOut("TTS ABORTED at ${idx + 1}/${phrases.size}")
+                        break
+                    }
                     total++
                     val isEmpty = r.final.trim().isEmpty()
                     if (isEmpty) empty++
@@ -914,6 +934,7 @@ class MainActivity : Activity() {
             val ms = System.currentTimeMillis() - started
             appendOut("TTS SUMMARY lang=$lang total=$total empty=$empty keywordOk=$kwOk ms=$ms")
             setStatus("tts done empty=$empty/$total kwOk=$kwOk")
+            keepLog = false
             recording.set(false)
         }
     }
@@ -1019,6 +1040,8 @@ class MainActivity : Activity() {
         cancelRequested.set(false)
         stopRequested.set(false)
         worker.post {
+            val baseline = if (AsrBridge.nativeLangCount() > 0) -1 else pssMb()
+            appendOut(if (baseline >= 0) "NOISE baselinePss=$baseline MB" else "NOISE baselinePss=unavailable (models already loaded)")
             setStatus("noise: models...")
             val res = ModelStore.ensureModels(this)
             if (res.error != null) {
@@ -1039,8 +1062,8 @@ class MainActivity : Activity() {
             am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), 0)
             appendOut("NOISE_REPEAT start lang=$lang src=$source")
             try {
-                runStressOne("noise", lang, null, null)
-                if (!cancelRequested.get()) runStressOne("noise", lang, null, null)
+                runStressOne("noise", lang, null, null, baseline)
+                if (!cancelRequested.get()) runStressOne("noise", lang, null, null, baseline)
             } catch (e: Exception) {
                 appendOut("NOISE_ERROR: ${e.javaClass.simpleName}")
             } finally {
@@ -1062,8 +1085,8 @@ class MainActivity : Activity() {
         cancelRequested.set(false)
         stopRequested.set(false)
         worker.post {
-            baselinePssMb = pssMb()
-            appendOut("STRESS baselinePss=$baselinePssMb MB")
+            val baseline = if (AsrBridge.nativeLangCount() > 0) -1 else pssMb()
+            appendOut(if (baseline >= 0) "STRESS baselinePss=$baseline MB" else "STRESS baselinePss=unavailable (models already loaded)")
             setStatus("stress: models...")
             val res = ModelStore.ensureModels(this)
             if (res.error != null) {
@@ -1092,9 +1115,9 @@ class MainActivity : Activity() {
             am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), 0)
             appendOut("STRESS start lang=$lang src=$source")
             try {
-                runStressOne("silence", lang, null, null)
-                if (!cancelRequested.get()) runStressOne("noise", lang, null, null)
-                if (!cancelRequested.get()) runStressOne("speech", lang, speaker, locale)
+                runStressOne("silence", lang, null, null, baseline)
+                if (!cancelRequested.get()) runStressOne("noise", lang, null, null, baseline)
+                if (!cancelRequested.get()) runStressOne("speech", lang, speaker, locale, baseline)
             } catch (e: Exception) {
                 appendOut("STRESS_ERROR: ${e.javaClass.simpleName}")
             } finally {
@@ -1107,7 +1130,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun runStressOne(kind: String, lang: String, speaker: TtsSpeaker?, locale: Locale?) {
+    private fun runStressOne(kind: String, lang: String, speaker: TtsSpeaker?, locale: Locale?, baselinePss: Int) {
         if (cancelRequested.get()) {
             appendOut("STRESS $kind cancelled")
             return
@@ -1209,7 +1232,9 @@ class MainActivity : Activity() {
         val fileErr = fileTranscribeError(fileOut)
         val overallPeak = maxOf(sampler.peakRecordMb, sampler.peakFinishMb, sampler.peakFileMb)
         appendOut("STRESS $kind durationMs=$durationMs samples=$pcmLen maxDuration=$maxReached speechOnsetMs=$speechOnsetMs firstPartialMs=$firstPartialMs partials=$partials finishMs=$finishMs filePassMs=$fileMs fileErr=${fileErr ?: "-"} pss=$pssStart/$pssDuring/$pssEnd rss=$rssStart/$rssDuring/$rssEnd finalLen=${final.length}")
-        appendOut("STRESS $kind PSS_PEAK record=${sampler.peakRecordMb} (n=${sampler.recordSamples}) finish=${sampler.peakFinishMb} (n=${sampler.finishSamples}) file=${sampler.peakFileMb} (n=${sampler.fileSamples}) overall=$overallPeak MB baseline=$baselinePssMb MB overBaseline=${overallPeak - baselinePssMb} MB")
+        val baselineText = if (baselinePss >= 0) "$baselinePss MB" else "unavailable"
+        val overText = if (baselinePss >= 0) "${overallPeak - baselinePss} MB" else "unavailable"
+        appendOut("STRESS $kind PSS_PEAK record=${sampler.peakRecordMb} (n=${sampler.recordSamples}) finish=${sampler.peakFinishMb} (n=${sampler.finishSamples}) file=${sampler.peakFileMb} (n=${sampler.fileSamples}) overall=$overallPeak MB baseline=$baselineText overBaseline=$overText")
         appendOut("STRESS $kind final=\"${final.take(200)}\" live=\"${live.take(120)}\" lastPushLen=${lastPush.length}")
         Thread.sleep(1000)
     }
@@ -1680,6 +1705,8 @@ class MainActivity : Activity() {
         private const val MAX_LOG_CHARS = 2000
         private const val SPEECH_ONSET_PEAK = 800
         private const val KEY_PENDING_AUDIO_ACTION = "pendingAudioActionId"
+        private const val KEY_LANGUAGE = "language"
+        private const val KEY_SOURCE = "audioSource"
         private val workerLock = Any()
         private var sharedThread: HandlerThread? = null
         private var sharedWorker: Handler? = null

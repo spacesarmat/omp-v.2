@@ -314,9 +314,10 @@ stay unchanged.
 
 ### PSS peak with baseline (S21, 2027-01-01, RU VOICE_RECOGNITION)
 
-Baseline is `pssMb()` before `ensureModels` in each run, printed as
-`STRESS baselinePss=<n> MB`; each `STRESS <kind> PSS_PEAK` line also prints
-`baseline` and `overBaseline`. Two full 30 s stress runs after `am force-stop`,
+Baseline is `pssMb()` before `ensureModels` in each run when no models are
+loaded, printed as `STRESS baselinePss=<n> MB` or `NOISE baselinePss=<n> MB`;
+when models are already loaded, the comparison is printed as `unavailable`.
+Each `STRESS <kind> PSS_PEAK` line also prints `baseline` and `overBaseline`. Two full 30 s stress runs after `am force-stop`,
 portrait locked, AC powered (level 32%), APK from `8bd6215` plus this logging:
 
 | Run | Baseline | Silence peak (over baseline) | Noise peak (over baseline) | Speech record / finish / file peaks | Speech overall | Speech over baseline |
