@@ -68,16 +68,30 @@ class MainActivity : Activity() {
     private val recording = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
-    private var pendingAudioAction: (() -> Unit)? = null
+    private var pendingAudioActionId: String? = null
+    @Volatile private var baselinePssMb = 0
 
     /** Runs action now, or after RECORD_AUDIO permission is granted. */
-    private fun withAudioPermission(action: () -> Unit) {
+    private fun withAudioPermission(actionId: String, action: () -> Unit) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            pendingAudioAction = action
+            pendingAudioActionId = actionId
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
             return
         }
         action()
+    }
+
+    /** Dispatches the run that was waiting for the microphone permission. */
+    private fun runAudioAction(actionId: String) {
+        when (actionId) {
+            "start" -> startRecording()
+            "tts" -> runTtsTests()
+            "stress" -> runStress30()
+            "noise" -> runNoiseRepeatsNow()
+            "long" -> runLong10TestsNow()
+            "live" -> runLiveFailed()
+            "js" -> runJsResponsiveness()
+        }
     }
 
     private val maxDurationMs = 30_000
@@ -316,6 +330,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingAudioActionId = savedInstanceState?.getString(KEY_PENDING_AUDIO_ACTION)
 
         worker = sharedWorker()
 
@@ -462,16 +477,21 @@ class MainActivity : Activity() {
     }
 
     private fun onStartPressed() {
-        withAudioPermission { startRecording() }
+        withAudioPermission("start") { startRecording() }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_PENDING_AUDIO_ACTION, pendingAudioActionId)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1) {
-            val action = pendingAudioAction
-            pendingAudioAction = null
+            val actionId = pendingAudioActionId
+            pendingAudioActionId = null
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                action?.invoke()
+                actionId?.let { runAudioAction(it) }
             } else {
                 setStatus("PERMISSION_DENIED")
                 appendOut("PERMISSION_DENIED")
@@ -582,6 +602,12 @@ class MainActivity : Activity() {
                     return@post
                 }
                 fixture.writeBytes(ByteArray(4096) { 0x5A })
+                // Verified VAD (SHA-256 checked) so nativeLoad reaches the corrupt ASR file.
+                ModelStore.copyAndHash(this, "models/silero_vad.onnx", vad)?.let {
+                    appendOut("ERR_TEST fixture setup failed: vad $it")
+                    setStatus("error tests done, fixture error")
+                    return@post
+                }
             } catch (e: Exception) {
                 appendOut("ERR_TEST fixture setup failed: ${e.javaClass.simpleName}")
                 setStatus("error tests done, fixture error")
@@ -681,7 +707,7 @@ class MainActivity : Activity() {
     )
 
     private fun onTtsPressed() {
-        withAudioPermission { runTtsTests() }
+        withAudioPermission("tts") { runTtsTests() }
     }
 
     private fun loadPhrases(lang: String): List<Phrase> {
@@ -947,7 +973,7 @@ class MainActivity : Activity() {
     }
 
     private fun onStressPressed() {
-        withAudioPermission { runStress30() }
+        withAudioPermission("stress") { runStress30() }
     }
 
     private fun makeNoiseTrack(): AudioTrack {
@@ -980,7 +1006,7 @@ class MainActivity : Activity() {
     }
 
     private fun runNoiseRepeats() {
-        withAudioPermission { runNoiseRepeatsNow() }
+        withAudioPermission("noise") { runNoiseRepeatsNow() }
     }
 
     private fun runNoiseRepeatsNow() {
@@ -1036,6 +1062,8 @@ class MainActivity : Activity() {
         cancelRequested.set(false)
         stopRequested.set(false)
         worker.post {
+            baselinePssMb = pssMb()
+            appendOut("STRESS baselinePss=$baselinePssMb MB")
             setStatus("stress: models...")
             val res = ModelStore.ensureModels(this)
             if (res.error != null) {
@@ -1181,7 +1209,7 @@ class MainActivity : Activity() {
         val fileErr = fileTranscribeError(fileOut)
         val overallPeak = maxOf(sampler.peakRecordMb, sampler.peakFinishMb, sampler.peakFileMb)
         appendOut("STRESS $kind durationMs=$durationMs samples=$pcmLen maxDuration=$maxReached speechOnsetMs=$speechOnsetMs firstPartialMs=$firstPartialMs partials=$partials finishMs=$finishMs filePassMs=$fileMs fileErr=${fileErr ?: "-"} pss=$pssStart/$pssDuring/$pssEnd rss=$rssStart/$rssDuring/$rssEnd finalLen=${final.length}")
-        appendOut("STRESS $kind PSS_PEAK record=${sampler.peakRecordMb} (n=${sampler.recordSamples}) finish=${sampler.peakFinishMb} (n=${sampler.finishSamples}) file=${sampler.peakFileMb} (n=${sampler.fileSamples}) overall=$overallPeak MB")
+        appendOut("STRESS $kind PSS_PEAK record=${sampler.peakRecordMb} (n=${sampler.recordSamples}) finish=${sampler.peakFinishMb} (n=${sampler.finishSamples}) file=${sampler.peakFileMb} (n=${sampler.fileSamples}) overall=$overallPeak MB baseline=$baselinePssMb MB overBaseline=${overallPeak - baselinePssMb} MB")
         appendOut("STRESS $kind final=\"${final.take(200)}\" live=\"${live.take(120)}\" lastPushLen=${lastPush.length}")
         Thread.sleep(1000)
     }
@@ -1227,7 +1255,7 @@ class MainActivity : Activity() {
     }
 
     private fun runLong10Tests() {
-        withAudioPermission { runLong10TestsNow() }
+        withAudioPermission("long") { runLong10TestsNow() }
     }
 
     private fun runLong10TestsNow() {
@@ -1374,7 +1402,7 @@ class MainActivity : Activity() {
     )
 
     private fun onLiveFailedPressed() {
-        withAudioPermission { runLiveFailed() }
+        withAudioPermission("live") { runLiveFailed() }
     }
 
     /** Live human voice run: shows each failed phrase, records 6.5 s, prints the final text. */
@@ -1460,7 +1488,7 @@ class MainActivity : Activity() {
     }
 
     private fun onJsResponsivenessPressed() {
-        withAudioPermission { runJsResponsiveness() }
+        withAudioPermission("js") { runJsResponsiveness() }
     }
 
     private fun uiReset() {
@@ -1651,6 +1679,7 @@ class MainActivity : Activity() {
         private const val MAX_SAMPLES = SAMPLE_RATE * 30
         private const val MAX_LOG_CHARS = 2000
         private const val SPEECH_ONSET_PEAK = 800
+        private const val KEY_PENDING_AUDIO_ACTION = "pendingAudioActionId"
         private val workerLock = Any()
         private var sharedThread: HandlerThread? = null
         private var sharedWorker: Handler? = null

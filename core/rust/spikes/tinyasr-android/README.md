@@ -78,6 +78,17 @@ keyword rules still need owner approval (ADR-040 «Что утвердить в�
 
 ## Error tests on S21 (2026-12-31, Button «Test errors»)
 
+- Clean install (2027-01-01, APK from commit `8bd6215` plus the fixture/rotation
+  fixes, no models unpacked): `Test errors` does not crash. Log:
+  `ERR_TEST missing: [vad file: cannot read]`, `ERR_TEST corruptNativeLoad:
+  [not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7)]` (fixture has
+  a corrupt `.tzf` and a SHA-256-verified VAD copied from assets), `ERR_TEST
+  corrupt/repair/reload: [models not unpacked, skipped]`. PID stayed the same,
+  no `FATAL EXCEPTION` in logcat.
+- Permission across rotation (2027-01-01): after the permission dialog opened,
+  the screen rotated to landscape and the permission was granted; the pending
+  run started (`stress: silence`). `pendingAudioActionId` is saved in
+  `onSaveInstanceState` and restored in `onCreate`.
 - Missing files: `nativeLoad` with non-existent paths returns `vad file: cannot read` (no crash).
 - Corrupt model: stored `.tzf` overwritten with garbage -> `ensureModels` returns
   `MODEL_CORRUPT`; native load of the corrupt file returns
@@ -266,8 +277,21 @@ partial, silence has no onset. The TTS-driven stress run gives one speech
 onset per 30 s session.
 
 Caveat: these runs timestamped `firstPartialMs` before `nativePush` returned.
-The harness now captures it after inference returns. The numbers above exclude
-inference time and must be re-measured before the gate verdict.
+The harness now captures it after inference returns.
+
+### Re-measured after the timestamp fix (S21, 2027-01-01, RU VOICE_RECOGNITION)
+
+Two full 30 s stress runs after `am force-stop`, portrait locked, AC powered
+(level 32%), APK from `8bd6215` plus `baselinePss` logging:
+
+| Run | Speech onset (from start) | Speech first non-empty partial (from onset, after inference) |
+|---|---|---|
+| 1 | 383 ms | 561 ms |
+| 2 | 373 ms | 559 ms |
+
+Result: both runs are within the 1 s gate with inference time included.
+Silence had a spurious onset (4422 and 24528 ms, ambient sound) with no text
+partial; noise onset was 230 ms in both runs with no text partial.
 
 ## PSS peak sampling (S21, 2027-01-01, RU VOICE_RECOGNITION)
 
@@ -285,8 +309,24 @@ Conclusion: the sampled peak on 30 s speech is 294 MB and 278 MB and occurs in
 the file pass (`tinyasr_file_*`), while single snapshots stay much lower.
 Silence and noise peaks stay at 144-162 MB. ADR-040 compares peak minus the
 unloaded process baseline with 250 MB; the baseline for these runs was not
-recorded, so the PSS peak gate is unconfirmed until it is re-measured with a
-baseline. The sampled peaks stay unchanged.
+recorded, so the gate is re-measured below with a baseline. The sampled peaks
+stay unchanged.
+
+### PSS peak with baseline (S21, 2027-01-01, RU VOICE_RECOGNITION)
+
+Baseline is `pssMb()` before `ensureModels` in each run, printed as
+`STRESS baselinePss=<n> MB`; each `STRESS <kind> PSS_PEAK` line also prints
+`baseline` and `overBaseline`. Two full 30 s stress runs after `am force-stop`,
+portrait locked, AC powered (level 32%), APK from `8bd6215` plus this logging:
+
+| Run | Baseline | Silence peak (over baseline) | Noise peak (over baseline) | Speech record / finish / file peaks | Speech overall | Speech over baseline |
+|---|---|---|---|---|---|---|
+| 1 | 77 MB | 165 (88) | 173 (96) | 240 / 226 / 280 | 280 MB | 203 MB |
+| 2 | 78 MB | 149 (71) | 171 (93) | 277 / 197 / 272 | 277 MB | 199 MB |
+
+Result: `peak - baseline` is 203 MB and 199 MB (gate 250 MB above baseline)
+and passes in both runs. The peak is in the file pass in run 1 (280 MB) and
+in the record phase in run 2 (277 MB); finish peaks are 226 and 197 MB.
 Noise run 1 file pass took 38 ms, so the sampler got no sample in that phase.
 
 ## 10-second long phrase on S21 (2026-12-31, Button «Long 10s (partial/final)»)
@@ -468,10 +508,10 @@ Full gate comparison and owner questions:
 - EN live-voice run: the RU operator does not speak English; EN live texts are missing;
 - repeat the live RU run with a large on-screen prompt and more time per phrase;
 - new upstream pin after PR #169 (#165 fix) is merged, then rebuild and full re-run;
-- peak PSS on 30 s speech: 278-294 MB sampled in the file pass; the gate compares
-  peak minus the unloaded process baseline with 250 MB, and that baseline was not
-  recorded, so the gate is unconfirmed until re-measured;
-- first non-empty partial after speech onset: 518 and 1086 ms in two runs (gate 1 s);
+- peak PSS on 30 s speech: passes with baseline (203 and 199 MB over baseline in
+  two runs, see "PSS peak with baseline"); earlier 294/278 MB runs had no baseline;
+- first non-empty partial after speech onset: re-measured 561 and 559 ms with
+  inference included (gate 1 s passes);
 - JS responsiveness on speech / 30 s session (current run used 8 s noise, WebView JS);
 - gzip unpack path of product variant A (`GZIPInputStream -> temp -> SHA-256 ->
   rename`) - harness copies raw assets because aapt2 stores `.gz` decompressed.

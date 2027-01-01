@@ -40,7 +40,8 @@ object ModelStore {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun copyAndHash(context: Context, assetName: String, outFile: File): String? {
+    /** Copies an asset to outFile and checks its SHA-256; returns null on success. */
+    fun copyAndHash(context: Context, assetName: String, outFile: File): String? {
         val want = expected[outFile.name] ?: return "no expected hash"
         val tmp = File(outFile.parentFile, outFile.name + ".tmp")
         if (tmp.exists()) tmp.delete()
