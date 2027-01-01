@@ -46,7 +46,6 @@ export function createPlayer(): Player {
   let terminalSent = false;
   let destroyed = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
-  let pendingStopReason: 'user' | 'close' | 'switch' | 'error' | null = null;
   let lastPositionMs = 0;
   let lastDurationMs: number | null = null;
   let lastError: { code?: string; message?: string } = {};
@@ -163,10 +162,6 @@ export function createPlayer(): Player {
       terminalSent = true;
       return;
     }
-    if (next === 'idle' && payload.reason === 'release' && startedAt !== null && !terminalSent) {
-      emitTerminal(pendingStopReason ?? 'close');
-      return;
-    }
   });
 
   const appStateSub = AppState.addEventListener('change', (next) => {
@@ -222,7 +217,6 @@ export function createPlayer(): Player {
       lastError = {};
       lastPositionMs = 0;
       lastDurationMs = null;
-      pendingStopReason = null;
       await native.setSource(sessionId, {
         url: source.url,
         ...(source.kind !== undefined ? { kind: source.kind } : {}),
@@ -242,13 +236,7 @@ export function createPlayer(): Player {
     },
 
     play(): void {
-      if (startedAt === null) {
-        void refreshPosition(false)
-          .catch(() => undefined)
-          .finally(() => native.play());
-      } else {
-        native.play();
-      }
+      native.play();
     },
 
     pause(): void {
@@ -270,7 +258,6 @@ export function createPlayer(): Player {
 
     stop(reason: 'user' | 'close' | 'switch' | 'error' = 'user'): void {
       if (destroyed) return;
-      pendingStopReason = reason;
       void refreshPosition(false)
         .catch(() => undefined)
         .finally(() => {
@@ -289,7 +276,6 @@ export function createPlayer(): Player {
 
     destroy(): void {
       if (destroyed) return;
-      pendingStopReason = 'close';
       emitTerminal('close');
       destroyed = true;
       if (pollTimer !== null) {

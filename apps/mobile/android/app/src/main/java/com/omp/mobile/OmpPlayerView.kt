@@ -8,10 +8,11 @@ class OmpPlayerView(context: Context) : SurfaceView(context) {
     private var attachedActive = false
 
     fun setActive(active: Boolean) {
+        val wasActive = attachedActive
         attachedActive = active
         if (active) {
             OmpPlayerViewHolder.setSurfaceView(this)
-        } else if (heldSurface()) {
+        } else if (wasActive) {
             OmpPlayerViewHolder.setSurfaceView(null)
         }
     }
@@ -30,5 +31,4 @@ class OmpPlayerView(context: Context) : SurfaceView(context) {
         super.onDetachedFromWindow()
     }
 
-    private fun heldSurface(): Boolean = attachedActive
 }

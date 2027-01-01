@@ -32,7 +32,6 @@ export interface PlayerNativeSnapshot {
   state: string;
   positionMs: number;
   durationMs: number;
-  bufferedMs: number;
   errorCode?: string;
   errorMessage?: string;
 }

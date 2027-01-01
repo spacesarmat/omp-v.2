@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import NativeOmpPlayerView from '../platform/torrent-engine/NativeOmpPlayerView';
 import { createPlayer, getPlayerLaunchConfig } from '../platform/player';
-import type { Player, PlayerEvent, PlayerSource } from '../platform/player';
+import type { Player, PlayerEvent, PlayerSnapshot, PlayerSource } from '../platform/player';
 import { colors } from './tokens';
 
 interface StepResult {
@@ -17,6 +17,19 @@ interface StepResult {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForReady(player: Player): Promise<PlayerSnapshot> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const snap = await player.getSnapshot();
+    if (snap.state === 'ready' || snap.state === 'playing') return snap;
+    if (snap.state === 'error') {
+      throw new Error(`error state: ${snap.errorCode ?? ''} ${snap.errorMessage ?? ''}`);
+    }
+    if (Date.now() > deadline) throw new Error(`timeout state=${snap.state}`);
+    await sleep(500);
+  }
 }
 
 async function runScenario(player: Player, source: PlayerSource): Promise<void> {
@@ -54,18 +67,8 @@ async function runScenario(player: Player, source: PlayerSource): Promise<void> 
   });
 
   await step('ready', async () => {
-    const deadline = Date.now() + 30_000;
-    for (;;) {
-      const snap = await player.getSnapshot();
-      if (snap.state === 'ready' || snap.state === 'playing') {
-        return `state=${snap.state} durationMs=${String(snap.durationMs)}`;
-      }
-      if (snap.state === 'error') {
-        throw new Error(`error state: ${snap.errorCode ?? ''} ${snap.errorMessage ?? ''}`);
-      }
-      if (Date.now() > deadline) throw new Error(`timeout state=${snap.state}`);
-      await sleep(500);
-    }
+    const snap = await waitForReady(player);
+    return `state=${snap.state} durationMs=${String(snap.durationMs)}`;
   });
 
   await step('play-window', async () => {
@@ -144,6 +147,36 @@ async function runScenario(player: Player, source: PlayerSource): Promise<void> 
   console.log('[omp-player-spike]', JSON.stringify({ phase: 'report', ok, steps, events }));
 }
 
+/**
+ * Manual watch scenario: plays until the player is released, logs every
+ * event and a snapshot every 2 s so focus and background pauses can be
+ * triggered from outside the app (adb / another app) and read in logcat.
+ */
+async function runWatchScenario(player: Player, source: PlayerSource): Promise<void> {
+  const unsub = player.onEvent((event) => {
+    console.log('[omp-player-spike]', JSON.stringify({ phase: 'event', event }));
+  });
+  try {
+    const caps = await player.getCapabilities();
+    console.log('[omp-player-spike]', JSON.stringify({ phase: 'watch', capabilities: caps }));
+    await player.setSource(source);
+    player.play();
+    const ready = await waitForReady(player);
+    console.log('[omp-player-spike]', JSON.stringify({ phase: 'watch', step: 'ready', snap: ready }));
+    setInterval(() => {
+      void player
+        .getSnapshot()
+        .then((snap) => {
+          console.log('[omp-player-spike]', JSON.stringify({ phase: 'watch', snap }));
+        })
+        .catch(() => undefined);
+    }, 2000);
+  } catch (err) {
+    unsub();
+    throw err;
+  }
+}
+
 export function PlayerSpikeScreen({ onClose }: { onClose?: () => void } = {}) {
   const [status, setStatus] = useState('starting...');
   const startedRef = useRef(false);
@@ -176,6 +209,11 @@ export function PlayerSpikeScreen({ onClose }: { onClose?: () => void } = {}) {
           : {}),
       };
       const player = createPlayer();
+      if (cfg.scenario === 'watch') {
+        setStatus('watch running - check logcat [omp-player-spike]');
+        await runWatchScenario(player, source);
+        return;
+      }
       setStatus('running scenario...');
       await runScenario(player, source);
       player.destroy();

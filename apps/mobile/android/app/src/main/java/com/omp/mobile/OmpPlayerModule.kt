@@ -1,6 +1,5 @@
 package com.omp.mobile
 
-import android.util.Base64
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -151,7 +150,6 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
 
     override fun play() {
         reactContext.runOnUiQueueThread {
-            player?.playWhenReady = true
             player?.play()
         }
     }
@@ -207,7 +205,6 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                 map.putString("state", "idle")
                 map.putDouble("positionMs", 0.0)
                 map.putDouble("durationMs", -1.0)
-                map.putDouble("bufferedMs", 0.0)
                 promise.resolve(map)
                 return@runOnUiQueueThread
             }
@@ -215,7 +212,6 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
             map.putDouble("positionMs", exo.currentPosition.coerceAtLeast(0L).toDouble())
             val duration = exo.duration
             map.putDouble("durationMs", if (duration == C.TIME_UNSET) -1.0 else duration.toDouble())
-            map.putDouble("bufferedMs", exo.bufferedPosition.coerceAtLeast(0L).toDouble())
             promise.resolve(map)
         }
     }
@@ -256,7 +252,6 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
     private fun releaseInternal() {
         val exo = player
         if (exo != null) {
-            emitEvent("state", state = "idle", reason = "release")
             listener?.let { exo.removeListener(it) }
             OmpPlayerViewHolder.attach(null)
             exo.release()
@@ -306,7 +301,6 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                 .joinToString(" <-") { "${it.javaClass.simpleName}:${it.message ?: ""}" }
             val message = if (causeChain.isEmpty()) code else "$code ($causeChain)"
             emitEvent("error", state = "error", errorCode = code, errorMessage = message)
-            emitEvent("state", state = "error", errorCode = code, errorMessage = message)
         }
     }
 
@@ -369,17 +363,18 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
             .followRedirects(false)
             .followSslRedirects(false)
         val tlsMode = if (config.hasKey("tlsMode")) config.getString("tlsMode") else "validated"
-        if (tlsMode == "pinned" || tlsMode == "trustAll") {
+        if (tlsMode == "pinned") {
             val pin = if (config.hasKey("pinFingerprint")) config.getString("pinFingerprint") else null
+            if (pin.isNullOrEmpty()) {
+                throw IllegalArgumentException("pinned mode requires pinFingerprint")
+            }
             val pinManager = object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
                 override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {
                     if (chain.isNullOrEmpty()) {
                         throw java.security.cert.CertificateException("no peer certificate")
                     }
-                    if (!pin.isNullOrEmpty() &&
-                        !sha256Fingerprint(chain[0]).equals(pin, ignoreCase = true)
-                    ) {
+                    if (!sha256Fingerprint(chain[0]).equals(pin, ignoreCase = true)) {
                         throw java.security.cert.CertificateException("pinned fingerprint mismatch")
                     }
                 }
@@ -394,14 +389,6 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
     }
 
     companion object {
-        private fun okHttpPin(hexFingerprint: String): String {
-            val hex = hexFingerprint.replace(":", "").lowercase()
-            val digest = ByteArray(hex.length / 2) {
-                hex.substring(it * 2, it * 2 + 2).toInt(16).toByte()
-            }
-            return "sha256/" + Base64.encodeToString(digest, Base64.NO_WRAP)
-        }
-
         private fun sha256Fingerprint(cert: X509Certificate): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
             return digest.joinToString(":") { "%02x".format(it) }

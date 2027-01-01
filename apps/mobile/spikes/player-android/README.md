@@ -21,7 +21,9 @@ GStreamer 1.28.3 (`/gst/echo`: gstreamer, gst-discoverer, embedded runtime all w
 
 Intent extras for the spike screen:
 `ompPlayerUrl`, `ompPlayerSubtitleUrl`, `ompPlayerSubtitleLabel`, `ompPlayerSubtitleLanguage`,
-`ompPlayerSubtitleMimeType`, `ompPlayerTlsMode` (`validated` | `pinned`), `ompPlayerPin`.
+`ompPlayerSubtitleMimeType`, `ompPlayerTlsMode` (`validated` | `pinned`), `ompPlayerPin`,
+`ompPlayerScenario` (`watch`: keeps playing and logs a snapshot every 2 s until released,
+for manual focus/background checks).
 
 ## Results (observed on S21)
 
@@ -87,13 +89,24 @@ HLS route needs the file id: `GET /gst/<hash>/master.m3u8?index=<fileId>` (no `i
   embedded subtitle `Forced` selected. Media3 log shows `media3.exoplayer.hls`.
   No crash, no ANR.
 
+### Audio focus loss (HLS, `ompPlayerScenario=watch`)
+
+- Chrome on S21 played a looping tone (`GAIN` focus shown in `dumpsys audio`), then the
+  `watch` scenario started and took focus; Chrome entered `PAUSED` in
+  `dumpsys media_session`.
+- `adb shell input keyevent 126` (media play) resumed Chrome in the background; Chrome
+  took focus again and the player emitted `paused` reason `audio-focus` at 8501 ms,
+  state went `ready`, position stopped advancing. No crash, no ANR.
+
+### Background transition (HLS, `ompPlayerScenario=watch`)
+
+- While playing, `adb shell input keyevent KEYCODE_HOME` moved the app to background
+  (`LauncherActivity` resumed). The player emitted `paused` reason `background` at 17447 ms;
+  playback stopped (JS snapshots stop in background, no further position events).
+  No crash, no ANR.
+
 ### Not verified / blocked
 
-- **Audio focus loss** (real focus steal by another audio app / call): listener maps
-  `PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS` to `paused` reason `audio-focus`, but no
-  live focus loss was triggered on the device. Not verified.
-- **Background transition**: AppState pause path is implemented, but a live HOME-during-playback
-  check did not complete in the automated run. Not verified.
 - **Memory leak measurement**: releases were repeated without crash/ANR; no heap comparison was done.
 - **iOS**: not in scope for Android-first spike.
 - Thread/position event cadence: `position` is polled from JS every 2 s while playing
