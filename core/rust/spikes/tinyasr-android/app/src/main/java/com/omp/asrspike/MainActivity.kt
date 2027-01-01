@@ -27,6 +27,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
     private var keepLog = false
     private lateinit var webView: WebView
     @Volatile private var jsReady = false
+    @Volatile private var webViewDestroyed = false
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var uiMaxGapMs = 0L
     @Volatile private var uiTicks = 0L
@@ -70,8 +72,6 @@ class MainActivity : Activity() {
     private val stopRequested = AtomicBoolean(false)
     private var pendingAudioActionId: String? = null
 
-    /** Unloaded process baseline captured before any ASR model load. */
-    private val unloadedBaselineMb = java.util.concurrent.atomic.AtomicInteger(-1)
 
     /** Runs action now, or after RECORD_AUDIO permission is granted. */
     private fun withAudioPermission(actionId: String, action: () -> Unit) {
@@ -910,6 +910,10 @@ class MainActivity : Activity() {
                     firstReadSeen = true
                     captureLatencyMs = now - tCaptureStart
                 }
+                if (n < 0) {
+                    ttsError.compareAndSet(null, "record: READ_$n")
+                    break
+                }
                 if (n > 0) {
                     val room = MAX_SAMPLES - pcmLen
                     val take = minOf(n, room)
@@ -937,6 +941,12 @@ class MainActivity : Activity() {
             speaker.stop()
             AsrBridge.nativeFreeSession()
             return PhraseResult("", "", durationMs, "cancelled")
+        }
+        val recordError = ttsError.get()?.takeIf { it.startsWith("record:") }
+        if (recordError != null) {
+            speaker.stop()
+            AsrBridge.nativeFreeSession()
+            return PhraseResult("", "", durationMs, recordError, -1L, captureLatencyMs, sessionPssPeak)
         }
         val finishEvents = AsrBridge.nativeFinishSession()
         AsrBridge.nativeFreeSession()
@@ -1504,6 +1514,11 @@ class MainActivity : Activity() {
             appendOut("LONG $lang RECORD_ERROR: ${rr.recordError}")
             return -1L
         }
+        if (cancelRequested.get()) {
+            AsrBridge.nativeFreeSession()
+            appendOut("LONG $lang ABORTED")
+            return -1L
+        }
         val durationMs = rr.durationMs
         val pcmBuf = rr.pcm
         val pcmLen = rr.pcmLen
@@ -1632,6 +1647,10 @@ class MainActivity : Activity() {
             AsrBridge.nativeFreeSession()
             return LiveResult("RECORD_ERROR ${rr.recordError}")
         }
+        if (cancelRequested.get()) {
+            AsrBridge.nativeFreeSession()
+            return LiveResult("ABORTED")
+        }
         AsrBridge.nativeFinishSession()
         AsrBridge.nativeFreeSession()
         val fileOut = if (rr.pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, rr.pcm, rr.pcmLen) else ""
@@ -1658,7 +1677,15 @@ class MainActivity : Activity() {
     private fun jsReset() {
         val latch = CountDownLatch(1)
         runOnUiThread {
-            webView.evaluateJavascript("window.__ompReset && window.__ompReset()") { latch.countDown() }
+            if (webViewDestroyed) {
+                latch.countDown()
+            } else {
+                try {
+                    webView.evaluateJavascript("window.__ompReset && window.__ompReset()") { latch.countDown() }
+                } catch (_: Exception) {
+                    latch.countDown()
+                }
+            }
         }
         latch.await(3, TimeUnit.SECONDS)
     }
@@ -1668,9 +1695,17 @@ class MainActivity : Activity() {
         val latch = CountDownLatch(1)
         val result = AtomicReference<String?>(null)
         runOnUiThread {
-            webView.evaluateJavascript("window.__ompStats ? window.__ompStats() : ''") {
-                result.set(it)
+            if (webViewDestroyed) {
                 latch.countDown()
+            } else {
+                try {
+                    webView.evaluateJavascript("window.__ompStats ? window.__ompStats() : ''") {
+                        result.set(it)
+                        latch.countDown()
+                    }
+                } catch (_: Exception) {
+                    latch.countDown()
+                }
             }
         }
         latch.await(3, TimeUnit.SECONDS)
@@ -1731,6 +1766,8 @@ class MainActivity : Activity() {
             var sessionMs = 0L
             var partialEvents = 0
             var captureLatencyMs = -1L
+            var recordError: String? = null
+            var recordingStoppedAt = -1L
             var pssSessionPeak = 0
             var sessionJs = -1L
             var sessionJsTicks = -1L
@@ -1768,7 +1805,11 @@ class MainActivity : Activity() {
                                 firstRead = false
                                 captureLatencyMs = System.currentTimeMillis() - tCaptureStart
                             }
-                            if (n <= 0) continue
+                            if (n < 0) {
+                                recordError = "READ_$n"
+                                break
+                            }
+                            if (n == 0) continue
                             val room = MAX_SAMPLES - pcmLen
                             val take = minOf(n, room)
                             if (take > 0) {
@@ -1778,7 +1819,8 @@ class MainActivity : Activity() {
                                 if (ev.contains("\"partial\"")) partialEvents++
                             }
                         }
-                        sessionMs = System.currentTimeMillis() - tS
+                        recordingStoppedAt = System.currentTimeMillis()
+                        sessionMs = recordingStoppedAt - tS
                         val st = jsStats()
                         sessionJs = st.first
                         sessionJsTicks = st.second
@@ -1793,7 +1835,16 @@ class MainActivity : Activity() {
                 try { record?.stop(); record?.release() } catch (_: Exception) {}
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, origVol, 0)
             }
-            appendOut("JS_TEST session durationMs=$sessionMs partials=$partialEvents captureLatencyMs=$captureLatencyMs sessionPssPeak=$pssSessionPeak jsMaxGapMs=$sessionJs jsTicks=$sessionJsTicks uiMaxGapMs=$sessionUi uiTicks=$sessionUiTicks")
+            appendOut("JS_TEST session durationMs=$sessionMs partials=$partialEvents captureLatencyMs=$captureLatencyMs sessionPssPeak=$pssSessionPeak jsMaxGapMs=$sessionJs jsTicks=$sessionJsTicks uiMaxGapMs=$sessionUi uiTicks=$sessionUiTicks recordError=${recordError ?: "-"}")
+            if (recordError != null) {
+                AsrBridge.nativeFreeSession()
+                AsrBridge.nativeFreeModels()
+                appendOut("JS_TEST ABORTED record error: $recordError")
+                keepLog = false
+                recording.set(false)
+                setStatus("JS test aborted")
+                return@post
+            }
             if (cancelRequested.get()) {
                 AsrBridge.nativeFreeSession()
                 AsrBridge.nativeFreeModels()
@@ -1813,7 +1864,7 @@ class MainActivity : Activity() {
             val fileOut = if (pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen) else ""
             val fileErr = fileTranscribeError(fileOut)
             val finalText = extractTexts(fileOut)
-            val stopToFinalMs = System.currentTimeMillis() - tStop
+            val stopToFinalMs = if (recordingStoppedAt > 0) System.currentTimeMillis() - recordingStoppedAt else -1L
             val (stopJs, stopJsTicks) = jsStats()
             val stopUi = uiMaxGapMs
             val stopUiTicks = uiTicks
@@ -1830,6 +1881,13 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(uiTicker)
         stopRequested.set(true)
         cancelRequested.set(true)
+        webViewDestroyed = true
+        try {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.stopLoading()
+            webView.destroy()
+        } catch (_: Exception) {
+        }
         // TTS shutdown runs on the serial worker so it never races an active run.
         worker.post { ttsSpeaker.shutdown() }
         super.onDestroy()
@@ -1844,6 +1902,8 @@ class MainActivity : Activity() {
         private const val KEY_PENDING_AUDIO_ACTION = "pendingAudioActionId"
         private const val KEY_LANGUAGE = "language"
         private const val KEY_SOURCE = "audioSource"
+        /** Unloaded process baseline captured before any ASR model load. */
+        private val unloadedBaselineMb = AtomicInteger(-1)
         private val workerLock = Any()
         private var sharedThread: HandlerThread? = null
         private var sharedWorker: Handler? = null

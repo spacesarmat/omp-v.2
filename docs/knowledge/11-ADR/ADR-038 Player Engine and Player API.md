@@ -167,11 +167,11 @@ type PlayerEvent =
       reason: 'user' | 'close' | 'switch' | 'error' };
 
 onEvent(listener: (event: PlayerEvent) => void): () => void;
-getSnapshot(): {
+getSnapshot(): Promise<{
   state: 'idle' | 'loading' | 'ready' | 'playing' | 'paused' | 'ended' | 'error';
   positionMs: number;
   durationMs: number | null;
-};
+}>;
 ```
 
 Правила:
@@ -189,7 +189,9 @@ getSnapshot(): {
   события (`ended` или `stopped`).
 - Перед освобождением ресурсов плеер отправляет `paused` или терминальное
   событие с последней позицией. Если экран закрывается без терминального
-  события, слой интеграции берёт `getSnapshot()` и сам сохраняет прогресс.
+  события, слой интеграции берёт `getSnapshot()` (асинхронный, возвращает
+  `Promise`) и сам сохраняет прогресс; `getSnapshot()` нужно дождаться до
+  освобождения плеера.
 - Player API не знает `profileId`, `mediaType`, `tmdbId`, `season`, `episode`,
   `deviceId`, `deviceName` и `dataEpoch`. Их добавляет слой интеграции
   (`services/watching.ts` или аналог) из контекста открытого материала.

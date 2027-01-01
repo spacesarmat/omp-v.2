@@ -4,6 +4,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -18,6 +19,7 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
 import com.omp.mobile.generated.NativeOmpPlayerSpec
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 
 /**
@@ -36,6 +38,12 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
     private var pendingPauseReason: String = "user"
     private var listener: Player.Listener? = null
     private var trackMap: MutableMap<String, Pair<Tracks.Group, Int>> = mutableMapOf()
+    private var startedOnce = false
+
+    override fun invalidate() {
+        super.invalidate()
+        reactContext.runOnUiQueueThread { releaseInternal() }
+    }
 
     override fun getCapabilities(promise: Promise) {
         val map = Arguments.createMap()
@@ -80,7 +88,6 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                     promise.reject("PLAYER_BAD_SOURCE", "url is missing")
                     return@runOnUiQueueThread
                 }
-                val client = buildOkHttpClient(config)
                 val headers = mutableMapOf<String, String>()
                 config.getArray("headers")?.let { array ->
                     for (i in 0 until array.size()) {
@@ -90,12 +97,21 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                         headers[name] = value
                     }
                 }
+                val primaryUrl = url.toHttpUrlOrNull()
+                if (headers.isNotEmpty() && (primaryUrl == null || !primaryUrl.isHttps)) {
+                    promise.reject("PLAYER_INSECURE_HEADERS", "headers require an HTTPS source URL")
+                    return@runOnUiQueueThread
+                }
+                val client = buildOkHttpClient(config, headers, primaryUrl)
                 val dataSourceFactory = OkHttpDataSource.Factory(client)
-                    .setDefaultRequestProperties(headers)
                 val mediaSourceFactory = DefaultMediaSourceFactory(reactContext)
                     .setDataSourceFactory(dataSourceFactory)
 
+                val kind = if (config.hasKey("kind")) config.getString("kind") else null
                 val itemBuilder = MediaItem.Builder().setUri(url)
+                if (kind == "hls") {
+                    itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                }
                 val subtitles = mutableListOf<MediaItem.SubtitleConfiguration>()
                 config.getArray("subtitles")?.let { array ->
                     for (i in 0 until array.size()) {
@@ -128,6 +144,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                     .setHandleAudioBecomingNoisy(true)
                     .build()
                 this.sessionId = sessionId
+                startedOnce = false
                 val l = buildListener()
                 listener = l
                 exo.addListener(l)
@@ -145,7 +162,9 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
 
     override fun play() {
         reactContext.runOnUiQueueThread {
-            player?.play()
+            val exo = player ?: return@runOnUiQueueThread
+            startedOnce = true
+            exo.play()
         }
     }
 
@@ -248,13 +267,14 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
         val exo = player
         if (exo != null) {
             listener?.let { exo.removeListener(it) }
-            OmpPlayerViewHolder.attach(null)
+            OmpPlayerViewHolder.detachIf(exo)
             exo.release()
         }
         listener = null
         player = null
         trackMap.clear()
         sessionId = ""
+        startedOnce = false
     }
 
     private fun buildListener(): Player.Listener = object : Player.Listener {
@@ -262,7 +282,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
             val exo = player ?: return
             when (playbackState) {
                 Player.STATE_BUFFERING -> emitEvent("state", state = "loading")
-                Player.STATE_READY -> emitEvent("state", state = if (exo.isPlaying) "playing" else "ready")
+                Player.STATE_READY -> emitEvent("state", state = mapState(exo))
                 Player.STATE_ENDED -> emitEvent("state", state = "ended")
                 Player.STATE_IDLE -> Unit
             }
@@ -304,7 +324,11 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
             Player.STATE_IDLE -> if (exo.playerError != null) "error" else "idle"
             Player.STATE_BUFFERING -> "loading"
             Player.STATE_ENDED -> "ended"
-            Player.STATE_READY -> if (exo.isPlaying) "playing" else "ready"
+            Player.STATE_READY -> when {
+                exo.isPlaying -> "playing"
+                startedOnce -> "paused"
+                else -> "ready"
+            }
             else -> "idle"
         }
     }
@@ -353,10 +377,33 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
-    private fun buildOkHttpClient(config: ReadableMap): OkHttpClient {
+    private fun buildOkHttpClient(
+        config: ReadableMap,
+        headers: Map<String, String>,
+        primaryUrl: okhttp3.HttpUrl?,
+    ): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .followRedirects(false)
             .followSslRedirects(false)
+        if (headers.isNotEmpty() && primaryUrl != null) {
+            // Media3 uses this client for the manifest, segments and subtitles.
+            // Add source headers only to HTTPS requests on the media origin.
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val sameOrigin = request.url.scheme == primaryUrl.scheme &&
+                    request.url.host == primaryUrl.host &&
+                    request.url.port == primaryUrl.port
+                if (!sameOrigin) {
+                    chain.proceed(request)
+                } else {
+                    val rb = request.newBuilder()
+                    for ((name, value) in headers) {
+                        rb.header(name, value)
+                    }
+                    chain.proceed(rb.build())
+                }
+            }
+        }
         val tlsMode = if (config.hasKey("tlsMode")) config.getString("tlsMode") else "validated"
         if (tlsMode == "pinned") {
             val pin = if (config.hasKey("pinFingerprint")) config.getString("pinFingerprint") else null
@@ -373,19 +420,50 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
 /** Connects the single spike ExoPlayer to the active RN view. */
 object OmpPlayerViewHolder {
     private var player: ExoPlayer? = null
-    private var surfaceView: android.view.SurfaceView? = null
+    private var activeView: OmpPlayerView? = null
+    private var cueListener: Player.Listener? = null
 
     fun attach(player: ExoPlayer?) {
+        val old = this.player
+        if (old != null && old !== player) {
+            cueListener?.let { old.removeListener(it) }
+        }
+        cueListener = null
         this.player = player
-        if (player != null && surfaceView != null) {
-            player.setVideoSurfaceView(surfaceView)
+        if (player != null) {
+            val listener = object : Player.Listener {
+                @OptIn(UnstableApi::class)
+                override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+                    val text = cueGroup.cues
+                        .mapNotNull { it.text?.toString() }
+                        .joinToString("\n")
+                        .trim()
+                    val view = activeView
+                    if (view != null && text.isNotEmpty()) {
+                        view.post { view.setCueText(text) }
+                    } else if (view != null) {
+                        view.post { view.setCueText("") }
+                    }
+                }
+            }
+            cueListener = listener
+            player.addListener(listener)
+            activeView?.let { player.setVideoSurfaceView(it.videoSurface) }
         }
     }
 
-    fun setSurfaceView(view: android.view.SurfaceView?) {
-        surfaceView = view
+    fun detachIf(player: ExoPlayer?) {
+        if (this.player === player) attach(null)
+    }
+
+    fun setSurfaceView(view: OmpPlayerView?) {
+        activeView = view
         if (player != null) {
-            player?.setVideoSurfaceView(view)
+            player?.setVideoSurfaceView(view?.videoSurface)
+        }
+        if (view == null) {
+            cueListener?.let { player?.removeListener(it) }
+            cueListener = null
         }
     }
 }

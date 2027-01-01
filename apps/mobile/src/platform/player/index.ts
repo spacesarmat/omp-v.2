@@ -36,19 +36,28 @@ function normalizeDuration(value: number | undefined): number | null {
   return value === undefined || value < 0 ? null : value;
 }
 
+function newSessionId(): string {
+  return `player-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export function createPlayer(): Player {
   const native = getNative();
-  const sessionId = `player-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  let sessionId = newSessionId();
+  // Incremented for each source; a pending stop or snapshot of an older
+  // generation never touches the current run.
+  let generation = 0;
   const listeners = new Set<(event: PlayerEvent) => void>();
   let lastState: PlayerState = 'idle';
   let startedAt: number | null = null;
   let readySent = false;
   let terminalSent = false;
   let destroyed = false;
+  let backgrounded = AppState.currentState !== 'active';
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let lastPositionMs = 0;
   let lastDurationMs: number | null = null;
   let lastError: { code?: string; message?: string } = {};
+  let pending: Promise<void> = Promise.resolve();
 
   function emit(event: PlayerEvent): void {
     for (const listener of Array.from(listeners)) {
@@ -90,8 +99,9 @@ export function createPlayer(): Player {
     });
   }
 
-  async function refreshPosition(emitEvent: boolean): Promise<void> {
+  async function refreshPosition(emitEvent: boolean, gen = generation): Promise<boolean> {
     const snap = await native.getSnapshot();
+    if (destroyed || gen !== generation) return false;
     lastPositionMs = snap.positionMs;
     lastDurationMs = normalizeDuration(snap.durationMs);
     if (emitEvent && startedAt !== null && !terminalSent) {
@@ -103,6 +113,15 @@ export function createPlayer(): Player {
         durationMs: lastDurationMs,
       });
     }
+    return true;
+  }
+
+  function startPollTimer(): void {
+    if (pollTimer !== null || destroyed) return;
+    pollTimer = setInterval(() => {
+      if (destroyed || terminalSent || lastState !== 'playing') return;
+      void refreshPosition(true).catch(() => undefined);
+    }, 2000);
   }
 
   const subscription = native.onPlayerEvent?.((payload) => {
@@ -151,7 +170,7 @@ export function createPlayer(): Player {
       emit({ type: 'paused', sessionId, at, positionMs, durationMs, reason });
       return;
     }
-    if (next === 'ended' && previous !== 'ended') {
+    if (next === 'ended' && previous !== 'ended' && !terminalSent) {
       emit({
         type: 'ended',
         sessionId,
@@ -165,7 +184,9 @@ export function createPlayer(): Player {
   });
 
   const appStateSub = AppState.addEventListener('change', (next) => {
-    if (next !== 'active' && lastState === 'playing') {
+    backgrounded = next !== 'active';
+    if (next !== 'active' && (lastState === 'playing' || lastState === 'loading')) {
+      // Pause pending streams too, so playWhenReady cannot start in background.
       native.pause('background');
     }
   });
@@ -210,6 +231,17 @@ export function createPlayer(): Player {
     },
 
     async setSource(source: PlayerSource): Promise<void> {
+      if (destroyed) return;
+      // Finish the previous run before its state is reset.
+      if (startedAt !== null && !terminalSent) {
+        await refreshPosition(false).catch(() => undefined);
+        if (destroyed) return;
+        emitTerminal('switch');
+      }
+      generation += 1;
+      const gen = generation;
+      const id = newSessionId();
+      sessionId = id;
       terminalSent = false;
       readySent = false;
       startedAt = null;
@@ -217,7 +249,10 @@ export function createPlayer(): Player {
       lastError = {};
       lastPositionMs = 0;
       lastDurationMs = null;
-      await native.setSource(sessionId, {
+      // A pending stop of the previous source must run before the new one.
+      await pending;
+      if (destroyed || gen !== generation) return;
+      await native.setSource(id, {
         url: source.url,
         ...(source.kind !== undefined ? { kind: source.kind } : {}),
         ...(source.headers !== undefined ? { headers: source.headers } : {}),
@@ -227,15 +262,12 @@ export function createPlayer(): Player {
           : {}),
         ...(source.subtitles !== undefined ? { subtitles: source.subtitles } : {}),
       });
-      if (pollTimer === null) {
-        pollTimer = setInterval(() => {
-          if (destroyed || terminalSent || lastState !== 'playing') return;
-          void refreshPosition(true).catch(() => undefined);
-        }, 2000);
-      }
+      if (destroyed || gen !== generation) return;
+      startPollTimer();
     },
 
     play(): void {
+      if (destroyed || backgrounded) return;
       native.play();
     },
 
@@ -258,13 +290,17 @@ export function createPlayer(): Player {
 
     stop(reason: 'user' | 'close' | 'switch' | 'error' = 'user'): void {
       if (destroyed) return;
-      void refreshPosition(false)
-        .catch(() => undefined)
-        .finally(() => {
+      const gen = generation;
+      pending = pending
+        .then(async () => {
+          if (destroyed || gen !== generation) return;
+          await refreshPosition(false, gen).catch(() => undefined);
+          if (destroyed || gen !== generation) return;
           emitTerminal(reason);
           lastState = 'idle';
           native.releasePlayer();
-        });
+        })
+        .catch(() => undefined);
     },
 
     onEvent(listener: (event: PlayerEvent) => void): () => void {
