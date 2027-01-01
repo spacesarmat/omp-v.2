@@ -1858,17 +1858,18 @@ class MainActivity : Activity() {
             uiReset()
             jsReset()
             val tStop = System.currentTimeMillis()
+            val stopPrepMs = if (recordingStoppedAt > 0) tStop - recordingStoppedAt else -1L
             AsrBridge.nativeFinishSession()
             val finishMs = System.currentTimeMillis() - tStop
             AsrBridge.nativeFreeSession()
             val fileOut = if (pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen) else ""
             val fileErr = fileTranscribeError(fileOut)
             val finalText = extractTexts(fileOut)
-            val stopToFinalMs = if (recordingStoppedAt > 0) System.currentTimeMillis() - recordingStoppedAt else -1L
+            val stopToFinalMs = System.currentTimeMillis() - tStop
             val (stopJs, stopJsTicks) = jsStats()
             val stopUi = uiMaxGapMs
             val stopUiTicks = uiTicks
-            appendOut("JS_TEST stopToFinal finishMs=$finishMs stopToFinalMs=$stopToFinalMs fileErr=${fileErr ?: "-"} finalLen=${finalText.length} jsMaxGapMs=$stopJs jsTicks=$stopJsTicks uiMaxGapMs=$stopUi uiTicks=$stopUiTicks")
+            appendOut("JS_TEST stopToFinal finishMs=$finishMs stopToFinalMs=$stopToFinalMs stopPrepMs=$stopPrepMs fileErr=${fileErr ?: "-"} finalLen=${finalText.length} jsMaxGapMs=$stopJs jsTicks=$stopJsTicks uiMaxGapMs=$stopUi uiTicks=$stopUiTicks")
             AsrBridge.nativeFreeModels()
             appendOut("JS_TEST done")
             keepLog = false

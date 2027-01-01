@@ -59,6 +59,7 @@ export function createPlayer(): Player {
   let lastPositionMs = 0;
   let lastDurationMs: number | null = null;
   let lastError: { code?: string; message?: string } = {};
+  let pendingPauseReason: 'user' | 'background' | 'audio-focus' | null = null;
   let pending: Promise<void> = Promise.resolve();
 
   function emit(event: PlayerEvent): void {
@@ -155,6 +156,7 @@ export function createPlayer(): Player {
       return;
     }
     if (next === 'playing' && previous !== 'playing' && !terminalSent) {
+      pendingPauseReason = null;
       if (!readySent) {
         readySent = true;
         if (startedAt === null) startedAt = at;
@@ -164,15 +166,19 @@ export function createPlayer(): Player {
       emit({ type: 'started', sessionId, at, positionMs, durationMs });
       return;
     }
-    if (next === 'paused' && previous === 'playing') {
+    if (next === 'paused' && previous !== 'paused' && !terminalSent) {
       const reason =
-        payload.reason === 'audio-focus' || payload.reason === 'background'
+        pendingPauseReason ??
+        (payload.reason === 'audio-focus' || payload.reason === 'background'
           ? payload.reason
-          : 'user';
+          : 'user');
+      pendingPauseReason = null;
       emit({ type: 'paused', sessionId, at, positionMs, durationMs, reason });
       return;
     }
     if (next === 'ended' && previous !== 'ended' && !terminalSent) {
+      terminalSent = true;
+      pendingPauseReason = null;
       emit({
         type: 'ended',
         sessionId,
@@ -180,7 +186,6 @@ export function createPlayer(): Player {
         positionMs,
         durationMs: durationMs ?? 0,
       });
-      terminalSent = true;
       return;
     }
   });
@@ -189,6 +194,7 @@ export function createPlayer(): Player {
     backgrounded = next !== 'active';
     if (next !== 'active' && (lastState === 'playing' || lastState === 'loading')) {
       // Pause pending streams too, so playWhenReady cannot start in background.
+      pendingPauseReason = 'background';
       native.pause('background');
     }
   });
@@ -251,6 +257,7 @@ export function createPlayer(): Player {
       readySent = false;
       startedAt = null;
       lastState = 'loading';
+      pendingPauseReason = null;
       lastError = {};
       lastPositionMs = 0;
       lastDurationMs = null;
@@ -273,10 +280,13 @@ export function createPlayer(): Player {
 
     play(): void {
       if (destroyed || backgrounded) return;
+      pendingPauseReason = null;
       native.play();
     },
 
     pause(): void {
+      if (destroyed) return;
+      pendingPauseReason = 'user';
       native.pause('user');
     },
 
@@ -295,6 +305,7 @@ export function createPlayer(): Player {
 
     stop(reason: 'user' | 'close' | 'switch' | 'error' = 'user'): void {
       if (destroyed) return;
+      sourceRequest += 1;
       const gen = generation;
       pending = pending
         .then(async () => {

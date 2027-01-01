@@ -282,7 +282,14 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
             val exo = player ?: return
             when (playbackState) {
                 Player.STATE_BUFFERING -> emitEvent("state", state = "loading")
-                Player.STATE_READY -> emitEvent("state", state = mapState(exo))
+                Player.STATE_READY -> {
+                    val state = mapState(exo)
+                    emitEvent(
+                        "state",
+                        state = state,
+                        reason = if (state == "paused") pendingPauseReason else null,
+                    )
+                }
                 Player.STATE_ENDED -> emitEvent("state", state = "ended")
                 Player.STATE_IDLE -> Unit
             }
@@ -463,10 +470,6 @@ object OmpPlayerViewHolder {
         activeView = view
         if (player != null) {
             player?.setVideoSurfaceView(view?.videoSurface)
-        }
-        if (view == null) {
-            cueListener?.let { player?.removeListener(it) }
-            cueListener = null
         }
     }
 }
