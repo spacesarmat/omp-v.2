@@ -1,0 +1,8 @@
+# Spike artifacts: models, native libraries, keystore, build outputs
+app/src/main/assets/models/
+app/src/main/jniLibs/
+*.keystore
+local.properties
+__pycache__/
+.gradle/
+build/

@@ -1,0 +1,46 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.omp.asrspike"
+    compileSdk = 37
+    buildToolsVersion = "37.0.0"
+    ndkVersion = "28.2.13676358"
+
+    defaultConfig {
+        applicationId = "com.omp.asrspike"
+        minSdk = 24
+        targetSdk = 37
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    signingConfigs {
+        create("spike") {
+            storeFile = rootProject.file("spike.keystore")
+            storePassword = "android"
+            keyAlias = "spike"
+            keyPassword = "android"
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.spike
+            minifyEnabled false
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            assets.srcDirs("src/main/assets", "../phrases")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
+    }
+}
