@@ -18,7 +18,22 @@
   by the recognition code are unchanged.
 - How the tree was obtained: sparse checkout of the commit (`git clone --filter=blob:none`,
   `git sparse-checkout set src include`).
-- Local patch (2027-01-01): `src/lid/ffi.rs` `tinylid_log_mel` now returns -1 unless the
-  log-mel length is the documented 80 * 3000 floats, preventing an out-of-bounds write
-  into the caller buffer (upstream issue #176, item 1). Upstream pin is unchanged;
-  the patch is not in `dkaraush/tinyasr` at `c2e03f26`.
+- Local patches (2027-01-01): the upstream pin is unchanged; none of these changes are in
+  `dkaraush/tinyasr` at `c2e03f26`:
+  - `src/lid/ffi.rs`: `tinylid_log_mel` returns -1 unless the log-mel length is the
+    documented 80 * 3000 floats, preventing an out-of-bounds write into the caller buffer
+    (upstream issue #176, item 1); tests cover 79/80/81 mel channels.
+  - `src/lid/mod.rs`: loader rejects `d < 4` and zero FFN widths; `resample` validates both
+    rates before the equal-rate shortcut; unit tests added.
+  - `src/kernels.rs`: lazy zero-bias fallback at both sites; MMLA/tile output offsets use
+    row offset + `(j0 - c0)` to avoid unsigned underflow.
+  - `src/par.rs`: host parallel-for dispatch claims each task index once and ignores
+    out-of-range calls; regression test added.
+  - `src/session.rs`: partial events compare full word payloads including times and join;
+    idle unvoiced audio is trimmed when no utterance is open.
+  - `src/text.rs`: `balance_quotes` remaps token byte offsets after quote removal; unit
+    test added.
+  - `src/tinypar.rs`: `reads_lookahead` skips the stored first sentence; fixture-dependent
+    tests are ignored and read `TINYPAR_MODEL`; model-independent unit tests added.
+  - `include/tinyasr.h`: documented that sessions and file transcriptions must be freed
+    before `tinyasr_free`.
