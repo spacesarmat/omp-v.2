@@ -19,11 +19,6 @@ import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
 import com.omp.mobile.generated.NativeOmpPlayerSpec
 import okhttp3.OkHttpClient
-import java.security.MessageDigest
-import java.security.cert.X509Certificate
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 /**
  * Player spike TurboModule (ADR-038, android first): owns one ExoPlayer
@@ -368,31 +363,10 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
             if (pin.isNullOrEmpty()) {
                 throw IllegalArgumentException("pinned mode requires pinFingerprint")
             }
-            val pinManager = object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
-                override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {
-                    if (chain.isNullOrEmpty()) {
-                        throw java.security.cert.CertificateException("no peer certificate")
-                    }
-                    if (!sha256Fingerprint(chain[0]).equals(pin, ignoreCase = true)) {
-                        throw java.security.cert.CertificateException("pinned fingerprint mismatch")
-                    }
-                }
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            }
-            val context = SSLContext.getInstance("TLS").apply {
-                init(null, arrayOf<TrustManager>(pinManager), null)
-            }
+            val (context, pinManager) = OmpTlsPin.pinnedSslContext(pin)
             builder.sslSocketFactory(context.socketFactory, pinManager)
         }
         return builder.build()
-    }
-
-    companion object {
-        private fun sha256Fingerprint(cert: X509Certificate): String {
-            val digest = MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
-            return digest.joinToString(":") { "%02x".format(it) }
-        }
     }
 }
 

@@ -16,8 +16,10 @@ GStreamer 1.28.3 (`/gst/echo`: gstreamer, gst-discoverer, embedded runtime all w
   `ready`/`started`/`paused`/`position`/`ended`/`stopped`, `getSnapshot()`.
 - `apps/mobile/src/ui/PlayerSpikeScreen.tsx` - dev-only screen; opens automatically when
   MainActivity receives `ompPlayerUrl` (and optional extras below).
-- `OmpPlayerModule.kt` has a spike-local copy of the OmpTls pin rule (trust-all handshake +
-  SHA-256 SPKI fingerprint check). The production adapter must share the real OmpTls code.
+- `OmpTlsPin.kt` - shared pin check (SHA-256 SPKI fingerprint of the leaf, pin
+  trust manager, OkHttp pin format). `OmpTlsModule` and `OmpPlayerModule` both use it;
+  the player checks the pin in the handshake trust manager (the OkHttp
+  `CertificatePinner` path failed with Media3, see below).
 
 Intent extras for the spike screen:
 `ompPlayerUrl`, `ompPlayerSubtitleUrl`, `ompPlayerSubtitleLabel`, `ompPlayerSubtitleLanguage`,
@@ -58,8 +60,14 @@ with SAN IP 127.0.0.1, forwarded to TorrServer). Same stream over
 - LAN HTTP (no TLS): works as above.
 
 The OmpTls `CertificatePinner` approach was tried first in the player and failed against
-the proxy with an empty peer-chain message; the spike now checks the leaf SPKI fingerprint
-inside the `X509TrustManager`, which matches the OmpTls fingerprint format and fails closed.
+the proxy with an empty peer-chain message; the player now checks the leaf SPKI fingerprint
+inside the `X509TrustManager` from the shared `OmpTlsPin` code, the same fingerprint and
+pin format that OmpTls uses, and fails closed.
+
+Re-checked on S21 with the shared `OmpTlsPin` code (HTTPS proxy to local TorrServer-gst,
+HLS stream): correct pin -> report `ok: true`; wrong pin ->
+`SSLHandshakeException: pinned fingerprint mismatch`; `validated` ->
+`CertPathValidatorException: Trust anchor for certification path not found`; no crash, no ANR.
 
 ### Network error
 
