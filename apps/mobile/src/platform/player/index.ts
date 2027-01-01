@@ -240,6 +240,8 @@ export function createPlayer(): Player {
         await refreshPosition(false).catch(() => undefined);
         if (destroyed || request !== sourceRequest) return;
         emitTerminal('switch');
+        // A listener may have started a newer source switch synchronously.
+        if (destroyed || request !== sourceRequest) return;
       }
       generation += 1;
       const gen = generation;
