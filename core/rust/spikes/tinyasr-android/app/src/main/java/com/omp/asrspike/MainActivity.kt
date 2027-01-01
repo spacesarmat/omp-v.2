@@ -438,11 +438,13 @@ class MainActivity : Activity() {
     }
 
     private fun appendOut(text: String) {
+        // Capture retention when queued: the worker may reset keepLog before the callback runs.
+        val retain = keepLog
         runOnUiThread {
             outView.append(text + "\n")
             // Bound the log so long runs do not grow the Dalvik heap.
             val s = outView.text
-            if (!keepLog && s.length > MAX_LOG_CHARS) {
+            if (!retain && s.length > MAX_LOG_CHARS) {
                 outView.text = s.subSequence(s.length - MAX_LOG_CHARS, s.length)
             }
         }
@@ -1392,7 +1394,11 @@ class MainActivity : Activity() {
             appendOut(if (rr.initError == "STATE") "LONG AUDIO_INIT_FAILED" else "LONG audio init: ${rr.initError}")
             return
         }
-        if (rr.recordError != null) appendOut("LONG record error: ${rr.recordError}")
+        if (rr.recordError != null) {
+            AsrBridge.nativeFreeSession()
+            appendOut("LONG $lang RECORD_ERROR: ${rr.recordError}")
+            return
+        }
         val durationMs = rr.durationMs
         val pcmBuf = rr.pcm
         val pcmLen = rr.pcmLen
@@ -1504,6 +1510,10 @@ class MainActivity : Activity() {
         if (rr.initError != null) {
             AsrBridge.nativeFreeSession()
             return if (rr.initError == "STATE") "AUDIO_INIT_FAILED" else "AUDIO_INIT_FAILED ${rr.initError}"
+        }
+        if (rr.recordError != null) {
+            AsrBridge.nativeFreeSession()
+            return "RECORD_ERROR ${rr.recordError}"
         }
         AsrBridge.nativeFinishSession()
         AsrBridge.nativeFreeSession()

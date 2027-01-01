@@ -284,14 +284,19 @@ The harness now captures it after inference returns.
 Two full 30 s stress runs after `am force-stop`, portrait locked, AC powered
 (level 32%), APK from `8bd6215` plus `baselinePss` logging:
 
-| Run | Speech onset (from start) | Speech first non-empty partial (from onset, after inference) |
+| Run | Amplitude threshold on read return (from start) | Speech first non-empty partial (from threshold, after inference) |
 |---|---|---|
 | 1 | 383 ms | 561 ms |
 | 2 | 373 ms | 559 ms |
 
-Result: both runs are within the 1 s gate with inference time included.
-Silence had a spurious onset (4422 and 24528 ms, ambient sound) with no text
-partial; noise onset was 230 ms in both runs with no text partial.
+Result: both runs are within the 1 s gate with inference time included, measured
+from the moment `AudioRecord.read` returns the first chunk above the amplitude
+threshold. Microphone capture delay is excluded (and the threshold also fires on
+background sound, as the silence rows show); the pass holds only while capture
+delay stays below about 420 ms. The harness does not record capture delay, so read
+this row as "read return to partial", not speech onset. Silence had a spurious
+threshold hit (4422 and 24528 ms, ambient sound) with no text partial; noise
+threshold hit was 230 ms in both runs with no text partial.
 
 ## PSS peak sampling (S21, 2027-01-01, RU VOICE_RECOGNITION)
 
@@ -325,9 +330,13 @@ portrait locked, AC powered (level 32%), APK from `8bd6215` plus this logging:
 | 1 | 77 MB | 165 (88) | 173 (96) | 240 / 226 / 280 | 280 MB | 203 MB |
 | 2 | 78 MB | 149 (71) | 171 (93) | 277 / 197 / 272 | 277 MB | 199 MB |
 
-Result: `peak - baseline` is 203 MB and 199 MB (gate 250 MB above baseline)
-and passes in both runs. The peak is in the file pass in run 1 (280 MB) and
-in the record phase in run 2 (277 MB); finish peaks are 226 and 197 MB.
+Result: `peak - baseline` is 203 MB and 199 MB for the sampled recognition phases
+(record, finish, file pass) in both runs. The sampler starts after `nativeLoad`
+and `nativeStart`, so model loading and session creation are not sampled; ADR-040
+requires memory measurements during loading too. Keep the 203/199 MB results, but
+the full PSS peak gate stays unconfirmed until loading is measured against the same
+unloaded baseline. The peak is in the file pass in run 1 (280 MB) and in the record
+phase in run 2 (277 MB); finish peaks are 226 and 197 MB.
 Noise run 1 file pass took 38 ms, so the sampler got no sample in that phase.
 
 ## 10-second long phrase on S21 (2026-12-31, Button «Long 10s (partial/final)»)
@@ -338,7 +347,7 @@ TTS speaks one long sentence (text in `phrases/test-phrases.json`, array
 pass, and computes normalized WER/CER against the reference text (lowercase,
 `ё` -> `е`, punctuation removed, spaces removed for CER).
 
-| Run | Recorded | Stop -> final (finish + file) | File pass | WER partial -> final | CER partial -> final |
+| Run | Recorded | Stop -> final lower bound (finish + file, no nativeFreeSession gap) | File pass | WER partial -> final | CER partial -> final |
 |---|---|---|---|---|---|
 | RU run 1 | 11.30 s | 365 ms (79 + 286) | 286 ms | 0.348 -> 0.304 | 0.267 -> 0.176 |
 | RU run 2 | 10.89 s | 850 ms (552 + 298) | 298 ms | 0.043 -> 0.000 | 0.008 -> 0.000 |
@@ -348,9 +357,12 @@ pass, and computes normalized WER/CER against the reference text (lowercase,
   «далёкие» -> «далёкики»; final fixed «путешествие» but kept the rest.
 - RU run 2: partial «недано» -> final «недавно» (WER/CER 0).
 - EN: partial and final both match the reference exactly.
-- Gate «final error not higher than partial» passes in all 3 runs; Stop -> final
-  through the file pass that gives the evaluated final text is 365, 850 and
-  319 ms (finish-only 79/552/88 ms + file 286/298/231 ms; limit 1.5 s) and passes.
+- Gate «final error not higher than partial» passes in all 3 runs. Stop -> final
+  lower bound through the file pass that gives the evaluated final text is 365,
+  850 and 319 ms (finish-only 79/552/88 ms + file 286/298/231 ms). These are sums,
+  not the logged `stopToFinalMs` (it also covers the `nativeFreeSession` gap and
+  excludes recorder cleanup before `tStop`), so the 1.5 s gate is unconfirmed
+  until re-measured with the logged timer.
 - Note: the EN phrase takes 8.97 s, the RU phrase 10.89-11.30 s (about 10 s,
   not exact 10.000 s).
 
@@ -509,10 +521,15 @@ Full gate comparison and owner questions:
 - EN live-voice run: the RU operator does not speak English; EN live texts are missing;
 - repeat the live RU run with a large on-screen prompt and more time per phrase;
 - new upstream pin after PR #169 (#165 fix) is merged, then rebuild and full re-run;
-- peak PSS on 30 s speech: passes with baseline (203 and 199 MB over baseline in
-  two runs, see "PSS peak with baseline"); earlier 294/278 MB runs had no baseline;
-- first non-empty partial after speech onset: re-measured 561 and 559 ms with
-  inference included (gate 1 s passes);
+- peak PSS on 30 s speech: 203 and 199 MB over baseline in the sampled recognition
+  phases; model loading and session creation are not sampled, full peak gate
+  unconfirmed until loading is measured against the same baseline; earlier
+  294/278 MB runs had no baseline;
+- first non-empty partial: re-measured 561 and 559 ms from read-return threshold
+  with inference included; capture delay is not measured (pass holds only while it
+  stays below about 420 ms);
+- stop -> final on the long phrase: 365/850/319 ms are sums of finish + file pass
+  (lower bounds); re-measure with logged `stopToFinalMs`;
 - JS responsiveness on speech / 30 s session (current run used 8 s noise, WebView JS);
 - gzip unpack path of product variant A (`GZIPInputStream -> temp -> SHA-256 ->
   rename`) - harness copies raw assets because aapt2 stores `.gz` decompressed.
