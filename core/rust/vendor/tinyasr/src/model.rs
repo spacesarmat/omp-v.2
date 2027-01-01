@@ -1369,7 +1369,7 @@ pub struct LangInfo {
     pub units: Units,
     /// Marks that end a sentence besides . ? ! … ។ ؟ ("lang.K.ends", Chinese 。？！).
     pub ends: String,
-    /// Trailing marks dropped before an added full stop besides , ; : — – - ، ؛ ("lang.K.trim", Chinese ，、；：).
+    /// Trailing marks dropped before an added full stop besides , ; : - (plus em dash U+2014 and en dash U+2013), ("lang.K.trim", Chinese ，、；：).
     pub trim: String,
 }
 

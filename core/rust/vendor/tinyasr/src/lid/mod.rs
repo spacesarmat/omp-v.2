@@ -327,11 +327,11 @@ impl Model {
             return Err("not a tinylid v1 model file");
         }
         let (n_mels, d, heads, n_layers, n_langs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        if heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
+        if heads == 0 || d < 4 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
             return Err("bad model header");
         }
         let ffn = (0..n_layers).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
-        if ffn.iter().any(|&f| f > 65536) {
+        if ffn.iter().any(|&f| f == 0 || f > 65536) {
             return Err("bad model header");
         }
         // A code may carry its close languages after a NUL ("uk\0ru"): older runtimes hand codes out NUL-terminated
@@ -922,11 +922,11 @@ pub fn first_30s(audio: &[f32], rate: u32) -> &[f32] {
 /// [`RATES`].
 /// Filter taps are precomputed per phase (rates reduced by their gcd, e.g. 48k -> 16k has one phase).
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || input.is_empty() {
-        return input.to_vec();
-    }
     if !RATES.contains(&from) || !RATES.contains(&to) {
         return Vec::new();
+    }
+    if from == to || input.is_empty() {
+        return input.to_vec();
     }
     let g = gcd(from as u64, to as u64);
     let (up, down) = ((to as u64 / g) as usize, (from as u64 / g) as usize);
@@ -1096,6 +1096,39 @@ fn softmax(x: &mut [f32]) {
 #[cfg(test)]
 mod restrict_tests {
     use super::*;
+
+    #[test]
+    fn resample_rejects_unsupported_rates() {
+        assert!(resample(&[1.0], 0, 0).is_empty());
+        assert!(resample(&[1.0], 1_000_000, 16_000).is_empty());
+        assert_eq!(resample(&[1.0], SAMPLE_RATE, SAMPLE_RATE), vec![1.0]);
+    }
+
+    #[test]
+    fn rejects_degenerate_model_dimensions() {
+        let header = |n_mels: usize, d: usize| {
+            let mut b = b"TLID".to_vec();
+            b.extend_from_slice(&1u32.to_le_bytes());
+            for v in [n_mels, d, 1, 0, 1] {
+                b.extend_from_slice(&(v as u32).to_le_bytes());
+            }
+            b.extend_from_slice(&[2]);
+            b.extend_from_slice(b"en");
+            b
+        };
+        for d in [0usize, 2] {
+            assert_eq!(Model::from_bytes(&header(80, d)).err(), Some("bad model header"), "d={d}");
+        }
+        let mut b = b"TLID".to_vec();
+        b.extend_from_slice(&1u32.to_le_bytes());
+        for v in [80usize, 4, 1, 1, 1] {
+            b.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes()); // zero FFN width
+        b.extend_from_slice(&[2]);
+        b.extend_from_slice(b"en");
+        assert_eq!(Model::from_bytes(&b).err(), Some("bad model header"));
+    }
 
     #[test]
     fn kurdish_codes() {

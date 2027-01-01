@@ -9,7 +9,13 @@
   Models, checkpoints, benchmark and web files are not copied.
 - Purpose: Phase 0 research spike of ADR-040 (native ASR contour). The vendored
   sources are not part of the product build and are not linked into `apps/mobile`.
-- Verification: `Cargo.toml` SHA-256 `ecc3f7b937890a19f6c856afb11ea65fd6f838758736c9de4522d09df1e8ab1c`.
+- Verification: `Cargo.toml` SHA-256 over the committed LF bytes (as stored in git):
+  `e9804e9de66fa021b70ac7bcd470a0e0b19e95f04c7abd02a61b21b39460f214`.
+  Check with `git show HEAD:core/rust/vendor/tinyasr/Cargo.toml | sha256sum`; a Windows
+  checkout with CRLF endings hashes the working-tree copy differently.
+- Local text edits (2027-01-01): replaced U+2014 / U+2013 with plain hyphens in prose and
+  comments (README, `Cargo.toml` description, doc comments). Punctuation characters used
+  by the recognition code are unchanged.
 - How the tree was obtained: sparse checkout of the commit (`git clone --filter=blob:none`,
   `git sparse-checkout set src include`).
 - Local patch (2027-01-01): `src/lid/ffi.rs` `tinylid_log_mel` now returns -1 unless the

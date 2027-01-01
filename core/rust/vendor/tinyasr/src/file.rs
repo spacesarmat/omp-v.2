@@ -2,7 +2,7 @@
 //!
 //! Audio is fed via [`Transcription::push`] in arbitrary chunks (and ended with [`Transcription::finish`]). Silero VAD
 //! runs incrementally as audio arrives, and already-decoded audio is drained behind a sliding window so long
-//! recordings (tens of minutes or hours) use constant RAM (~2–3 MiB). Each piece runs from the end of the last one to
+//! recordings (tens of minutes or hours) use constant RAM (~2-3 MiB). Each piece runs from the end of the last one to
 //! the end of the sentence: a pause where the end-of-turn head says the speaker has finished (asked at 0.24 s into
 //! each pause, as live), or 3 s of silence; at most 20 s. It is decoded with the live session's pause compression and
 //! left context (a piece the head ended: from the encoder output the head read, `next_here`); a piece cut at 20 s

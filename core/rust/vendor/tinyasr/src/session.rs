@@ -76,7 +76,7 @@ pub struct Session<'m> {
     ended: bool,
     ntok: usize,
     dec_len: i64,
-    last_shown: String,
+    last_shown: Option<(Vec<Word>, Vec<Word>)>,
     finished: bool,
     ev: Vec<Event>,
     unfinished: bool, // in a pause the end-of-turn head says the speaker goes on after
@@ -128,7 +128,7 @@ impl<'m> Session<'m> {
             ended: true,
             ntok: 0,
             dec_len: 0,
-            last_shown: String::new(),
+            last_shown: None,
             finished: false,
             ev: Vec::new(),
             unfinished: false,
@@ -332,13 +332,9 @@ impl<'m> Session<'m> {
         if let Some(w) = if tail.is_empty() { open.last_mut() } else { tail.last_mut() }.filter(|w| self.unfinished && open_end(&w.text, lang)) {
             w.text = close(&w.text, false, lang);
         }
-        let mut key = String::new();
-        for w in open.iter().chain([Word { text: "\0".into(), start: 0.0, end: 0.0, join: false }].iter()).chain(&tail) {
-            key.push_str(&w.text);
-            key.push(' ');
-        }
-        if key != self.last_shown {
-            self.last_shown = key;
+        // Compare the full payloads: a re-decode can correct word times or joins without changing the text.
+        if self.last_shown.as_ref().is_none_or(|(o, t)| *o != open || *t != tail) {
+            self.last_shown = Some((open.clone(), tail.clone()));
             self.ev.push(Event::Partial { open, tail });
         }
     }
@@ -600,6 +596,13 @@ impl<'m> Session<'m> {
         }
         self.quiet = if voiced { 0 } else { self.quiet + 1 };
         self.vf.push(voiced);
+        // Prolonged unvoiced input with no utterance open (spoke false, nothing recognized) never reaches
+        // freeze or end_sentence, so keep the idle boundary moving and drop audio older than the left context.
+        if !voiced && !self.spoke && self.open.is_empty() && self.pos - self.open0 >= CTX {
+            self.open0 = self.pos - CTX;
+            self.ctx_len = 0;
+            self.trim();
+        }
         if voiced {
             self.full_dirty = true;
         }

@@ -182,7 +182,17 @@ mod imp {
         let _r = Restore(swap(None)); // tasks run single-threaded inside
         match &*ex {
             Exec::Pool(p) => p.run(n, f),
-            Exec::Host(h, _) => h(n, f),
+            Exec::Host(h, _) => {
+                // A host pool may call a task more than once or out of range. Claim each index once so every
+                // output slot has a single writer (the quantized x86 kernels require exclusive output).
+                let claimed: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+                let g = |i: usize| {
+                    if i < n && !claimed[i].swap(true, Ordering::AcqRel) {
+                        f(i);
+                    }
+                };
+                h(n, &g);
+            }
         }
     }
 
@@ -480,6 +490,32 @@ mod imp {
             let v = enter(Some(&ex), || map(5, usize::MAX, |i| i + 1));
             assert_eq!(v, vec![1, 2, 3, 4, 5]);
             assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+
+        #[test]
+        fn host_parallel_for_claims_each_index_once() {
+            let host: ParallelFor = Box::new(move |n, f| {
+                std::thread::scope(|s| {
+                    for i in 0..n {
+                        s.spawn(move || {
+                            f(i);
+                            f(i); // duplicate call must be ignored
+                        });
+                    }
+                    f(n + 5); // out-of-range call must be ignored
+                });
+            });
+            let ex = Arc::new(Exec::Host(host, 4));
+            let runs: Arc<Vec<std::sync::atomic::AtomicUsize>> = Arc::new((0..5).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect());
+            let r = runs.clone();
+            let v = enter(Some(&ex), || {
+                map(5, usize::MAX, move |i| {
+                    r[i].fetch_add(1, Ordering::AcqRel);
+                    i
+                })
+            });
+            assert_eq!(v, vec![0, 1, 2, 3, 4]);
+            assert!(runs.iter().all(|c| c.load(Ordering::Acquire) == 1));
         }
 
         #[test]

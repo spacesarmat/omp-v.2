@@ -295,3 +295,91 @@ pub unsafe extern "C" fn tinylid_dealloc(p: *mut u8, len: usize) {
 fn layout(len: usize) -> Option<core::alloc::Layout> {
     core::alloc::Layout::from_size_align(len.max(1), 16).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lid::{N_BINS, SAMPLE_RATE};
+
+    fn put_u32(b: &mut Vec<u8>, v: usize) {
+        b.extend_from_slice(&(v as u32).to_le_bytes());
+    }
+
+    fn put_f32s(b: &mut Vec<u8>, n: usize) {
+        for _ in 0..n {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+    }
+
+    fn put_mat(b: &mut Vec<u8>, rows: usize, cols: usize) {
+        b.push(0); // f32 tensor
+        put_u32(b, rows);
+        put_u32(b, cols);
+        put_f32s(b, rows * cols);
+    }
+
+    fn put_linear(b: &mut Vec<u8>, rows: usize, cols: usize, bias: bool) {
+        put_mat(b, rows, cols);
+        if bias {
+            put_mat(b, rows, 1);
+        }
+    }
+
+    /// A complete F32 model file with no layers and `n_mels` mel channels.
+    fn model_with_mels(n_mels: usize) -> Vec<u8> {
+        let (d, heads, n_layers, n_langs) = (4usize, 1usize, 0usize, 1usize);
+        let mut b = Vec::new();
+        b.extend_from_slice(b"TLID");
+        put_u32(&mut b, 1);
+        for v in [n_mels, d, heads, n_layers, n_langs] {
+            put_u32(&mut b, v);
+        }
+        b.push(2);
+        b.extend_from_slice(b"en");
+        put_f32s(&mut b, n_mels * N_BINS); // mel filters
+        put_linear(&mut b, d, n_mels * 3, true); // conv1
+        put_linear(&mut b, d, d * 3, true); // conv2
+        put_mat(&mut b, d, 1);
+        put_mat(&mut b, d, 1); // ln_out
+        put_mat(&mut b, 1, d); // pool
+        put_mat(&mut b, 1, 1); // pool_b
+        put_mat(&mut b, d, 1);
+        put_mat(&mut b, d, 1); // norm
+        put_linear(&mut b, n_langs, d, true); // head
+        b
+    }
+
+    fn handle_with_mels(n_mels: usize) -> *mut Handle {
+        let bytes = model_with_mels(n_mels);
+        let h = unsafe { tinylid_load(bytes.as_ptr(), bytes.len()) };
+        assert!(!h.is_null(), "model with {n_mels} mel channels should load");
+        h
+    }
+
+    #[test]
+    fn log_mel_rejects_wrong_mel_channels_and_leaves_output_untouched() {
+        for n_mels in [79usize, 81] {
+            let h = handle_with_mels(n_mels);
+            let audio = vec![0.05f32; 16_000];
+            let sentinel = 0.75f32;
+            let mut out = vec![sentinel; 80 * 3000];
+            let r = unsafe { tinylid_log_mel(h, audio.as_ptr(), audio.len(), SAMPLE_RATE, out.as_mut_ptr()) };
+            assert_eq!(r, -1, "{n_mels} mel channels");
+            assert!(out.iter().all(|&v| v == sentinel), "{n_mels} mel channels wrote to the output");
+            unsafe { tinylid_free(h) };
+        }
+    }
+
+    #[test]
+    fn log_mel_accepts_80_mel_channels() {
+        let h = handle_with_mels(80);
+        let audio = vec![0.05f32; 16_000];
+        let sentinel = 0.75f32;
+        let mut out = vec![sentinel; 80 * 3000];
+        let r = unsafe { tinylid_log_mel(h, audio.as_ptr(), audio.len(), SAMPLE_RATE, out.as_mut_ptr()) };
+        assert_eq!(r, 0);
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out.iter().any(|&v| v != sentinel), "the output was not written");
+        unsafe { tinylid_free(h) };
+    }
+}

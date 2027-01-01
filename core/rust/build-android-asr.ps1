@@ -47,6 +47,9 @@ $targetRoot = Join-Path $coreRust "target"
 
 try {
     Copy-Item -Recurse -Force (Join-Path $vendor "*") $stage
+    # cargo reads rust-toolchain.toml from the current directory; keep the repository's
+    # toolchain pin in the staging copy, which lies outside core/rust.
+    Copy-Item -Force (Join-Path $coreRust "rust-toolchain.toml") (Join-Path $stage "rust-toolchain.toml")
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $clang
     $env:CC_AARCH64_LINUX_ANDROID = $clang
     $env:AR_AARCH64_LINUX_ANDROID = $llvmAr

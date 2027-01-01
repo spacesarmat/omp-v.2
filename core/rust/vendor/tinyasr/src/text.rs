@@ -165,8 +165,8 @@ fn char_units(w: W, out: &mut Vec<W>) {
 }
 
 /// Word times (s) for the output, from emission times. A transducer writes a word as its sound ends, not as it begins
-/// (its first emission is ~0.2–0.4 s after the word's start): so a word ends at its last emission and begins where the
-/// previous word ended (`from` for the first), with the unvoiced frames at both ends cut off — a word after a pause
+/// (its first emission is ~0.2-0.4 s after the word's start): so a word ends at its last emission and begins where the
+/// previous word ended (`from` for the first), with the unvoiced frames at both ends cut off - a word after a pause
 /// begins where the speech does. `voiced(frame)`: the VAD flag of a 40 ms frame, None when not known (kept).
 pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> Vec<(f32, f32)> {
     let lag = lag();
@@ -240,7 +240,7 @@ pub fn show_quotes(w: String, lang: &crate::model::LangInfo) -> String {
     }
 }
 
-/// Without trailing , ; : — – - (Persian ، ؛) or the language's own marks from the model file ("lang.K.trim",
+/// Without trailing , ; : - (plus em dash U+2014 and en dash U+2013), (Persian ، ؛) or the language's own marks from the model file ("lang.K.trim",
 /// Chinese ，、；：).
 pub fn trim_trail<'a>(w: &'a str, lang: &LangInfo) -> &'a str {
     w.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '،' | '؛') || lang.trim.contains(c))
@@ -286,29 +286,38 @@ pub fn balance_quotes(ws: Vec<W>) -> Vec<W> {
             w
         })
         .collect();
-    let mut open = Vec::new();
-    for (i, w) in out.iter_mut().enumerate() {
-        let mut t = String::new();
-        for c in w.w.chars() {
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut removed: Vec<Vec<usize>> = vec![Vec::new(); out.len()];
+    for (i, w) in out.iter().enumerate() {
+        for (ci, c) in w.w.chars().enumerate() {
             match c {
-                '«' => {
-                    open.push(i);
-                    t.push(c);
-                }
+                '«' => open.push((i, ci)),
                 '»' => {
-                    if open.pop().is_some() {
-                        t.push(c);
+                    if open.pop().is_none() {
+                        removed[i].push(ci);
                     }
                 }
-                c => t.push(c),
+                _ => {}
             }
         }
-        w.w = t;
     }
-    for i in open {
-        if let Some(k) = out[i].w.rfind('«') {
-            out[i].w.replace_range(k..k + '«'.len_utf8(), "");
+    for (i, _) in open {
+        let chars: Vec<char> = out[i].w.chars().collect();
+        let last = (0..chars.len()).rev().find(|&ci| chars[ci] == '«' && !removed[i].contains(&ci));
+        if let Some(ci) = last {
+            removed[i].push(ci);
         }
+    }
+    for (w, rem) in out.iter_mut().zip(removed) {
+        if rem.is_empty() {
+            continue;
+        }
+        let chars: Vec<(usize, char)> = w.w.char_indices().collect();
+        let kept: Vec<(usize, char)> = chars.iter().enumerate().filter(|(ci, _)| !rem.contains(ci)).map(|(_, &c)| c).collect();
+        // token byte offsets in ts move with the text when a removed quote shifts them
+        let remap = |o: usize| kept.iter().take_while(|(b, _)| *b < o).map(|(_, c)| c.len_utf8()).sum::<usize>();
+        w.ts = w.ts.iter().map(|&(o, t)| (remap(o), t)).collect();
+        w.w = kept.iter().map(|&(_, c)| c).collect();
     }
     out.retain(|w| !w.w.is_empty());
     out
@@ -330,6 +339,25 @@ mod tests {
         assert_eq!(bq("фильм »Одиссея« собрал"), "фильм «Одиссея» собрал");
         assert_eq!(bq("«Да», сказал он"), "«Да», сказал он");
         assert_eq!(bq("сказал « да"), "сказал да");
+    }
+
+    #[test]
+    fn quotes_keep_token_offsets() {
+        let ws = vec![W {
+            w: "«你好".into(),
+            ts: vec![(0, 0.0), (2, 1.0), (5, 2.0)],
+            t: 0.0,
+            te: 2.0,
+            tw: 2.0,
+            ..W::default()
+        }];
+        let out = balance_quotes(ws);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].w, "你好");
+        assert_eq!(out[0].ts, vec![(0, 0.0), (0, 1.0), (3, 2.0)]);
+        let u = units(out, Units::Char);
+        assert_eq!(u.len(), 2);
+        assert_eq!((u[0].w.as_str(), u[0].t, u[1].w.as_str(), u[1].t), ("你", 1.0, "好", 2.0));
     }
 
     #[test]

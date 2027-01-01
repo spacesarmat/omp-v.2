@@ -51,6 +51,8 @@ tinyasr_models *tinyasr_load_file(const char *asr_path, const char *vad_path, ch
  * "\n\n" words (with join=true) at line and paragraph boundaries. Returns 1 on success, 0 on failure (reason in err). */
 int tinyasr_set_para(tinyasr_models *m, const uint8_t *para, size_t para_len, char *err, size_t err_len);
 int tinyasr_set_para_file(tinyasr_models *m, const char *para_path, char *err, size_t err_len);
+/* Frees the models. Destroy every session and file transcription that uses them first (tinyasr_session_free,
+ * tinyasr_file_free): they borrow the model and do not keep it alive. */
 void tinyasr_free(tinyasr_models *m);
 uint32_t tinyasr_chunk_ms(const tinyasr_models *m); /* 0 for NULL */
 /* The model's languages: codes its file names ("en", "uz-Cyrl", ...), in its order; the library knows none of its
@@ -139,7 +141,7 @@ void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_f
  *   {"type":"eou","at":3.1,"p":0.93}   the end-of-turn head at a pause (> 0.5: the sentence ends); also at finish when
  *                                      the last sentence is open: <= 0.5, its last word ends "..." (cut off mid-thought)
  */
-/* NULL if m is NULL. */
+/* NULL if m is NULL. The session borrows m: call tinyasr_session_free before tinyasr_free(m). */
 tinyasr_session *tinyasr_session_new(const tinyasr_models *m, const char *lang, double (*clock)(void), uint32_t beam,
                                      int low_cpu, char *err, size_t err_len);
 const char *tinyasr_session_push(tinyasr_session *s, const float *pcm, size_t n);
@@ -156,7 +158,7 @@ void tinyasr_session_free(tinyasr_session *s);
  * piece by piece, with a bounded sliding window (~2-3 MiB RAM even for hour-long recordings).
  * Call tinyasr_file_push with chunks of audio, drain ready pieces with tinyasr_file_next (returns a JSON array of
  * {"text","start","end"} in seconds, or NULL when more audio is needed), then call tinyasr_file_finish and drain
- * tinyasr_file_next until NULL. Returns NULL as tinyasr_session_new does. */
+ * tinyasr_file_next until NULL. Returns NULL as tinyasr_session_new does. The file transcription borrows m: call tinyasr_file_free before tinyasr_free(m). */
 tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const char *lang, uint32_t beam, char *err, size_t err_len);
 void tinyasr_file_set_context(tinyasr_file *f, const char *title, const char *description,
                               const char *caption, float score);

@@ -1690,7 +1690,7 @@ impl Quant {
         let np = n.div_ceil(8);
         static ZERO_BIAS: [f32; 4096] = [0.0; 4096];
         let zero = if bias.is_some() || np * 8 <= ZERO_BIAS.len() { Vec::new() } else { crate::pool::zeros(np * 8) };
-        let bias = bias.unwrap_or(if zero.is_empty() { &ZERO_BIAS[..np * 8] } else { &zero });
+        let bias = bias.unwrap_or_else(|| if zero.is_empty() { &ZERO_BIAS[..np * 8] } else { &zero });
         let work = m * n * k;
         const MBP: usize = 16; // row pairs per cache block (32 rows: 16 KiB of activations at k = 512)
         let mbp = crate::par::block_rows(2 * pairs, 2 * MBP) / 2;
@@ -1829,7 +1829,7 @@ impl Quant {
         #[allow(unsafe_code)]
         if path == Path::Mmla && (p1 - p0 == 1 || p1 - p0 == 2) && (2 * p1) <= m && g % 16 == 0 && k % g == 0 {
             let pairs = p1 - p0;
-            let o0 = (2 * p0 - r0) * stride - c0;
+            let o0 = (2 * p0 - r0) * stride;
             assert!(act.q.len() >= pairs * 2 * k && act.s.len() >= pairs * ng * 4);
             while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
                 let j0 = jp * 8;
@@ -1837,12 +1837,13 @@ impl Quant {
                 let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
                 let sw0 = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
                 let sw1 = &self.s[(jp + 1) * ng * 8..(jp + 2) * ng * 8];
-                assert!(o0 + j0 + (2 * pairs - 1) * stride + 16 <= out.len());
+                let oj = o0 + (j0 - c0);
+                assert!(oj + (2 * pairs - 1) * stride + 16 <= out.len());
                 assert!(w0.len() >= k * if self.int4 { 4 } else { 8 } && w1.len() >= k * if self.int4 { 4 } else { 8 });
                 assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
                 // SAFETY: all slices and bounds are asserted above; i8mm is enabled on Path::Mmla.
                 unsafe {
-                    let op = out[o0 + j0..].as_mut_ptr();
+                    let op = out[oj..].as_mut_ptr();
                     let bp = bias[j0..].as_ptr();
                     for pp in 0..pairs {
                         let qa = act.q.as_ptr().add(pp * 2 * k);
@@ -1881,7 +1882,7 @@ impl Quant {
                 } else {
                     &mut part_vec
                 };
-                let o0 = (2 * p0 - r0) * stride + j0 - c0;
+                let o0 = (2 * p0 - r0) * stride + (j0 - c0);
                 let (op, st) = if direct { (out[o0..].as_mut_ptr(), stride) } else { (part.as_mut_ptr(), 8) };
                 assert!(!direct || pairs == 0 || o0 + (rows - 1) * stride + 8 <= out.len());
                 assert!(act.q.len() >= pairs * 2 * k && act.s.len() >= pairs * ng * 4 && w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8);
@@ -1917,7 +1918,7 @@ impl Quant {
                         #[allow(unsafe_code)]
                         {
                             use core::arch::aarch64::*;
-                            let o0 = (rr - r0) * stride + j0 - c0;
+                            let o0 = (rr - r0) * stride + (j0 - c0);
                             assert!(o0 + stride + 8 <= out.len());
                             // SAFETY: NEON is mandatory on aarch64; t[pp] holds 4 floats, b 8, and rows rr, rr + 1 of
                             // out 8 each from o0 (asserted). The same sums as below.
@@ -1935,7 +1936,7 @@ impl Quant {
                         #[allow(unsafe_code)]
                         {
                             use core::arch::wasm32::*;
-                            let o0 = (rr - r0) * stride + j0 - c0;
+                            let o0 = (rr - r0) * stride + (j0 - c0);
                             assert!(o0 + stride + 8 <= out.len());
                             // SAFETY: simd128 is enabled; t holds 4x4 floats, b holds 8, out bounds asserted.
                             unsafe {
@@ -1954,7 +1955,7 @@ impl Quant {
                         }
                         #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
                         for h in 0..2 {
-                            let o0 = (rr + h - r0) * stride + j0 - c0;
+                            let o0 = (rr + h - r0) * stride + (j0 - c0);
                             let o = &mut out[o0..o0 + 8];
                             for pp in 0..4 {
                                 o[2 * pp] = t[pp][2 * h] + b[2 * pp];
@@ -1967,7 +1968,7 @@ impl Quant {
                         for (lane, &(ri, oi)) in MMLA_LANES.iter().enumerate() {
                             let (row, o) = (rr + ri, j0 + 2 * pp + oi);
                             if row < m && o < n {
-                                out[(row - r0) * stride + o - c0] = t[lane] + bias[o];
+                                out[(row - r0) * stride + (o - c0)] = t[lane] + bias[o];
                             }
                         }
                     }
@@ -1987,7 +1988,7 @@ impl Quant {
         let np = n.div_ceil(8);
         static ZERO_BIAS: [f32; 4096] = [0.0; 4096];
         let zero = if bias.is_some() || np * 8 <= ZERO_BIAS.len() { Vec::new() } else { crate::pool::zeros(np * 8) };
-        let bias = bias.unwrap_or(if zero.is_empty() { &ZERO_BIAS[..np * 8] } else { &zero });
+        let bias = bias.unwrap_or_else(|| if zero.is_empty() { &ZERO_BIAS[..np * 8] } else { &zero });
         let mut out = crate::pool::any(m * n); // every value is written
         let work = m * n * k;
         let mb = crate::par::block_rows(m, 32);

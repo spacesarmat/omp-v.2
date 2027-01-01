@@ -864,12 +864,14 @@ impl ParaState {
             if text.is_empty() {
                 continue;
             }
+            let stored_first = first;
             let ends_here = sp.last().is_some_and(|w| is_sent_end(&w.text));
             total += text.chars().count();
             let merged = !first && (!prev_ended || starts_lowercase(&text));
             first = false;
             prev_ended = ends_here;
-            if merged || total < MIN_PARA_CHARS {
+            // format_piece stores the first sentence of an empty history without asking the model
+            if stored_first || merged || total < MIN_PARA_CHARS {
                 continue;
             }
             return true;
@@ -1001,10 +1003,17 @@ impl TinyPar {
 mod tests {
     use super::*;
 
+    const FIXTURE_ENV: &str = "TINYPAR_MODEL";
+
+    fn fixture() -> Vec<u8> {
+        let p = std::env::var(FIXTURE_ENV).expect("set TINYPAR_MODEL to a TPAR4 model fixture path");
+        std::fs::read(&p).unwrap_or_else(|e| panic!("cannot read TINYPAR_MODEL fixture {p}: {e}"))
+    }
+
     #[test]
+    #[ignore = "requires a TPAR4 model fixture in TINYPAR_MODEL"]
     fn tpar4_load_and_predict() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
+        let bytes = fixture();
         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
         assert_eq!(m.lang_id("en"), m.lang_id("en-US"));
         assert_eq!(m.lang_id("zh-Hans"), m.lang_id("zh"));
@@ -1045,17 +1054,18 @@ mod tests {
         bad_sc.extend_from_slice(js2);
         bad_sc.resize(bad_sc.len() + 2048, 0);
         assert!(TinyPar::from_bytes(&bad_sc).is_err());
-        // Truncated real file
-        if let Ok(bytes) = std::fs::read("/home/uriel/projects/voice/tinypar_v5_q4g64.tpar") {
+        // Truncated real file, when a fixture path is configured
+        if let Ok(p) = std::env::var(FIXTURE_ENV) {
+            let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("cannot read TINYPAR_MODEL fixture {p}: {e}"));
             assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
             assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
         }
     }
 
     #[test]
+    #[ignore = "requires a TPAR4 model fixture in TINYPAR_MODEL"]
     fn never_breaks_mid_sentence_across_pieces() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
+        let bytes = fixture();
         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
         let mk = |s: &str| -> Vec<Word> {
             s.split_whitespace()
@@ -1092,10 +1102,28 @@ mod tests {
             joined_batch.contains("если вы пользуетесь,"),
             "batch mode broke mid-sentence: {joined_batch}"
         );
-        // 3. Ellipsis and lowercase-after-dot must not split sentences
+    }
+
+    #[test]
+    fn sentence_punctuation_and_splitting() {
+        // Ellipsis and lowercase-after-dot must not split sentences
         assert!(!is_sent_end("ну..."));
         assert!(!is_sent_end("ну…"));
+        let mk = |s: &str| -> Vec<Word> {
+            s.split_whitespace().map(|w| Word { text: String::from(w), start: 0.0, end: 0.1, join: false }).collect()
+        };
         let s = split_into_sentences(mk("Мы используем т.е. обычную модель. Затем переходим дальше."));
         assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn lookahead_skips_stored_first_sentence() {
+        let long = vec![Word { text: "A".repeat(MIN_PARA_CHARS), start: 0.0, end: 0.1, join: false }];
+        let st = ParaState::new();
+        assert!(!st.reads_lookahead(&long), "the first sentence is stored without the model");
+        let mut st = ParaState::new();
+        st.hist_sents.push(String::from("First."));
+        st.total_chars = MIN_PARA_CHARS;
+        assert!(st.reads_lookahead(&long), "the next sentence asks for lookahead");
     }
 }
