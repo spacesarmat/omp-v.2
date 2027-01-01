@@ -10,18 +10,25 @@ import android.widget.TextView
 
 /**
  * Player host for the spike: a SurfaceView for video plus a TextView overlay
- * that draws the cues sent by ExoPlayer's onCues callback.
+ * that draws the cues sent by ExoPlayer's onCues callback. The SurfaceView
+ * surface stays behind the window, so the TextView is drawn above the video.
  */
 class OmpPlayerView(context: Context) : FrameLayout(context) {
     private var attachedActive = false
     val videoSurface: SurfaceView = SurfaceView(context)
+
+    private val density = resources.displayMetrics.density
+    private val marginH = (16 * density).toInt()
+    private val marginBottom = (32 * density).toInt()
 
     private val cueView: TextView = TextView(context).apply {
         setTextColor(Color.WHITE)
         setBackgroundColor(Color.argb(160, 0, 0, 0))
         textSize = 16f
         gravity = Gravity.CENTER
-        setPadding(12, 6, 12, 6)
+        val padH = (12 * density).toInt()
+        val padV = (6 * density).toInt()
+        setPadding(padH, padV, padH, padV)
         visibility = GONE
     }
 
@@ -32,10 +39,7 @@ class OmpPlayerView(context: Context) : FrameLayout(context) {
         )
         addView(
             cueView,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                setMargins(16, 16, 16, 32)
-            },
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
     }
 
@@ -43,11 +47,11 @@ class OmpPlayerView(context: Context) : FrameLayout(context) {
         if (text.isEmpty()) {
             cueView.visibility = GONE
             cueView.text = ""
-        } else {
-            cueView.text = text
-            cueView.visibility = VISIBLE
-            layoutCue()
+            return
         }
+        cueView.text = text
+        cueView.visibility = VISIBLE
+        layoutCue()
     }
 
     /**
@@ -55,18 +59,17 @@ class OmpPlayerView(context: Context) : FrameLayout(context) {
      * the cue overlay is measured and placed here instead of in onLayout.
      */
     private fun layoutCue() {
-        if (cueView.visibility != VISIBLE || width == 0 || height == 0) return
-        val marginH = 16
-        val marginBottom = 32
-        val widthSpec = MeasureSpec.makeMeasureSpec(
-            (width - marginH * 2).coerceAtLeast(0),
-            MeasureSpec.EXACTLY,
+        if (cueView.visibility != VISIBLE) return
+        val availableWidth = width - marginH * 2
+        val availableHeight = height - marginBottom
+        if (availableWidth <= 0 || availableHeight <= 0) return
+        cueView.measure(
+            MeasureSpec.makeMeasureSpec(availableWidth, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(availableHeight, MeasureSpec.AT_MOST),
         )
-        val heightSpec = MeasureSpec.makeMeasureSpec(height, MeasureSpec.AT_MOST)
-        cueView.measure(widthSpec, heightSpec)
         val cueHeight = cueView.measuredHeight
-        val top = (height - marginBottom - cueHeight).coerceAtLeast(0)
-        cueView.layout(marginH, top, width - marginH, top + cueHeight)
+        val top = availableHeight - cueHeight
+        cueView.layout(marginH, top, marginH + availableWidth, top + cueHeight)
     }
 
     fun setActive(active: Boolean) {
@@ -74,7 +77,6 @@ class OmpPlayerView(context: Context) : FrameLayout(context) {
         attachedActive = active
         if (active) {
             OmpPlayerViewHolder.setSurfaceView(this)
-            layoutCue()
         } else if (wasActive) {
             OmpPlayerViewHolder.setSurfaceView(null)
             setCueText("")
