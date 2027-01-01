@@ -68,6 +68,17 @@ class MainActivity : Activity() {
     private val recording = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
+    private var pendingAudioAction: (() -> Unit)? = null
+
+    /** Runs action now, or after RECORD_AUDIO permission is granted. */
+    private fun withAudioPermission(action: () -> Unit) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingAudioAction = action
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            return
+        }
+        action()
+    }
 
     private val maxDurationMs = 30_000
     private val minDurationMs = 300
@@ -239,10 +250,11 @@ class MainActivity : Activity() {
             onRecordingStarted()
             while (!stopFlag.get()) {
                 val n = record.read(chunk, 0, CHUNK)
-                if (n <= 0) continue
                 val now = System.currentTimeMillis()
-                if (speechOnsetMs < 0 && chunkPeak(chunk, n) >= SPEECH_ONSET_PEAK) {
-                    speechOnsetMs = now - tStart
+                if (n < 0) {
+                    // AudioRecord ERROR_* (for example ERROR_DEAD_OBJECT): report and stop.
+                    recordError = "READ_$n"
+                    break
                 }
                 val elapsed = now - tStart
                 if (elapsed >= maxDurationMs) {
@@ -250,22 +262,29 @@ class MainActivity : Activity() {
                     break
                 }
                 if (stopFlag.get()) break
-                val room = MAX_SAMPLES - pcmLen
-                val take = minOf(n, room)
-                if (take > 0) {
-                    System.arraycopy(chunk, 0, pcmBuf, pcmLen, take)
-                    pcmLen += take
-                    val events = AsrBridge.nativePush(pcmBuf.copyOfRange(pcmLen - take, pcmLen), take)
-                    if (events.isNotEmpty()) {
-                        lastPush = events
-                        val parsed = parseAsrEvents(events)
-                        if (parsed.any { it.type == "partial" }) {
-                            partials++
-                            if (speechOnsetMs >= 0 && firstPartialMs < 0 && partialHasText(parsed)) {
-                                firstPartialMs = now - tStart - speechOnsetMs
+                if (n > 0) {
+                    if (speechOnsetMs < 0 && chunkPeak(chunk, n) >= SPEECH_ONSET_PEAK) {
+                        speechOnsetMs = now - tStart
+                    }
+                    val room = MAX_SAMPLES - pcmLen
+                    val take = minOf(n, room)
+                    if (take > 0) {
+                        System.arraycopy(chunk, 0, pcmBuf, pcmLen, take)
+                        pcmLen += take
+                        val events = AsrBridge.nativePush(pcmBuf.copyOfRange(pcmLen - take, pcmLen), take)
+                        val afterPush = System.currentTimeMillis()
+                        if (events.isNotEmpty()) {
+                            lastPush = events
+                            val parsed = parseAsrEvents(events)
+                            if (parsed.any { it.type == "partial" }) {
+                                partials++
+                                if (speechOnsetMs >= 0 && firstPartialMs < 0 && partialHasText(parsed)) {
+                                    // Latency counts the inference call that produced the partial.
+                                    firstPartialMs = afterPush - tStart - speechOnsetMs
+                                }
                             }
+                            onEvents?.invoke(events, parsed)
                         }
-                        onEvents?.invoke(events, parsed)
                     }
                 }
                 if (stopWhen != null && stopWhen(elapsed, now)) break
@@ -443,18 +462,16 @@ class MainActivity : Activity() {
     }
 
     private fun onStartPressed() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
-        startRecording()
+        withAudioPermission { startRecording() }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1) {
+            val action = pendingAudioAction
+            pendingAudioAction = null
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startRecording()
+                action?.invoke()
             } else {
                 setStatus("PERMISSION_DENIED")
                 appendOut("PERMISSION_DENIED")
@@ -554,16 +571,48 @@ class MainActivity : Activity() {
             )
             appendOut("ERR_TEST missing: [${if (missing.isEmpty()) "ok?" else missing}]")
 
-            // 2. Corrupt model file: overwrite stored .tzf with garbage.
+            // 2. Corrupt model file: isolated fixture in its own guarded directory.
+            val fixtureDir = java.io.File(filesDir, "err-test")
+            val fixture = java.io.File(fixtureDir, "en-ru-uk.tzf")
+            val vad = java.io.File(fixtureDir, "silero_vad.onnx")
+            try {
+                if (!fixtureDir.exists() && !fixtureDir.mkdirs()) {
+                    appendOut("ERR_TEST fixture setup failed: mkdir")
+                    setStatus("error tests done, fixture error")
+                    return@post
+                }
+                fixture.writeBytes(ByteArray(4096) { 0x5A })
+            } catch (e: Exception) {
+                appendOut("ERR_TEST fixture setup failed: ${e.javaClass.simpleName}")
+                setStatus("error tests done, fixture error")
+                return@post
+            }
+            val corruptLoad = AsrBridge.nativeLoad(fixture.absolutePath, vad.absolutePath)
+            appendOut("ERR_TEST corruptNativeLoad: [${if (corruptLoad.isEmpty()) "ok?" else corruptLoad}]")
+            try {
+                fixtureDir.deleteRecursively()
+            } catch (_: Exception) {
+            }
+
+            // 3. Stored model corrupt + repair: only when models are already unpacked.
             val dir = ModelStore.dir(this)
             val asr = java.io.File(dir, "en-ru-uk.tzf")
-            asr.writeBytes(ByteArray(4096) { 0x5A })
+            if (!asr.exists()) {
+                appendOut("ERR_TEST corrupt: [models not unpacked, skipped]")
+                appendOut("ERR_TEST repair: [skipped]")
+                appendOut("ERR_TEST reload: [skipped]")
+                setStatus("error tests done")
+                return@post
+            }
+            try {
+                asr.writeBytes(ByteArray(4096) { 0x5A })
+            } catch (e: Exception) {
+                appendOut("ERR_TEST fixture setup failed: ${e.javaClass.simpleName}")
+                setStatus("error tests done, fixture error")
+                return@post
+            }
             val corrupt = ModelStore.ensureModels(this)
             appendOut("ERR_TEST corrupt: [${corrupt.error ?: "no error"}]")
-            val corruptLoad = AsrBridge.nativeLoad(asr.absolutePath, java.io.File(dir, "silero_vad.onnx").absolutePath)
-            appendOut("ERR_TEST corruptNativeLoad: [${if (corruptLoad.isEmpty()) "ok?" else corruptLoad}]")
-
-            // 3. Repair: delete corrupt file, re-unpack, verify, reload.
             asr.delete()
             val repaired = ModelStore.ensureModels(this)
             appendOut("ERR_TEST repair: [${repaired.error ?: "ok"}] unpackMs=${repaired.unpackMs}")
@@ -581,31 +630,44 @@ class MainActivity : Activity() {
 
     /** Native-only 10 load/free cycles, no recording; prints real PSS and RSS. */
     private fun runNativeMemLoop() {
+        if (recording.get()) {
+            setStatus("BUSY")
+            appendOut("BUSY: memloop ignored")
+            return
+        }
+        recording.set(true)
+        cancelRequested.set(false)
+        stopRequested.set(false)
         worker.post {
-            val res = ModelStore.ensureModels(this)
-            if (res.error != null) {
-                appendOut("MEMLOOP unpack error: ${res.error}")
-                return@post
-            }
-            AsrBridge.nativeFreeModels()
-            appendOut("MEMLOOP start pss=${pssMb()} rss=${rssMb()} MB")
-            for (i in 1..10) {
-                if (cancelRequested.get()) {
-                    appendOut("MEMLOOP ABORTED")
+            try {
+                setStatus("memloop...")
+                val res = ModelStore.ensureModels(this)
+                if (res.error != null) {
+                    appendOut("MEMLOOP unpack error: ${res.error}")
                     return@post
                 }
-                val err = AsrBridge.nativeLoad(res.asrPath, res.vadPath)
-                if (err.isNotEmpty()) {
-                    appendOut("MEMLOOP load$i error: $err")
-                    return@post
-                }
-                AsrBridge.nativePinAndSetThreads(0)
-                val loadedPss = pssMb()
-                val loadedRss = rssMb()
                 AsrBridge.nativeFreeModels()
-                appendOut("MEMLOOP $i loaded pss=$loadedPss rss=$loadedRss; free pss=${pssMb()} rss=${rssMb()}")
+                appendOut("MEMLOOP start pss=${pssMb()} rss=${rssMb()} MB")
+                for (i in 1..10) {
+                    if (cancelRequested.get()) {
+                        appendOut("MEMLOOP ABORTED")
+                        return@post
+                    }
+                    val err = AsrBridge.nativeLoad(res.asrPath, res.vadPath)
+                    if (err.isNotEmpty()) {
+                        appendOut("MEMLOOP load$i error: $err")
+                        return@post
+                    }
+                    AsrBridge.nativePinAndSetThreads(0)
+                    val loadedPss = pssMb()
+                    val loadedRss = rssMb()
+                    AsrBridge.nativeFreeModels()
+                    appendOut("MEMLOOP $i loaded pss=$loadedPss rss=$loadedRss; free pss=${pssMb()} rss=${rssMb()}")
+                }
+                setStatus("memloop done")
+            } finally {
+                recording.set(false)
             }
-            setStatus("memloop done")
         }
     }
 
@@ -619,11 +681,7 @@ class MainActivity : Activity() {
     )
 
     private fun onTtsPressed() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
-        runTtsTests()
+        withAudioPermission { runTtsTests() }
     }
 
     private fun loadPhrases(lang: String): List<Phrase> {
@@ -682,6 +740,13 @@ class MainActivity : Activity() {
         if (json.isEmpty()) return ""
         val re = Regex(""""text":"((?:[^"\\]|\\.)*)"""")
         return re.findAll(json).map { unescapeJson(it.groupValues[1]) }.joinToString(" ")
+    }
+
+    /** Native file pass returns JSON pieces on success and a plain error string otherwise. */
+    private fun fileTranscribeError(out: String): String? {
+        val t = out.trim()
+        if (t.isEmpty()) return null
+        return if (t.startsWith("[") || t.startsWith("{")) null else t.lineSequence().first()
     }
 
     private fun runTtsPhrase(speaker: TtsSpeaker, locale: Locale, lang: String, phrase: Phrase): PhraseResult {
@@ -743,9 +808,11 @@ class MainActivity : Activity() {
         val finishEvents = AsrBridge.nativeFinishSession()
         AsrBridge.nativeFreeSession()
         val fileOut = if (pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen) else ""
+        val fileErr = fileTranscribeError(fileOut)
         val live = extractTexts(finishEvents)
         val final = extractTexts(fileOut)
-        return PhraseResult(live, final, durationMs, ttsError.get())
+        val errText = listOfNotNull(ttsError.get(), fileErr?.let { "file: $it" }).joinToString("; ").ifEmpty { null }
+        return PhraseResult(live, final, durationMs, errText)
     }
 
     private fun runTtsTests() {
@@ -880,11 +947,7 @@ class MainActivity : Activity() {
     }
 
     private fun onStressPressed() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
-        runStress30()
+        withAudioPermission { runStress30() }
     }
 
     private fun makeNoiseTrack(): AudioTrack {
@@ -917,10 +980,10 @@ class MainActivity : Activity() {
     }
 
     private fun runNoiseRepeats() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
+        withAudioPermission { runNoiseRepeatsNow() }
+    }
+
+    private fun runNoiseRepeatsNow() {
         if (recording.get()) {
             setStatus("BUSY")
             appendOut("BUSY: noise run ignored")
@@ -1115,8 +1178,9 @@ class MainActivity : Activity() {
         }
         val final = extractTexts(fileOut)
         val live = extractTexts(finishEvents)
+        val fileErr = fileTranscribeError(fileOut)
         val overallPeak = maxOf(sampler.peakRecordMb, sampler.peakFinishMb, sampler.peakFileMb)
-        appendOut("STRESS $kind durationMs=$durationMs samples=$pcmLen maxDuration=$maxReached speechOnsetMs=$speechOnsetMs firstPartialMs=$firstPartialMs partials=$partials finishMs=$finishMs filePassMs=$fileMs pss=$pssStart/$pssDuring/$pssEnd rss=$rssStart/$rssDuring/$rssEnd finalLen=${final.length}")
+        appendOut("STRESS $kind durationMs=$durationMs samples=$pcmLen maxDuration=$maxReached speechOnsetMs=$speechOnsetMs firstPartialMs=$firstPartialMs partials=$partials finishMs=$finishMs filePassMs=$fileMs fileErr=${fileErr ?: "-"} pss=$pssStart/$pssDuring/$pssEnd rss=$rssStart/$rssDuring/$rssEnd finalLen=${final.length}")
         appendOut("STRESS $kind PSS_PEAK record=${sampler.peakRecordMb} (n=${sampler.recordSamples}) finish=${sampler.peakFinishMb} (n=${sampler.finishSamples}) file=${sampler.peakFileMb} (n=${sampler.fileSamples}) overall=$overallPeak MB")
         appendOut("STRESS $kind final=\"${final.take(200)}\" live=\"${live.take(120)}\" lastPushLen=${lastPush.length}")
         Thread.sleep(1000)
@@ -1163,10 +1227,10 @@ class MainActivity : Activity() {
     }
 
     private fun runLong10Tests() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
+        withAudioPermission { runLong10TestsNow() }
+    }
+
+    private fun runLong10TestsNow() {
         if (recording.get()) {
             setStatus("BUSY")
             appendOut("BUSY: long run ignored")
@@ -1282,14 +1346,16 @@ class MainActivity : Activity() {
         val liveText = (committed + openWords).joinToString(" ").trim()
         val tStop = System.currentTimeMillis()
         val finishEvents = AsrBridge.nativeFinishSession()
-        val stopToFinalMs = System.currentTimeMillis() - tStop
+        val finishMs = System.currentTimeMillis() - tStop
         AsrBridge.nativeFreeSession()
         val tFile = System.currentTimeMillis()
         val fileOut = if (pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen) else ""
         val fileMs = System.currentTimeMillis() - tFile
+        val stopToFinalMs = System.currentTimeMillis() - tStop
+        val fileErr = fileTranscribeError(fileOut)
         val finalText = extractTexts(fileOut)
         val finishLive = extractTexts(finishEvents)
-        appendOut("LONG $lang durationMs=$durationMs stopToFinalMs=$stopToFinalMs fileMs=$fileMs partialEvents=$partialEvents err=${ttsError.get() ?: "-"}")
+        appendOut("LONG $lang durationMs=$durationMs stopToFinalMs=$stopToFinalMs finishMs=$finishMs fileMs=$fileMs fileErr=${fileErr ?: "-"} partialEvents=$partialEvents err=${ttsError.get() ?: "-"}")
         appendOut("LONG $lang WER live=${String.format("%.3f", wer(refText, liveText))} final=${String.format("%.3f", wer(refText, finalText))}; CER live=${String.format("%.3f", cer(refText, liveText))} final=${String.format("%.3f", cer(refText, finalText))}")
         appendOut("LONG $lang finalHandler=\"$finishLive\"")
         appendOut("LONG $lang ref=\"$refText\"")
@@ -1308,11 +1374,7 @@ class MainActivity : Activity() {
     )
 
     private fun onLiveFailedPressed() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
-        runLiveFailed()
+        withAudioPermission { runLiveFailed() }
     }
 
     /** Live human voice run: shows each failed phrase, records 6.5 s, prints the final text. */
@@ -1393,15 +1455,12 @@ class MainActivity : Activity() {
         AsrBridge.nativeFinishSession()
         AsrBridge.nativeFreeSession()
         val fileOut = if (rr.pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, rr.pcm, rr.pcmLen) else ""
+        fileTranscribeError(fileOut)?.let { return "FILE_ERROR $it" }
         return extractTexts(fileOut)
     }
 
     private fun onJsResponsivenessPressed() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
-        runJsResponsiveness()
+        withAudioPermission { runJsResponsiveness() }
     }
 
     private fun uiReset() {
@@ -1561,12 +1620,14 @@ class MainActivity : Activity() {
             AsrBridge.nativeFinishSession()
             val finishMs = System.currentTimeMillis() - tStop
             AsrBridge.nativeFreeSession()
-            val finalText = if (pcmLen > 0) extractTexts(AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen)) else ""
+            val fileOut = if (pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen) else ""
+            val fileErr = fileTranscribeError(fileOut)
+            val finalText = extractTexts(fileOut)
             val stopToFinalMs = System.currentTimeMillis() - tStop
             val (stopJs, stopJsTicks) = jsStats()
             val stopUi = uiMaxGapMs
             val stopUiTicks = uiTicks
-            appendOut("JS_TEST stopToFinal finishMs=$finishMs totalMs=$stopToFinalMs finalLen=${finalText.length} jsMaxGapMs=$stopJs jsTicks=$stopJsTicks uiMaxGapMs=$stopUi uiTicks=$stopUiTicks")
+            appendOut("JS_TEST stopToFinal finishMs=$finishMs totalMs=$stopToFinalMs fileErr=${fileErr ?: "-"} finalLen=${finalText.length} jsMaxGapMs=$stopJs jsTicks=$stopJsTicks uiMaxGapMs=$stopUi uiTicks=$stopUiTicks")
             AsrBridge.nativeFreeModels()
             appendOut("JS_TEST done")
             keepLog = false

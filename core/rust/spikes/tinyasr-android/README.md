@@ -27,6 +27,11 @@ instead of gunzipping on device.
 
 ## Build and run
 
+The harness needs the TinyASR sources and the build script from PR `#111`
+(`core/rust/vendor/tinyasr/` and `core/rust/build-android-asr.ps1`); this PR
+contains only the harness and Phase 0 docs. Merge PR `#111` first, or check out
+its branch, then run:
+
 ```powershell
 pwsh -File core/rust/build-android-asr.ps1 -ModelsDir <dir with the two .gz files>
 cd core/rust/spikes/tinyasr-android
@@ -260,6 +265,10 @@ after speech onset; run 2 is over the 1 s gate. Noise has no text-bearing
 partial, silence has no onset. The TTS-driven stress run gives one speech
 onset per 30 s session.
 
+Caveat: these runs timestamped `firstPartialMs` before `nativePush` returned.
+The harness now captures it after inference returns. The numbers above exclude
+inference time and must be re-measured before the gate verdict.
+
 ## PSS peak sampling (S21, 2027-01-01, RU VOICE_RECOGNITION)
 
 The stress harness now runs a PSS sampler thread every 100 ms during recording,
@@ -272,9 +281,12 @@ with sample counts. Two full runs after `am force-stop`, screen kept in portrait
 | 1 | 144/150/148 | 153/162/no sample (38 ms pass) | 227 MB (258 samples) | 187 MB (3 samples) | 294 MB (11 samples) | 294 MB | 156/167/158 |
 | 2 | 145/160/147 | 149/154/151 | 246 MB (262 samples) | 197 MB (16 samples) | 278 MB (11 samples) | 278 MB | 152/190/258 |
 
-Conclusion: the PSS peak gate of 250 MB fails on 30 s speech in both runs. The
-peak is 294 MB and 278 MB and occurs in the file pass (`tinyasr_file_*`), while
-single snapshots stay much lower. Silence and noise peaks stay at 144-162 MB.
+Conclusion: the sampled peak on 30 s speech is 294 MB and 278 MB and occurs in
+the file pass (`tinyasr_file_*`), while single snapshots stay much lower.
+Silence and noise peaks stay at 144-162 MB. ADR-040 compares peak minus the
+unloaded process baseline with 250 MB; the baseline for these runs was not
+recorded, so the PSS peak gate is unconfirmed until it is re-measured with a
+baseline. The sampled peaks stay unchanged.
 Noise run 1 file pass took 38 ms, so the sampler got no sample in that phase.
 
 ## 10-second long phrase on S21 (2026-12-31, Button «Long 10s (partial/final)»)
@@ -285,18 +297,19 @@ TTS speaks one long sentence (text in `phrases/test-phrases.json`, array
 pass, and computes normalized WER/CER against the reference text (lowercase,
 `ё` -> `е`, punctuation removed, spaces removed for CER).
 
-| Run | Recorded | Stop -> final | File pass | WER partial -> final | CER partial -> final |
+| Run | Recorded | Stop -> final (finish + file) | File pass | WER partial -> final | CER partial -> final |
 |---|---|---|---|---|---|
-| RU run 1 | 11.30 s | 79 ms | 286 ms | 0.348 -> 0.304 | 0.267 -> 0.176 |
-| RU run 2 | 10.89 s | 552 ms | 298 ms | 0.043 -> 0.000 | 0.008 -> 0.000 |
-| EN run 1 | 8.97 s | 88 ms | 231 ms | 0.000 -> 0.000 | 0.000 -> 0.000 |
+| RU run 1 | 11.30 s | 365 ms (79 + 286) | 286 ms | 0.348 -> 0.304 | 0.267 -> 0.176 |
+| RU run 2 | 10.89 s | 850 ms (552 + 298) | 298 ms | 0.043 -> 0.000 | 0.008 -> 0.000 |
+| EN run 1 | 8.97 s | 319 ms (88 + 231) | 231 ms | 0.000 -> 0.000 | 0.000 -> 0.000 |
 
 - RU run 1: partial dropped «а также сериалы», «путешествия» -> «путешествие»,
   «далёкие» -> «далёкики»; final fixed «путешествие» but kept the rest.
 - RU run 2: partial «недано» -> final «недавно» (WER/CER 0).
 - EN: partial and final both match the reference exactly.
 - Gate «final error not higher than partial» passes in all 3 runs; Stop -> final
-  is 79-552 ms (limit 1.5 s) and passes.
+  through the file pass that gives the evaluated final text is 365, 850 and
+  319 ms (finish-only 79/552/88 ms + file 286/298/231 ms; limit 1.5 s) and passes.
 - Note: the EN phrase takes 8.97 s, the RU phrase 10.89-11.30 s (about 10 s,
   not exact 10.000 s).
 
@@ -455,7 +468,9 @@ Full gate comparison and owner questions:
 - EN live-voice run: the RU operator does not speak English; EN live texts are missing;
 - repeat the live RU run with a large on-screen prompt and more time per phrase;
 - new upstream pin after PR #169 (#165 fix) is merged, then rebuild and full re-run;
-- peak PSS on 30 s speech exceeds the 250 MB gate (278-294 MB in the file pass);
+- peak PSS on 30 s speech: 278-294 MB sampled in the file pass; the gate compares
+  peak minus the unloaded process baseline with 250 MB, and that baseline was not
+  recorded, so the gate is unconfirmed until re-measured;
 - first non-empty partial after speech onset: 518 and 1086 ms in two runs (gate 1 s);
 - JS responsiveness on speech / 30 s session (current run used 8 s noise, WebView JS);
 - gzip unpack path of product variant A (`GZIPInputStream -> temp -> SHA-256 ->
