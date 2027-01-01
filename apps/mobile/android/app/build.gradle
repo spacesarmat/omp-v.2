@@ -139,6 +139,14 @@ dependencies {
     // is needed.
     implementation("net.java.dev.jna:jna:5.19.1@aar")
 
+    // Player spike (ADR-038, android first): Media3/ExoPlayer 1.11.2 pinned in
+    // gradle/libs.versions.toml. HLS module is the fallback path; OkHttp
+    // datasource carries the OmpTls pin (variant A).
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.exoplayer.hls)
+    implementation(libs.media3.datasource.okhttp)
+    implementation(libs.media3.ui)
+
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
     } else {
