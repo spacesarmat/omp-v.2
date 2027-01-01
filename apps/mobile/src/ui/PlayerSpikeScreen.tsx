@@ -26,7 +26,7 @@ async function waitForReady(player: Player, isCancelled: () => boolean): Promise
     const snap = await player.getSnapshot();
     if (snap.state === 'ready' || snap.state === 'playing') return snap;
     if (snap.state === 'error') {
-      throw new Error(`error state: ${snap.errorCode ?? ''} ${snap.errorMessage ?? ''}`);
+      throw new Error(`error state: ${snap.error?.code ?? ''} ${snap.error?.message ?? ''}`);
     }
     if (Date.now() > deadline) throw new Error(`timeout state=${snap.state}`);
     await sleep(500);

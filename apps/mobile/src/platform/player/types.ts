@@ -11,6 +11,24 @@ export type PlayerState =
   | 'ended'
   | 'error';
 
+export type PlayerErrorCode =
+  | 'source_invalid'
+  | 'source_not_found'
+  | 'network_unavailable'
+  | 'http_error'
+  | 'tls_certificate_invalid'
+  | 'tls_pin_mismatch'
+  | 'unsupported_format'
+  | 'decode_failed'
+  | 'source_error'
+  | 'internal_error';
+
+export interface PlayerError {
+  code: PlayerErrorCode;
+  /** Diagnostics for logs, not for user-facing text. */
+  message: string;
+}
+
 export interface PlayerCapabilities {
   platform: 'android' | 'ios' | 'unknown';
   progressiveHttp: boolean;
@@ -32,12 +50,14 @@ export interface PlayerSubtitle {
 
 export interface PlayerSource {
   url: string;
-  /** 'progressive' main path, 'hls' fallback. */
+  /** 'progressive' main path, 'hls' fallback. Defaults to 'progressive'. */
   kind?: 'progressive' | 'hls';
   headers?: Array<{ name: string; value: string }>;
   /** TLS trust variant A: validated by system or pinned by fingerprint. */
   tls?: { mode: 'validated' | 'pinned'; fingerprint?: string };
   subtitles?: PlayerSubtitle[];
+  /** Resume position. Defaults to 0. */
+  startPositionMs?: number;
 }
 
 export type PlayerEvent =
@@ -72,14 +92,15 @@ export type PlayerEvent =
       positionMs: number;
       durationMs: number | null;
       reason: 'user' | 'close' | 'switch' | 'error';
+      error?: PlayerError;
     };
 
 export interface PlayerSnapshot {
   state: PlayerState;
   positionMs: number;
   durationMs: number | null;
-  errorCode?: string;
-  errorMessage?: string;
+  /** Present only when state is 'error'. */
+  error?: PlayerError;
 }
 
 export interface PlayerTrack {
@@ -98,6 +119,8 @@ export interface Player {
   play(): void;
   pause(): void;
   seekTo(positionMs: number): void;
+  /** 0..1, defaults to 1. */
+  setVolume(volume: number): void;
   selectAudioTrack(trackId: string): void;
   selectTextTrack(trackId: string | null): void;
   stop(reason?: 'user' | 'close' | 'switch' | 'error'): void;

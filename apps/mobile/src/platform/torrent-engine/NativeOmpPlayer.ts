@@ -26,6 +26,7 @@ export interface PlayerNativeSource {
   tlsMode?: string;
   pinFingerprint?: string;
   subtitles?: PlayerNativeSubtitle[];
+  startPositionMs?: number;
 }
 
 export interface PlayerNativeSnapshot {
