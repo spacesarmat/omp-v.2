@@ -3,10 +3,9 @@
 - status: in progress (Phase 0 follow-up: WER/CER, частичный живой RU-прогон, JS-отзывчивость и UI-цикл памяти выполнены; Phase 1 на паузе)
 - date: 2026-12-31
 - updated: 2027-01-01 (pin поднят до `82df8aa`, пересборка и проверки на S21 выполнены; живой прогон на S21 ещё нужен)
-- основания: решение владельца по gate от 2026-12-31 (раздел 6 отчёта W8); файлы
-  отчёта W8 (`docs/superpowers/plans/2026-12-31-mobile-tinyasr-phase0-report.md`) и
-  исходного плана Phase 0 в репозиторий не входят, доступные замеры собраны в README
-  harness `core/rust/spikes/tinyasr-android/README.md`
+- основания: решение владельца по gate от 2026-12-31 (раздел 6 отчёта W8), отчёт W8
+  `docs/superpowers/plans/2026-12-31-mobile-tinyasr-phase0-report.md`, план Phase 0
+  `docs/superpowers/plans/2026-12-31-mobile-tinyasr-phase0.md`
 - границы: только Phase 0 (spike). Код продукта `apps/mobile`, манифест, зависимости и
   модели не меняются. Phase 1 не начинается до повторной сдачи gate.
 - цель: поднять совпадение ключевых слов до 90% на язык и закрыть пробелы покрытия

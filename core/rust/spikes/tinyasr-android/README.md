@@ -598,9 +598,8 @@ session.
 
 ## W8 report
 
-The full W8 gate comparison and owner questions are not in this repository
-(`docs/superpowers/plans/2026-12-31-mobile-tinyasr-phase0-report.md` is not
-committed); the available measurements are recorded in this README.
+Full gate comparison and owner questions:
+`docs/superpowers/plans/2026-12-31-mobile-tinyasr-phase0-report.md`.
 
 ## Still open after follow-up measurements (2027-01-01)
 
