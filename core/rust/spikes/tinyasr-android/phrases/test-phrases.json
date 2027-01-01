@@ -1,0 +1,63 @@
+{
+  "note": "Phase 0 test phrase set (ADR-040). Draft for owner approval: clean phrase definition, normalization and keyword rules are not yet approved.",
+  "ru": [
+    {"cat": "short", "text": "Матрица", "keywords": ["матрица"]},
+    {"cat": "short", "text": "Интерстеллар", "keywords": ["интерстеллар"]},
+    {"cat": "short", "text": "Начало", "keywords": ["начало"]},
+    {"cat": "short", "text": "Титаник", "keywords": ["титаник"]},
+    {"cat": "short", "text": "Аватар", "keywords": ["аватар"]},
+    {"cat": "short", "text": "Побег из Шоушенка", "keywords": ["побег", "шоушенка"]},
+    {"cat": "short", "text": "Зелёная миля", "keywords": ["зелёная", "миля"]},
+    {"cat": "mid", "text": "Властелин колец возвращение короля", "keywords": ["властелин", "колец", "короля"]},
+    {"cat": "mid", "text": "Гарри Поттер и философский камень", "keywords": ["гарри", "поттер", "камень"]},
+    {"cat": "mid", "text": "Звёздные войны империя наносит ответный удар", "keywords": ["звёздные", "войны", "империя"]},
+    {"cat": "mid", "text": "Назад в будущее часть вторая", "keywords": ["назад", "будущее", "вторая"]},
+    {"cat": "mid", "text": "Криминальное чтиво", "keywords": ["криминальное", "чтиво"]},
+    {"cat": "mid", "text": "Молчание ягнят", "keywords": ["молчание", "ягнят"]},
+    {"cat": "mid", "text": "Форрест Гамп", "keywords": ["форрест", "гамп"]},
+    {"cat": "mid", "text": "Леон убийца", "keywords": ["леон"]},
+    {"cat": "mid", "text": "Король лев", "keywords": ["король", "лев"]},
+    {"cat": "mid", "text": "Найди фильм про космос", "keywords": ["фильм", "космос"]},
+    {"cat": "mid", "text": "Сериал про врачей", "keywords": ["сериал", "врачей"]},
+    {"cat": "long", "text": "Покажи фильмы про путешествия во времени и параллельные миры", "keywords": ["фильмы", "путешествия", "времени"]},
+    {"cat": "long", "text": "Найди сериалы про космические корабли и далёкие галактики", "keywords": ["сериалы", "космические", "корабли"]}
+  ],
+  "en": [
+    {"cat": "short", "text": "Matrix", "keywords": ["matrix"]},
+    {"cat": "short", "text": "Interstellar", "keywords": ["interstellar"]},
+    {"cat": "short", "text": "Inception", "keywords": ["inception"]},
+    {"cat": "short", "text": "Titanic", "keywords": ["titanic"]},
+    {"cat": "short", "text": "Avatar", "keywords": ["avatar"]},
+    {"cat": "short", "text": "The Shawshank Redemption", "keywords": ["shawshank", "redemption"]},
+    {"cat": "short", "text": "The Green Mile", "keywords": ["green", "mile"]},
+    {"cat": "mid", "text": "The Lord of the Rings The Return of the King", "keywords": ["lord", "rings", "king"]},
+    {"cat": "mid", "text": "Harry Potter and the Philosopher's Stone", "keywords": ["harry", "potter", "stone"]},
+    {"cat": "mid", "text": "Star Wars The Empire Strikes Back", "keywords": ["star", "wars", "empire"]},
+    {"cat": "mid", "text": "Back to the Future Part Two", "keywords": ["back", "future", "two"]},
+    {"cat": "mid", "text": "Pulp Fiction", "keywords": ["pulp", "fiction"]},
+    {"cat": "mid", "text": "The Silence of the Lambs", "keywords": ["silence", "lambs"]},
+    {"cat": "mid", "text": "Forrest Gump", "keywords": ["forrest", "gump"]},
+    {"cat": "mid", "text": "The Lion King", "keywords": ["lion", "king"]},
+    {"cat": "mid", "text": "Find a movie about space", "keywords": ["movie", "space"]},
+    {"cat": "mid", "text": "Show a series about doctors", "keywords": ["series", "doctors"]},
+    {"cat": "mid", "text": "The Dark Knight", "keywords": ["dark", "knight"]},
+    {"cat": "long", "text": "Show me movies about time travel and parallel worlds", "keywords": ["movies", "time", "travel"]},
+    {"cat": "long", "text": "Find a series about spaceships and distant galaxies", "keywords": ["series", "spaceships", "galaxies"]}
+  ],
+  "mixed": [
+    {"text": "Найди Matrix", "keywords": ["matrix"]},
+    {"text": "Включи Star Wars", "keywords": ["star", "wars"]},
+    {"text": "Сериал про IT support", "keywords": ["it", "support"]},
+    {"text": "Film про космос", "keywords": ["film", "космос"]},
+    {"text": "Найди Harry Potter", "keywords": ["harry", "potter"]}
+  ],
+  "long10": [
+    {"lang": "ru", "text": "Покажи мне фильмы про путешествия во времени и параллельные миры, а также сериалы про космические корабли и далёкие галактики, которые вышли совсем недавно.", "keywords": ["фильмы", "путешествия", "времени", "сериалы", "космические", "корабли", "галактики"]},
+    {"lang": "en", "text": "Show me movies about time travel and parallel worlds, and also series about spaceships and distant galaxies that came out quite recently.", "keywords": ["movies", "time", "travel", "series", "spaceships", "galaxies"]}
+  ],
+  "scenarios": [
+    {"id": "noise_30s", "text": "30 seconds of noise without speech, 3 repeats"},
+    {"id": "silence_30s", "text": "30 seconds of silence"},
+    {"id": "speech_30s", "text": "30 seconds of continuous speech"}
+  ]
+}

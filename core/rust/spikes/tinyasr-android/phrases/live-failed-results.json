@@ -1,0 +1,29 @@
+{
+  "note": "Live human voice run on S21 (SM-G998B, Android 15, release APK) on 2026-12-31 UTC / 2027-01-01 MSK, source VOICE_RECOGNITION, phrase shown in a Toast, 6.5 s recording per repeat. RU only: the operator does not speak English, so EN live phrases were not recorded. Two independent runs were captured (ru_live_1 and ru_live_2). Final text is the tinyasr_file_* second pass.",
+  "lang": "ru",
+  "source": "VOICE_RECOGNITION",
+  "runs": [
+    {
+      "id": "ru_live_1",
+      "texts": [
+        {"text": "Интерстеллар", "keywords": ["интерстеллар"], "final": ["", ""]},
+        {"text": "Побег из Шоушенка", "keywords": ["побег", "шоушенка"], "final": ["", ""]},
+        {"text": "Зелёная миля", "keywords": ["зелёная", "миля"], "final": ["", ""]},
+        {"text": "Форрест Гамп", "keywords": ["форрест", "гамп"], "final": ["Гамп.", ""]},
+        {"text": "Найди Matrix", "keywords": ["matrix"], "final": ["Найди матрикс.", "Как друзья? Нет, мои друзья."]},
+        {"text": "Сериал про IT support", "keywords": ["it", "support"], "final": ["", "Сериал про IT Support. Но я пошла готовиться."]}
+      ]
+    },
+    {
+      "id": "ru_live_2",
+      "texts": [
+        {"text": "Интерстеллар", "keywords": ["интерстеллар"], "final": ["", ""]},
+        {"text": "Побег из Шоушенка", "keywords": ["побег", "шоушенка"], "final": ["Побега Шаушенко.", "Побега с Совышенко."]},
+        {"text": "Зелёная миля", "keywords": ["зелёная", "миля"], "final": ["Зелёная миля.", ""]},
+        {"text": "Форрест Гамп", "keywords": ["форрест", "гамп"], "final": ["", "Forest Gump."]},
+        {"text": "Найди Matrix", "keywords": ["matrix"], "final": ["Найди матрикс.", "Найди мат."]},
+        {"text": "Сериал про IT support", "keywords": ["it", "support"], "final": ["Сериал про IT Support.", ""]}
+      ]
+    }
+  ]
+}

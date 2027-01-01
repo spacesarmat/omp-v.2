@@ -1,0 +1,29 @@
+{
+  "note": "Saved final texts from S21 TTS-loop runs on 2026-12-31 (see README). Used to recompute keyword matching under refined rules. RU VR run 2 texts were not printed by the harness (only summary empty=0/25 keywordOk=12/25), so it is absent here.",
+  "runs": [
+    {
+      "id": "ru_vr_1", "lang": "ru", "source": "VOICE_RECOGNITION", "order": ["ru", "mixed"],
+      "texts": [
+        "Матрица.", "", "Начало.", "Титаник.", "Аватар.", "Побег из Шавшенко.", "Зелёная ниля.", "Властелин колец возвращения короля.", "Гарри Поттер и философский камень.", "Звёздные войны империя наносят ответный...", "Назад в будущее, часть вторая.", "Криминальное чтиво.", "Молчание ягнят.", "For example.", "Леон убийца.", "Король лев.", "Найди фильм про космос.", "Сериал про врачей.", "Покажи фильмы про путешествия во время и параллельные миры.", "Найди сериалы про космические корабли и далёкие галактики.", "Найди Макс.", "Включи Star Wars.", "Сериал про IT-саппорт.", "Филм про космос.", "Найди Харри Поттер."
+      ]
+    },
+    {
+      "id": "ru_mic", "lang": "ru", "source": "MIC", "order": ["ru", "mixed"],
+      "texts": [
+        "", "Интерстеллор.", "Начало.", "", "", "Побег из Шавшенко.", "Зелёная Ниля.", "Властелин колец во сне короля.", "Гарри Поттер и Философский камень.", "Звёздные войны империя наносят ответный удар.", "Назад в будущее, часть вторая.", "Криминальное чтиво.", "", "Форест Гамп.", "Леон - убийца.", "Король лев.", "Найди фильм про космос.", "Сериал про врачей.", "Покажи фильмы про путешествия во времени и параллельные миры.", "Найди сериалы про космические корабли и далекие галактики.", "Найди матрикс.", "Включи старт-вот.", "Сериал про IT-саппорт.", "Филм про космос.", "Найди Харри Поттер."
+      ]
+    },
+    {
+      "id": "en_vr_1", "lang": "en", "source": "VOICE_RECOGNITION", "order": ["en"],
+      "texts": [
+        "", "Interstellar.", "Inception.", "Titanic.", "Avatar.", "The Shawshank Redemption.", "The green mile.", "The Lord of the Rings the return of the King.", "Harry Potter and Philosopher Stone.", "The Empire strikes back.", "Back to the future part 2.", "Culp fiction.", "The silence of the lambs.", "Forest Gump.", "The Lion King.", "Find a movie about space.", "Show a series about doctors.", "The dark night.", "Show me movies about time travel and parallel worlds.", "Find a series about spaceships and distancies."
+      ]
+    },
+    {
+      "id": "en_mic", "lang": "en", "source": "MIC", "order": ["en"],
+      "texts": [
+        "Matrix.", "Interstellar.", "Inception.", "Titanic.", "Avatar.", "The Shawshank Redemption.", "The green mile.", "The Lord of the Rings the return of the King.", "Harry Pot Philosopher Stone.", "Star Wars, the Empire strikes back.", "Back to the future part 2.", "Culp fiction.", "The silence of the lambs.", "Forest gump.", "The Lion King.", "Find a movie about space.", "Show a series about doctors.", "The dark night.", "Show me movies about time travel and parallel worlds.", "Find a series about spaceships in distant galaxies."
+      ]
+    }
+  ]
+}
