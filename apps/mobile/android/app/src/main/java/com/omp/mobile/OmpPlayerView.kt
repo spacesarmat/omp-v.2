@@ -46,7 +46,27 @@ class OmpPlayerView(context: Context) : FrameLayout(context) {
         } else {
             cueView.text = text
             cueView.visibility = VISIBLE
+            layoutCue()
         }
+    }
+
+    /**
+     * Fabric does not re-run the layout pass when a child view asks for it, so
+     * the cue overlay is measured and placed here instead of in onLayout.
+     */
+    private fun layoutCue() {
+        if (cueView.visibility != VISIBLE || width == 0 || height == 0) return
+        val marginH = 16
+        val marginBottom = 32
+        val widthSpec = MeasureSpec.makeMeasureSpec(
+            (width - marginH * 2).coerceAtLeast(0),
+            MeasureSpec.EXACTLY,
+        )
+        val heightSpec = MeasureSpec.makeMeasureSpec(height, MeasureSpec.AT_MOST)
+        cueView.measure(widthSpec, heightSpec)
+        val cueHeight = cueView.measuredHeight
+        val top = (height - marginBottom - cueHeight).coerceAtLeast(0)
+        cueView.layout(marginH, top, width - marginH, top + cueHeight)
     }
 
     fun setActive(active: Boolean) {
@@ -54,6 +74,7 @@ class OmpPlayerView(context: Context) : FrameLayout(context) {
         attachedActive = active
         if (active) {
             OmpPlayerViewHolder.setSurfaceView(this)
+            layoutCue()
         } else if (wasActive) {
             OmpPlayerViewHolder.setSurfaceView(null)
             setCueText("")
@@ -65,6 +86,11 @@ class OmpPlayerView(context: Context) : FrameLayout(context) {
         if (attachedActive) {
             OmpPlayerViewHolder.setSurfaceView(this)
         }
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        layoutCue()
     }
 
     override fun onDetachedFromWindow() {
