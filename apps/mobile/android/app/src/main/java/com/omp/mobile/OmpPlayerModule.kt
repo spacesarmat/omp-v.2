@@ -1,6 +1,7 @@
 package com.omp.mobile
 
 import androidx.annotation.OptIn
+import androidx.annotation.VisibleForTesting
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -39,7 +40,10 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
     private var listener: Player.Listener? = null
     private var trackMap: MutableMap<String, Pair<Tracks.Group, Int>> = mutableMapOf()
     private var startedOnce = false
-    private var pauseRequested = false
+    // Desired play state. play()/pause() only set this flag on the UI thread,
+    // so setSource applies the last request and cannot overwrite an earlier pause.
+    private var wantPlay = true
+    private var testListener: Player.Listener? = null
 
     override fun invalidate() {
         super.invalidate()
@@ -83,6 +87,10 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
     override fun setSource(sessionId: String, config: ReadableMap, promise: Promise) {
         reactContext.runOnUiQueueThread {
             try {
+                // A pause that arrived before the first source must be kept.
+                // A switch from an active source starts playing again (spec 10.2),
+                // unless the caller requests a paused start.
+                val keepEarlierPause = player == null && !wantPlay
                 releaseInternal()
                 val url = config.getString("url")
                 if (url.isNullOrEmpty()) {
@@ -114,6 +122,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                 } else {
                     0.0
                 }
+                val startPaused = config.hasKey("startPaused") && config.getBoolean("startPaused")
                 val itemBuilder = MediaItem.Builder().setUri(url)
                 if (kind == "hls") {
                     itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -151,9 +160,11 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                     .build()
                 this.sessionId = sessionId
                 startedOnce = true
+                wantPlay = !(startPaused || keepEarlierPause)
                 val l = buildListener()
                 listener = l
                 exo.addListener(l)
+                testListener?.let { exo.addListener(it) }
                 player = exo
                 OmpPlayerViewHolder.attach(exo)
                 trackMap.clear()
@@ -162,12 +173,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                     exo.seekTo(startPositionMs.toLong().coerceAtLeast(0L))
                 }
                 exo.prepare()
-                if (pauseRequested) {
-                    pauseRequested = false
-                    exo.pause()
-                } else {
-                    exo.play()
-                }
+                applyPlayWhenReady(exo)
                 promise.resolve(null)
             } catch (e: Exception) {
                 promise.reject("PLAYER_SET_SOURCE_FAILED", e.javaClass.simpleName)
@@ -177,23 +183,38 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
 
     override fun play() {
         reactContext.runOnUiQueueThread {
+            wantPlay = true
             val exo = player ?: return@runOnUiQueueThread
             startedOnce = true
-            exo.play()
+            applyPlayWhenReady(exo)
         }
     }
 
     override fun pause(reason: String) {
         reactContext.runOnUiQueueThread {
             pendingPauseReason = reason
-            val exo = player
-            if (exo == null) {
-                pauseRequested = true
-            } else {
-                exo.pause()
-            }
+            wantPlay = false
+            player?.pause()
         }
     }
+
+    private fun applyPlayWhenReady(exo: ExoPlayer) {
+        if (wantPlay) {
+            exo.play()
+        } else {
+            exo.pause()
+        }
+    }
+
+    /** Test seam for the instrumentation tests in androidTest. */
+    @VisibleForTesting
+    internal fun setTestListenerForTest(listener: Player.Listener?) {
+        testListener = listener
+    }
+
+    /** Test seam for the instrumentation tests in androidTest. */
+    @VisibleForTesting
+    internal fun isPlayWhenReadyForTest(): Boolean? = player?.playWhenReady
 
     override fun seekTo(positionMs: Double) {
         reactContext.runOnUiQueueThread {
@@ -287,7 +308,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
 
     override fun releasePlayer() {
         reactContext.runOnUiQueueThread {
-            pauseRequested = false
+            wantPlay = true
             releaseInternal()
         }
     }
@@ -296,6 +317,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
         val exo = player
         if (exo != null) {
             listener?.let { exo.removeListener(it) }
+            testListener?.let { exo.removeListener(it) }
             OmpPlayerViewHolder.detachIf(exo)
             exo.release()
         }
@@ -334,6 +356,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                     Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
                 if (transientFocusLoss) {
                     pendingPauseReason = "audio-focus"
+                    wantPlay = false
                     exo.pause()
                 }
                 val reason = if (transientFocusLoss) "audio-focus" else pendingPauseReason
@@ -346,6 +369,7 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                 Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
             if (!transientFocusLoss) return
             pendingPauseReason = "audio-focus"
+            wantPlay = false
             player?.pause()
         }
 
