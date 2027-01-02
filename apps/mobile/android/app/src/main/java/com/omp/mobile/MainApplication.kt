@@ -29,6 +29,8 @@ class MainApplication : Application(), ReactApplication {
           // Manual TurboModule registration (plan task 14): same pattern for
           // the WiFi SSID provider (OmpWifiPackage lives in this package).
           add(OmpWifiPackage())
+          // Manual TurboModule registration (ADR-038 player spike).
+          add(OmpPlayerPackage())
         },
     )
   }

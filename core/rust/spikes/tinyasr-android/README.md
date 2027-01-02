@@ -6,7 +6,7 @@ dependencies and models are not changed.
 ## Layout
 
 - `core/rust/vendor/tinyasr/` - vendored upstream sources at commit
-  `c2e03f26442ab2e4b9e14c3919a85eede2f86d84` (see `PROVENANCE.md`).
+  `82df8aaa266baacd80f54f80459028dd24e55b31` (see `PROVENANCE.md`).
 - `core/rust/build-android-asr.ps1` - builds `libtinyasr.a` (aarch64-linux-android,
   API 24, NDK `28.2.13676358`), the JNI shim `libomp_asr.so`, and optionally
   copies model gz files into the spike assets.
@@ -54,6 +54,91 @@ before `assembleRelease`.
 - 6.5 s of room audio (no speech), `VOICE_RECOGNITION`: first partial event at
   205 ms, `finish` 132 ms, file second pass 8 ms, empty text, no crash;
   PSS 237 / 231 / 235 MB (start / during / end).
+
+## Honest measurement logging (follow-up Phase 0, added 2027-01-01)
+
+The harness logs the timings and PSS values required by the follow-up plan;
+the collected values are in the new pin section below.
+
+- `stopToFinalMs`: time from the stop moment (record loop exits) to the ready
+  final text (session `finish`, file second pass and recorder cleanup). Logged
+  per phrase in `TTS`, `LIVE` and `LONG`, and in `Start`, `STRESS` and
+  `JS_TEST`. `TTS SUMMARY`, `LIVE SUMMARY` and `LONG SUMMARY` print median,
+  max and count.
+- `captureLatencyMs`: time from audio start to the first returned
+  `AudioRecord.read`. Logged in the same lines.
+- `unloadedBaseline`: PSS captured once at app start before any ASR model load.
+  `load` logs `peak` and `after` with `peakOverBaseline` and
+  `afterOverBaseline`. Session creation logs `sessionPssPeak` (PSS sampled
+  every 25 ms during `nativeStart`) with `sessionCreateOverBaseline`.
+  `Release` logs `residualOverBaseline`; `MEMLOOP` logs loaded and free PSS
+  over baseline.
+
+## New pin 82df8aa: rebuild and checks on S21 (2027-01-01)
+
+Pin changed from `c2e03f26` to `82df8aaa266baacd80f54f80459028dd24e55b31`
+(PR #169/#165 and later fixes; local patches kept, see `PROVENANCE.md`).
+`cargo test --features c-api` in a temporary copy: 49 passed, 2 ignored;
+doctests 2 passed. `libtinyasr.a` (28 MB), `libomp_asr.so` (6.4 MB) and the
+release APK rebuilt and installed on S21 (release APK, no Metro, Android 15).
+`tinyasr_version() == 10`, `chunk_ms == 320`, languages `en,ru,uk`.
+
+TTS loop, exact keywords (refined rules in brackets), S21, RU/EN:
+
+| Run | Source | Phrases | Empty | Exact kw | Refined kw | WER | CER |
+|---|---|---|---|---|---|---|---|
+| RU VR | VOICE_RECOGNITION | 20 clean (+5 mixed) | 0 (+0) | 13/20 (65%) [+0/5] | 14/20 (70%) [+2/5] | 0.234 [+0.467] | 0.112 [+0.514] |
+| RU MIC | MIC | 20 clean (+5 mixed) | 0 (+0) | 13/20 (65%) [+1/5] | 15/20 (75%) [+4/5] | 0.188 [+0.333] | 0.110 [+0.403] |
+| EN VR | VOICE_RECOGNITION | 20 | 0 | 16/20 (80%) | 18/20 (90%) | 0.049 | 0.021 |
+| EN MIC | MIC | 20 | 0 | 13/20 (65%) | 15/20 (75%) | 0.134 | 0.064 |
+
+- Empty gate passes on all 4 runs (0/20; #165 fix). Exact RU VR run is worse
+  than before by acoustic variation («Маться.» for «Матрица»); refined RU VR
+  still misses 6 clean phrases (real ASR errors: «шоушка», «ниля», «Аминь»;
+  mixed: «старусь», «саппорт», lost «Harry»).
+- Refined keyword gate: EN VR passes (18/20); EN MIC (15/20), RU VR (14/20)
+  and RU MIC (15/20) do not.
+- TTS `stopToFinalMs` median/max: RU VR 370/564, EN VR 236/522, EN MIC
+  352/518, RU MIC 326/584 ms. `captureLatencyMs` 42-150 ms; session creation
+  PSS peak up to 178 MB (baseline 44 MB -> 134 MB over baseline).
+- Long 10 s: RU `stopToFinalMs` 810 ms (WER/CER 0.174/0.122, final == partial),
+  EN 334 ms (WER/CER 0.045/0.026, final == partial). Gate final not worse than
+  partial passes.
+- Manual session (2 s silence): `stopToFinalMs` 211 ms, capture 158 ms.
+- Load: 277 ms, PSS peak 131 MB (87 over unloaded baseline 44 MB); session
+  create peak 134 MB (90 over). Release residual 91 MB (47 over baseline 44 MB,
+  gate 40 MB - fail in one cycle; scudo retention).
+- Second stress run after `am force-stop`: unloaded baseline 52 MB. Load/session
+  peaks over baseline 90-102 MB. `MEMLOOP` 10 native load/free cycles: loaded
+  151-153 MB flat, free 95 first then 120-121 MB flat (68-69 over baseline);
+  no growth cycles 2-10, but free residual exceeds the 40 MB gate (scudo).
+- 30 s stress (RU VR, baseline 52 MB): silence 30.0 s maxDuration, final text
+  non-empty from room sound (83 chars, ambient speech); noise 30.0 s, empty;
+  speech 30.3 s, 263 chars. Speech PSS peak 254 MB (202 over unloaded
+  baseline; under 250 MB), file pass peak 254. `stopToFinalMs` on speech
+  2040 ms (run 1, baseline 117 MB) and 3388 ms (run 2; finish 397 + file
+  1448 + free/cleanup gap) - over 1.5 s gate on 30 s speech.
+- Noise 30 s x2 after stress: both stopped at 30 s, empty, `stopToFinalMs`
+  279/453 ms, peak 156/152 MB (104/100 over unloaded 52 MB). Total 4 noise
+  repeats, no crash, no ANR.
+- JS responsiveness: load 203 ms (JS max gap 20 ms), 8 s noise session
+  (gap 21 ms), `stopToFinalMs` 156 ms (gap 20 ms); no JS or UI stall.
+- Privacy after JS test: `filesDir` 2 model files only, 0 audio files, 0
+  app-uid sockets (app cannot read `/proc/net` on Android 15); `cacheDir` has
+  13 non-model files (WebView HTTP cache and Crash Reports/ANR Variations,
+  33 KB) created by the JS test's hidden WebView - not ASR data, but the
+  "models only" check needs a clean run or WebView cache removal.
+- Live failed-phrase voice run was not repeated: it needs a person to speak
+  the phrases into S21. `phrases/live-failed-results.json` is unchanged.
+- Repeat full TTS run on the same APK (new app start, unloaded baseline 45 MB):
+  RU VR 9/20 exact, 11/20 refined (WER/CER 0.312/0.123); RU MIC 14/20
+  exact, 15/20 refined (0.172/0.078, mixed 4/5 refined); EN VR 15/20 exact,
+  17/20 refined (0.061/0.023); EN MIC 10/20 exact, 12/20 refined
+  (0.171/0.092); empty 0/20 in all runs. `stopToFinalMs` median/max:
+  269/590, 393/620, 259/460, 359/555 ms. `captureLatencyMs` 42-153 ms;
+  session PSS peak up to 189 MB (144 over baseline). JS on this run: load
+  200 ms, max gap 20 ms; 8 s session gap 20 ms; `stopToFinalMs` 329 ms,
+  gap 20 ms. TTS loop results vary strongly between runs (acoustic loop).
 
 ## Draft phrase set (W5)
 
@@ -516,20 +601,16 @@ session.
 Full gate comparison and owner questions:
 `docs/superpowers/plans/2026-12-31-mobile-tinyasr-phase0-report.md`.
 
-## Still open after follow-up measurements (2026-12-31)
+## Still open after follow-up measurements (2027-01-01)
 
 - EN live-voice run: the RU operator does not speak English; EN live texts are missing;
-- repeat the live RU run with a large on-screen prompt and more time per phrase;
-- new upstream pin after PR #169 (#165 fix) is merged, then rebuild and full re-run;
-- peak PSS on 30 s speech: 203 and 199 MB over baseline in the sampled recognition
-  phases; model loading and session creation are not sampled, full peak gate
-  unconfirmed until loading is measured against the same baseline; earlier
-  294/278 MB runs had no baseline;
-- first non-empty partial: re-measured 561 and 559 ms from read-return threshold
-  with inference included; capture delay is not measured (pass holds only while it
-  stays below about 420 ms);
-- stop -> final on the long phrase: 365/850/319 ms are sums of finish + file pass
-  (lower bounds); re-measure with logged `stopToFinalMs`;
+- live failed-phrase run after the new pin (needs a person to speak into S21);
+- 30 s speech `stopToFinalMs` is 2040/3388 ms, over the 1.5 s gate (file pass over
+  30 s audio); TTS phrases, long10 and JS are within 1.5 s;
+- residual PSS after `Release` is 47 MB and `MEMLOOP` free is 68-69 MB over the
+  unloaded baseline (gate 40 MB; scudo retention, no growth cycles 2-10);
+- privacy `cacheDir` non-model files from the JS WebView cache (clean run or clear
+  cache before the check);
 - JS responsiveness on speech / 30 s session (current run used 8 s noise, WebView JS);
 - gzip unpack path of product variant A (`GZIPInputStream -> temp -> SHA-256 ->
   rename`) - harness copies raw assets because aapt2 stores `.gz` decompressed.

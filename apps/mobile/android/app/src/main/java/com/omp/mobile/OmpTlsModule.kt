@@ -1,6 +1,5 @@
 package com.omp.mobile
 
-import android.util.Base64
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -12,7 +11,6 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
@@ -184,7 +182,7 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
                         ?: url
                 certificatePinner(
                     okhttp3.CertificatePinner.Builder()
-                        .add(host, okHttpPin(pin))
+                        .add(host, OmpTlsPin.okHttpPin(pin))
                         .build(),
                 )
             }
@@ -306,21 +304,10 @@ class OmpTlsModule(reactContext: ReactApplicationContext) : NativeOmpTlsSpec(rea
                 else rawVersion
             map.putString("version", versionString)
             map.putBoolean("selfSigned", cert.issuerX500Principal.name == cert.subjectX500Principal.name)
-            map.putString("fingerprint", sha256Fingerprint(cert))
+            map.putString("fingerprint", OmpTlsPin.sha256Fingerprint(cert))
             return map
         }
 
-        /** SHA-256 hex (lowercase, colon-separated) of the public key SPKI DER. */
-        private fun sha256Fingerprint(cert: X509Certificate): String {
-            val digest = MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
-            return digest.joinToString(":") { "%02x".format(it) }
-        }
 
-        /** Converts the bridge hex fingerprint to OkHttp's `sha256/<base64>` pin. */
-        private fun okHttpPin(hexFingerprint: String): String {
-            val hex = hexFingerprint.replace(":", "").lowercase()
-            val digest = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
-            return "sha256/" + Base64.encodeToString(digest, Base64.NO_WRAP)
-        }
     }
 }

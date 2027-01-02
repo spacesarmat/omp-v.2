@@ -27,6 +27,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
     private var keepLog = false
     private lateinit var webView: WebView
     @Volatile private var jsReady = false
+    @Volatile private var webViewDestroyed = false
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var uiMaxGapMs = 0L
     @Volatile private var uiTicks = 0L
@@ -69,6 +71,7 @@ class MainActivity : Activity() {
     private val cancelRequested = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
     private var pendingAudioActionId: String? = null
+
 
     /** Runs action now, or after RECORD_AUDIO permission is granted. */
     private fun withAudioPermission(actionId: String, action: () -> Unit) {
@@ -104,6 +107,54 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             0
         }
+    }
+
+    /** Runs block and samples PSS every 25 ms. Returns the peak value seen. */
+    private fun peakPssDuring(block: () -> Unit): Int {
+        val peak = java.util.concurrent.atomic.AtomicInteger(pssMb())
+        val running = AtomicBoolean(true)
+        val sampler = Thread {
+            while (running.get()) {
+                val mb = pssMb()
+                if (mb > peak.get()) peak.set(mb)
+                try {
+                    Thread.sleep(25)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+        sampler.start()
+        try {
+            block()
+        } finally {
+            running.set(false)
+            sampler.interrupt()
+            try {
+                sampler.join(500)
+            } catch (_: InterruptedException) {
+            }
+            val mb = pssMb()
+            if (mb > peak.get()) peak.set(mb)
+        }
+        return peak.get()
+    }
+
+    private fun unloadedBaselineText(): String {
+        val b = unloadedBaselineMb.get()
+        return if (b >= 0) "unloadedBaseline=$b MB" else "unloadedBaseline=unavailable"
+    }
+
+    private fun overBaseline(mb: Int): String {
+        val b = unloadedBaselineMb.get()
+        return if (b >= 0 && mb > 0) "${mb - b} MB" else "unavailable"
+    }
+
+    private fun medianMs(values: List<Long>): Long {
+        if (values.isEmpty()) return -1L
+        val s = values.sorted()
+        val n = s.size
+        return if (n % 2 == 1) s[n / 2] else (s[n / 2 - 1] + s[n / 2]) / 2
     }
 
     /** Samples PSS every 100 ms and keeps the peak per phase: record, finish, file pass. */
@@ -175,6 +226,8 @@ class MainActivity : Activity() {
         val pcm: ShortArray,
         val pcmLen: Int,
         val durationMs: Long,
+        val stopTimeMs: Long,
+        val captureLatencyMs: Long,
         val speechOnsetMs: Long,
         val firstPartialMs: Long,
         val partialEvents: Int,
@@ -241,11 +294,11 @@ class MainActivity : Activity() {
         val record = try {
             AudioRecord(source, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize)
         } catch (e: Exception) {
-            return RecordResult(ShortArray(0), 0, 0, -1, -1, 0, "", false, e.javaClass.simpleName, null)
+            return RecordResult(ShortArray(0), 0, 0, -1L, -1L, -1, -1, 0, "", false, e.javaClass.simpleName, null)
         }
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
-            return RecordResult(ShortArray(0), 0, 0, -1, -1, 0, "", false, "STATE", null)
+            return RecordResult(ShortArray(0), 0, 0, -1L, -1L, -1, -1, 0, "", false, "STATE", null)
         }
         val pcmBuf = ShortArray(MAX_SAMPLES)
         var pcmLen = 0
@@ -258,12 +311,20 @@ class MainActivity : Activity() {
         var durationMs = 0L
         var recordError: String? = null
         val tStart = System.currentTimeMillis()
+        var stopTimeMs = -1L
+        var captureLatencyMs = -1L
+        var firstReadSeen = false
         try {
+            val tCaptureStart = System.currentTimeMillis()
             record.startRecording()
             onRecordingStarted()
             while (!stopFlag.get()) {
                 val n = record.read(chunk, 0, CHUNK)
                 val now = System.currentTimeMillis()
+                if (!firstReadSeen) {
+                    firstReadSeen = true
+                    captureLatencyMs = now - tCaptureStart
+                }
                 if (n < 0) {
                     // AudioRecord ERROR_* (for example ERROR_DEAD_OBJECT): report and stop.
                     recordError = "READ_$n"
@@ -302,10 +363,12 @@ class MainActivity : Activity() {
                 }
                 if (stopWhen != null && stopWhen(elapsed, now)) break
             }
-            durationMs = System.currentTimeMillis() - tStart
+            stopTimeMs = System.currentTimeMillis()
+            durationMs = stopTimeMs - tStart
         } catch (e: Exception) {
             recordError = e.javaClass.simpleName
-            durationMs = System.currentTimeMillis() - tStart
+            stopTimeMs = System.currentTimeMillis()
+            durationMs = stopTimeMs - tStart
         } finally {
             try {
                 record.stop()
@@ -314,7 +377,7 @@ class MainActivity : Activity() {
             record.release()
             onStopped()
         }
-        return RecordResult(pcmBuf, pcmLen, durationMs, speechOnsetMs, firstPartialMs, partials, lastPush, maxReached, null, recordError)
+        return RecordResult(pcmBuf, pcmLen, durationMs, stopTimeMs, captureLatencyMs, speechOnsetMs, firstPartialMs, partials, lastPush, maxReached, null, recordError)
     }
 
     private fun rssMb(): Int {
@@ -423,6 +486,15 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this)
         scroll.addView(root)
         setContentView(scroll)
+
+        // Unloaded baseline PSS: capture once before any ASR model load.
+        worker.post {
+            if (unloadedBaselineMb.get() < 0) {
+                val base = pssMb()
+                unloadedBaselineMb.set(base)
+                appendOut("PSS unloaded baseline=$base MB (no models loaded)")
+            }
+        }
     }
 
     private fun toggleLanguage() {
@@ -462,12 +534,16 @@ class MainActivity : Activity() {
             }
             appendOut("unpack/check: ${res.unpackMs} ms")
             val pssBefore = pssMb()
+            if (AsrBridge.nativeLangCount() == 0 && unloadedBaselineMb.get() < 0) {
+                unloadedBaselineMb.set(pssBefore)
+            }
             val t1 = System.currentTimeMillis()
-            val err = AsrBridge.nativeLoad(res.asrPath, res.vadPath)
+            var loadErr = ""
+            val pssLoadPeak = peakPssDuring { loadErr = AsrBridge.nativeLoad(res.asrPath, res.vadPath) }
             val loadMs = System.currentTimeMillis() - t1
-            if (err.isNotEmpty()) {
+            if (loadErr.isNotEmpty()) {
                 setStatus("MODEL_LOAD_FAILED")
-                appendOut("load error: $err")
+                appendOut("load error: $loadErr")
                 return@post
             }
             val big = AsrBridge.nativePinAndSetThreads(0)
@@ -478,7 +554,7 @@ class MainActivity : Activity() {
             setStatus("models loaded")
             appendOut("api=${AsrBridge.nativeVersion()} chunkMs=${AsrBridge.nativeChunkMs()}")
             appendOut("langs=$langs bigCores=$big")
-            appendOut("load: $loadMs ms; PSS before=$pssBefore MB, after=$pssAfter MB")
+            appendOut("load: $loadMs ms; PSS before=$pssBefore peak=$pssLoadPeak after=$pssAfter MB; ${unloadedBaselineText()}; peakOverBaseline=${overBaseline(pssLoadPeak)} afterOverBaseline=${overBaseline(pssAfter)}")
         }
     }
 
@@ -520,7 +596,8 @@ class MainActivity : Activity() {
             val lang = language
             val src = source
             setStatus("starting...")
-            val err = AsrBridge.nativeStart(lang, 4)
+            var err = ""
+            val pssSessionPeak = peakPssDuring { err = AsrBridge.nativeStart(lang, 4) }
             if (err.isNotEmpty()) {
                 setStatus("START_FAILED")
                 appendOut("start error: $err")
@@ -565,14 +642,15 @@ class MainActivity : Activity() {
             val tFile = System.currentTimeMillis()
             val fileOut = AsrBridge.nativeFileTranscribe(lang, 4, rr.pcm, rr.pcmLen)
             val fileMs = System.currentTimeMillis() - tFile
+            val stopToFinalMs = if (rr.stopTimeMs >= 0) System.currentTimeMillis() - rr.stopTimeMs else -1L
             val pssEnd = pssMb()
             val rssEnd = rssMb()
             recording.set(false)
             setStatus("done")
             appendOut("--- durationMs=$durationMs samples=${rr.pcmLen}")
-            appendOut("speechOnsetMs=${rr.speechOnsetMs} firstPartialMs=${rr.firstPartialMs} (onset to non-empty partial) partialEvents=${rr.partialEvents}")
-            appendOut("finishMs=$finishMs filePassMs=$fileMs")
-            appendOut("PSS start=$pssStart during=$pssDuring end=$pssEnd MB; RSS=$rssStart/$rssDuring/$rssEnd")
+            appendOut("speechOnsetMs=${rr.speechOnsetMs} firstPartialMs=${rr.firstPartialMs} (onset to non-empty partial) captureLatencyMs=${rr.captureLatencyMs} partialEvents=${rr.partialEvents}")
+            appendOut("finishMs=$finishMs filePassMs=$fileMs stopToFinalMs=$stopToFinalMs")
+            appendOut("PSS sessionCreatePeak=$pssSessionPeak MB; start=$pssStart during=$pssDuring end=$pssEnd MB; ${unloadedBaselineText()}; sessionCreateOverBaseline=${overBaseline(pssSessionPeak)} peakOverBaseline=${overBaseline(maxOf(pssSessionPeak, pssStart, pssDuring, pssEnd))}; RSS=$rssStart/$rssDuring/$rssEnd")
             appendOut("lastLive=${rr.lastPush}")
             appendOut("finish=$finishEvents")
             appendOut("file=$fileOut")
@@ -584,7 +662,7 @@ class MainActivity : Activity() {
             AsrBridge.nativeFreeModels()
             val pss = pssMb()
             setStatus("released")
-            appendOut("released; PSS=$pss MB")
+            appendOut("released; PSS=$pss MB; ${unloadedBaselineText()}; residualOverBaseline=${overBaseline(pss)}")
         }
     }
 
@@ -681,7 +759,7 @@ class MainActivity : Activity() {
                     return@post
                 }
                 AsrBridge.nativeFreeModels()
-                appendOut("MEMLOOP start pss=${pssMb()} rss=${rssMb()} MB")
+                appendOut("MEMLOOP start pss=${pssMb()} rss=${rssMb()} MB; ${unloadedBaselineText()}")
                 for (i in 1..10) {
                     if (cancelRequested.get()) {
                         appendOut("MEMLOOP ABORTED")
@@ -696,7 +774,8 @@ class MainActivity : Activity() {
                     val loadedPss = pssMb()
                     val loadedRss = rssMb()
                     AsrBridge.nativeFreeModels()
-                    appendOut("MEMLOOP $i loaded pss=$loadedPss rss=$loadedRss; free pss=${pssMb()} rss=${rssMb()}")
+                    val freePss = pssMb()
+                    appendOut("MEMLOOP $i loaded pss=$loadedPss rss=$loadedRss loadedOverBaseline=${overBaseline(loadedPss)}; free pss=$freePss rss=${rssMb()} freeOverBaseline=${overBaseline(freePss)}")
                 }
                 setStatus("memloop done")
             } finally {
@@ -711,7 +790,10 @@ class MainActivity : Activity() {
         val live: String,
         val final: String,
         val durationMs: Long,
-        val error: String?
+        val error: String?,
+        val stopToFinalMs: Long = -1L,
+        val captureLatencyMs: Long = -1L,
+        val sessionPssPeakMb: Int = 0
     )
 
     private fun onTtsPressed() {
@@ -784,7 +866,8 @@ class MainActivity : Activity() {
     }
 
     private fun runTtsPhrase(speaker: TtsSpeaker, locale: Locale, lang: String, phrase: Phrase): PhraseResult {
-        val err = AsrBridge.nativeStart(lang, 4)
+        var err = ""
+        val sessionPssPeak = peakPssDuring { err = AsrBridge.nativeStart(lang, 4) }
         if (err.isNotEmpty()) return PhraseResult("", "", 0, "start: $err")
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
@@ -812,13 +895,25 @@ class MainActivity : Activity() {
         }
         val tStart = System.currentTimeMillis()
         var speechEndedAt = -1L
+        var stopTimeMs = -1L
+        var captureLatencyMs = -1L
+        var firstReadSeen = false
         try {
+            val tCaptureStart = System.currentTimeMillis()
             record.startRecording()
             speakerThread.start()
             while (true) {
                 if (cancelRequested.get()) break
                 val n = record.read(chunk, 0, CHUNK)
                 val now = System.currentTimeMillis()
+                if (!firstReadSeen) {
+                    firstReadSeen = true
+                    captureLatencyMs = now - tCaptureStart
+                }
+                if (n < 0) {
+                    ttsError.compareAndSet(null, "record: READ_$n")
+                    break
+                }
                 if (n > 0) {
                     val room = MAX_SAMPLES - pcmLen
                     val take = minOf(n, room)
@@ -832,7 +927,9 @@ class MainActivity : Activity() {
                 if (speechEndedAt >= 0 && now - speechEndedAt >= 1200) break
                 if (now - tStart > 20000) break
             }
+            stopTimeMs = System.currentTimeMillis()
         } catch (e: Exception) {
+            stopTimeMs = System.currentTimeMillis()
             ttsError.compareAndSet(null, "record: ${e.javaClass.simpleName}")
         } finally {
             try { record.stop() } catch (_: Exception) {}
@@ -845,14 +942,21 @@ class MainActivity : Activity() {
             AsrBridge.nativeFreeSession()
             return PhraseResult("", "", durationMs, "cancelled")
         }
+        val recordError = ttsError.get()?.takeIf { it.startsWith("record:") }
+        if (recordError != null) {
+            speaker.stop()
+            AsrBridge.nativeFreeSession()
+            return PhraseResult("", "", durationMs, recordError, -1L, captureLatencyMs, sessionPssPeak)
+        }
         val finishEvents = AsrBridge.nativeFinishSession()
         AsrBridge.nativeFreeSession()
         val fileOut = if (pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen) else ""
+        val stopToFinalMs = if (stopTimeMs >= 0) System.currentTimeMillis() - stopTimeMs else -1L
         val fileErr = fileTranscribeError(fileOut)
         val live = extractTexts(finishEvents)
         val final = extractTexts(fileOut)
         val errText = listOfNotNull(ttsError.get(), fileErr?.let { "file: $it" }).joinToString("; ").ifEmpty { null }
-        return PhraseResult(live, final, durationMs, errText)
+        return PhraseResult(live, final, durationMs, errText, stopToFinalMs, captureLatencyMs, sessionPssPeak)
     }
 
     private fun runTtsTests() {
@@ -900,11 +1004,12 @@ class MainActivity : Activity() {
             val origVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             am.setStreamVolume(AudioManager.STREAM_MUSIC, maxVol, 0)
-            appendOut("TTS start lang=$lang locale=$locale langAvailable=$langOk mediaVol=$origVol->$maxVol src=$source")
+            appendOut("TTS start lang=$lang locale=$locale langAvailable=$langOk mediaVol=$origVol->$maxVol src=$source ${unloadedBaselineText()}")
             val phrases = loadPhrases(lang)
             var total = 0
             var empty = 0
             var kwOk = 0
+            val stopToFinal = ArrayList<Long>()
             val started = System.currentTimeMillis()
             try {
                 for ((idx, ph) in phrases.withIndex()) {
@@ -922,7 +1027,8 @@ class MainActivity : Activity() {
                     if (isEmpty) empty++
                     val hit = keywordsHit(r.final, ph.keywords)
                     if (hit) kwOk++
-                    appendOut("TTS $lang#${idx + 1} empty=$isEmpty kw=$hit ms=${r.durationMs} err=${r.error ?: "-"} final=\"${r.final}\" live=\"${r.live}\"")
+                    if (r.stopToFinalMs >= 0) stopToFinal.add(r.stopToFinalMs)
+                    appendOut("TTS $lang#${idx + 1} empty=$isEmpty kw=$hit ms=${r.durationMs} stopToFinalMs=${r.stopToFinalMs} captureLatencyMs=${r.captureLatencyMs} sessionPssPeak=${r.sessionPssPeakMb} err=${r.error ?: "-"} final=\"${r.final}\" live=\"${r.live}\"")
                     setStatus("tts $lang ${idx + 1}/${phrases.size}")
                     Thread.sleep(300)
                 }
@@ -934,7 +1040,7 @@ class MainActivity : Activity() {
                 AsrBridge.nativeFreeModels()
             }
             val ms = System.currentTimeMillis() - started
-            appendOut("TTS SUMMARY lang=$lang total=$total empty=$empty keywordOk=$kwOk ms=$ms")
+            appendOut("TTS SUMMARY lang=$lang total=$total empty=$empty keywordOk=$kwOk ms=$ms stopToFinalMs median=${medianMs(stopToFinal)} max=${stopToFinal.maxOrNull() ?: -1L} n=${stopToFinal.size} ${unloadedBaselineText()}")
             setStatus("tts done empty=$empty/$total kwOk=$kwOk")
             keepLog = false
             recording.set(false)
@@ -1138,7 +1244,8 @@ class MainActivity : Activity() {
             return
         }
         setStatus("stress: $kind")
-        val err = AsrBridge.nativeStart(lang, 4)
+        var err = ""
+        val pssSessionPeak = peakPssDuring { err = AsrBridge.nativeStart(lang, 4) }
         if (err.isNotEmpty()) {
             appendOut("STRESS $kind start error: $err")
             return
@@ -1156,6 +1263,7 @@ class MainActivity : Activity() {
         var maxReached = false
         var durationMs = 0L
         var speechOnsetMs = -1L
+        var captureLatencyMs = -1L
         val sampler = PssSampler()
         var pssDuring = 0
         var rssDuring = 0
@@ -1163,6 +1271,7 @@ class MainActivity : Activity() {
         var rssEnd = 0
         var finishMs = 0L
         var fileMs = 0L
+        var stopToFinalMs = -1L
         var finishEvents = ""
         var fileOut = ""
         try {
@@ -1213,6 +1322,7 @@ class MainActivity : Activity() {
             maxReached = rr.maxReached
             durationMs = rr.durationMs
             speechOnsetMs = rr.speechOnsetMs
+            captureLatencyMs = rr.captureLatencyMs
             pssDuring = pssMb()
             rssDuring = rssMb()
             sampler.beginFinish()
@@ -1224,6 +1334,7 @@ class MainActivity : Activity() {
             val tFile = System.currentTimeMillis()
             fileOut = if (pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen) else ""
             fileMs = System.currentTimeMillis() - tFile
+            stopToFinalMs = if (rr.stopTimeMs >= 0) System.currentTimeMillis() - rr.stopTimeMs else -1L
             pssEnd = pssMb()
             rssEnd = rssMb()
         } finally {
@@ -1233,10 +1344,10 @@ class MainActivity : Activity() {
         val live = extractTexts(finishEvents)
         val fileErr = fileTranscribeError(fileOut)
         val overallPeak = maxOf(sampler.peakRecordMb, sampler.peakFinishMb, sampler.peakFileMb)
-        appendOut("STRESS $kind durationMs=$durationMs samples=$pcmLen maxDuration=$maxReached speechOnsetMs=$speechOnsetMs firstPartialMs=$firstPartialMs partials=$partials finishMs=$finishMs filePassMs=$fileMs fileErr=${fileErr ?: "-"} pss=$pssStart/$pssDuring/$pssEnd rss=$rssStart/$rssDuring/$rssEnd finalLen=${final.length}")
+        appendOut("STRESS $kind durationMs=$durationMs samples=$pcmLen maxDuration=$maxReached speechOnsetMs=$speechOnsetMs firstPartialMs=$firstPartialMs captureLatencyMs=$captureLatencyMs partials=$partials finishMs=$finishMs filePassMs=$fileMs stopToFinalMs=$stopToFinalMs fileErr=${fileErr ?: "-"} pss=$pssStart/$pssDuring/$pssEnd rss=$rssStart/$rssDuring/$rssEnd finalLen=${final.length}")
         val baselineText = if (baselinePss >= 0) "$baselinePss MB" else "unavailable"
         val overText = if (baselinePss >= 0) "${overallPeak - baselinePss} MB" else "unavailable"
-        appendOut("STRESS $kind PSS_PEAK record=${sampler.peakRecordMb} (n=${sampler.recordSamples}) finish=${sampler.peakFinishMb} (n=${sampler.finishSamples}) file=${sampler.peakFileMb} (n=${sampler.fileSamples}) overall=$overallPeak MB baseline=$baselineText overBaseline=$overText")
+        appendOut("STRESS $kind PSS_PEAK record=${sampler.peakRecordMb} (n=${sampler.recordSamples}) finish=${sampler.peakFinishMb} (n=${sampler.finishSamples}) file=${sampler.peakFileMb} (n=${sampler.fileSamples}) sessionCreate=$pssSessionPeak overall=$overallPeak MB baseline=$baselineText overBaseline=$overText sessionCreateOverUnloadedBaseline=${overBaseline(pssSessionPeak)} overallOverUnloadedBaseline=${overBaseline(overallPeak)} ${unloadedBaselineText()}")
         appendOut("STRESS $kind final=\"${final.take(200)}\" live=\"${live.take(120)}\" lastPushLen=${lastPush.length}")
         Thread.sleep(1000)
     }
@@ -1321,6 +1432,7 @@ class MainActivity : Activity() {
             val am = getSystemService(AudioManager::class.java)
             val origVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), 0)
+            val longStopToFinal = ArrayList<Long>()
             try {
                 val root = JSONObject(assets.open("test-phrases.json").bufferedReader().use { it.readText() })
                 val arr = root.optJSONArray("long10") ?: JSONArray()
@@ -1331,8 +1443,10 @@ class MainActivity : Activity() {
                     }
                     val o = arr.getJSONObject(i)
                     if (o.optString("lang") != lang) continue
-                    runLong10One(speaker, locale, lang, o.getString("text"))
+                    val stf = runLong10One(speaker, locale, lang, o.getString("text"))
+                    if (stf >= 0) longStopToFinal.add(stf)
                 }
+                appendOut("LONG SUMMARY lang=$lang stopToFinalMs median=${medianMs(longStopToFinal)} max=${longStopToFinal.maxOrNull() ?: -1L} n=${longStopToFinal.size} ${unloadedBaselineText()}")
             } catch (e: Exception) {
                 appendOut("LONG_ERROR: ${e.javaClass.simpleName}")
             } finally {
@@ -1345,12 +1459,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun runLong10One(speaker: TtsSpeaker, locale: Locale, lang: String, refText: String) {
+    private fun runLong10One(speaker: TtsSpeaker, locale: Locale, lang: String, refText: String): Long {
         setStatus("long: recording")
-        val err = AsrBridge.nativeStart(lang, 4)
+        var err = ""
+        val pssSessionPeak = peakPssDuring { err = AsrBridge.nativeStart(lang, 4) }
         if (err.isNotEmpty()) {
             appendOut("LONG start error: $err")
-            return
+            return -1L
         }
         val ttsDone = AtomicBoolean(false)
         val ttsError = AtomicReference<String?>(null)
@@ -1392,34 +1507,40 @@ class MainActivity : Activity() {
         if (rr.initError != null) {
             AsrBridge.nativeFreeSession()
             appendOut(if (rr.initError == "STATE") "LONG AUDIO_INIT_FAILED" else "LONG audio init: ${rr.initError}")
-            return
+            return -1L
         }
         if (rr.recordError != null) {
             AsrBridge.nativeFreeSession()
             appendOut("LONG $lang RECORD_ERROR: ${rr.recordError}")
-            return
+            return -1L
+        }
+        if (cancelRequested.get()) {
+            AsrBridge.nativeFreeSession()
+            appendOut("LONG $lang ABORTED")
+            return -1L
         }
         val durationMs = rr.durationMs
         val pcmBuf = rr.pcm
         val pcmLen = rr.pcmLen
         val liveText = (committed + openWords).joinToString(" ").trim()
-        val tStop = System.currentTimeMillis()
+        val tFinishStart = System.currentTimeMillis()
         val finishEvents = AsrBridge.nativeFinishSession()
-        val finishMs = System.currentTimeMillis() - tStop
+        val finishMs = System.currentTimeMillis() - tFinishStart
         AsrBridge.nativeFreeSession()
         val tFile = System.currentTimeMillis()
         val fileOut = if (pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, pcmBuf, pcmLen) else ""
         val fileMs = System.currentTimeMillis() - tFile
-        val stopToFinalMs = System.currentTimeMillis() - tStop
+        val stopToFinalMs = if (rr.stopTimeMs >= 0) System.currentTimeMillis() - rr.stopTimeMs else -1L
         val fileErr = fileTranscribeError(fileOut)
         val finalText = extractTexts(fileOut)
         val finishLive = extractTexts(finishEvents)
-        appendOut("LONG $lang durationMs=$durationMs stopToFinalMs=$stopToFinalMs finishMs=$finishMs fileMs=$fileMs fileErr=${fileErr ?: "-"} partialEvents=$partialEvents err=${ttsError.get() ?: "-"}")
+        appendOut("LONG $lang durationMs=$durationMs stopToFinalMs=$stopToFinalMs captureLatencyMs=${rr.captureLatencyMs} sessionPssPeak=$pssSessionPeak finishMs=$finishMs fileMs=$fileMs fileErr=${fileErr ?: "-"} partialEvents=$partialEvents err=${ttsError.get() ?: "-"}")
         appendOut("LONG $lang WER live=${String.format("%.3f", wer(refText, liveText))} final=${String.format("%.3f", wer(refText, finalText))}; CER live=${String.format("%.3f", cer(refText, liveText))} final=${String.format("%.3f", cer(refText, finalText))}")
         appendOut("LONG $lang finalHandler=\"$finishLive\"")
         appendOut("LONG $lang ref=\"$refText\"")
         appendOut("LONG $lang partial=\"$liveText\"")
         appendOut("LONG $lang final=\"$finalText\"")
+        return stopToFinalMs
     }
 
     private val liveFailedRu = listOf(
@@ -1473,7 +1594,8 @@ class MainActivity : Activity() {
                 val hit = all.firstOrNull { it.text == text }
                 if (hit != null) phrases.add(hit) else appendOut("LIVE missing phrase: $text")
             }
-            appendOut("LIVE start lang=$lang src=VOICE_RECOGNITION phrases=${phrases.size} repeats=2")
+            appendOut("LIVE start lang=$lang src=VOICE_RECOGNITION phrases=${phrases.size} repeats=2 ${unloadedBaselineText()}")
+            val liveStopToFinal = ArrayList<Long>()
             try {
                 for (rep in 1..2) {
                     if (cancelRequested.get()) break
@@ -1485,8 +1607,9 @@ class MainActivity : Activity() {
                         }
                         appendOut("LIVE $lang rep$rep say: ${ph.text}")
                         Thread.sleep(1800)
-                        val final = recordLivePhrase(lang, 6500)
-                        appendOut("LIVE $lang rep$rep #${idx + 1} final=\"$final\"")
+                        val r = recordLivePhrase(lang, 6500)
+                        if (r.stopToFinalMs >= 0) liveStopToFinal.add(r.stopToFinalMs)
+                        appendOut("LIVE $lang rep$rep #${idx + 1} final=\"${r.finalText}\" stopToFinalMs=${r.stopToFinalMs} captureLatencyMs=${r.captureLatencyMs} sessionPssPeak=${r.sessionPssPeakMb}")
                         setStatus("live $lang rep$rep ${idx + 1}/${phrases.size}")
                         Thread.sleep(1200)
                     }
@@ -1496,6 +1619,7 @@ class MainActivity : Activity() {
             } finally {
                 AsrBridge.nativeFreeModels()
             }
+            appendOut("LIVE SUMMARY lang=$lang stopToFinalMs median=${medianMs(liveStopToFinal)} max=${liveStopToFinal.maxOrNull() ?: -1L} n=${liveStopToFinal.size} ${unloadedBaselineText()}")
             appendOut("LIVE done lang=$lang")
             keepLog = false
             recording.set(false)
@@ -1503,23 +1627,36 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun recordLivePhrase(lang: String, recordMs: Long): String {
-        val err = AsrBridge.nativeStart(lang, 4)
-        if (err.isNotEmpty()) return "START_ERROR $err"
+    private data class LiveResult(
+        val finalText: String,
+        val stopToFinalMs: Long = -1L,
+        val captureLatencyMs: Long = -1L,
+        val sessionPssPeakMb: Int = 0
+    )
+
+    private fun recordLivePhrase(lang: String, recordMs: Long): LiveResult {
+        var err = ""
+        val pssSessionPeak = peakPssDuring { err = AsrBridge.nativeStart(lang, 4) }
+        if (err.isNotEmpty()) return LiveResult("START_ERROR $err")
         val rr = recordAudio(MediaRecorder.AudioSource.VOICE_RECOGNITION, recordMs, cancelRequested)
         if (rr.initError != null) {
             AsrBridge.nativeFreeSession()
-            return if (rr.initError == "STATE") "AUDIO_INIT_FAILED" else "AUDIO_INIT_FAILED ${rr.initError}"
+            return LiveResult(if (rr.initError == "STATE") "AUDIO_INIT_FAILED" else "AUDIO_INIT_FAILED ${rr.initError}")
         }
         if (rr.recordError != null) {
             AsrBridge.nativeFreeSession()
-            return "RECORD_ERROR ${rr.recordError}"
+            return LiveResult("RECORD_ERROR ${rr.recordError}")
+        }
+        if (cancelRequested.get()) {
+            AsrBridge.nativeFreeSession()
+            return LiveResult("ABORTED")
         }
         AsrBridge.nativeFinishSession()
         AsrBridge.nativeFreeSession()
         val fileOut = if (rr.pcmLen > 0) AsrBridge.nativeFileTranscribe(lang, 4, rr.pcm, rr.pcmLen) else ""
-        fileTranscribeError(fileOut)?.let { return "FILE_ERROR $it" }
-        return extractTexts(fileOut)
+        val stopToFinalMs = if (rr.stopTimeMs >= 0) System.currentTimeMillis() - rr.stopTimeMs else -1L
+        fileTranscribeError(fileOut)?.let { return LiveResult("FILE_ERROR $it", stopToFinalMs, rr.captureLatencyMs, pssSessionPeak) }
+        return LiveResult(extractTexts(fileOut), stopToFinalMs, rr.captureLatencyMs, pssSessionPeak)
     }
 
     private fun onJsResponsivenessPressed() {
@@ -1540,7 +1677,15 @@ class MainActivity : Activity() {
     private fun jsReset() {
         val latch = CountDownLatch(1)
         runOnUiThread {
-            webView.evaluateJavascript("window.__ompReset && window.__ompReset()") { latch.countDown() }
+            if (webViewDestroyed) {
+                latch.countDown()
+            } else {
+                try {
+                    webView.evaluateJavascript("window.__ompReset && window.__ompReset()") { latch.countDown() }
+                } catch (_: Exception) {
+                    latch.countDown()
+                }
+            }
         }
         latch.await(3, TimeUnit.SECONDS)
     }
@@ -1550,9 +1695,17 @@ class MainActivity : Activity() {
         val latch = CountDownLatch(1)
         val result = AtomicReference<String?>(null)
         runOnUiThread {
-            webView.evaluateJavascript("window.__ompStats ? window.__ompStats() : ''") {
-                result.set(it)
+            if (webViewDestroyed) {
                 latch.countDown()
+            } else {
+                try {
+                    webView.evaluateJavascript("window.__ompStats ? window.__ompStats() : ''") {
+                        result.set(it)
+                        latch.countDown()
+                    }
+                } catch (_: Exception) {
+                    latch.countDown()
+                }
             }
         }
         latch.await(3, TimeUnit.SECONDS)
@@ -1612,12 +1765,17 @@ class MainActivity : Activity() {
             var pcmLen = 0
             var sessionMs = 0L
             var partialEvents = 0
+            var captureLatencyMs = -1L
+            var recordError: String? = null
+            var recordingStoppedAt = -1L
+            var pssSessionPeak = 0
             var sessionJs = -1L
             var sessionJsTicks = -1L
             var sessionUi = -1L
             var sessionUiTicks = -1L
             try {
-                val startErr = AsrBridge.nativeStart(lang, 4)
+                var startErr = ""
+                pssSessionPeak = peakPssDuring { startErr = AsrBridge.nativeStart(lang, 4) }
                 if (startErr.isNotEmpty()) {
                     appendOut("JS_TEST session start error: $startErr")
                 } else {
@@ -1638,10 +1796,20 @@ class MainActivity : Activity() {
                         uiReset()
                         jsReset()
                         val tS = System.currentTimeMillis()
+                        val tCaptureStart = System.currentTimeMillis()
                         record.startRecording()
+                        var firstRead = true
                         while (System.currentTimeMillis() - tS < 8000 && !cancelRequested.get()) {
                             val n = record.read(chunk, 0, CHUNK)
-                            if (n <= 0) continue
+                            if (firstRead) {
+                                firstRead = false
+                                captureLatencyMs = System.currentTimeMillis() - tCaptureStart
+                            }
+                            if (n < 0) {
+                                recordError = "READ_$n"
+                                break
+                            }
+                            if (n == 0) continue
                             val room = MAX_SAMPLES - pcmLen
                             val take = minOf(n, room)
                             if (take > 0) {
@@ -1651,7 +1819,8 @@ class MainActivity : Activity() {
                                 if (ev.contains("\"partial\"")) partialEvents++
                             }
                         }
-                        sessionMs = System.currentTimeMillis() - tS
+                        recordingStoppedAt = System.currentTimeMillis()
+                        sessionMs = recordingStoppedAt - tS
                         val st = jsStats()
                         sessionJs = st.first
                         sessionJsTicks = st.second
@@ -1666,7 +1835,16 @@ class MainActivity : Activity() {
                 try { record?.stop(); record?.release() } catch (_: Exception) {}
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, origVol, 0)
             }
-            appendOut("JS_TEST session durationMs=$sessionMs partials=$partialEvents jsMaxGapMs=$sessionJs jsTicks=$sessionJsTicks uiMaxGapMs=$sessionUi uiTicks=$sessionUiTicks")
+            appendOut("JS_TEST session durationMs=$sessionMs partials=$partialEvents captureLatencyMs=$captureLatencyMs sessionPssPeak=$pssSessionPeak jsMaxGapMs=$sessionJs jsTicks=$sessionJsTicks uiMaxGapMs=$sessionUi uiTicks=$sessionUiTicks recordError=${recordError ?: "-"}")
+            if (recordError != null) {
+                AsrBridge.nativeFreeSession()
+                AsrBridge.nativeFreeModels()
+                appendOut("JS_TEST ABORTED record error: $recordError")
+                keepLog = false
+                recording.set(false)
+                setStatus("JS test aborted")
+                return@post
+            }
             if (cancelRequested.get()) {
                 AsrBridge.nativeFreeSession()
                 AsrBridge.nativeFreeModels()
@@ -1680,6 +1858,7 @@ class MainActivity : Activity() {
             uiReset()
             jsReset()
             val tStop = System.currentTimeMillis()
+            val stopPrepMs = if (recordingStoppedAt > 0) tStop - recordingStoppedAt else -1L
             AsrBridge.nativeFinishSession()
             val finishMs = System.currentTimeMillis() - tStop
             AsrBridge.nativeFreeSession()
@@ -1690,7 +1869,7 @@ class MainActivity : Activity() {
             val (stopJs, stopJsTicks) = jsStats()
             val stopUi = uiMaxGapMs
             val stopUiTicks = uiTicks
-            appendOut("JS_TEST stopToFinal finishMs=$finishMs totalMs=$stopToFinalMs fileErr=${fileErr ?: "-"} finalLen=${finalText.length} jsMaxGapMs=$stopJs jsTicks=$stopJsTicks uiMaxGapMs=$stopUi uiTicks=$stopUiTicks")
+            appendOut("JS_TEST stopToFinal finishMs=$finishMs stopToFinalMs=$stopToFinalMs stopPrepMs=$stopPrepMs fileErr=${fileErr ?: "-"} finalLen=${finalText.length} jsMaxGapMs=$stopJs jsTicks=$stopJsTicks uiMaxGapMs=$stopUi uiTicks=$stopUiTicks")
             AsrBridge.nativeFreeModels()
             appendOut("JS_TEST done")
             keepLog = false
@@ -1703,6 +1882,13 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(uiTicker)
         stopRequested.set(true)
         cancelRequested.set(true)
+        webViewDestroyed = true
+        try {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.stopLoading()
+            webView.destroy()
+        } catch (_: Exception) {
+        }
         // TTS shutdown runs on the serial worker so it never races an active run.
         worker.post { ttsSpeaker.shutdown() }
         super.onDestroy()
@@ -1717,6 +1903,8 @@ class MainActivity : Activity() {
         private const val KEY_PENDING_AUDIO_ACTION = "pendingAudioActionId"
         private const val KEY_LANGUAGE = "language"
         private const val KEY_SOURCE = "audioSource"
+        /** Unloaded process baseline captured before any ASR model load. */
+        private val unloadedBaselineMb = AtomicInteger(-1)
         private val workerLock = Any()
         private var sharedThread: HandlerThread? = null
         private var sharedWorker: Handler? = null

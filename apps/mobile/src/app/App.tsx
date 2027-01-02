@@ -34,6 +34,7 @@ import { LocalTransferModal } from '../ui/LocalTransferModal';
 import { HomeScreen } from '../ui/HomeScreen';
 import { SplashScreen } from '../ui/SplashScreen';
 import { TorrServerScreen } from '../ui/TorrServerScreen';
+import { PlayerSpikeScreen } from '../ui/PlayerSpikeScreen';
 import { colors } from '../ui/tokens';
 import { createAppStorage } from '../data/app-storage';
 import { createFetchPort } from '../services/userData/fetchPort';
@@ -120,6 +121,19 @@ export function App() {
   // Dev-only smoke row is hidden by default; long-press on the Home header
   // logo reveals it (owner design request: no debug text over the header).
   const [devToolsVisible, setDevToolsVisible] = useState(false);
+  // Dev-only player spike (ADR-038): opened by the dev row or an adb intent
+  // extra (ompPlayerUrl) so the Verification Plan can run on device.
+  const [playerSpike, setPlayerSpike] = useState(false);
+
+  useEffect(() => {
+    if (!__DEV__) return;
+    void import('../platform/player')
+      .then((mod) => mod.getPlayerLaunchConfig())
+      .then((cfg) => {
+        if (cfg.url) setPlayerSpike(true);
+      })
+      .catch(() => undefined);
+  }, []);
 
   // Task 16: mirror of the current screen for the async startup gate - the
   // gate must not clobber a navigation the SSID resolver already made while
@@ -707,6 +721,7 @@ export function App() {
     }
   }
 
+  if (__DEV__ && playerSpike) return <PlayerSpikeScreen onClose={() => setPlayerSpike(false)} />;
   if (screen === 'splash') return <SplashScreen />;
 
   return (
@@ -850,6 +865,9 @@ export function App() {
             <Text style={styles.devLink}>
               {smokeRunning ? 'smoke: running...' : 'smoke'}
             </Text>
+          </Pressable>
+          <Pressable onPress={() => setPlayerSpike(true)} hitSlop={8}>
+            <Text style={styles.devLink}>player</Text>
           </Pressable>
           <Pressable
             onPress={() => {
