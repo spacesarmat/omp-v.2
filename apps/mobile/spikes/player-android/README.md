@@ -113,6 +113,27 @@ HLS route needs the file id: `GET /gst/<hash>/master.m3u8?index=<fileId>` (no `i
   playback stopped (JS snapshots stop in background, no further position events).
   No crash, no ANR.
 
+### Play/pause order and source switch (HLS, `ompPlayerScenario=watch`)
+
+Checked on S21 on 2027-01-02 against the player debug build and TorrServer-gst
+(`http://192.168.1.121:5666/gst/cb923adb68da34e9c7a9cbf0ff02fc9f1054e93d/master.m3u8?index=1&seconds=0`).
+The watch screen ran a temporary scripted sequence (reverted after the check).
+
+- Backgrounded `setSource` (AppState not active at source start): the source
+  opened with `ready` then `paused` (`reason: background`), state stayed `paused`
+  and no `started` event arrived.
+- Foreground play/pause order: `play` -> `started` (`playing`), `pause` ->
+  `paused` (`reason: user`), `play` -> `started`, `pause` -> `paused`.
+- Source switch after pause: `stopped` (`reason: switch`) for the first session,
+  then the new session emitted `ready` -> `started` and played (autoplay).
+- No crash and no ANR in logcat.
+- Note: on a fresh install the runtime permission dialog (location / nearby
+  Wi-Fi) sits on top of the app; AppState reports `background`, so the source
+  opens paused (`reason: background`). After granting the permissions, a cold
+  start via `am start` with `ompPlayerUrl` opens active and plays
+  (`ready` -> `started` -> `position`, `state=playing`). Wrapper behavior is
+  correct; no cold-start change is needed.
+
 ### Not verified / blocked
 
 - **Memory leak measurement**: releases were repeated without crash/ANR; no heap comparison was done.

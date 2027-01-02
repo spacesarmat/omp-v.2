@@ -411,11 +411,10 @@ export function createPlayer(): Player {
         failWithError({ code: 'unsupported_format', message: `${kind} is not supported` });
         return;
       }
-      if (backgrounded && pendingPauseReason === null) {
-        pendingPauseReason = 'background';
-        native.pause('background');
-      }
       const startPositionMs = clampStartPosition(source.startPositionMs);
+      // One ordered native command: a backgrounded source opens paused, so it
+      // never autoplays before the next pause request reaches the engine.
+      const startPaused = backgrounded || pendingPauseReason !== null;
       try {
         await native.setSource(sessionId, {
           url: source.url,
@@ -427,6 +426,10 @@ export function createPlayer(): Player {
             : {}),
           ...(source.subtitles !== undefined ? { subtitles: source.subtitles } : {}),
           ...(startPositionMs !== undefined ? { startPositionMs } : {}),
+          ...(startPaused ? { startPaused: true } : {}),
+          // Applied by the native side before autoplay, so a new player never
+          // starts at full volume when the user set a lower value.
+          volume: playerVolume,
         });
       } catch (caught) {
         if (destroyed || request !== sourceRequest) return;

@@ -168,6 +168,10 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
                 player = exo
                 OmpPlayerViewHolder.attach(exo)
                 trackMap.clear()
+                if (config.hasKey("volume")) {
+                    // Set before prepare/play so autoplay never starts at full volume.
+                    exo.volume = config.getDouble("volume").coerceIn(0.0, 1.0).toFloat()
+                }
                 exo.setMediaItem(itemBuilder.build())
                 if (startPositionMs > 0.0) {
                     exo.seekTo(startPositionMs.toLong().coerceAtLeast(0L))
@@ -215,6 +219,10 @@ class OmpPlayerModule(private val reactContext: ReactApplicationContext) :
     /** Test seam for the instrumentation tests in androidTest. */
     @VisibleForTesting
     internal fun isPlayWhenReadyForTest(): Boolean? = player?.playWhenReady
+
+    /** Test seam for the instrumentation tests in androidTest. */
+    @VisibleForTesting
+    internal fun playerVolumeForTest(): Float? = player?.volume
 
     override fun seekTo(positionMs: Double) {
         reactContext.runOnUiQueueThread {

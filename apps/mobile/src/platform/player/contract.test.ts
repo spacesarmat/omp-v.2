@@ -63,7 +63,7 @@ const fake = vi.hoisted(() => {
       state.positionMs = typeof config.startPositionMs === 'number' ? config.startPositionMs : 0;
       state.durationMs = -1;
       state.playbackState = 'loading';
-      state.playWhenReady = true;
+      state.playWhenReady = config.startPaused !== true;
       state.pendingPauseReason = 'user';
       state.errorCode = undefined;
       state.errorMessage = undefined;
@@ -180,6 +180,14 @@ const fake = vi.hoisted(() => {
         state.playbackState = 'paused';
         emitState('paused', { reason });
       }
+    },
+    /** Opens the current source directly as paused, without a preceding ready event. */
+    openPaused: (durationMs: number, reason = 'user') => {
+      state.durationMs = durationMs;
+      state.playbackState = 'paused';
+      state.playWhenReady = false;
+      state.pendingPauseReason = reason;
+      emitState('paused', { reason });
     },
     /** Opens the current source: ready, then playing (or paused if paused while loading). */
     open: (durationMs: number) => {
@@ -611,6 +619,7 @@ describe('Player API contract (spec section 12)', () => {
     expect(fake.state.volumeCalls[fake.state.volumeCalls.length - 1]).toBe(1);
     player.setVolume(0.5);
     await player.setSource({ url: 'B' });
+    expect(fake.state.sourceCalls[fake.state.sourceCalls.length - 1]!.config.volume).toBe(0.5);
     expect(fake.state.volumeCalls[fake.state.volumeCalls.length - 1]).toBe(0.5);
     player.destroy();
   });
@@ -646,6 +655,22 @@ describe('Player API contract (spec section 12)', () => {
     player.destroy();
   });
 
+  it('applies a loading seek when the engine opens directly paused', async () => {
+    const player = createPlayer();
+    const events = collect(player);
+    await player.setSource({ url: 'A' });
+    player.pause();
+    player.seekTo(1500);
+    fake.openPaused(10000);
+    await flush();
+    expect(fake.state.seekCalls).toContain(1500);
+    expect(events.filter((event) => event.type === 'paused')).toMatchObject([
+      { reason: 'user', positionMs: 1500 },
+    ]);
+    expect(await player.getSnapshot()).toMatchObject({ state: 'paused', positionMs: 1500 });
+    player.destroy();
+  });
+
   it('releases the engine when a switch fails before native setSource', async () => {
     const player = createPlayer();
     const events = collect(player);
@@ -667,6 +692,52 @@ describe('Player API contract (spec section 12)', () => {
       { reason: 'error', error: { code: 'source_invalid' } },
       { reason: 'switch' },
       { reason: 'error', error: { code: 'unsupported_format' } },
+    ]);
+    player.destroy();
+  });
+
+  it('starts a backgrounded source paused without autoplay', async () => {
+    const player = createPlayer();
+    const events = collect(player);
+    fake.emitAppState('background');
+    await player.setSource({ url: 'A' });
+    expect(fake.state.sourceCalls[0]!.config.startPaused).toBe(true);
+    expect(fake.state.playCalls).toBe(0);
+    fake.open(10000);
+    expect(events.filter((event) => event.type === 'started')).toHaveLength(0);
+    expect(events.filter((event) => event.type === 'paused')).toMatchObject([
+      { reason: 'background' },
+    ]);
+    player.destroy();
+  });
+
+  it('keeps a pause that arrives before the engine starts the source', async () => {
+    const player = createPlayer();
+    const events = collect(player);
+    const native = fake.native as unknown as {
+      setSource: (sessionId: string, config: Record<string, unknown>) => Promise<void>;
+    };
+    const original = native.setSource;
+    let releaseSetSource: () => void = () => undefined;
+    native.setSource = (sessionId, config) => {
+      const opened = original(sessionId, config);
+      return new Promise<void>((resolve) => {
+        releaseSetSource = () => {
+          void opened.then(() => resolve());
+        };
+      });
+    };
+    const opening = player.setSource({ url: 'A' });
+    await flush();
+    player.pause();
+    releaseSetSource();
+    await opening;
+    native.setSource = original;
+    expect(fake.state.pauseReasons).toContain('user');
+    fake.open(10000);
+    expect(events.filter((event) => event.type === 'started')).toHaveLength(0);
+    expect(events.filter((event) => event.type === 'paused')).toMatchObject([
+      { reason: 'user' },
     ]);
     player.destroy();
   });

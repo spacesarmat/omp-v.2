@@ -48,6 +48,14 @@ class OmpPlayerModuleOrderTest {
         return value
     }
 
+    private fun playerVolume(): Float? {
+        var value: Float? = null
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            value = module.playerVolumeForTest()
+        }
+        return value
+    }
+
     private fun playWhenReadyHistory(): List<Boolean> {
         var value: List<Boolean> = emptyList()
         InstrumentationRegistry.getInstrumentation().runOnMainSync {
@@ -189,6 +197,19 @@ class OmpPlayerModuleOrderTest {
         runUi()
         assertEquals(false, playWhenReady())
         assertEquals(listOf(true, false, true, false), playWhenReadyHistory())
+    }
+
+    @Test
+    fun setSourceAppliesSavedVolumeBeforeAutoplay() {
+        val promise = RecordingPromise()
+        val config = sourceConfig(startPaused = false).apply { putDouble("volume", 0.25) }
+        module.setSource("s-volume", config, promise)
+        runUi()
+
+        assertTrue("setSource must resolve", promise.resolved)
+        assertNull("setSource must not reject", promise.rejection)
+        assertEquals(0.25f, playerVolume() ?: -1f, 0.0001f)
+        assertEquals(true, playWhenReady())
     }
 
     @Test

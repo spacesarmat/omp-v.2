@@ -27,6 +27,10 @@ export interface PlayerNativeSource {
   pinFingerprint?: string;
   subtitles?: PlayerNativeSubtitle[];
   startPositionMs?: number;
+  /** Opens the source paused, without an autoplay step. */
+  startPaused?: boolean;
+  /** Initial player volume, applied before playback can start. */
+  volume?: number;
 }
 
 export interface PlayerNativeSnapshot {
